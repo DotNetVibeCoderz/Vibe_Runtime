@@ -485,6 +485,10 @@ behind each — `System.Collections.Immutable` and expression trees for Akka,
 the DI container, Options, Configuration and a `TextWriter` for Orleans — is
 named in `docs/limitations.md` with `verify`'s counts. It is a large body
 of framework surface, not a missing runtime feature.
+**`System.Collections.Immutable` done 2026-11-21**, with seven runtime bugs
+it found, each checked (Conformance 575 → 681). Akka now stops at
+`Assembly.GetManifestResourceStream`, reading its embedded `reference.conf`;
+expression trees are still behind that.
 
 ---
 

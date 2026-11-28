@@ -314,6 +314,30 @@ pub fn register(interp: &mut Interpreter) {
     // implementation and the name records which semantics were asked for.
     interp.register_native("System.String::CompareOrdinal(string,string)", compare_ordinal);
     interp.register_native("System.String::CompareOrdinal/2", compare_ordinal);
+    // `CompareOrdinal(a, indexA, b, indexB, length)`: at most `length` UTF-16
+    // units of each, from the given positions; the answer is the difference
+    // of the first unequal units, else of the lengths compared, as in .NET.
+    interp.register_native("System.String::CompareOrdinal(string,int,string,int,int)", |i, a| {
+        let x: Vec<u16> = arg_string_or_empty(i, a, 0)?.encode_utf16().collect();
+        let xi = arg_i32(i, a, 1)?;
+        let y: Vec<u16> = arg_string_or_empty(i, a, 2)?.encode_utf16().collect();
+        let yi = arg_i32(i, a, 3)?;
+        let len = arg_i32(i, a, 4)?;
+        if xi < 0 || yi < 0 || len < 0 || xi as usize > x.len() || yi as usize > y.len() {
+            return Err(ExecutionError::exception(
+                rustclr_core::ClrExceptionKind::ArgumentOutOfRange,
+                "Specified argument was out of the range of valid values.",
+            ));
+        }
+        let xs = &x[xi as usize..(xi as usize + len as usize).min(x.len())];
+        let ys = &y[yi as usize..(yi as usize + len as usize).min(y.len())];
+        for (p, q) in xs.iter().zip(ys) {
+            if p != q {
+                return Ok(Some(Value::I32(*p as i32 - *q as i32)));
+            }
+        }
+        Ok(Some(Value::I32(xs.len() as i32 - ys.len() as i32)))
+    });
     interp.register_native("System.String::CompareTo(string)", compare_ordinal);
     interp.register_native("System.String::Compare(string,string)", compare_ordinal);
     interp.register_native("System.String::Compare/2", compare_ordinal);
@@ -714,7 +738,7 @@ fn rfind_units(haystack: &[u16], needle: &[u16]) -> Option<usize> {
 
 /// .NET's `String.GetHashCode` is not a documented algorithm, so this uses FNV
 /// -1a. It is stable within a run, which is all managed code may rely on.
-fn string_hash(s: &str) -> i32 {
+pub(crate) fn string_hash(s: &str) -> i32 {
     let mut hash: u32 = 2166136261;
     for b in s.as_bytes() {
         hash ^= *b as u32;

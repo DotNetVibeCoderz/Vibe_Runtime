@@ -1,0 +1,486 @@
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace System.IO
+{
+    public enum SeekOrigin
+    {
+        Begin = 0,
+        Current = 1,
+        End = 2,
+    }
+
+    /// <summary>The end of a stream was reached before a read was satisfied.</summary>
+    public class EndOfStreamException : IOException
+    {
+        public EndOfStreamException() : base("Unable to read beyond the end of the stream.") { }
+        public EndOfStreamException(string message) : base(message) { }
+        public EndOfStreamException(string message, Exception innerException) : base(message, innerException) { }
+    }
+
+    internal static class IoErrors
+    {
+        internal static Exception Closed() => new ObjectDisposedException(null, "Cannot access a closed Stream.");
+        internal static Exception NotReadable() => new NotSupportedException("Stream does not support reading.");
+        internal static Exception NotWritable() => new NotSupportedException("Stream does not support writing.");
+        internal static Exception NotSeekable() => new NotSupportedException("Stream does not support seeking.");
+        internal static Exception EndOfStream() => new EndOfStreamException();
+
+        internal static void CheckRange(byte[] buffer, int offset, int count)
+        {
+            if (buffer == null) throw new ArgumentNullException("buffer");
+            if (offset < 0) throw new ArgumentOutOfRangeException("offset", "Non-negative number required.");
+            if (count < 0) throw new ArgumentOutOfRangeException("count", "Non-negative number required.");
+            if (buffer.Length - offset < count)
+                throw new ArgumentException("Offset and length were out of bounds for the array or count is greater than the number of elements from index to the end of the source collection.");
+        }
+
+        internal static void CheckRange(char[] buffer, int index, int count)
+        {
+            if (buffer == null) throw new ArgumentNullException("buffer");
+            if (index < 0) throw new ArgumentOutOfRangeException("index", "Non-negative number required.");
+            if (count < 0) throw new ArgumentOutOfRangeException("count", "Non-negative number required.");
+            if (buffer.Length - index < count)
+                throw new ArgumentException("Offset and length were out of bounds for the array or count is greater than the number of elements from index to the end of the source collection.");
+        }
+    }
+
+    /// <summary>
+    /// A sequence of bytes. Everything is synchronous underneath: the async
+    /// methods run the synchronous one and return a completed task.
+    /// </summary>
+    public abstract class Stream : IDisposable
+    {
+        public static readonly Stream Null = new NullStream();
+
+        public abstract bool CanRead { get; }
+        public abstract bool CanSeek { get; }
+        public abstract bool CanWrite { get; }
+        public virtual bool CanTimeout => false;
+        public abstract long Length { get; }
+        public abstract long Position { get; set; }
+
+        public virtual int ReadTimeout
+        {
+            get => throw new InvalidOperationException("Timeouts are not supported on this stream.");
+            set => throw new InvalidOperationException("Timeouts are not supported on this stream.");
+        }
+
+        public virtual int WriteTimeout
+        {
+            get => throw new InvalidOperationException("Timeouts are not supported on this stream.");
+            set => throw new InvalidOperationException("Timeouts are not supported on this stream.");
+        }
+
+        public abstract void Flush();
+        public abstract int Read(byte[] buffer, int offset, int count);
+        public abstract long Seek(long offset, SeekOrigin origin);
+        public abstract void SetLength(long value);
+        public abstract void Write(byte[] buffer, int offset, int count);
+
+        public virtual int Read(Span<byte> buffer)
+        {
+            byte[] tmp = new byte[buffer.Length];
+            int n = Read(tmp, 0, tmp.Length);
+            for (int i = 0; i < n; i++) buffer[i] = tmp[i];
+            return n;
+        }
+
+        public virtual void Write(ReadOnlySpan<byte> buffer)
+        {
+            byte[] tmp = new byte[buffer.Length];
+            for (int i = 0; i < tmp.Length; i++) tmp[i] = buffer[i];
+            Write(tmp, 0, tmp.Length);
+        }
+
+        public virtual int ReadByte()
+        {
+            byte[] one = new byte[1];
+            return Read(one, 0, 1) == 0 ? -1 : one[0];
+        }
+
+        public virtual void WriteByte(byte value)
+        {
+            byte[] one = new byte[1];
+            one[0] = value;
+            Write(one, 0, 1);
+        }
+
+        public void ReadExactly(byte[] buffer, int offset, int count)
+        {
+            IoErrors.CheckRange(buffer, offset, count);
+            while (count > 0)
+            {
+                int n = Read(buffer, offset, count);
+                if (n <= 0) throw IoErrors.EndOfStream();
+                offset += n;
+                count -= n;
+            }
+        }
+
+        public int ReadAtLeast(byte[] buffer, int minimumBytes, bool throwOnEndOfStream = true)
+        {
+            int total = 0;
+            while (total < minimumBytes)
+            {
+                int n = Read(buffer, total, buffer.Length - total);
+                if (n <= 0)
+                {
+                    if (throwOnEndOfStream) throw IoErrors.EndOfStream();
+                    break;
+                }
+                total += n;
+            }
+            return total;
+        }
+
+        public void CopyTo(Stream destination) => CopyTo(destination, 81920);
+
+        public virtual void CopyTo(Stream destination, int bufferSize)
+        {
+            if (destination == null) throw new ArgumentNullException("destination");
+            if (bufferSize <= 0) throw new ArgumentOutOfRangeException("bufferSize", "Positive number required.");
+            byte[] buffer = new byte[bufferSize];
+            int n;
+            while ((n = Read(buffer, 0, buffer.Length)) > 0)
+                destination.Write(buffer, 0, n);
+        }
+
+        public Task CopyToAsync(Stream destination)
+        {
+            CopyTo(destination);
+            return Task.CompletedTask;
+        }
+
+        public Task CopyToAsync(Stream destination, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            CopyTo(destination);
+            return Task.CompletedTask;
+        }
+
+        public Task<int> ReadAsync(byte[] buffer, int offset, int count) => Task.FromResult(Read(buffer, offset, count));
+
+        public virtual Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.FromResult(Read(buffer, offset, count));
+        }
+
+        public Task WriteAsync(byte[] buffer, int offset, int count)
+        {
+            Write(buffer, offset, count);
+            return Task.CompletedTask;
+        }
+
+        public virtual Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Write(buffer, offset, count);
+            return Task.CompletedTask;
+        }
+
+        public Task FlushAsync()
+        {
+            Flush();
+            return Task.CompletedTask;
+        }
+
+        public virtual Task FlushAsync(CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Flush();
+            return Task.CompletedTask;
+        }
+
+        public virtual void Close()
+        {
+            Dispose(true);
+        }
+
+        public void Dispose()
+        {
+            Close();
+        }
+
+        protected virtual void Dispose(bool disposing) { }
+
+        public static Stream Synchronized(Stream stream) => stream;
+
+        private sealed class NullStream : Stream
+        {
+            public override bool CanRead => true;
+            public override bool CanSeek => true;
+            public override bool CanWrite => true;
+            public override long Length => 0;
+            public override long Position { get => 0; set { } }
+            public override void Flush() { }
+            public override int Read(byte[] buffer, int offset, int count) => 0;
+            public override long Seek(long offset, SeekOrigin origin) => 0;
+            public override void SetLength(long value) { }
+            public override void Write(byte[] buffer, int offset, int count) { }
+        }
+    }
+
+    /// <summary>A stream over a byte array that grows as it is written.</summary>
+    public class MemoryStream : Stream
+    {
+        private byte[] _buffer;
+        private int _origin;      // first byte of the stream inside _buffer
+        private int _position;    // absolute index into _buffer
+        private int _length;      // absolute end index into _buffer
+        private int _capacity;    // absolute capacity end
+        private bool _expandable;
+        private bool _writable;
+        private bool _exposable;
+        private bool _isOpen;
+
+        public MemoryStream() : this(0) { }
+
+        public MemoryStream(int capacity)
+        {
+            if (capacity < 0) throw new ArgumentOutOfRangeException("capacity", "Non-negative number required.");
+            _buffer = new byte[capacity];
+            _capacity = capacity;
+            _expandable = true;
+            _writable = true;
+            _exposable = true;
+            _isOpen = true;
+        }
+
+        public MemoryStream(byte[] buffer) : this(buffer, true) { }
+
+        public MemoryStream(byte[] buffer, bool writable)
+        {
+            if (buffer == null) throw new ArgumentNullException("buffer");
+            _buffer = buffer;
+            _length = _capacity = buffer.Length;
+            _writable = writable;
+            _isOpen = true;
+        }
+
+        public MemoryStream(byte[] buffer, int index, int count) : this(buffer, index, count, true, false) { }
+
+        public MemoryStream(byte[] buffer, int index, int count, bool writable) : this(buffer, index, count, writable, false) { }
+
+        public MemoryStream(byte[] buffer, int index, int count, bool writable, bool publiclyVisible)
+        {
+            IoErrors.CheckRange(buffer, index, count);
+            _buffer = buffer;
+            _origin = _position = index;
+            _length = _capacity = index + count;
+            _writable = writable;
+            _exposable = publiclyVisible;
+            _isOpen = true;
+        }
+
+        public override bool CanRead => _isOpen;
+        public override bool CanSeek => _isOpen;
+        public override bool CanWrite => _writable && _isOpen;
+
+        private void EnsureOpen()
+        {
+            if (!_isOpen) throw IoErrors.Closed();
+        }
+
+        private void EnsureWritable()
+        {
+            EnsureOpen();
+            if (!_writable) throw IoErrors.NotWritable();
+        }
+
+        public virtual int Capacity
+        {
+            get
+            {
+                EnsureOpen();
+                return _capacity - _origin;
+            }
+            set
+            {
+                EnsureOpen();
+                if (value < _length - _origin) throw new ArgumentOutOfRangeException("value", "capacity was less than the current size.");
+                if (!_expandable && value != Capacity) throw new NotSupportedException("Memory stream is not expandable.");
+                if (_expandable && value != _capacity)
+                {
+                    byte[] fresh = new byte[value];
+                    for (int i = 0; i < _length; i++) fresh[i] = _buffer[i];
+                    _buffer = fresh;
+                    _capacity = value;
+                }
+            }
+        }
+
+        public override long Length
+        {
+            get
+            {
+                EnsureOpen();
+                return _length - _origin;
+            }
+        }
+
+        public override long Position
+        {
+            get
+            {
+                EnsureOpen();
+                return _position - _origin;
+            }
+            set
+            {
+                EnsureOpen();
+                if (value < 0) throw new ArgumentOutOfRangeException("value", "Non-negative number required.");
+                if (value > int.MaxValue - _origin) throw new ArgumentOutOfRangeException("value", "Stream length must be non-negative and less than 2^31 - 1 - origin.");
+                _position = _origin + (int)value;
+            }
+        }
+
+        private bool EnsureCapacity(int value)
+        {
+            if (value <= _capacity) return false;
+            int next = value;
+            if (next < 256) next = 256;
+            if (next < _capacity * 2) next = _capacity * 2;
+            Capacity = next;
+            return true;
+        }
+
+        public override void Flush() { }
+
+        public virtual byte[] GetBuffer()
+        {
+            if (!_exposable) throw new UnauthorizedAccessException("MemoryStream's internal buffer cannot be accessed.");
+            return _buffer;
+        }
+
+        public virtual byte[] ToArray()
+        {
+            int count = _length - _origin;
+            byte[] copy = new byte[count];
+            for (int i = 0; i < count; i++) copy[i] = _buffer[_origin + i];
+            return copy;
+        }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            IoErrors.CheckRange(buffer, offset, count);
+            EnsureOpen();
+            int n = _length - _position;
+            if (n > count) n = count;
+            if (n <= 0) return 0;
+            for (int i = 0; i < n; i++) buffer[offset + i] = _buffer[_position + i];
+            _position += n;
+            return n;
+        }
+
+        public override int ReadByte()
+        {
+            EnsureOpen();
+            if (_position >= _length) return -1;
+            return _buffer[_position++];
+        }
+
+        public override long Seek(long offset, SeekOrigin loc)
+        {
+            EnsureOpen();
+            long start;
+            switch (loc)
+            {
+                case SeekOrigin.Begin: start = _origin; break;
+                case SeekOrigin.Current: start = _position; break;
+                case SeekOrigin.End: start = _length; break;
+                default: throw new ArgumentException("Invalid seek origin.");
+            }
+            long target = start + offset;
+            if (target < _origin) throw new IOException("An attempt was made to move the position before the beginning of the stream.");
+            if (target > int.MaxValue) throw new ArgumentOutOfRangeException("offset", "Stream length must be non-negative and less than 2^31 - 1 - origin.");
+            _position = (int)target;
+            return _position - _origin;
+        }
+
+        public override void SetLength(long value)
+        {
+            if (value < 0 || value > int.MaxValue - _origin) throw new ArgumentOutOfRangeException("value", "Stream length must be non-negative and less than 2^31 - 1 - origin.");
+            EnsureWritable();
+            int newLength = _origin + (int)value;
+            if (!EnsureCapacity(newLength) && newLength > _length)
+            {
+                for (int i = _length; i < newLength; i++) _buffer[i] = 0;
+            }
+            _length = newLength;
+            if (_position > newLength) _position = newLength;
+        }
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            IoErrors.CheckRange(buffer, offset, count);
+            EnsureWritable();
+            int end = _position + count;
+            if (end < 0) throw new IOException("Stream was too long.");
+            if (end > _length)
+            {
+                bool zero = _position > _length;
+                if (end > _capacity)
+                {
+                    if (!_expandable) throw new NotSupportedException("Memory stream is not expandable.");
+                    if (EnsureCapacity(end)) zero = false;
+                }
+                if (zero)
+                {
+                    for (int i = _length; i < _position; i++) _buffer[i] = 0;
+                }
+                _length = end;
+            }
+            for (int i = 0; i < count; i++) _buffer[_position + i] = buffer[offset + i];
+            _position = end;
+        }
+
+        public override void WriteByte(byte value)
+        {
+            EnsureWritable();
+            if (_position >= _length)
+            {
+                int end = _position + 1;
+                bool zero = _position > _length;
+                if (end > _capacity)
+                {
+                    if (!_expandable) throw new NotSupportedException("Memory stream is not expandable.");
+                    if (EnsureCapacity(end)) zero = false;
+                }
+                if (zero)
+                {
+                    for (int i = _length; i < _position; i++) _buffer[i] = 0;
+                }
+                _length = end;
+            }
+            _buffer[_position++] = value;
+        }
+
+        public virtual void WriteTo(Stream stream)
+        {
+            if (stream == null) throw new ArgumentNullException("stream");
+            EnsureOpen();
+            stream.Write(_buffer, _origin, _length - _origin);
+        }
+
+        public override void CopyTo(Stream destination, int bufferSize)
+        {
+            if (destination == null) throw new ArgumentNullException("destination");
+            EnsureOpen();
+            int n = _length - _position;
+            if (n > 0)
+            {
+                destination.Write(_buffer, _position, n);
+                _position = _length;
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            _isOpen = false;
+            _writable = false;
+            _expandable = false;
+        }
+    }
+}

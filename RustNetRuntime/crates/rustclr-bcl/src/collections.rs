@@ -719,24 +719,80 @@ pub fn sequence_values(interp: &mut Interpreter, source: &Value) -> Vec<Value> {
 /// is high enough that no honest sequence reaches it.
 fn drive_enumerator(interp: &mut Interpreter, source: Handle) -> Option<Vec<Value>> {
     let type_id = interp.type_of(source)?;
-    let get_enumerator = find_member(interp, type_id, "GetEnumerator", 0)?;
-    let enumerator = interp.invoke(get_enumerator, vec![Value::Obj(source)]).ok()??;
-    let enumerator_handle = enumerator.as_handle().filter(|h| !h.is_null())?;
+    let get_enumerator = find_get_enumerator(interp, type_id)?;
+    let receiver = receiver_for(interp, get_enumerator, source);
+    let enumerator = interp.invoke(get_enumerator, vec![receiver]).ok()??;
+    // The usual .NET shape — `List<T>.Enumerator`, `ImmutableArray<T>.Enumerator`,
+    // most hand-written collections — is a *struct* enumerator. It is boxed
+    // here so that `MoveNext`'s writes to its fields land somewhere the next
+    // call can see; calling it on a copy each time would never advance, and
+    // reading it as a handle at all used to answer "empty", silently.
+    let enumerator_handle = match enumerator {
+        Value::Struct(s) => {
+            let ty = s.type_id;
+            interp.box_value(ty, Value::Struct(s))
+        }
+        other => other.as_handle().filter(|h| !h.is_null())?,
+    };
     let enumerator_type = interp.type_of(enumerator_handle)?;
 
     let move_next = find_member(interp, enumerator_type, "MoveNext", 0)?;
     let current = find_member(interp, enumerator_type, "get_Current", 0)?;
+    let advance_this = receiver_for(interp, move_next, enumerator_handle);
+    let current_this = receiver_for(interp, current, enumerator_handle);
 
     let mut out = Vec::new();
     for _ in 0..ENUMERATION_LIMIT {
-        let advanced = interp.invoke(move_next, vec![enumerator.clone()]).ok()?;
+        let advanced = interp.invoke(move_next, vec![advance_this.clone()]).ok()?;
         if advanced.and_then(|v| v.as_i32()).unwrap_or(0) == 0 {
             return Some(out);
         }
-        let item = interp.invoke(current, vec![enumerator.clone()]).ok()??;
+        let item = interp.invoke(current, vec![current_this.clone()]).ok()??;
         out.push(item);
     }
     Some(out)
+}
+
+/// The `GetEnumerator` an interface call on `type_id` would reach.
+///
+/// That is the `IEnumerable<T>` implementation when the type has one of its
+/// own — an explicit one is emitted as
+/// `System.Collections.Generic.IEnumerable<T>.GetEnumerator` — and the public
+/// method only otherwise. The public one is often a struct-returning
+/// convenience that implements nothing (`ImmutableArray<T>`'s does not), so
+/// preferring it would walk a different enumerator than `foreach` over the
+/// interface does.
+fn find_get_enumerator(interp: &mut Interpreter, type_id: TypeId) -> Option<MethodId> {
+    for qualifier in ["IEnumerable<", "System.Collections.IEnumerable."] {
+        for t in interp.loader.registry.base_chain(type_id).collect::<Vec<_>>() {
+            for &m in &interp.loader.registry.ty(t).methods {
+                let info = interp.loader.registry.method(m);
+                if info.signature.params.is_empty() && info.name.ends_with(".GetEnumerator") && info.name.contains(qualifier) {
+                    return Some(m);
+                }
+            }
+        }
+    }
+    find_member(interp, type_id, "GetEnumerator", 0)
+}
+
+/// `this` for calling `method` on the object `h`.
+///
+/// A value type's IL method takes a pointer to its instance, and when the
+/// instance is boxed that pointer is into the box — the same rule `call`
+/// applies (ECMA-335 I.8.9.7). [`Interpreter::invoke`] passes arguments as
+/// given, so the unwrapping is done here.
+fn receiver_for(interp: &mut Interpreter, method: MethodId, h: Handle) -> Value {
+    let declaring = interp.loader.registry.method(method).declaring_type;
+    if !interp.loader.registry.ty(declaring).kind.is_value_like() {
+        return Value::Obj(h);
+    }
+    let is_il = matches!(interp.loader.registry.method(method).kind, rustclr_core::MethodKind::Il(_));
+    match interp.heap.with::<rustclr_core::ClrBox, _>(h, |b| b.value.clone()) {
+        Some(_) if is_il => Value::Ref(rustclr_core::ByRef::Boxed { object: h }),
+        Some(inner) => inner,
+        None => Value::Obj(h),
+    }
 }
 
 /// The point at which an enumerator is treated as non-terminating.
@@ -1640,15 +1696,44 @@ fn register_comparers(interp: &mut Interpreter) {
     });
     interp.register_native(key("EqualityComparer`1", "GetHashCode(!0)"), |i, a| {
         let x = arg(i, a, 1)?;
-        // .NET hash codes are 32-bit and unspecified; folding the 64-bit hash
-        // keeps equal values hashing equally, which is the only guarantee.
-        Ok(Some(Value::I32(value_hash(i, &x) as i32)))
+        Ok(Some(Value::I32(hash_dispatch(i, &x)?)))
     });
     interp.register_native(key("Comparer`1", "Compare(!0,!0)"), |i, a| {
+        let this = arg(i, a, 0)?;
         let x = arg(i, a, 1)?;
         let y = arg(i, a, 2)?;
+        // A comparer from `Comparer<T>.Create` carries its `Comparison<T>`;
+        // `Default` carries nothing and compares the values themselves.
+        if let Some(comparison) = comparison_of(i, &this) {
+            let result = crate::linq::call(i, &comparison, &[x, y])?;
+            return Ok(Some(Value::I32(result.as_i32().unwrap_or(0))));
+        }
         Ok(Some(Value::I32(compare_values(i, &x, &y)?)))
     });
+    // `Comparer<T>.Create(comparison)`: a comparer that is the delegate.
+    interp.register_native(key("Comparer`1", "Create/1"), |i, a| {
+        let comparison = arg(i, a, 0)?;
+        if comparison.as_handle().is_none_or(|h| h.is_null()) {
+            return Err(ExecutionError::exception(
+                rustclr_core::ClrExceptionKind::ArgumentNull,
+                "Value cannot be null. (Parameter 'comparison')",
+            ));
+        }
+        let Some(type_id) = named_type(i, "Comparer`1") else { return Ok(Some(Value::Null)) };
+        let comparer = i.alloc_object(type_id);
+        i.heap.with_mut::<rustclr_core::ClrObject, _>(comparer, |o| {
+            o.fields.clear();
+            o.fields.push(comparison);
+        });
+        Ok(Some(Value::Obj(comparer)))
+    });
+}
+
+/// The `Comparison<T>` a comparer made by `Comparer<T>.Create` holds.
+fn comparison_of(interp: &Interpreter, comparer: &Value) -> Option<Value> {
+    let h = comparer.as_handle().filter(|h| !h.is_null())?;
+    let first = interp.heap.with::<rustclr_core::ClrObject, _>(h, |o| o.fields.first().cloned()).flatten()?;
+    first.as_handle().filter(|h| !h.is_null()).map(Value::Obj)
 }
 
 /// The cached `Default` instance, allocated on first use.
@@ -1697,6 +1782,69 @@ pub(crate) fn equals_dispatch(interp: &mut Interpreter, x: &Value, y: &Value) ->
         }
     }
     Ok(values_equal(interp, x, y))
+}
+
+/// What `x.GetHashCode()` answers — the hash `EqualityComparer<T>.Default`
+/// must give, because a hashed collection written in C# trusts it to agree
+/// with `Equals`.
+///
+/// It used to be [`value_hash`], the runtime's own table hash: an object was
+/// hashed by identity whatever it overrode, so two keys equal by their
+/// `Equals` landed in different buckets of any managed hash table; and an
+/// `int` hashed to a mixed 64-bit value, so a collection ordered by hash —
+/// `ImmutableDictionary` is — enumerated in a different order than on .NET.
+/// This follows .NET's own rules: an `int` is itself, a `long` and a `double`
+/// fold their halves, a string is the runtime's string hash, a type with its
+/// own `GetHashCode` is asked, and anything else hashes by identity.
+pub(crate) fn hash_dispatch(interp: &mut Interpreter, x: &Value) -> ExecResult<i32> {
+    fn fold(bits: i64) -> i32 {
+        (bits as i32) ^ ((bits >> 32) as i32)
+    }
+    fn double_hash(f: f64) -> i32 {
+        let mut bits = f.to_bits() as i64;
+        // Both zeros, and every NaN, hash alike, as `Double.GetHashCode` makes them.
+        if ((bits.wrapping_sub(1)) & 0x7FFF_FFFF_FFFF_FFFF) >= 0x7FEF_FFFF_FFFF_FFFF {
+            bits &= 0x7FF0_0000_0000_0000;
+        }
+        fold(bits)
+    }
+    Ok(match x {
+        Value::Null => 0,
+        Value::I32(v) => *v,
+        Value::I64(v) | Value::NativeInt(v) => fold(*v),
+        Value::F(f) => double_hash(*f),
+        Value::Obj(h) if h.is_null() => 0,
+        Value::Obj(h) => {
+            let h = *h;
+            if let Some(text) = interp.heap.with::<ClrString, _>(h, |s| s.to_rust_string()) {
+                return Ok(crate::strings::string_hash(&text));
+            }
+            if let Some(type_id) = interp.type_of(h) {
+                if let Some(method) = find_get_hash_code(interp, type_id) {
+                    let result = interp.invoke(method, vec![x.clone()])?;
+                    return Ok(result.and_then(|v| v.as_i32()).unwrap_or(0));
+                }
+            }
+            if let Some(inner) = interp.heap.with::<ClrBox, _>(h, |b| b.value.clone()) {
+                return hash_dispatch(interp, &inner);
+            }
+            h.to_bits() as i32
+        }
+        other => value_hash(interp, other) as i32,
+    })
+}
+
+/// Finds a user-declared `GetHashCode()`, if any.
+fn find_get_hash_code(interp: &Interpreter, type_id: TypeId) -> Option<MethodId> {
+    for t in interp.loader.registry.base_chain(type_id) {
+        for m in &interp.loader.registry.ty(t).methods {
+            let info = interp.loader.registry.method(*m);
+            if info.name == "GetHashCode" && info.signature.params.is_empty() && matches!(info.kind, MethodKind::Il(_)) {
+                return Some(*m);
+            }
+        }
+    }
+    None
 }
 
 /// Finds a user-declared `Equals` taking one argument, if any.

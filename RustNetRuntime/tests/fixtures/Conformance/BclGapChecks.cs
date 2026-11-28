@@ -1,0 +1,142 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text;
+
+namespace Conformance;
+
+// Milestone 8.7: BCL gaps an embedder (Buitenzorg OS) met in application code
+// and had to code around: missing overloads, System.IO streams, and a static
+// counter that printed as an empty string until something assigned it.
+static partial class Program
+{
+    static int neverAssignedCount;
+    static double neverAssignedRatio;
+    static long neverAssignedTotal;
+
+    static void BclGapChecks()
+    {
+        CheckStr("an unassigned static int interpolates as 0", $"{neverAssignedCount}", "0");
+        CheckStr("so do a double and a long", $"{neverAssignedRatio}|{neverAssignedTotal}", "0|0");
+
+        CheckStr("string.Split(string)", string.Join("|", "a--b--c".Split("--")), "a|b|c");
+        CheckStr("string.Split(string, options)", string.Join("|", "a,,b".Split(",", StringSplitOptions.RemoveEmptyEntries)), "a|b");
+        var evens = new List<int> { 1, 2, 3, 4, 5, 6 };
+        CheckStr("List.RemoveAll", evens.RemoveAll(x => x % 2 == 0) + ":" + string.Join(",", evens), "3:1,3,5");
+        CheckStr("ToString(\"X\") / (\"x4\") / (\"X2\")", 255.ToString("X") + 255.ToString("x4") + ((byte)10).ToString("X2"), "FF00ff0A");
+        CheckStr("ToString(\"0.00\")", 3.14159.ToString("0.00"), "3.14");
+        CheckStr("ToString(\"F1\") / (\"F2\") on float", 2.75.ToString("F1") + "|" + 1.5f.ToString("F2"), "2.8|1.50");
+        CheckStr("ToString(\"N0\") / (\"D5\") / (\"#,##0.0\")", 1234567.ToString("N0") + "|" + 42.ToString("D5") + "|" + 12345.67.ToString("#,##0.0"), "1,234,567|00042|12,345.7");
+        CheckStr("a format in an interpolation hole", $"{2.75:F1}/{171:X2}", "2.8/AB");
+        var original = new[] { 1, 2, 3 };
+        var copy = (int[])original.Clone();
+        copy[0] = 9;
+        CheckStr("Array.Clone copies", original[0] + "," + copy[0], "1,9");
+
+        CheckStr("StringBuilder.Append(string, int, int)", new StringBuilder().Append("hello world", 6, 5).ToString(), "world");
+        CheckStr("StringBuilder.Append(char[], int, int)", new StringBuilder().Append(new[] { 'a', 'b', 'c', 'd' }, 1, 2).ToString(), "bc");
+        CheckEq("string.CompareOrdinal(a, i, b, j, n)", string.CompareOrdinal("xabc", 1, "abc", 0, 3), 0);
+        Check("string.CompareOrdinal orders by code unit", string.CompareOrdinal("abc", "abd") < 0 && string.CompareOrdinal("b", "a") > 0);
+        CheckEq("Array.IndexOf(array, value, start, count)", Array.IndexOf(new byte[] { 1, 2, 3, 2, 1 }, (byte)2, 2, 3), 3);
+        CheckEq("Array.IndexOf(array, value, start)", Array.IndexOf(new byte[] { 1, 2, 3, 2, 1 }, (byte)2, 2), 3);
+        CheckEq("Array.LastIndexOf(array, value)", Array.LastIndexOf(new[] { 1, 2, 3, 2, 1 }, 2), 3);
+        CheckEq("Array.LastIndexOf(array, value, start)", Array.LastIndexOf(new[] { 1, 2, 3, 2, 1 }, 2, 2), 1);
+
+        CheckStr("Convert.ToHexString", Convert.ToHexString(new byte[] { 0xAB, 1 }), "AB01");
+        CheckStr("Convert.ToHexStringLower", Convert.ToHexStringLower(new byte[] { 0xAB, 1 }), "ab01");
+        CheckStr("Convert.FromHexString", string.Join(",", Convert.FromHexString("0aFF")), "10,255");
+        var blockDst = new byte[3];
+        Buffer.BlockCopy(new byte[] { 1, 2, 3 }, 0, blockDst, 1, 2);
+        CheckStr("Buffer.BlockCopy between byte arrays", string.Join(",", blockDst), "0,1,2");
+        var words = new short[2];
+        Buffer.BlockCopy(new int[] { 0x00020001 }, 0, words, 0, 4);
+        CheckStr("Buffer.BlockCopy across element widths", words[0] + "," + words[1], "1,2");
+        CheckEq("Buffer.ByteLength", Buffer.ByteLength(new long[3]), 24);
+
+        CheckStr("Path.GetFileNameWithoutExtension", Path.GetFileNameWithoutExtension("/disk/MUSIK/LAGU1.WAV"), "LAGU1");
+        CheckStr("Distinct keeps first occurrences in order", string.Join(",", new[] { 3, 1, 3, 2, 1 }.Distinct()), "3,1,2");
+
+        StreamChecks();
+    }
+
+    static void StreamChecks()
+    {
+        var m = new MemoryStream();
+        m.Write(new byte[] { 1, 2, 3 }, 0, 3);
+        m.WriteByte(4);
+        CheckStr("MemoryStream grows as it is written", m.Length + ":" + string.Join(",", m.ToArray()), "4:1,2,3,4");
+        m.Position = 1;
+        var two = new byte[2];
+        CheckStr("and reads from its position", m.Read(two, 0, 2) + ":" + two[0] + two[1] + ":" + m.ReadByte() + ":" + m.ReadByte(), "2:23:4:-1");
+        m.Seek(-1, SeekOrigin.End);
+        m.WriteByte(9);
+        m.SetLength(6);
+        CheckStr("Seek, overwrite and SetLength", string.Join(",", m.ToArray()), "1,2,3,9,0,0");
+        var fixedStream = new MemoryStream(new byte[2]);
+        Check("a MemoryStream over an array does not grow", Throws<NotSupportedException>(() => fixedStream.Write(new byte[3], 0, 3)));
+        var readOnly = new MemoryStream(new byte[2], false);
+        Check("nor write when made read-only", !readOnly.CanWrite && Throws<NotSupportedException>(() => readOnly.WriteByte(1)));
+
+        var data = new MemoryStream();
+        using (var w = new BinaryWriter(data, Encoding.UTF8, true))
+        {
+            w.Write(0x01020304);
+            w.Write((short)-2);
+            w.Write(true);
+            w.Write(1.5);
+            w.Write(2.25f);
+            w.Write(long.MinValue);
+            w.Write("héllo");
+            w.Write('€');
+            w.Write7BitEncodedInt(300);
+        }
+        CheckStr("BinaryWriter is little-endian", string.Join(",", data.ToArray().Take(7)), "4,3,2,1,254,255,1");
+        data.Position = 0;
+        using (var r = new BinaryReader(data))
+        {
+            CheckEq("BinaryReader.ReadInt32", r.ReadInt32(), 0x01020304);
+            CheckEq("BinaryReader.ReadInt16", r.ReadInt16(), (short)-2);
+            Check("BinaryReader.ReadBoolean", r.ReadBoolean());
+            Check("BinaryReader.ReadDouble / ReadSingle", r.ReadDouble() == 1.5 && r.ReadSingle() == 2.25f);
+            Check("BinaryReader.ReadInt64", r.ReadInt64() == long.MinValue);
+            CheckStr("BinaryReader.ReadString (UTF-8, length-prefixed)", r.ReadString(), "héllo");
+            CheckEq("BinaryReader.ReadChar of a three-byte character", r.ReadChar(), '€');
+            CheckEq("Read7BitEncodedInt", r.Read7BitEncodedInt(), 300);
+            Check("reading past the end throws EndOfStreamException", Throws<EndOfStreamException>(() => r.ReadByte()));
+        }
+
+        var text = new MemoryStream();
+        using (var sw = new StreamWriter(text, leaveOpen: true))
+        {
+            sw.WriteLine("first");
+            sw.Write("second {0}", 2);
+        }
+        text.Position = 0;
+        using (var sr = new StreamReader(text))
+        {
+            CheckStr("StreamReader.ReadLine", sr.ReadLine(), "first");
+            CheckStr("StreamReader.ReadToEnd", sr.ReadToEnd(), "second 2");
+            Check("and then EndOfStream", sr.EndOfStream);
+        }
+
+        var lines = new StringReader("a\r\nb\nc");
+        CheckStr("StringReader splits \\r\\n and \\n", lines.ReadLine() + lines.ReadLine() + lines.ReadLine() + (lines.ReadLine() ?? "<null>"), "abc<null>");
+        var sw2 = new StringWriter();
+        sw2.Write(42);
+        sw2.Write(' ');
+        sw2.Write(true);
+        CheckStr("StringWriter formats what it is given", sw2.ToString(), "42 True");
+
+        var source = new MemoryStream(Encoding.ASCII.GetBytes("copy me"));
+        var target = new MemoryStream();
+        source.CopyTo(target);
+        CheckStr("Stream.CopyTo", Encoding.ASCII.GetString(target.ToArray()), "copy me");
+    }
+
+    static bool Throws<T>(Action action) where T : Exception
+    {
+        try { action(); return false; }
+        catch (T) { return true; }
+    }
+}

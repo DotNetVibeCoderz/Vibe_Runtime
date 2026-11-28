@@ -19,6 +19,93 @@ PrimeSieve     IDENTICAL   (written by Jack from a prompt)
 SensorGateway  IDENTICAL   (edited by Jack from a prompt)
 ```
 
+## 2026-11-29 — Milestone 8.7: BCL gaps an embedder met
+
+Buitenzorg OS runs its managed apps on RustCLR and had been coding around these
+in application code (its notes said "avoid X in device code"). Each is fixed
+here, with a check in `tests/fixtures/Conformance/BclGapChecks.cs`:
+
+- **`System.IO` streams**, as C# in `managed/RustBCL.IO` (embedded like
+  Concurrent and Immutable, cfg `managed_io`): `Stream` (sync, with task-returning
+  async wrappers, `CopyTo`, `ReadExactly`, `Stream.Null`), `MemoryStream` (growable,
+  over an array, read-only, `GetBuffer`/`ToArray`/`WriteTo`), `BinaryWriter`/
+  `BinaryReader` (little-endian, 7-bit length-prefixed strings, UTF-8 chars,
+  `EndOfStreamException`), `TextReader`/`TextWriter`, `StringReader`/`StringWriter`,
+  `StreamReader` (decodes the stream on first read, BOM aware) and `StreamWriter`
+  (encodes on `Flush`; no BOM written). Before, any of them was "could not
+  resolve token".
+- **An unassigned primitive static read as `null`**: arithmetic coped, but
+  `$"{count}"` printed an empty string for a counter still at 0. Static slots of
+  primitive type now start at their typed zero, as instance fields do.
+- Missing natives: `StringBuilder.Append(char[], int, int)`, the five-argument
+  `string.CompareOrdinal`, `Array.IndexOf`/`LastIndexOf` with start and count,
+  `Convert.ToHexString`/`ToHexStringLower`/`FromHexString`,
+  `Buffer.BlockCopy`/`ByteLength`, `IOException(string)`, and
+  `ObjectDisposedException`'s constructors (the single string is the object
+  name, as on .NET).
+- Conformance **729** (was 681) on `dotnet`, RustCLR and `--no-jit`.
+  `cargo test --workspace` 492 passed; `tests/embedded.sh` green.
+
+## 2026-11-21 — Milestone 8.6: System.Collections.Immutable
+
+- **`managed/RustBCL.Immutable`**, embedded in RustBCL and loaded only when a
+  program names one of its types: `ImmutableArray`, `List`, `Dictionary`,
+  `HashSet`, `SortedDictionary`, `SortedSet`, `Queue`, `Stack`, every builder,
+  `ImmutableInterlocked` and `System.Linq.ImmutableArrayExtensions`. Its
+  public surface was diffed against .NET's by reflection and matches. The
+  structures are .NET's (AVL by position, AVL by hash with buckets, two
+  stacks), and `Sort` is .NET's introsort ported, because an unstable sort's
+  order of equal items is something a program prints. `ImmutableChecks.cs`
+  has 85 checks. The deviations — collision order in a bucket, no
+  `IReadOnlySet<T>`, no non-generic views, no builder version checks — are in
+  `docs/limitations.md`.
+- **It found seven runtime bugs, each a wrong answer and not an error.**
+  `RuntimeGapChecks.cs` checks each in a program's own code, without the
+  library:
+  - **A struct-enumerator collection read as empty** to native LINQ,
+    `string.Join` and `new List<T>(x)`: `drive_enumerator` called the public
+    `GetEnumerator`, got a struct, and did not know how to drive it. It now
+    prefers the explicit `IEnumerable<T>` implementation, gives a value-type
+    method a boxed `this`, and boxes a returned struct.
+  - **A field of a struct inside a boxed struct threw NRE.** A struct field
+    no one has written yet is stored collapsed as `I32(0)`/`Null`.
+    `promote_collapsed` makes it a real zeroed struct when it is read or its
+    address is taken.
+  - **`ReadOnlySpan<int>` literals had twice as many elements.** `create_span`
+    read the RVA data at `char` width. It reads at `T`'s width now, and
+    refuses a `T` that is not a primitive.
+  - **`Generic<T>.Static` inside a generic method** bound to a placeholder
+    construction, whose `T[]` stored ints as objects. `static_target`
+    resolves the field in the frame's construction.
+  - **`x as T[]` accepted any array.** The `TypeSpec` resolved at load time to
+    an array of an unbound `T`, and an array's runtime type is `System.Array`.
+    `T[]` is resolved against the frame now, and `castclass`/`isinst` decide
+    by element type with reference covariance (`is_instance`). Resolving
+    `T[]` properly without that broke `(T[])array.Clone()`: an array's
+    runtime type is `System.Array` whatever it holds, so only the element
+    type recorded on the array can decide the cast.
+  - **`ArgumentNullException("key").Message` was `key`.** The Argument*
+    constructors give .NET's text and `(Parameter 'x')` now.
+  - **`IndexOutOfRangeException` had its own message**, not .NET's.
+- **Also added for it:** `KeyValuePair.Create`, `Comparer<T>.Create`,
+  `EqualityComparer<T>.Default.GetHashCode` with .NET's hash for primitives,
+  and `StringComparer.Ordinal` (and the others) as one instance each — an
+  `ImmutableDictionary` asks whether its comparer *is* the one it was given.
+- **Akka moved one step.** It is past `ActorSystemSetup..cctor` and stops in
+  `ConfigurationFactory.Default`, at `Assembly.GetManifestResourceStream`
+  reading the `reference.conf` embedded in `Akka.dll`. `verify` names no
+  unresolved Immutable reference; 246 unresolved references and 251
+  missing natives remain. Orleans is unchanged, at `DiagnosticListener`.
+- **`FULL_BCL_BYTES` 640,000 → 690,000** (measured 686,193); no firmware's
+  heap lies between the two, so no board changed tier.
+- A build-time slip worth remembering: a `pub const` pasted between a doc
+  comment and its `#[cfg(feature = "std")]` item took the cfg, and only
+  `tests/embedded.sh` noticed.
+- Conformance **681**, identical to `dotnet` interpreted, with JIT threshold
+  1, without intrinsics, under fifo scheduling and under GC stress.
+  Concurrency and UserDirectory identical. `cargo test --workspace` 492
+  passed; embedded and firmware green.
+
 ## 2026-11-21 — Milestones 8.3 to 8.6
 
 - **8.3, `managed/RustNet.Concurrency`.** Structured scopes, actors with

@@ -1586,12 +1586,30 @@ What the attempt fixed on the way, each with a Conformance check:
   `runtimepack.*` file never does. With no `.deps.json`, the name rule stands.
 - **`ArgumentNullException.ThrowIfNull`, `ArgumentException.ThrowIfNullOrEmpty`
   and `ThrowIfNullOrWhiteSpace`**, which library code calls on every argument.
+- **`System.Collections.Immutable`**, the whole public API — see the next
+  section. Getting it right found seven runtime bugs, each of which had been
+  a wrong answer rather than an error, and each now has a check in
+  `tests/fixtures/Conformance/RuntimeGapChecks.cs`:
+  - a collection whose public `GetEnumerator` returns a struct — the usual
+    .NET shape — read as **empty** to native LINQ, `string.Join` and
+    `new List<T>(collection)`;
+  - a field of a struct held in a box, reached through `this`, threw
+    `NullReferenceException` before anything had written it;
+  - a constant `ReadOnlySpan<int>` (`[1, 2, 3]`, and `params` spans) was read
+    at `char`'s two bytes, so it had six elements: `1,0,2,0,3,0`;
+  - `Cache<T>.Empty` named inside a generic *method* bound to a construction
+    with no real `T`, whose `T[]` held `object` — so ints stored in it came
+    back as nothing;
+  - `x as T[]` in a generic method accepted any array at all;
+  - `new ArgumentNullException("key").Message` read `key`, and
+    `(message, paramName)` lost the parameter;
+  - `IndexOutOfRangeException`'s message was not .NET's.
 
 Where each stops, and what stands behind that:
 
 | | stops at | what is missing behind it |
 | --- | --- | --- |
-| Akka.NET 1.5.75 | `ActorSystemSetup..cctor`: `ImmutableDictionary<Type, Setup>.Empty` | `rustnet verify Akka.dll` names **291** unresolved references across about 110 types: `System.Collections.Immutable` (dictionary, list, hash set, array and their builders), `System.Linq.Expressions` (`Props.Create(() => new Actor())` takes an expression tree and reads its constructor), `LinkedList<T>`, `SortedSet<T>`, `SortedDictionary<,>`, `ConditionalWeakTable<,>`, `TaskScheduler`, `Threading.Timer`, `ArrayPool<T>`, sockets, X.509, `TextReader`/`Stream`. |
+| Akka.NET 1.5.75 | `ActorSystemImpl..ctor` → `ConfigurationFactory.Default`: `Assembly.GetManifestResourceStream`, reading the `reference.conf` embedded in `Akka.dll` | Past `ActorSystemSetup..cctor` now that `System.Collections.Immutable` exists — no reference to it is unresolved. `rustnet verify Akka.dll` names **246** unresolved references and **251** missing natives: manifest resources, `System.Linq.Expressions` (`Props.Create(() => new Actor())` takes an expression tree and reads its constructor), `LinkedList<T>`, `SortedSet<T>`, `SortedDictionary<,>`, `ConditionalWeakTable<,>`, `TaskScheduler`, `Threading.Timer`, `ArrayPool<T>`, sockets, X.509. (`TextReader`/`Stream` have existed since Milestone 8.7, in `managed/RustBCL.IO`.) |
 | Orleans 9 (in-process silo) | `HostBuilder.Build`: `new DiagnosticListener(...)` | `UseOrleans` and `ConfigureLogging` now run. Behind `Build` is the `Microsoft.Extensions.DependencyInjection` container — constructor discovery by reflection over open generics — then Options, Configuration (environment, command line, JSON), and a console logger, which needs `Console.Out` as a `TextWriter`. `verify` names 308 unresolved references in `Orleans.Core` and 200 in `Orleans.Runtime`. |
 
 The 109 "IL verification failed" lines `verify` prints for Akka's
@@ -1601,8 +1619,58 @@ not resolve — `_reader?.Dispose()` over a `TextReader` that does not exist —
 so its stack effect is unknown.
 
 Running either is the surface above, built out; it is not a runtime feature
-that is missing. `System.Collections.Immutable` alone is a library the size
-of several RustBCL assemblies.
+that is missing.
+
+## `System.Collections.Immutable`
+
+Written in C# (`crates/rustclr-bcl/managed/RustBCL.Immutable`) under the real
+type names, embedded in RustBCL, and loaded only when a program names one of
+its types — as `RustBCL.Concurrent` is. Its public surface was compared with
+.NET's by reflection, member for member, and matches: every type, member and
+signature `System.Collections.Immutable.dll` exposes in
+`System.Collections.Immutable` and `System.Linq.ImmutableArrayExtensions`.
+The trees are .NET's shapes — an AVL tree by position for `ImmutableList`,
+one keyed by hash code with a bucket per code for the hashed collections, two
+stacks for the queue — so what a program can observe matches, order included.
+`Sort` is .NET's introsort step for step, because it is unstable and which
+way two equal items land is something a program prints.
+
+What differs, and why:
+
+| | .NET | RustCLR | why |
+| --- | --- | --- | --- |
+| Two keys whose **hash codes are equal** | a bucket's second item is the root of an inner tree, which `Remove` reorders | the bucket keeps insertion order | only collisions show it; matching it would mean porting a second tree for an order no program should depend on |
+| `IReadOnlySet<T>` | implemented by `ImmutableHashSet` and `ImmutableSortedSet` | not implemented | RustBCL has no `IReadOnlySet<T>` for them to implement |
+| non-generic `ICollection`, `IList`, `IDictionary` | implemented | not implemented | not yet needed: no library tried so far reaches an immutable collection through them, and on an immutable collection every mutating member of each throws. RustBCL has no `System.Collections.IDictionary` to implement at all |
+| `IStructuralEquatable`, `IStructuralComparable` on `ImmutableArray` | implemented | not implemented | no caller found |
+| a builder's version check | an enumerator over a builder that changes throws | the enumerator walks the version it started on | the builders here wrap the immutable value rather than mutate a tree in place, so there is nothing to invalidate |
+| `ImmutableArray<T>.Builder.GetEnumerator` | walks the live buffer | walks a copy | same reason |
+
+The hashed collections order by the key's hash, so their order is .NET's
+exactly when the hashes are: `int`, `long`, `double`, `bool`, `char` and a
+type's own `GetHashCode` all hash as .NET does (`EqualityComparer<T>.Default`
+was fixed to, which it had not). A `string`'s hash is *randomised per
+process* on .NET, so a string-keyed `ImmutableDictionary` has no order two
+runs of `dotnet` agree on either.
+
+## String comparison is ordinal
+
+`string.Compare`, `CompareTo`, `Comparer<string>.Default` and an `OrderBy` on
+strings order by UTF-16 code unit — ordinal — everywhere. .NET orders by the
+current culture, which sorts `"a"` before `"B"`; ordinal puts `"B"` (66)
+first. A program that sorts mixed-case strings with the default comparer
+prints a different order here. Passing `StringComparer.Ordinal` (or
+`StringComparison.Ordinal`) gives the same answer on both, and is what
+culture-independent code should do anyway.
+
+Culture comparison is not a small addition: it is the Unicode Collation
+Algorithm with a culture's tailoring, which .NET takes from ICU. RustBCL has
+no ICU and no collation tables, and a board has no room for them.
+
+`string.CompareOrdinal` returns the sign of the difference (`-1`, `0`, `1`);
+.NET returns the difference of the first unequal code units (`31` for `"a"`
+against `"B"`). Code that tests `< 0` or `> 0`, which is what the contract
+promises, sees no difference.
 
 ## `Console.Error` and `Console.Out`
 

@@ -92,7 +92,7 @@ fn store_out(interp: &mut Interpreter, args: &[Value], index: usize, value: Valu
 
 /// The type argument of the generic method being run natively, or of the
 /// generic type it was called on.
-fn type_arg(interp: &Interpreter, index: usize) -> Option<TypeId> {
+pub(crate) fn type_arg(interp: &Interpreter, index: usize) -> Option<TypeId> {
     if let Some(m) = interp.current_native_method() {
         if let Some(t) = interp.loader.registry.method(m).generic_args.get(index) {
             return Some(*t);
@@ -1951,6 +1951,14 @@ fn register_string_builder(interp: &mut Interpreter) {
         let chars: Vec<u16> = { let h__ = arg_handle(i, a, 1)?; array_values(i, h__) }.iter().map(|v| v.as_i32().unwrap_or(0) as u16).collect();
         sb_append(i, a, &String::from_utf16_lossy(&chars))
     });
+    interp.register_native(key("Append(char[],int,int)"), |i, a| {
+        let chars: Vec<u16> = { let h__ = arg_handle(i, a, 1)?; array_values(i, h__) }.iter().map(|v| v.as_i32().unwrap_or(0) as u16).collect();
+        let (at, len) = (arg_i32(i, a, 2)?, arg_i32(i, a, 3)?);
+        if at < 0 || len < 0 || at as usize + len as usize > chars.len() {
+            return Err(out_range(if at < 0 { "startIndex" } else { "charCount" }));
+        }
+        sb_append(i, a, &String::from_utf16_lossy(&chars[at as usize..(at + len) as usize]))
+    });
     for name in ["AppendFormat/2", "AppendFormat/3", "AppendFormat/4"] {
         interp.register_native(key(name), |i, a| {
             let format_text = arg_string(i, a, 1)?;
@@ -2688,6 +2696,49 @@ fn register_arrays(interp: &mut Interpreter) {
         let values = elements(i, array);
         Ok(Some(Value::I32(values.iter().rposition(|v| values_equal(i, v, &item)).map(|p| p as i32).unwrap_or(-1))))
     });
+    // IndexOf(array, value, startIndex[, count]): forward over [start, start + count).
+    for name in ["System.Array::IndexOf/3", "System.Array::IndexOf/4"] {
+        interp.register_native(name, |i, a| {
+            let array = array_handle(i, a, 0)?;
+            let item = arg(i, a, 1)?;
+            let values = elements(i, array);
+            let start = arg_i32(i, a, 2)?;
+            let count = if a.len() > 3 { arg_i32(i, a, 3)? } else { values.len() as i32 - start };
+            if start < 0 || start as usize > values.len() {
+                return Err(out_range("startIndex"));
+            }
+            if count < 0 || start as usize + count as usize > values.len() {
+                return Err(out_range("count"));
+            }
+            let (s, e) = (start as usize, (start + count) as usize);
+            Ok(Some(Value::I32(
+                values[s..e].iter().position(|v| values_equal(i, v, &item)).map(|p| (s + p) as i32).unwrap_or(-1),
+            )))
+        });
+    }
+    // LastIndexOf(array, value, startIndex[, count]): backward from start over count items.
+    for name in ["System.Array::LastIndexOf/3", "System.Array::LastIndexOf/4"] {
+        interp.register_native(name, |i, a| {
+            let array = array_handle(i, a, 0)?;
+            let item = arg(i, a, 1)?;
+            let values = elements(i, array);
+            if values.is_empty() {
+                return Ok(Some(Value::I32(-1)));
+            }
+            let start = arg_i32(i, a, 2)?;
+            let count = if a.len() > 3 { arg_i32(i, a, 3)? } else { start + 1 };
+            if start < 0 || start as usize >= values.len() {
+                return Err(out_range("startIndex"));
+            }
+            if count < 0 || count > start + 1 {
+                return Err(out_range("count"));
+            }
+            let (s, e) = ((start + 1 - count) as usize, (start + 1) as usize);
+            Ok(Some(Value::I32(
+                values[s..e].iter().rposition(|v| values_equal(i, v, &item)).map(|p| (s + p) as i32).unwrap_or(-1),
+            )))
+        });
+    }
     interp.register_native("System.Array::Exists/2", |i, a| {
         let array = array_handle(i, a, 0)?;
         let pred = arg(i, a, 1)?;
@@ -2768,6 +2819,44 @@ fn register_arrays(interp: &mut Interpreter) {
             }
         });
         Ok(None)
+    });
+    // Buffer.BlockCopy: offsets and count in bytes, over arrays of primitives.
+    interp.register_native("System.Buffer::BlockCopy/5", |i, a| {
+        let (src, dst) = (array_handle(i, a, 0)?, array_handle(i, a, 2)?);
+        let (so, dof, count) = (arg_i32(i, a, 1)?, arg_i32(i, a, 3)?, arg_i32(i, a, 4)?);
+        if so < 0 || dof < 0 || count < 0 {
+            return Err(out_range(if so < 0 { "srcOffset" } else if dof < 0 { "dstOffset" } else { "count" }));
+        }
+        let (so, dof, count) = (so as usize, dof as usize, count as usize);
+        let source = i
+            .heap
+            .with::<ClrArray, _>(src, |arr| primitive_bytes(&arr.storage))
+            .flatten()
+            .ok_or_else(|| argument("Object must be an array of primitives. (Parameter 'src')"))?;
+        if so + count > source.len() {
+            return Err(argument("Offset and length were out of bounds for the array or count is greater than the number of elements from index to the end of the source collection."));
+        }
+        let piece = source[so..so + count].to_vec();
+        let mut target = i
+            .heap
+            .with::<ClrArray, _>(dst, |arr| primitive_bytes(&arr.storage))
+            .flatten()
+            .ok_or_else(|| argument("Object must be an array of primitives. (Parameter 'dst')"))?;
+        if dof + count > target.len() {
+            return Err(argument("Offset and length were out of bounds for the array or count is greater than the number of elements from index to the end of the source collection."));
+        }
+        target[dof..dof + count].copy_from_slice(&piece);
+        i.heap.with_mut::<ClrArray, _>(dst, |arr| store_primitive_bytes(&mut arr.storage, &target));
+        Ok(None)
+    });
+    interp.register_native("System.Buffer::ByteLength/1", |i, a| {
+        let array = array_handle(i, a, 0)?;
+        let len = i
+            .heap
+            .with::<ClrArray, _>(array, |arr| primitive_bytes(&arr.storage).map(|b| b.len()))
+            .flatten()
+            .ok_or_else(|| argument("Object must be an array of primitives. (Parameter 'array')"))?;
+        Ok(Some(Value::I32(len as i32)))
     });
     interp.register_native("System.Array::Clear/1", |i, a| {
         let array = array_handle(i, a, 0)?;
@@ -2923,6 +3012,12 @@ fn register_sets_and_dictionaries(interp: &mut Interpreter) {
             Ok(Some(default_of_arg(i, 1)))
         });
     }
+    // `KeyValuePair.Create(key, value)`, the non-generic helper.
+    interp.register_native("System.Collections.Generic.KeyValuePair::Create/2", |i, a| {
+        let key = arg(i, a, 0)?;
+        let value = arg(i, a, 1)?;
+        Ok(Some(crate::collections::new_key_value_pair(i, key, value)))
+    });
     // Dictionary(IEqualityComparer) and Dictionary(int, IEqualityComparer):
     // the comparer is accepted; keys compare by value. A case-insensitive
     // StringComparer is honoured by lower-casing string keys at the door,
@@ -3444,6 +3539,28 @@ fn new_string_comparer(i: &mut Interpreter, ignore_case: bool) -> ExecResult<Opt
     Ok(Some(Value::Obj(h)))
 }
 
+/// The `StringComparer` in cache slot `slot`, made on first use.
+///
+/// Two threads reaching an empty slot at once may each make one, and one of
+/// the two is kept; until then each saw its own, which differ only by identity.
+fn shared_string_comparer(i: &mut Interpreter, slot: usize) -> ExecResult<Option<Value>> {
+    let ty = i.loader.registry.find_type_by_name("System.StringComparer").ok_or_else(|| argument("StringComparer"))?;
+    let name = rustclr_core::loader::STRING_COMPARER_SLOTS[slot];
+    let field = i.loader.registry.ty(ty).static_fields.iter().copied().find(|f| i.loader.registry.field(*f).name == name);
+    let Some(field) = field else { return new_string_comparer(i, slot % 2 == 1) };
+    i.loader.catch_up();
+    if let Value::Obj(h) = i.loader.static_value(field) {
+        if !h.is_null() {
+            return Ok(Some(Value::Obj(h)));
+        }
+    }
+    let made = new_string_comparer(i, slot % 2 == 1)?;
+    if let Some(v) = &made {
+        i.loader.set_static(field, v.clone());
+    }
+    Ok(made)
+}
+
 fn singleton(i: &mut Interpreter, type_name: &str) -> ExecResult<Option<Value>> {
     let ty = i.loader.registry.find_type_by_name(type_name).ok_or_else(|| argument(type_name))?;
     Ok(Some(Value::Obj(i.alloc_object(ty))))
@@ -3469,10 +3586,12 @@ fn random_u64(i: &mut Interpreter) -> u64 {
 
 fn register_misc(interp: &mut Interpreter) {
     // Exceptions: inner exceptions and GetType on an exception.
-    // Every framework exception type takes (message, innerException).
+    // Every framework exception type takes (message, innerException). The
+    // argument exceptions are not here: their arity-two constructor may also
+    // be (message, paramName), and `runtime::argument_ctor` tells the two apart.
     for name in [
-        "Exception", "SystemException", "ApplicationException", "InvalidOperationException", "ArgumentException",
-        "ArgumentNullException", "ArgumentOutOfRangeException", "NotSupportedException", "NotImplementedException",
+        "Exception", "SystemException", "ApplicationException", "InvalidOperationException",
+        "NotSupportedException", "NotImplementedException",
         "FormatException", "NullReferenceException", "IndexOutOfRangeException", "InvalidCastException",
         "DivideByZeroException", "OverflowException", "ArithmeticException",
         "TimeoutException", "OperationCanceledException", "UnauthorizedAccessException",
@@ -3707,17 +3826,19 @@ fn register_misc(interp: &mut Interpreter) {
     });
 
     // StringComparer.Ordinal / OrdinalIgnoreCase and their use as comparers.
-    for (name, ignore) in [
-        ("get_Ordinal()", false),
-        ("get_OrdinalIgnoreCase()", true),
-        ("get_InvariantCulture()", false),
-        ("get_InvariantCultureIgnoreCase()", true),
-        ("get_CurrentCulture()", false),
-        ("get_CurrentCultureIgnoreCase()", true),
-    ] {
-        let f: rustclr_core::NativeFn = if ignore { |i, _| new_string_comparer(i, true) } else { |i, _| new_string_comparer(i, false) };
-        interp.register_native(k(format!("System.StringComparer::{name}")), f);
+    // Each property is one instance, cached in its slot (see
+    // `STRING_COMPARER_SLOTS`); an even slot is case-sensitive.
+    macro_rules! comparer_property {
+        ($name:literal, $slot:literal) => {
+            interp.register_native(concat!("System.StringComparer::", $name), |i, _| shared_string_comparer(i, $slot));
+        };
     }
+    comparer_property!("get_Ordinal()", 0);
+    comparer_property!("get_OrdinalIgnoreCase()", 1);
+    comparer_property!("get_InvariantCulture()", 2);
+    comparer_property!("get_InvariantCultureIgnoreCase()", 3);
+    comparer_property!("get_CurrentCulture()", 4);
+    comparer_property!("get_CurrentCultureIgnoreCase()", 5);
     interp.register_native("System.StringComparer::Compare/2", |i, a| {
         let ignore = { let v__ = arg(i, a, 0)?; string_comparer_ignores_case(i, &v__) }.unwrap_or(false);
         let (x, y) = (arg(i, a, 1)?, arg(i, a, 2)?);
@@ -3793,6 +3914,65 @@ fn register_misc(interp: &mut Interpreter) {
     interp.register_native("System.Convert::FromBase64String(string)", |i, a| {
         let text = arg_string(i, a, 0)?;
         let bytes = base64_decode(&text).ok_or_else(|| bad_format("base64"))?;
+        Ok(Some(Value::Obj(byte_array(i, &bytes))))
+    });
+
+    // Hex: `Convert.ToHexString` (upper case, no separators) and back.
+    fn hex_of(bytes: &[u8], lower: bool) -> String {
+        let digits: &[u8; 16] = if lower { b"0123456789abcdef" } else { b"0123456789ABCDEF" };
+        let mut s = String::with_capacity(bytes.len() * 2);
+        for b in bytes {
+            s.push(digits[(b >> 4) as usize] as char);
+            s.push(digits[(b & 15) as usize] as char);
+        }
+        s
+    }
+    fn hex_range(i: &mut Interpreter, a: &[Value], lower: bool) -> ExecResult<Option<Value>> {
+        let bytes = arg_bytes(i, a, 0)?;
+        let (at, len) = (arg_i32(i, a, 1)?, arg_i32(i, a, 2)?);
+        if at < 0 || len < 0 || at as usize + len as usize > bytes.len() {
+            return Err(out_range(if at < 0 { "offset" } else { "length" }));
+        }
+        let text = hex_of(&bytes[at as usize..(at + len) as usize], lower);
+        Ok(Some(string_value(i, &text)))
+    }
+    interp.register_native("System.Convert::ToHexString(byte[])", |i, a| {
+        let text = hex_of(&arg_bytes(i, a, 0)?, false);
+        Ok(Some(string_value(i, &text)))
+    });
+    interp.register_native("System.Convert::ToHexStringLower(byte[])", |i, a| {
+        let text = hex_of(&arg_bytes(i, a, 0)?, true);
+        Ok(Some(string_value(i, &text)))
+    });
+    interp.register_native("System.Convert::ToHexString(byte[],int,int)", |i, a| hex_range(i, a, false));
+    interp.register_native("System.Convert::ToHexStringLower(byte[],int,int)", |i, a| hex_range(i, a, true));
+    interp.register_native("System.Convert::FromHexString(string)", |i, a| {
+        let text = arg_string(i, a, 0)?;
+        let digits = text.as_bytes();
+        let nibble = |c: u8| match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        };
+        if digits.len() % 2 != 0 {
+            return Err(ExecutionError::exception(
+                ClrExceptionKind::Format,
+                "The input is not a valid hex string as its length is not a multiple of 2.",
+            ));
+        }
+        let mut bytes = Vec::with_capacity(digits.len() / 2);
+        for pair in digits.chunks(2) {
+            match (nibble(pair[0]), nibble(pair[1])) {
+                (Some(h), Some(l)) => bytes.push(h << 4 | l),
+                _ => {
+                    return Err(ExecutionError::exception(
+                        ClrExceptionKind::Format,
+                        "The input is not a valid hex string as it contains a non-hex character.",
+                    ))
+                }
+            }
+        }
         Ok(Some(Value::Obj(byte_array(i, &bytes))))
     });
 
@@ -4165,7 +4345,7 @@ fn inner_exception(i: &Interpreter, h: Handle) -> Handle {
         .unwrap_or(Handle::NULL)
 }
 
-fn exception_with_inner(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
+pub(crate) fn exception_with_inner(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
     let this = arg_handle(i, a, 0)?;
     let message = arg_string_or_empty(i, a, 1)?;
     let inner = arg_handle(i, a, 2)?;
@@ -4440,4 +4620,68 @@ fn register_argument_guards(interp: &mut Interpreter) {
     }
     interp.register_native("System.ArgumentException::ThrowIfNullOrEmpty(string,string)", |i, a| guard_string(i, a, false));
     interp.register_native("System.ArgumentException::ThrowIfNullOrWhiteSpace(string,string)", |i, a| guard_string(i, a, true));
+}
+
+/// The little-endian bytes of an array of primitives, as `Buffer` sees them.
+fn primitive_bytes(storage: &rustclr_core::ArrayStorage) -> Option<Vec<u8>> {
+    use rustclr_core::ArrayStorage as S;
+    let mut out = Vec::new();
+    macro_rules! le {
+        ($v:expr) => {
+            for x in $v.iter() {
+                out.extend_from_slice(&x.to_le_bytes());
+            }
+        };
+    }
+    match storage {
+        S::Bool(v) => out.extend(v.iter().map(|b| *b as u8)),
+        S::I8(v) => le!(v),
+        S::U8(v) => out.extend_from_slice(v),
+        S::I16(v) => le!(v),
+        S::U16(v) | S::Char(v) => le!(v),
+        S::I32(v) => le!(v),
+        S::U32(v) => le!(v),
+        S::I64(v) => le!(v),
+        S::U64(v) => le!(v),
+        S::F32(v) => le!(v),
+        S::F64(v) => le!(v),
+        S::Refs(_) | S::Values(_) => return None,
+    }
+    Some(out)
+}
+
+/// Writes bytes from [`primitive_bytes`] back into the array.
+fn store_primitive_bytes(storage: &mut rustclr_core::ArrayStorage, bytes: &[u8]) {
+    use rustclr_core::ArrayStorage as S;
+    macro_rules! from_le {
+        ($v:expr, $t:ty) => {{
+            const W: usize = core::mem::size_of::<$t>();
+            for (slot, chunk) in $v.iter_mut().zip(bytes.chunks_exact(W)) {
+                let mut raw = [0u8; W];
+                raw.copy_from_slice(chunk);
+                *slot = <$t>::from_le_bytes(raw);
+            }
+        }};
+    }
+    match storage {
+        S::Bool(v) => {
+            for (slot, b) in v.iter_mut().zip(bytes) {
+                *slot = *b != 0;
+            }
+        }
+        S::I8(v) => from_le!(v, i8),
+        S::U8(v) => {
+            let n = v.len();
+            v.copy_from_slice(&bytes[..n]);
+        }
+        S::I16(v) => from_le!(v, i16),
+        S::U16(v) | S::Char(v) => from_le!(v, u16),
+        S::I32(v) => from_le!(v, i32),
+        S::U32(v) => from_le!(v, u32),
+        S::I64(v) => from_le!(v, i64),
+        S::U64(v) => from_le!(v, u64),
+        S::F32(v) => from_le!(v, f32),
+        S::F64(v) => from_le!(v, f64),
+        S::Refs(_) | S::Values(_) => {}
+    }
 }

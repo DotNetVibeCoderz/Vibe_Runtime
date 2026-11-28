@@ -5,7 +5,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Status: milestones 1-3 and 5 complete, 4 and 6 partly done, and it works
 
 The runtime executes real Roslyn-compiled assemblies. `cargo test --workspace` runs 492 tests;
-the conformance fixture prints `checks=575 failures=0` on RustCLR, byte-identical to `dotnet`,
+the conformance fixture prints `checks=729 failures=0` on RustCLR, byte-identical to `dotnet`,
 and `ModernSyntax` prints `checks=35 failures=0`. Generic collections, LINQ and
 `async`/`await` all run, `Span<T>` and `unsafe` pointers work, and reflection works on
 real `System.Type` objects.
@@ -160,7 +160,11 @@ written for, and the IL runs; `tests/intrinsics.rs` compares on and off, and
 `--no-intrinsics` is the switch. Only a channel ring's `PopFront`/`PushBack`
 are substituted, because only they measured as paying. Akka.NET and Orleans
 (`tests/fixtures/Akka`, `Orleans`) do **not** run yet; `docs/limitations.md`
-says where each stops.
+says where each stops. `System.Collections.Immutable` is in, as C# in
+`managed/RustBCL.Immutable` embedded like `RustBCL.Concurrent`, and so are the
+`System.IO` streams (`managed/RustBCL.IO`: `Stream`, `MemoryStream`,
+`BinaryReader`/`Writer`, `TextReader`/`Writer`, `StringReader`/`Writer`,
+`StreamReader`/`Writer`).
 
 The loader now **follows assembly references** from the directory a program sits
 in, skipping framework names so a self-contained publish cannot supply a second
@@ -285,7 +289,7 @@ Before claiming a runtime change works, run a real assembly through both runtime
 
 ```bash
 cd tests/fixtures/Conformance && dotnet build -c Release
-dotnet bin/Release/net10.0/Conformance.dll                    # expect: checks=575 failures=0
+dotnet bin/Release/net10.0/Conformance.dll                    # expect: checks=729 failures=0
 ../../../target/debug/rustnet.exe run bin/Release/net10.0/Conformance.dll
 ```
 

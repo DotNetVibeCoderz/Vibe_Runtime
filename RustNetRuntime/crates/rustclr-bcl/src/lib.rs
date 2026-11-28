@@ -197,19 +197,36 @@ pub fn install(interp: &mut Interpreter) {
 #[cfg(managed_bcl)]
 pub static CONCURRENT: &[u8] = include_bytes!(env!("RUSTBCL_CONCURRENT_DLL"));
 
+/// `RustBCL.Immutable.dll`: `System.Collections.Immutable`, in C#. See
+/// `managed/RustBCL.Immutable`.
+#[cfg(managed_immutable)]
+pub static IMMUTABLE: &[u8] = include_bytes!(env!("RUSTBCL_IMMUTABLE_DLL"));
+
+/// `RustBCL.IO.dll`: the `System.IO` streams, in C#. See `managed/RustBCL.IO`.
+#[cfg(managed_io)]
+pub static IO: &[u8] = include_bytes!(env!("RUSTBCL_IO_DLL"));
+
 /// Offers the managed framework assemblies to the loader.
 ///
 /// Offered, not loaded: the loader brings one in only when an assembly names
 /// a type it defines, so a program that never touches a channel never pays
 /// for the types.
 pub fn offer_managed(interp: &mut Interpreter) {
+    // A failure is only reachable if the C# defines a type RustBCL also
+    // supplies natively, which is a build of this crate that cannot be right.
     #[cfg(managed_bcl)]
     if let Err(e) = interp.loader.offer_framework_assembly(CONCURRENT) {
-        // Only reachable if the C# defines a type RustBCL also supplies
-        // natively, which is a build of this crate that cannot be right.
         panic!("RustBCL.Concurrent cannot be offered: {e}");
     }
-    #[cfg(not(managed_bcl))]
+    #[cfg(managed_immutable)]
+    if let Err(e) = interp.loader.offer_framework_assembly(IMMUTABLE) {
+        panic!("RustBCL.Immutable cannot be offered: {e}");
+    }
+    #[cfg(managed_io)]
+    if let Err(e) = interp.loader.offer_framework_assembly(IO) {
+        panic!("RustBCL.IO cannot be offered: {e}");
+    }
+    #[cfg(not(any(managed_bcl, managed_immutable, managed_io)))]
     let _ = interp;
 }
 

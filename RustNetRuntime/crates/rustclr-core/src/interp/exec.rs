@@ -330,7 +330,13 @@ impl Interpreter {
                 // `ldloca p; ldflda X`, and there is no object to point at.
                 let address = match &obj {
                     Value::Ref(base) => {
-                        let container = self.load_indirect(base.clone())?;
+                        let loaded = self.load_indirect(base.clone())?;
+                        let container = self.promote_collapsed(loaded.clone(), field);
+                        if container != loaded {
+                            // Written back, so the pointer handed out below
+                            // addresses a struct that has the field.
+                            self.store_indirect(base.clone(), container.clone())?;
+                        }
                         match container {
                             Value::Struct(s) => {
                                 let slot = self
@@ -373,25 +379,25 @@ impl Interpreter {
                 self.loader.catch_up();
                 let token = ins.operand.as_token().ok_or_else(|| self.bad_operand(ins))?;
                 let field = self.resolve_field(token)?;
-                let field = self.static_in_construction(field);
-                self.ensure_cctor(self.static_owner(token, field))?;
+                let (field, owner) = self.static_target(token, field);
+                self.ensure_cctor(owner)?;
                 let v = self.loader.static_value(field).clone();
                 self.push(v);
             }
             Op::Stsfld => {
                 let token = ins.operand.as_token().ok_or_else(|| self.bad_operand(ins))?;
                 let field = self.resolve_field(token)?;
-                let field = self.static_in_construction(field);
-                self.ensure_cctor(self.static_owner(token, field))?;
+                let (field, owner) = self.static_target(token, field);
+                self.ensure_cctor(owner)?;
                 let v = self.pop()?;
                 self.loader.set_static(field, v);
             }
             Op::Ldsflda => {
                 let token = ins.operand.as_token().ok_or_else(|| self.bad_operand(ins))?;
                 let field = self.resolve_field(token)?;
-                let field = self.static_in_construction(field);
+                let (field, owner) = self.static_target(token, field);
                 let type_id = self.loader.registry.field(field).declaring_type;
-                self.ensure_cctor(self.static_owner(token, field))?;
+                self.ensure_cctor(owner)?;
                 self.push(Value::Ref(ByRef::Static { type_id, slot: field.0 }));
             }
 
@@ -516,7 +522,7 @@ impl Interpreter {
                     Some(h) if h.is_null() => self.push(Value::Null),
                     Some(h) => {
                         let actual = self.type_of(h).unwrap_or(TypeId::INVALID);
-                        if self.loader.registry.is_assignable_to(actual, target) {
+                        if self.is_instance(h, actual, target) {
                             self.push(Value::Obj(h));
                         } else {
                             let from = self.type_name_of(h);
@@ -534,7 +540,7 @@ impl Interpreter {
                 match v.as_handle() {
                     Some(h) if !h.is_null() => {
                         let actual = self.type_of(h).unwrap_or(TypeId::INVALID);
-                        if self.loader.registry.is_assignable_to(actual, target) {
+                        if self.is_instance(h, actual, target) {
                             self.push(Value::Obj(h));
                         } else {
                             self.push(Value::Null);
@@ -852,6 +858,17 @@ impl Interpreter {
                     }
                 }
             }
+            // `x as T[]` inside a generic method: the array of the frame's `T`.
+            // Resolved at load time it was an array of nothing in particular,
+            // which every array is assignable to — so `strings.As<Point>()`
+            // answered with the strings.
+            let sig = self.loader.assembly(assembly).type_specs.get(&token.row());
+            if let Some(TypeSig::SzArray(element)) = sig.filter(|s| crate::loader::mentions_generic_parameter(s)) {
+                let element = (**element).clone();
+                if let Some(e) = self.frame_type_of_sig(&element) {
+                    return Ok(self.loader.array_type_of(e));
+                }
+            }
         }
         self.loader
             .resolve_type_token(self.loader.assembly(assembly), token)
@@ -940,6 +957,66 @@ impl Interpreter {
     /// The type whose class constructor guards a static field access: the
     /// construction the token names (`Cache<int>::Count`), or the one the
     /// running frame belongs to, or the declaring type.
+    /// The static field a `ldsfld`/`stsfld`/`ldsflda` reaches, and the type
+    /// whose constructor must have run first.
+    ///
+    /// `Cache<T>.Empty` named inside a generic *method* is a reference to
+    /// `Cache<!!0>`, whose argument exists only in the executing frame. The
+    /// load-time binding cannot know it, and resolved the reference to a
+    /// construction with no real argument — so `Empty` was built with a `T[]`
+    /// of `object`, and an `int` stored in it read back as nothing. That is
+    /// how `ImmutableHashSet.CreateRange(ints)`, which is
+    /// `ImmutableHashSet<T>.Empty.Union(items)`, came out empty.
+    fn static_target(&mut self, token: Token, field: FieldId) -> (FieldId, TypeId) {
+        if let Some(construction) = self.frame_construction(token) {
+            let name = &self.loader.registry.field(field).name;
+            let own = self
+                .loader
+                .registry
+                .ty(construction)
+                .static_fields
+                .iter()
+                .copied()
+                .find(|f| self.loader.registry.field(*f).name == *name);
+            if let Some(own) = own {
+                return (own, construction);
+            }
+        }
+        let field = self.static_in_construction(field);
+        (field, self.static_owner(token, field))
+    }
+
+    /// Whether the object `h`, of runtime type `actual`, is a `target`.
+    ///
+    /// An array's runtime type here is `System.Array` whatever it holds — its
+    /// element type is recorded on the array, not in a type per element — so
+    /// a cast to a particular `T[]` is decided by the elements, as the CLR
+    /// decides it: the same element type, or for references one assignable to
+    /// it (array covariance, ECMA-335 I.8.7.1). A natively built array whose
+    /// elements were erased to `object` is accepted, since what it holds is
+    /// whatever the program put there.
+    fn is_instance(&self, h: Handle, actual: TypeId, target: TypeId) -> bool {
+        let wanted = {
+            let t = self.loader.registry.ty(target);
+            (t.kind == TypeKind::SzArray).then_some(t.element_type).flatten()
+        };
+        if let Some(wanted) = wanted {
+            let shape = self
+                .heap
+                .with::<ClrArray, _>(h, |a| (a.element_type, matches!(a.storage, crate::ArrayStorage::Values(_))));
+            if let Some((element, erased)) = shape {
+                if element == wanted || (erased && element == self.loader.core().object) {
+                    return true;
+                }
+                let registry = &self.loader.registry;
+                let by_reference =
+                    !registry.ty(element).kind.is_value_like() && !registry.ty(wanted).kind.is_value_like();
+                return by_reference && registry.is_assignable_to(element, wanted);
+            }
+        }
+        self.loader.registry.is_assignable_to(actual, target)
+    }
+
     fn static_owner(&self, token: Token, field: FieldId) -> TypeId {
         if let Some(owner) = self.constructed_owner(token) {
             return owner;
@@ -1102,6 +1179,11 @@ impl Interpreter {
                 self.loader.registry.method(method).generic_args.get(*index as usize).copied()
             }
             TypeSig::Var(index) => self.frame_class_argument(*index),
+            TypeSig::SzArray(element) if crate::loader::mentions_generic_parameter(element) => {
+                let element = (**element).clone();
+                let e = self.frame_type_of_sig(&element)?;
+                Some(self.loader.array_type_of(e))
+            }
             TypeSig::GenericInst { definition, args, .. } => {
                 let assembly = self.frame_ref().assembly;
                 let open = self.loader.resolve_type_token(self.loader.assembly(assembly), *definition)?;
@@ -1914,6 +1996,11 @@ impl Interpreter {
             }
             Value::Ref(r) => {
                 let inner = self.load_indirect(r.clone())?;
+                // A struct nested in another starts as a scalar zero (its
+                // layout is filled in on first write — see `set_struct_field`),
+                // so a read of one of its fields before anything wrote it is
+                // a read of a zero struct, not a null dereference.
+                let inner = self.promote_collapsed(inner, field);
                 self.load_field(&inner, token)
             }
             Value::Struct(s) => {
@@ -1958,6 +2045,28 @@ impl Interpreter {
         match stored {
             Some(true) => Ok(()),
             _ => Err(self.missing_field(field)),
+        }
+    }
+
+    /// `value` as the struct that declares `field`, when it is a scalar zero
+    /// standing in for one; anything else unchanged.
+    ///
+    /// A struct-typed field of another struct is created as a scalar zero,
+    /// because its own layout is filled in on first write. Reaching through a
+    /// pointer to such a field — `this.walk.MoveNext()` on an enumerator held
+    /// in a box — must see the zero struct, as `stfld` already does.
+    fn promote_collapsed(&self, value: Value, field: FieldId) -> Value {
+        match value {
+            Value::I32(0) | Value::Null => {
+                let declaring = self.loader.registry.field(field).declaring_type;
+                let ty = self.loader.registry.ty(declaring);
+                if ty.kind.is_value_like() && ty.primitive.is_none() {
+                    self.zero_of(declaring)
+                } else {
+                    value
+                }
+            }
+            other => other,
         }
     }
 

@@ -123,11 +123,11 @@ impl ExecutionError {
         )
     }
 
-    pub fn index_out_of_range(index: i64, length: usize) -> Self {
-        Self::exception(
-            ClrExceptionKind::IndexOutOfRange,
-            format!("Index {index} is outside the bounds of the array (length {length})."),
-        )
+    /// .NET's own message, word for word. The index and length were in it
+    /// once, which was more helpful and also a different `e.Message` from the
+    /// one a program sees on `dotnet` — and a program may print or compare it.
+    pub fn index_out_of_range(_index: i64, _length: usize) -> Self {
+        Self::exception(ClrExceptionKind::IndexOutOfRange, "Index was outside the bounds of the array.")
     }
 
     pub fn divide_by_zero() -> Self {

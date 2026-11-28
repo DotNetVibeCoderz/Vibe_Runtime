@@ -154,7 +154,7 @@ fn initialize_array(
 
 /// The integer type an enum is stored as: recorded for the framework's enums,
 /// read from the `value__` field's signature for the program's own.
-fn enum_underlying(interp: &Interpreter, ty: rustclr_core::types::TypeId) -> Option<rustclr_core::types::Primitive> {
+pub(crate) fn enum_underlying(interp: &Interpreter, ty: rustclr_core::types::TypeId) -> Option<rustclr_core::types::Primitive> {
     use rustclr_core::metadata::TypeSig as T;
     use rustclr_core::types::{Primitive as P, TypeKind};
     let registry = &interp.loader.registry;
@@ -178,7 +178,7 @@ fn enum_underlying(interp: &Interpreter, ty: rustclr_core::types::TypeId) -> Opt
 }
 
 /// Writes little-endian image bytes into an enum array's value slots.
-fn copy_enum_data(values: &mut [Value], underlying: rustclr_core::types::Primitive, data: &[u8]) {
+pub(crate) fn copy_enum_data(values: &mut [Value], underlying: rustclr_core::types::Primitive, data: &[u8]) {
     use rustclr_core::types::Primitive as P;
     let width = match underlying {
         P::SByte | P::Byte | P::Boolean => 1,
@@ -200,7 +200,7 @@ fn copy_enum_data(values: &mut [Value], underlying: rustclr_core::types::Primiti
 }
 
 /// Writes little-endian image bytes into typed array storage.
-fn copy_initial_data(storage: &mut rustclr_core::ArrayStorage, data: &[u8]) {
+pub(crate) fn copy_initial_data(storage: &mut rustclr_core::ArrayStorage, data: &[u8]) {
     use rustclr_core::ArrayStorage as S;
 
     macro_rules! fill {
@@ -275,16 +275,17 @@ fn register_exceptions(interp: &mut Interpreter) {
         Ok(Some(string_value(i, &s)))
     });
 
+    argument_ctors!(interp, "System.ArgumentException", "Value does not fall within the expected range.", false);
+    argument_ctors!(interp, "System.ArgumentNullException", "Value cannot be null.", true);
+    argument_ctors!(interp, "System.ArgumentOutOfRangeException", "Specified argument was out of the range of valid values.", true);
     for name in [
-        "System.ArgumentException",
-        "System.ArgumentNullException",
-        "System.ArgumentOutOfRangeException",
         "System.InvalidOperationException",
         "System.NotSupportedException",
         "System.NotImplementedException",
         "System.FormatException",
         "System.ApplicationException",
         "System.SystemException",
+        "System.IO.IOException",
     ] {
         register_exception_ctors(interp, name);
     }
@@ -303,11 +304,53 @@ pub(crate) fn register_concurrency_exceptions(interp: &mut Interpreter) {
         "System.OperationCanceledException",
         "System.Threading.Tasks.TaskCanceledException",
         "System.AggregateException",
-        "System.ObjectDisposedException",
     ] {
         register_exception_ctors(interp, name);
     }
     register_aggregate_exception(interp);
+    register_object_disposed(interp);
+}
+
+/// `ObjectDisposedException`, whose single string is the *object name* and
+/// whose two-string constructor takes the name first, then the message.
+/// .NET appends the name on its own line: `Cannot access a disposed object.
+/// Object name: 'Stream'.`
+fn register_object_disposed(interp: &mut Interpreter) {
+    const DEFAULT: &str = "Cannot access a disposed object.";
+    fn named(message: &str, object: &str) -> String {
+        if object.is_empty() {
+            String::from(message)
+        } else {
+            format!("{message}
+Object name: '{object}'.")
+        }
+    }
+    interp.register_native("System.ObjectDisposedException::.ctor()", |i, a| {
+        let this = arg_handle(i, a, 0)?;
+        store_exception_message(i, this, String::from(DEFAULT));
+        Ok(None)
+    });
+    interp.register_native("System.ObjectDisposedException::.ctor(string)", |i, a| {
+        let this = arg_handle(i, a, 0)?;
+        let object = arg_string_or_empty(i, a, 1)?;
+        store_exception_message(i, this, named(DEFAULT, &object));
+        Ok(None)
+    });
+    interp.register_native("System.ObjectDisposedException::.ctor/2", |i, a| {
+        // `(objectName, message)`, or `(message, innerException)`.
+        let second_is_text = arg(i, a, 2)?
+            .as_handle()
+            .is_some_and(|h| !h.is_null() && i.heap.with::<rustclr_core::ClrString, _>(h, |_| ()).is_some());
+        if !second_is_text && !matches!(arg(i, a, 2)?, Value::Null) {
+            return crate::extras::exception_with_inner(i, a);
+        }
+        let this = arg_handle(i, a, 0)?;
+        let object = arg_string_or_empty(i, a, 1)?;
+        let message = arg_string_or_empty(i, a, 2)?;
+        let message = if message.is_empty() { String::from(DEFAULT) } else { message };
+        store_exception_message(i, this, named(&message, &object));
+        Ok(None)
+    });
 }
 
 /// Slot of a framework exception built with `newobj` that holds an
@@ -478,6 +521,73 @@ fn register_exception_ctors(interp: &mut Interpreter, name: &str) {
     }
 }
 
+/// The argument exceptions, whose constructors build their message.
+///
+/// They differ from the rest in two ways a program can see. A parameter name
+/// is appended — `Value cannot be null. (Parameter 'key')` — and for
+/// `ArgumentNullException` and `ArgumentOutOfRangeException` the *single*
+/// string a constructor takes is that name, not a message, and the two-string
+/// one takes the name first. Treating every first string as the message made
+/// `new ArgumentNullException("key").Message` read `key`.
+///
+/// Three bindings per type, as the generic constructors were: on a board each
+/// binding is RAM.
+///
+/// A macro because `register_native` takes plain function pointers, so the
+/// default message and the argument order are spelled into each closure
+/// rather than captured.
+macro_rules! argument_ctors {
+    ($interp:expr, $name:literal, $default:literal, $name_first:literal) => {{
+        $interp.register_native(concat!($name, "::.ctor()"), |i, a| argument_ctor(i, a, 0, $default, $name_first));
+        $interp.register_native(concat!($name, "::.ctor(string)"), |i, a| argument_ctor(i, a, 1, $default, $name_first));
+        $interp.register_native(concat!($name, "::.ctor/2"), |i, a| argument_ctor(i, a, 2, $default, $name_first));
+    }};
+}
+use argument_ctors;
+
+/// One argument-exception constructor of `arity` strings (or a string and an
+/// inner exception).
+fn argument_ctor(
+    i: &mut Interpreter,
+    a: &[Value],
+    arity: usize,
+    default: &str,
+    name_first: bool,
+) -> rustclr_core::ExecResult<Option<Value>> {
+    let this = arg_handle(i, a, 0)?;
+    let message = match arity {
+        0 => String::from(default),
+        1 => {
+            let text = arg_string_or_empty(i, a, 1)?;
+            if name_first { with_parameter(default, &text) } else { text }
+        }
+        // `(message, paramName)`, `(paramName, message)` or `(message, inner)`:
+        // all arity two, told apart by whether the second is a string.
+        _ => {
+            let second_is_text = arg(i, a, 2)?
+                .as_handle()
+                .is_some_and(|h| !h.is_null() && i.heap.with::<rustclr_core::ClrString, _>(h, |_| ()).is_some());
+            if !second_is_text {
+                return crate::extras::exception_with_inner(i, a);
+            }
+            let first = arg_string_or_empty(i, a, 1)?;
+            let second = arg_string_or_empty(i, a, 2)?;
+            if name_first { with_parameter(&second, &first) } else { with_parameter(&first, &second) }
+        }
+    };
+    store_exception_message(i, this, message);
+    Ok(None)
+}
+
+/// `message (Parameter 'name')`, as `ArgumentException.Message` composes it.
+fn with_parameter(message: &str, parameter: &str) -> String {
+    if parameter.is_empty() {
+        String::from(message)
+    } else {
+        format!("{message} (Parameter '{parameter}')")
+    }
+}
+
 /// Reads an exception's message, whichever shape the instance has.
 ///
 /// The runtime raises its own errors as `ClrException`, but `new
@@ -508,6 +618,12 @@ fn set_exception_message(
 ) -> rustclr_core::ExecResult<Option<Value>> {
     let this = arg_handle(interp, args, 0)?;
     let message = arg_string_or_empty(interp, args, 1)?;
+    store_exception_message(interp, this, message);
+    Ok(None)
+}
+
+/// Stores `message` on the exception `this`, whichever shape it has.
+fn store_exception_message(interp: &mut Interpreter, this: Handle, message: String) {
     // `message` is moved into the exception when there is one, so it is
     // handed to the closure and taken back if the handle names something else.
     let mut message = Some(message);
@@ -515,7 +631,7 @@ fn set_exception_message(
         .heap
         .with_mut::<ClrException, _>(this, |e| e.message = message.take().unwrap_or_default());
     if stored.is_some() {
-        return Ok(None);
+        return;
     }
     let handle = interp.alloc_string(&message.unwrap_or_default());
     interp.heap.with_mut::<rustclr_core::ClrObject, _>(this, |o| {
@@ -525,7 +641,6 @@ fn set_exception_message(
             o.fields[0] = Value::Obj(handle);
         }
     });
-    Ok(None)
 }
 
 fn register_environment(interp: &mut Interpreter) {

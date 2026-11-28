@@ -1879,6 +1879,15 @@ impl Loader {
                     self.ensure_static_slot(field_id);
                     if let Some(v) = self.registry.field(field_id).constant.clone() {
                         self.set_static(field_id, v);
+                    } else {
+                        // A primitive static nothing has assigned yet reads as
+                        // its typed zero, as an instance field does. Left as
+                        // `Null`, arithmetic coped but `$"{count}"` printed an
+                        // empty string for a counter still at 0.
+                        let zero = self.zero_for(&self.registry.field(field_id).signature);
+                        if !matches!(zero, Value::Null) {
+                            self.set_static(field_id, zero);
+                        }
                     }
                 }
 
@@ -2848,6 +2857,8 @@ impl Loader {
             ("System.Globalization", "NumberFormatInfo"),
             // `dictionary.GetValueOrDefault(key)` is an extension method here.
             ("System.Collections.Generic", "CollectionExtensions"),
+            // `KeyValuePair.Create(k, v)`: the static half of `KeyValuePair<,>`.
+            ("System.Collections.Generic", "KeyValuePair"),
             // HTML and URL escaping, which every SVG or HTML generator needs.
             ("System.Net", "WebUtility"),
         ] {
@@ -2863,6 +2874,15 @@ impl Loader {
         // `Nullable.GetUnderlyingType(type)`, which serializers ask of every property.
         self.add_native_type("System", "Nullable", TypeKind::Class, Some(object), synth());
 
+        // `StringComparer.Ordinal` and its siblings are one instance each, as
+        // on .NET, where a program compares them by reference — an
+        // `ImmutableDictionary` asks whether its comparer *is* the one given.
+        // RustBCL fills these on first read.
+        if let Some(comparer) = self.registry.find_type_by_name("System.StringComparer") {
+            for name in STRING_COMPARER_SLOTS {
+                self.add_native_static_field(comparer, name, synth());
+            }
+        }
         // `EventArgs.Empty` is a static field; RustBCL fills it at install.
         if let Some(event_args) = self.registry.find_type_by_name("System.EventArgs") {
             self.add_native_static_field(event_args, "Empty", synth());
@@ -3100,8 +3120,12 @@ impl Loader {
         let mut statics: Vec<FieldId> = Vec::with_capacity(open_statics.len());
         for field in open_statics {
             let info = self.registry.field(field).clone();
+            let zero = self.zero_for(&info.signature);
             let cloned = self.registry.add_constructed_field(info);
             self.ensure_static_slot(cloned);
+            if !matches!(zero, Value::Null) {
+                self.set_static(cloned, zero);
+            }
             if let Some(default) = self.thread_static_defaults.get(&(field.index() as u32)).cloned() {
                 self.thread_static_defaults.insert(cloned.index() as u32, default);
             }
@@ -3835,6 +3859,17 @@ fn type_sigs_match(a: &TypeSig, b: &TypeSig) -> bool {
         _ => a == b,
     }
 }
+
+/// The static slots caching `StringComparer`'s six instances, named so no
+/// program's field reference can bind to one.
+pub const STRING_COMPARER_SLOTS: [&str; 6] = [
+    "<Ordinal>",
+    "<OrdinalIgnoreCase>",
+    "<InvariantCulture>",
+    "<InvariantCultureIgnoreCase>",
+    "<CurrentCulture>",
+    "<CurrentCultureIgnoreCase>",
+];
 
 /// Whether a reference names part of the framework rather than a program's
 /// own library.

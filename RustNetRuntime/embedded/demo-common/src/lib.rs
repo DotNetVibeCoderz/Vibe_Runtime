@@ -63,7 +63,12 @@ use rustclr_metadata::{Image, TableId};
 /// and `DateTimeOffset`: the regex bindings tip the host's binding `HashMap`
 /// over a capacity step, and the peak counts the old and new tables together.
 /// A chip's `BTreeMap` has no such step, so it pays less than this.
-pub const FULL_BCL_BYTES: usize = 640_000;
+/// Raised to 690,000 (measured 686,193) for Milestone 8.6's bindings — the
+/// argument-exception constructors, `KeyValuePair.Create`, `Comparer<T>.Create`
+/// and the cached `StringComparer`s — and the native types and static slots
+/// behind them. No firmware's heap lies between the old figure and the new,
+/// so no board changed tier.
+pub const FULL_BCL_BYTES: usize = 690_000;
 
 /// Peak allocation with only the bindings a console program needs.
 ///

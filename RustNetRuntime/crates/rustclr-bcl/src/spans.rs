@@ -625,19 +625,50 @@ fn create_span(interp: &mut Interpreter, args: &[Value]) -> ExecResult<Option<Va
     let size = blob_size(interp, assembly, token).unwrap_or(data.len());
     let data = &data[..size.min(data.len())];
 
-    // The element width is not in the field handle either. `CreateSpan` is
-    // emitted for a collection expression of a primitive, and `char` is the one
-    // this runtime meets — two bytes each, little-endian, exactly as
-    // `InitializeArray` reads them.
-    let count = data.len() / 2;
-    let array = interp.alloc_value_array(count);
-    for (n, pair) in data.chunks_exact(2).enumerate() {
-        let unit = u16::from_le_bytes([pair[0], pair[1]]);
-        interp
-            .heap
-            .with_mut::<ClrArray, _>(array, |a| a.storage.set(n, &Value::I32(unit as i32)));
-    }
+    // The element width is not in the field handle either: it is `T`, the
+    // method's type argument. `[1, 2, 3]` as a `ReadOnlySpan<int>` is this
+    // call with `T = int`, and reading it at `char`'s two bytes made six
+    // elements of it — `1,0,2,0,3,0` — which is what `ImmutableList.Create`
+    // (bound to its span overload by C# 13) built a list from.
+    let Some(element) = crate::extras::type_arg(interp, 0) else {
+        return Err(ExecutionError::InvalidProgram(String::from(
+            "RuntimeHelpers.CreateSpan<T> was called without its type argument",
+        )));
+    };
+    let width = element_width(interp, element)?;
+    let count = data.len() / width;
+    let array = interp.alloc_array(element, count);
+    let underlying = crate::runtime::enum_underlying(interp, element)
+        .filter(|_| interp.loader.registry.ty(element).kind == rustclr_core::types::TypeKind::Enum);
+    let blob = &data[..count * width];
+    interp.heap.with_mut::<ClrArray, _>(array, |a| match (&mut a.storage, underlying) {
+        (rustclr_core::ArrayStorage::Values(values), Some(p)) => crate::runtime::copy_enum_data(values, p, blob),
+        (storage, _) => crate::runtime::copy_initial_data(storage, blob),
+    });
     Ok(Some(Value::Obj(new_window(interp, array, 0, count as i32)?)))
+}
+
+/// Bytes per element of a constant span: a primitive's size, or an enum's
+/// underlying one. Roslyn emits `CreateSpan` only for those, so anything else
+/// is refused rather than read at a guessed width.
+fn element_width(interp: &Interpreter, element: rustclr_core::types::TypeId) -> ExecResult<usize> {
+    use rustclr_core::types::{Primitive as P, TypeKind};
+    let ty = interp.loader.registry.ty(element);
+    let primitive = match ty.primitive {
+        Some(p) => Some(p),
+        None if ty.kind == TypeKind::Enum => crate::runtime::enum_underlying(interp, element),
+        None => None,
+    };
+    match primitive {
+        Some(P::SByte | P::Byte | P::Boolean) => Ok(1),
+        Some(P::Int16 | P::UInt16 | P::Char) => Ok(2),
+        Some(P::Int32 | P::UInt32 | P::Single) => Ok(4),
+        Some(P::Int64 | P::UInt64 | P::Double) => Ok(8),
+        _ => Err(ExecutionError::InvalidProgram(format!(
+            "RuntimeHelpers.CreateSpan<{}> has no constant-data form this runtime reads",
+            ty.full_name()
+        ))),
+    }
 }
 
 /// Every element a span window is looking at.

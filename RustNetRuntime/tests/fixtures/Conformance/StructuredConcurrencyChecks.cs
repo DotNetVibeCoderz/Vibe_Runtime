@@ -22,6 +22,9 @@ static partial class Program
         LostRaceChecks();
         IntrinsicChecks();
         LibraryGuardChecks();
+        ImmutableChecks();
+        RuntimeGapChecks();
+        BclGapChecks();
         Check("GC.KeepAlive in a loop keeps nothing alive afterwards", VoidCallsKeepNothing(200) < 100_000);
     }
 
