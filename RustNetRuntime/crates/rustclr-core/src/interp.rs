@@ -1948,13 +1948,9 @@ impl Interpreter {
                         let mark = self.native_roots.len();
                         self.native_roots.extend(args.iter().cloned());
                         self.native_depth += 1;
-                        let profiling = self.profiler.is_some();
-                        if profiling {
-                            self.profile_native_edge(None);
-                        }
                         let mut result = f(self, args);
-                        if profiling {
-                            self.profile_native_edge(Some(method));
+                        if self.profiler.is_some() {
+                            self.profile_native_return(method);
                         }
                         self.native_depth -= 1;
                         // A void method has nothing to push. A native that
@@ -1994,13 +1990,9 @@ impl Interpreter {
                 if let Some(f) = self.natives.get(&key).copied() {
                     self.stats.native_calls += 1;
                     let previous = self.current_native.replace(method);
-                    let profiling = self.profiler.is_some();
-                    if profiling {
-                        self.profile_native_edge(None);
-                    }
                     let result = f(self, args);
-                    if profiling {
-                        self.profile_native_edge(Some(method));
+                    if self.profiler.is_some() {
+                        self.profile_native_return(method);
                     }
                     self.current_native = previous;
                     return result;
@@ -2131,21 +2123,32 @@ impl Interpreter {
         }
     }
 
-    /// A native call's edge while profiling: before it (`None`) the time so far
-    /// goes to the calling frames; after it (`Some(native)`) the time inside
-    /// goes to the native method on top of them. Cold, like `profile_poll`.
+    /// After a native call while profiling: counts it, and if a sampling
+    /// period has passed since the last sample, takes one with the native on
+    /// top of the calling frames -- so a native that ran for seconds is
+    /// charged to itself, not to whatever interpreted frame is on top when
+    /// the next periodic sample comes round. One clock read per native call;
+    /// the frame stack is copied only when a sample is due (copying it at
+    /// both edges of every call made a `Math.Max` cost more than the method
+    /// calling it, and charged that to the caller). The time charged starts at
+    /// the previous sample, at most one period plus a few hundred
+    /// instructions before the call. Cold, like `profile_poll`.
     #[cold]
     #[inline(never)]
-    fn profile_native_edge(&mut self, native: Option<crate::MethodId>) {
+    fn profile_native_return(&mut self, native: crate::MethodId) {
         let now = self.host.monotonic_nanos();
-        let mut stack: Vec<crate::MethodId> = self.frames.iter().map(|f| f.method).collect();
-        if let Some(m) = native {
-            stack.push(m);
-        }
-        if let Some(profiler) = self.profiler.as_mut() {
-            profiler.flush(now, &stack);
-            if let Some(m) = native {
-                profiler.entered(m);
+        let due = match self.profiler.as_mut() {
+            Some(profiler) => {
+                profiler.entered(native);
+                profiler.due(now)
+            }
+            None => false,
+        };
+        if due {
+            let mut stack: Vec<crate::MethodId> = self.frames.iter().map(|f| f.method).collect();
+            stack.push(native);
+            if let Some(profiler) = self.profiler.as_mut() {
+                profiler.sample(now, &stack);
             }
         }
     }
