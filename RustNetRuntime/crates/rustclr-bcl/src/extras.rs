@@ -2798,6 +2798,9 @@ fn register_arrays(interp: &mut Interpreter) {
     interp.register_native("System.Array::Copy/3", |i, a| {
         let (src, dst) = (array_handle(i, a, 0)?, array_handle(i, a, 1)?);
         let len = arg_i32(i, a, 2)?.max(0) as usize;
+        if let Some(done) = copy_same_storage(i, src, 0, dst, 0, len) {
+            return done.map(|_| None);
+        }
         let values = elements(i, src);
         if len > values.len() {
             return Err(argument("Source array was not long enough."));
@@ -2808,6 +2811,9 @@ fn register_arrays(interp: &mut Interpreter) {
     interp.register_native("System.Array::Copy/5", |i, a| {
         let (src, dst) = (array_handle(i, a, 0)?, array_handle(i, a, 2)?);
         let (si, di, len) = (arg_i32(i, a, 1)?.max(0) as usize, arg_i32(i, a, 3)?.max(0) as usize, arg_i32(i, a, 4)?.max(0) as usize);
+        if let Some(done) = copy_same_storage(i, src, si, dst, di, len) {
+            return done.map(|_| None);
+        }
         let values = elements(i, src);
         if si + len > values.len() {
             return Err(argument("Source array was not long enough."));
@@ -4684,4 +4690,45 @@ fn store_primitive_bytes(storage: &mut rustclr_core::ArrayStorage, bytes: &[u8])
         S::F64(v) => from_le!(v, f64),
         S::Refs(_) | S::Values(_) => {}
     }
+}
+
+/// `Array.Copy` between two arrays with the same storage (int[] to int[],
+/// object[] to object[], a struct array to the same struct ...): copies only
+/// the range, as a slice. The general path turns the *whole* source into a
+/// `Vec<Value>` and writes the range back element by element -- copying 16
+/// bytes out of a 4 MB buffer boxed four million values. `None` = the storage
+/// differs (a widening copy, `object[]` from `string[]` stored as values ...)
+/// and the general path decides. Overlapping ranges of one array behave as
+/// memmove, which is what .NET promises.
+fn copy_same_storage(i: &mut Interpreter, src: Handle, si: usize, dst: Handle, di: usize, len: usize) -> Option<ExecResult<()>> {
+    use rustclr_core::ArrayStorage as S;
+    macro_rules! piece {
+        ($st:expr, $($k:ident),*) => {
+            match $st {
+                $(S::$k(v) => S::$k(v[si..si + len].to_vec()),)*
+            }
+        };
+    }
+    let src_len = i.heap.with::<ClrArray, _>(src, |x| x.len())?;
+    if si.checked_add(len).map_or(true, |e| e > src_len) {
+        return Some(Err(argument("Source array was not long enough.")));
+    }
+    let piece = i.heap.with::<ClrArray, _>(src, |x| {
+        piece!(&x.storage, Bool, I8, U8, I16, U16, Char, I32, U32, I64, U64, F32, F64, Refs, Values)
+    })?;
+    let done = i.heap.with_mut::<ClrArray, _>(dst, |arr| {
+        if di.checked_add(len).map_or(true, |e| e > arr.len()) {
+            return Some(Err(argument("Destination array was not long enough.")));
+        }
+        macro_rules! put {
+            ($($k:ident),*) => {
+                match (&mut arr.storage, &piece) {
+                    $((S::$k(d), S::$k(p)) => { d[di..di + len].clone_from_slice(p); Some(Ok(())) })*
+                    _ => None,
+                }
+            };
+        }
+        put!(Bool, I8, U8, I16, U16, Char, I32, U32, I64, U64, F32, F64, Refs, Values)
+    })?;
+    done
 }

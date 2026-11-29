@@ -34,6 +34,36 @@ static partial class Program
         copy[0] = 9;
         CheckStr("Array.Clone copies", original[0] + "," + copy[0], "1,9");
 
+        // Array.Copy of one storage kind copies only the range (a slice), and
+        // overlapping ranges of one array behave as memmove.
+        var big = new byte[1 << 20];
+        big[500_000] = 7; big[500_001] = 8;
+        var few = new byte[4];
+        Array.Copy(big, 500_000, few, 1, 2);
+        CheckStr("Array.Copy of 2 bytes out of 1 MB", string.Join(",", few), "0,7,8,0");
+        var run = new[] { 1, 2, 3, 4, 5, 6 };
+        Array.Copy(run, 0, run, 2, 4);
+        CheckStr("Array.Copy overlapping forwards", string.Join(",", run), "1,2,1,2,3,4");
+        run = new[] { 1, 2, 3, 4, 5, 6 };
+        Array.Copy(run, 2, run, 0, 4);
+        CheckStr("Array.Copy overlapping backwards", string.Join(",", run), "3,4,5,6,5,6");
+        var names = new[] { "a", "b", "c" };
+        var named = new string[3];
+        Array.Copy(names, named, 3);
+        CheckStr("Array.Copy of references", string.Join(",", named), "a,b,c");
+        var points = new[] { (1, 2), (3, 4) };
+        var moved = new (int, int)[2];
+        Array.Copy(points, moved, 2);
+        moved[0].Item1 = 9;
+        CheckStr("Array.Copy of structs copies the values", points[0].Item1 + "," + moved[0].Item1 + "," + moved[1].Item2, "1,9,4");
+        var widened = new long[2];
+        Array.Copy(new[] { 5, 6 }, widened, 2);
+        CheckStr("Array.Copy int[] to long[] widens", string.Join(",", widened), "5,6");
+        bool shortSource = false, shortDest = false;
+        try { Array.Copy(new int[2], 1, new int[4], 0, 2); } catch (ArgumentException) { shortSource = true; }
+        try { Array.Copy(new int[4], 0, new int[2], 1, 2); } catch (ArgumentException) { shortDest = true; }
+        Check("Array.Copy past either end throws ArgumentException", shortSource && shortDest);
+
         CheckStr("StringBuilder.Append(string, int, int)", new StringBuilder().Append("hello world", 6, 5).ToString(), "world");
         CheckStr("StringBuilder.Append(char[], int, int)", new StringBuilder().Append(new[] { 'a', 'b', 'c', 'd' }, 1, 2).ToString(), "bc");
         CheckEq("string.CompareOrdinal(a, i, b, j, n)", string.CompareOrdinal("xabc", 1, "abc", 0, 3), 0);
