@@ -682,7 +682,11 @@ impl Loader {
             exceptions.push((name, id));
         }
         let system_exception = exceptions.iter().find(|(n, _)| *n == "SystemException").map(|(_, id)| *id).unwrap_or(exception);
-        self.add_native_type("System.IO", "IOException", TypeKind::Class, Some(system_exception), synth());
+        let io_exception = self.add_native_type("System.IO", "IOException", TypeKind::Class, Some(system_exception), synth());
+        for name in ["FileNotFoundException", "DirectoryNotFoundException"] {
+            self.add_native_type("System.IO", name, TypeKind::Class, Some(io_exception), synth());
+        }
+        self.add_native_type("System", "UnauthorizedAccessException", TypeKind::Class, Some(system_exception), synth());
         // `catch (KeyNotFoundException)` around a dictionary read is ordinary
         // code, and it only catches if the type exists under its real name.
         self.add_native_type(
@@ -740,6 +744,7 @@ impl Loader {
             ("System", "MathF"),
             ("System", "Convert"),
             ("System", "Environment"),
+            ("System", "AppContext"),
             ("System", "DateTime"),
             ("System", "TimeSpan"),
             ("System", "Guid"),
@@ -2896,6 +2901,7 @@ impl Loader {
             ("System.Guid", &["Empty"][..]),
             ("System.Diagnostics.Stopwatch", &["Frequency", "IsHighResolution"][..]),
             ("System.Decimal", &["Zero", "One", "MinusOne", "MaxValue", "MinValue"][..]),
+            ("System.IO.Path", &["DirectorySeparatorChar", "AltDirectorySeparatorChar", "PathSeparator", "VolumeSeparatorChar"][..]),
         ] {
             if let Some(type_id) = self.registry.find_type_by_name(ty) {
                 for name in names {

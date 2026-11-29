@@ -68,7 +68,10 @@ use rustclr_metadata::{Image, TableId};
 /// and the cached `StringComparer`s — and the native types and static slots
 /// behind them. No firmware's heap lies between the old figure and the new,
 /// so no board changed tier.
-pub const FULL_BCL_BYTES: usize = 690_000;
+/// Raised to 690,700 (measured 690,461) for System.IO.File / Directory,
+/// Path.GetTempPath / separators, AppContext.BaseDirectory and
+/// Environment.ProcessId; no firmware's heap lies in between.
+pub const FULL_BCL_BYTES: usize = 690_700;
 
 /// Peak allocation with only the bindings a console program needs.
 ///
@@ -99,7 +102,12 @@ pub const FULL_BCL_BYTES: usize = 690_000;
 /// the interpreter itself is larger by their headers. The host heap's shards
 /// are not in that figure: a board has no threads, and the test measures with
 /// the one-shard heap a board has.
-pub const MINIMAL_BCL_BYTES: usize = 289_700;
+/// Raised to 290,900 (measured 290,680) when the type registry started
+/// reserving room for its 257 native types (three file exceptions had pushed
+/// the type `Vec` past 256 entries, doubling it: +73 KB of peak) and the
+/// interpreter gained its zero-value and accessor caches. The 288 KiB boards
+/// (ESP32, Meadow F7) stay on this tier.
+pub const MINIMAL_BCL_BYTES: usize = 290_900;
 
 /// What a board's memory budget allows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

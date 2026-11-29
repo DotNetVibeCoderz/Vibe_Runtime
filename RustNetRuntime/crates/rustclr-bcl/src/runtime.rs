@@ -698,6 +698,42 @@ fn register_environment(interp: &mut Interpreter) {
     interp.register_native("System.Environment::get_MachineName()", |i, _a| {
         Ok(Some(string_value(i, "rustclr")))
     });
+    // The operating system's process id under `std`; a host without
+    // processes (a board) is process 1.
+    interp.register_native("System.Environment::get_ProcessId()", |_i, _a| {
+        #[cfg(feature = "std")]
+        let id = std::process::id() as i32;
+        #[cfg(not(feature = "std"))]
+        let id = 1;
+        Ok(Some(Value::I32(id)))
+    });
+    // The folder the entry assembly was loaded from, with a trailing
+    // separator, as .NET reports it. An assembly that arrived as bytes (no
+    // `std`, a board) has no folder: the root of the host's file system.
+    interp.register_native("System.AppContext::get_BaseDirectory()", |i, _a| {
+        #[cfg(feature = "std")]
+        {
+            let dir = i
+                .loader
+                .assemblies()
+                .iter()
+                .find(|a| a.entry_point.is_some())
+                .and_then(|a| a.path.as_ref())
+                .and_then(|p| std::fs::canonicalize(p).ok().or_else(|| Some(p.clone())))
+                .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+            if let Some(dir) = dir {
+                let mut text = dir.to_string_lossy().into_owned();
+                if let Some(stripped) = text.strip_prefix("\\\\?\\") {
+                    text = stripped.to_string();
+                }
+                if !text.ends_with(['/', '\\']) {
+                    text.push('/');
+                }
+                return Ok(Some(string_value(i, &text)));
+            }
+        }
+        Ok(Some(string_value(i, "/")))
+    });
 }
 
 fn register_gc(interp: &mut Interpreter) {

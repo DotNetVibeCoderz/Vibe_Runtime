@@ -95,6 +95,41 @@ static partial class Program
         try { int n = none!.Size; Check("unreachable", n < 0); } catch (NullReferenceException) { threw = true; }
         CheckEq("a getter on null throws NullReferenceException", threw ? 1 : 0, 1);
 
+        // System.IO.File / Directory over the host's file system.
+        string dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "rustclr-conform-" + Environment.ProcessId + "-" + Guid.NewGuid().ToString("N"));
+        System.IO.Directory.CreateDirectory(dir);
+        string f = System.IO.Path.Combine(dir, "a.txt");
+        CheckEq("File.Exists before writing", System.IO.File.Exists(f) ? 1 : 0, 0);
+        System.IO.File.WriteAllText(f, "satu\ndua");
+        System.IO.File.AppendAllText(f, "\r\ntiga\n");
+        CheckEq("File.Exists after writing", System.IO.File.Exists(f) ? 1 : 0, 1);
+        CheckStr("ReadAllText after AppendAllText", System.IO.File.ReadAllText(f), "satu\ndua\r\ntiga\n");
+        CheckStr("ReadAllLines splits at LF and CRLF", string.Join("|", System.IO.File.ReadAllLines(f)), "satu|dua|tiga");
+        string g = System.IO.Path.Combine(dir, "b.txt");
+        System.IO.File.WriteAllBytes(g, new byte[] { 0xEF, 0xBB, 0xBF, 0x41, 0x42 });
+        CheckEq("ReadAllBytes keeps every byte", System.IO.File.ReadAllBytes(g).Length, 5);
+        CheckStr("ReadAllText drops a byte-order mark", System.IO.File.ReadAllText(g), "AB");
+        System.IO.File.Copy(f, System.IO.Path.Combine(dir, "c.txt"));
+        System.IO.File.Move(System.IO.Path.Combine(dir, "c.txt"), System.IO.Path.Combine(dir, "d.txt"));
+        var listed = System.IO.Directory.GetFiles(dir);
+        Array.Sort(listed, string.CompareOrdinal);
+        var listedNames = new string[listed.Length];
+        for (int k = 0; k < listed.Length; k++) listedNames[k] = System.IO.Path.GetFileName(listed[k]);
+        CheckStr("Copy + Move + GetFiles", string.Join(",", listedNames), "a.txt,b.txt,d.txt");
+        bool missing = false;
+        try { System.IO.File.ReadAllText(System.IO.Path.Combine(dir, "nope.txt")); } catch (System.IO.FileNotFoundException) { missing = true; }
+        CheckEq("a missing file throws FileNotFoundException", missing ? 1 : 0, 1);
+        bool asIo = false;
+        try { System.IO.File.ReadAllBytes(System.IO.Path.Combine(dir, "nope.bin")); } catch (System.IO.IOException) { asIo = true; }
+        CheckEq("... which is an IOException", asIo ? 1 : 0, 1);
+        System.IO.File.Delete(System.IO.Path.Combine(dir, "nope.txt")); // not an error
+        foreach (var n in listed) System.IO.File.Delete(n);
+        System.IO.Directory.Delete(dir);
+        CheckEq("Directory.Delete of the emptied folder", System.IO.Directory.Exists(dir) ? 1 : 0, 0);
+        string baseDir = AppContext.BaseDirectory;
+        CheckEq("AppContext.BaseDirectory ends with a separator", baseDir.EndsWith('/') || baseDir.EndsWith('\\') ? 1 : 0, 1);
+        CheckEq("Path.DirectorySeparatorChar is a separator", System.IO.Path.DirectorySeparatorChar == '/' || System.IO.Path.DirectorySeparatorChar == '\\' ? 1 : 0, 1);
+
         CheckStr("StringBuilder.Append(string, int, int)", new StringBuilder().Append("hello world", 6, 5).ToString(), "world");
         CheckStr("StringBuilder.Append(char[], int, int)", new StringBuilder().Append(new[] { 'a', 'b', 'c', 'd' }, 1, 2).ToString(), "bc");
         CheckEq("string.CompareOrdinal(a, i, b, j, n)", string.CompareOrdinal("xabc", 1, "abc", 0, 3), 0);

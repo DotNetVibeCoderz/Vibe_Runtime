@@ -386,9 +386,17 @@ pub struct TypeRegistry {
     sz_arrays: HashMap<TypeId, TypeId>,
 }
 
+/// Room for the types the loader registers natively before any assembly
+/// (257 today), plus three. Reserved up front: a `Vec` that grows past a
+/// power of two doubles, and at 288 bytes a type, crossing 256 cost a board
+/// 73 KB of peak heap for three new exception types.
+const NATIVE_TYPES_RESERVED: usize = 260;
+
 impl TypeRegistry {
     pub fn new() -> Self {
-        Self::default()
+        let mut registry = Self::default();
+        registry.types.reserve_exact(NATIVE_TYPES_RESERVED);
+        registry
     }
 
     pub fn type_count(&self) -> usize {

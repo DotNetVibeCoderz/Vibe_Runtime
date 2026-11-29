@@ -244,11 +244,11 @@ fn dispatch_pinvoke(
     let (library, entry_point) = (library.clone(), entry_point.clone());
     let shape = return_shape(&info.signature);
 
-    let mut marshalled = Vec::with_capacity(args.len());
-    for a in args {
-        marshalled.push(marshal_argument(interp, a)?);
-    }
-
+    // The library and entry point first, as .NET binds them before it looks
+    // at the arguments: a missing library is DllNotFoundException whatever
+    // the call passes. Code that falls back when a native library is absent
+    // (`catch (DllNotFoundException)`) relies on that, and an argument this
+    // bridge cannot marshal used to mask it as an "unsupported" error.
     let symbol = BRIDGE
         .with(|b| b.borrow_mut().resolve(&library, &entry_point))
         .map_err(|e| match e {
@@ -261,6 +261,11 @@ fn dispatch_pinvoke(
                 other.to_string(),
             ),
         })?;
+
+    let mut marshalled = Vec::with_capacity(args.len());
+    for a in args {
+        marshalled.push(marshal_argument(interp, a)?);
+    }
 
     BRIDGE.with(|b| b.borrow_mut().calls += 1);
 

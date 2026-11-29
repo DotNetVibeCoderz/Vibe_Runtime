@@ -60,6 +60,7 @@ pub fn register(interp: &mut Interpreter) {
     register_delegates(interp);
     register_misc(interp);
     crate::paths::register(interp);
+    crate::files::register(interp);
 }
 
 /// Leaks a stable key; the native table holds it for the life of the process.
@@ -1147,6 +1148,12 @@ fn fill_value_statics(interp: &mut Interpreter) {
         ("System.Guid", "Empty", Value::Null),
         ("System.Diagnostics.Stopwatch", "Frequency", Value::I64(crate::runtime::STOPWATCH_FREQUENCY)),
         ("System.Diagnostics.Stopwatch", "IsHighResolution", Value::I32(1)),
+        // `Path.Combine` here always joins with '/', which every host (and
+        // Windows) accepts, so that is the separator it reports.
+        ("System.IO.Path", "DirectorySeparatorChar", Value::I32('/' as i32)),
+        ("System.IO.Path", "AltDirectorySeparatorChar", Value::I32('\\' as i32)),
+        ("System.IO.Path", "PathSeparator", Value::I32(if cfg!(windows) { ';' } else { ':' } as i32)),
+        ("System.IO.Path", "VolumeSeparatorChar", Value::I32(if cfg!(windows) { ':' } else { '/' } as i32)),
     ] {
         let Some(type_id) = interp.loader.registry.find_type_by_name(ty) else { continue };
         let field = interp

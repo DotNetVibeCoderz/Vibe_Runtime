@@ -50,6 +50,101 @@ pub trait Host: Send {
         let _ = code;
     }
 
+    // File hooks, for `System.IO.File` / `Directory`. The defaults are
+    // `std::fs` where there is `std` (every desktop host gets real files),
+    // and "no file system" without it (a board: every file is missing and
+    // every write fails). An embedder with its own file system overrides
+    // them.
+
+    /// The whole file at `path`; `None` = no such file.
+    fn file_read(&mut self, path: &str) -> Option<Vec<u8>> {
+        #[cfg(feature = "std")]
+        return std::fs::read(path).ok();
+        #[cfg(not(feature = "std"))]
+        {
+            let _ = path;
+            None
+        }
+    }
+
+    /// Writes (or with `append`, appends to) the file at `path`, creating it.
+    /// Returns whether it worked.
+    fn file_write(&mut self, path: &str, data: &[u8], append: bool) -> bool {
+        #[cfg(feature = "std")]
+        return if append {
+            std::fs::OpenOptions::new().create(true).append(true).open(path).and_then(|mut f| f.write_all(data)).is_ok()
+        } else {
+            std::fs::write(path, data).is_ok()
+        };
+        #[cfg(not(feature = "std"))]
+        {
+            let _ = (path, data, append);
+            false
+        }
+    }
+
+    /// What `path` names, for `File.Exists` / `Directory.Exists`.
+    fn path_kind(&mut self, path: &str) -> PathKind {
+        #[cfg(feature = "std")]
+        return match std::fs::metadata(path) {
+            Ok(m) if m.is_dir() => PathKind::Directory,
+            Ok(_) => PathKind::File,
+            Err(_) => PathKind::Missing,
+        };
+        #[cfg(not(feature = "std"))]
+        {
+            let _ = path;
+            PathKind::Missing
+        }
+    }
+
+    /// Deletes a file or an empty directory. Returns whether it worked.
+    fn path_delete(&mut self, path: &str) -> bool {
+        #[cfg(feature = "std")]
+        return match std::fs::metadata(path) {
+            Ok(m) if m.is_dir() => std::fs::remove_dir(path).is_ok(),
+            Ok(_) => std::fs::remove_file(path).is_ok(),
+            Err(_) => false,
+        };
+        #[cfg(not(feature = "std"))]
+        {
+            let _ = path;
+            false
+        }
+    }
+
+    /// Creates a directory and its missing parents. Returns whether it exists
+    /// afterwards.
+    fn dir_create(&mut self, path: &str) -> bool {
+        #[cfg(feature = "std")]
+        return std::fs::create_dir_all(path).is_ok();
+        #[cfg(not(feature = "std"))]
+        {
+            let _ = path;
+            false
+        }
+    }
+
+    /// The entries of a directory as (name, is a directory), sorted by name;
+    /// `None` = not a directory.
+    fn dir_list(&mut self, path: &str) -> Option<Vec<(String, bool)>> {
+        #[cfg(feature = "std")]
+        {
+            let mut out: Vec<(String, bool)> = std::fs::read_dir(path)
+                .ok()?
+                .filter_map(|e| e.ok())
+                .map(|e| (e.file_name().to_string_lossy().into_owned(), e.file_type().map(|t| t.is_dir()).unwrap_or(false)))
+                .collect();
+            out.sort();
+            return Some(out);
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            let _ = path;
+            None
+        }
+    }
+
     /// Everything written to stdout so far, for hosts that buffer it.
     ///
     /// Streaming hosts return `None`; there is nothing to replay once bytes
@@ -62,6 +157,14 @@ pub trait Host: Send {
     fn captured_error(&self) -> Option<&str> {
         None
     }
+}
+
+/// What a path names ([`Host::path_kind`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathKind {
+    Missing,
+    File,
+    Directory,
 }
 
 /// The default host: real stdio and the system clock.
@@ -100,6 +203,7 @@ impl Default for SystemHost {
 
 #[cfg(feature = "std")]
 impl Host for SystemHost {
+
     fn write_out(&mut self, text: &str) {
         let mut out = std::io::stdout().lock();
         let _ = out.write_all(text.as_bytes());

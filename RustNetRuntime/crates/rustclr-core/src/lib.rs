@@ -106,7 +106,7 @@ pub mod types;
 pub mod value;
 
 pub use error::{ClrExceptionKind, ExecResult, ExecutionError};
-pub use host::{CaptureHost, Host};
+pub use host::{CaptureHost, Host, PathKind};
 #[cfg(feature = "std")]
 pub use host::SystemHost;
 pub use interp::{IntrinsicFn, 
