@@ -197,6 +197,41 @@ impl Profiler {
         }
     }
 
+    /// Charges the time since the last sample to `stack` now, whatever the
+    /// period: used at the edges of a native call, so the time *inside* it
+    /// goes to the native method rather than to whatever frame happens to be
+    /// on top when the next periodic sample is taken. (A decoder that ran for
+    /// seconds used to show up as a four-instruction method called after it.)
+    pub fn flush(&mut self, now: u64, stack: &[MethodId]) {
+        if !self.running {
+            self.sample(now, stack);
+            return;
+        }
+        let elapsed = now.saturating_sub(self.last_sample);
+        if elapsed == 0 {
+            return;
+        }
+        self.last_sample = now;
+        self.samples += 1;
+        self.sampled_nanos += elapsed;
+        if let Some(top) = stack.last() {
+            if let Some(entry) = self.methods.get_mut(top.0 as usize) {
+                entry.self_nanos += elapsed;
+                entry.self_samples += 1;
+            }
+        }
+        self.seen.clear();
+        for method in stack {
+            if self.seen.contains(method) {
+                continue;
+            }
+            self.seen.push(*method);
+            if let Some(entry) = self.methods.get_mut(method.0 as usize) {
+                entry.inclusive_nanos += elapsed;
+            }
+        }
+    }
+
     /// Records a call. One increment; no lookup.
     #[inline]
     pub fn entered(&mut self, method: MethodId) {

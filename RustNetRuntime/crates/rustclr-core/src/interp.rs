@@ -1948,7 +1948,14 @@ impl Interpreter {
                         let mark = self.native_roots.len();
                         self.native_roots.extend(args.iter().cloned());
                         self.native_depth += 1;
+                        let profiling = self.profiler.is_some();
+                        if profiling {
+                            self.profile_native_edge(None);
+                        }
                         let mut result = f(self, args);
+                        if profiling {
+                            self.profile_native_edge(Some(method));
+                        }
                         self.native_depth -= 1;
                         // A void method has nothing to push. A native that
                         // answers one anyway leaves a value on the caller's
@@ -1987,7 +1994,14 @@ impl Interpreter {
                 if let Some(f) = self.natives.get(&key).copied() {
                     self.stats.native_calls += 1;
                     let previous = self.current_native.replace(method);
+                    let profiling = self.profiler.is_some();
+                    if profiling {
+                        self.profile_native_edge(None);
+                    }
                     let result = f(self, args);
+                    if profiling {
+                        self.profile_native_edge(Some(method));
+                    }
                     self.current_native = previous;
                     return result;
                 }
@@ -2114,6 +2128,25 @@ impl Interpreter {
         let stack: Vec<crate::MethodId> = self.frames.iter().map(|f| f.method).collect();
         if let Some(profiler) = self.profiler.as_mut() {
             profiler.sample(now, &stack);
+        }
+    }
+
+    /// A native call's edge while profiling: before it (`None`) the time so far
+    /// goes to the calling frames; after it (`Some(native)`) the time inside
+    /// goes to the native method on top of them. Cold, like `profile_poll`.
+    #[cold]
+    #[inline(never)]
+    fn profile_native_edge(&mut self, native: Option<crate::MethodId>) {
+        let now = self.host.monotonic_nanos();
+        let mut stack: Vec<crate::MethodId> = self.frames.iter().map(|f| f.method).collect();
+        if let Some(m) = native {
+            stack.push(m);
+        }
+        if let Some(profiler) = self.profiler.as_mut() {
+            profiler.flush(now, &stack);
+            if let Some(m) = native {
+                profiler.entered(m);
+            }
         }
     }
 

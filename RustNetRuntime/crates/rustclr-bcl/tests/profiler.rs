@@ -187,3 +187,47 @@ fn nothing_is_recorded_when_no_profiler_is_attached() {
     );
 }
 
+
+/// A Math.Sqrt that takes 40 ms: long enough that it dominates the run.
+fn slow_sqrt(_: &mut Interpreter, args: &[rustclr_core::Value]) -> rustclr_core::ExecResult<Option<rustclr_core::Value>> {
+    let started = std::time::Instant::now();
+    while started.elapsed() < std::time::Duration::from_millis(40) {
+        std::hint::spin_loop();
+    }
+    let x = match args.first() {
+        Some(rustclr_core::Value::F(x)) => *x,
+        _ => 0.0,
+    };
+    Ok(Some(rustclr_core::Value::F(x.sqrt())))
+}
+
+#[test]
+fn time_inside_a_native_is_charged_to_the_native() {
+    // Before, a long native call was charged to whichever interpreted frame
+    // was on top when the next periodic sample came round -- a method of four
+    // instructions called right after a seconds-long decoder took the blame.
+    if !std::path::Path::new(FIXTURE).exists() {
+        return;
+    }
+    // A real clock: the capture host's clock moves one millisecond per read.
+    let mut interp = Interpreter::with_host(Box::new(rustclr_core::SystemHost::default()));
+    rustclr_bcl::install(&mut interp);
+    let id = interp.loader.load_from_file(FIXTURE).expect("the fixture loads");
+    interp.register_native("System.Math::Sqrt(double)", slow_sqrt);
+    interp.profiler = Some(Profiler::new(&interp.loader.registry, 1_000_000));
+    interp.run_entry_point(id).expect("the fixture runs");
+
+    let report = interp.profiler.as_ref().unwrap().report(&interp.loader.registry);
+    let sqrt = report
+        .methods
+        .iter()
+        .find(|m| m.name.ends_with("Math::Sqrt(double)") || m.name.contains("Math::Sqrt"))
+        .expect("the fixture calls Math.Sqrt");
+    let calls = sqrt.profile.calls.max(1);
+    assert!(
+        sqrt.profile.self_nanos >= calls * 35_000_000,
+        "each 40 ms Sqrt is charged to Sqrt itself: {} calls, {} ns self",
+        sqrt.profile.calls,
+        sqrt.profile.self_nanos
+    );
+}
