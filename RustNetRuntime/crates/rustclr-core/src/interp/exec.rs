@@ -2000,6 +2000,20 @@ impl Interpreter {
                     .ok_or_else(|| self.missing_field(field))
             }
             Value::Ref(r) => {
+                // The common case -- `ldloca; ldfld`, or `this.X` in a struct's
+                // method -- reads the one field where it lives, instead of
+                // copying the whole struct out first.
+                if let Some(slot) = self.field_slot(TypeId::INVALID, field) {
+                    let mut out = None;
+                    self.slot_mut(r, &mut |v| {
+                        if let Value::Struct(s) = v {
+                            out = Some(s.fields.get(slot).cloned().unwrap_or(Value::Null));
+                        }
+                    });
+                    if let Some(v) = out {
+                        return Ok(v);
+                    }
+                }
                 let inner = self.load_indirect(r.clone())?;
                 // A struct nested in another starts as a scalar zero (its
                 // layout is filled in on first write — see `set_struct_field`),
@@ -2033,6 +2047,21 @@ impl Interpreter {
         // slot, write it back. C# reaches every field of a local struct this
         // way (`ldloca`; `stfld`).
         if let Value::Ref(r) = obj {
+            // In place when the slot is reachable and already holds the
+            // struct with room for the field; otherwise read-modify-write
+            // below (which also builds the struct from a collapsed zero).
+            let declaring = self.loader.registry.field(field).declaring_type;
+            let mut value = Some(value);
+            if let Some(slot) = self.field_slot(declaring, field) {
+                self.slot_mut(r, &mut |v| {
+                    if let Value::Struct(s) = v {
+                        if slot < s.fields.len() {
+                            s.fields[slot] = value.take().expect("stored once");
+                        }
+                    }
+                });
+            }
+            let Some(value) = value else { return Ok(()) };
             let mut current = self.load_indirect(r.clone())?;
             self.set_struct_field(&mut current, field, value)?;
             return self.store_indirect(r.clone(), current);
@@ -2352,17 +2381,56 @@ impl Interpreter {
 
     // -- indirect access -----------------------------------------------------------
 
+    /// Runs `f` on the slot `r` names, in place, when it is directly
+    /// reachable: a local or argument of a live frame, a field of an object,
+    /// the value in a box, or a field of a struct in one of those. Returns
+    /// whether `f` ran. Array elements and statics are not reachable this way
+    /// (typed array storage holds no `Value`s).
+    pub(super) fn slot_mut(&mut self, r: &ByRef, f: &mut dyn FnMut(&mut Value)) -> bool {
+        match r {
+            ByRef::Local { frame, index } => match self.frames.iter_mut().rev().find(|x| x.id == *frame).and_then(|x| x.locals.get_mut(*index as usize)) {
+                Some(v) => { f(v); true }
+                None => false,
+            },
+            ByRef::Arg { frame, index } => match self.frames.iter_mut().rev().find(|x| x.id == *frame).and_then(|x| x.args.get_mut(*index as usize)) {
+                Some(v) => { f(v); true }
+                None => false,
+            },
+            ByRef::Field { object, slot } => self
+                .heap
+                .with_mut::<ClrObject, _>(*object, |o| o.fields.get_mut(*slot as usize).map(|v| f(v)).is_some())
+                .unwrap_or(false),
+            ByRef::Boxed { object } => self.heap.with_mut::<ClrBox, _>(*object, |b| f(&mut b.value)).is_some(),
+            ByRef::StructField { base, slot } => {
+                let at = *slot as usize;
+                let mut ran = false;
+                let reached = self.slot_mut(base, &mut |v| {
+                    if let Value::Struct(s) = v {
+                        if let Some(inner) = s.fields.get_mut(at) {
+                            f(inner);
+                            ran = true;
+                        }
+                    }
+                });
+                reached && ran
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn load_indirect(&mut self, r: ByRef) -> ExecResult<Value> {
         Ok(match r {
             ByRef::Local { frame, index } => self
                 .frames
                 .iter()
+                .rev()
                 .find(|f| f.id == frame)
                 .and_then(|f| f.locals.get(index as usize).cloned())
                 .unwrap_or(Value::Null),
             ByRef::Arg { frame, index } => self
                 .frames
                 .iter()
+                .rev()
                 .find(|f| f.id == frame)
                 .and_then(|f| f.args.get(index as usize).cloned())
                 .unwrap_or(Value::Null),
@@ -2391,14 +2459,14 @@ impl Interpreter {
     pub(super) fn store_indirect(&mut self, r: ByRef, value: Value) -> ExecResult<()> {
         match r {
             ByRef::Local { frame, index } => {
-                if let Some(f) = self.frames.iter_mut().find(|f| f.id == frame) {
+                if let Some(f) = self.frames.iter_mut().rev().find(|f| f.id == frame) {
                     if (index as usize) < f.locals.len() {
                         f.locals[index as usize] = value;
                     }
                 }
             }
             ByRef::Arg { frame, index } => {
-                if let Some(f) = self.frames.iter_mut().find(|f| f.id == frame) {
+                if let Some(f) = self.frames.iter_mut().rev().find(|f| f.id == frame) {
                     if (index as usize) < f.args.len() {
                         f.args[index as usize] = value;
                     }
@@ -2588,22 +2656,35 @@ impl Interpreter {
             Some(Primitive::IntPtr) | Some(Primitive::UIntPtr) => Value::NativeInt(0),
             Some(_) => Value::I32(0),
             None if ty.kind.is_value_like() => {
-                let fields = self.instance_fields(type_id);
-                if fields.is_empty() {
-                    Value::I32(0)
-                } else {
-                    Value::Struct(Box::new(StructValue {
-                        type_id,
-                        fields: fields
-                            .iter()
-                            .map(|f| {
-                                self.default_value_for(&self.loader.registry.field(*f).signature)
-                            })
-                            .collect(),
-                    }))
+                let at = type_id.index();
+                if let Some(Some(z)) = self.zero_cache.borrow().get(at) {
+                    return z.clone();
                 }
+                let zero = self.compute_zero(type_id);
+                let mut cache = self.zero_cache.borrow_mut();
+                if cache.len() <= at {
+                    cache.resize(at + 1, None);
+                }
+                cache[at] = Some(zero.clone());
+                zero
             }
             None => Value::Null,
+        }
+    }
+
+    /// `zero_of` for a value type that is not a primitive, uncached.
+    fn compute_zero(&self, type_id: TypeId) -> Value {
+        let fields = self.instance_fields(type_id);
+        if fields.is_empty() {
+            Value::I32(0)
+        } else {
+            Value::Struct(Box::new(StructValue {
+                type_id,
+                fields: fields
+                    .iter()
+                    .map(|f| self.default_value_for(&self.loader.registry.field(*f).signature))
+                    .collect(),
+            }))
         }
     }
 

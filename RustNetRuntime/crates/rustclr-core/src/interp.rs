@@ -293,6 +293,10 @@ pub struct Interpreter {
     /// Per method: whether its body is a trivial field accessor that `enter`
     /// runs without a frame (see `Trivial`). Filled on first call.
     trivial_cache: Vec<Option<Trivial>>,
+    /// The zero value of each value type, by type index (`zero_of` is called
+    /// for every `initobj` and struct `newobj`; a type's layout never changes
+    /// once loaded). Interior mutability because `zero_of` takes `&self`.
+    pub(crate) zero_cache: core::cell::RefCell<Vec<Option<Value>>>,
     /// Natives substituted for methods that have an IL body; see [`IntrinsicFn`].
     intrinsics: HashMap<String, IntrinsicFn>,
     /// [`Self::intrinsics`] by method index, as `native_cache` is.
@@ -544,6 +548,7 @@ impl Interpreter {
             natives: HashMap::new(),
             native_cache: Vec::new(),
             trivial_cache: Vec::new(),
+            zero_cache: core::cell::RefCell::new(Vec::new()),
             intrinsics: HashMap::new(),
             intrinsic_cache: Vec::new(),
             field_slot_cache: HashMap::new(),
