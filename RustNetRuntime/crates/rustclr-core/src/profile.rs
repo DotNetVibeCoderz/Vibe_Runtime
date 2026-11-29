@@ -112,7 +112,17 @@ pub struct Profiler {
     /// Scratch for the distinct methods in one sampled stack, kept between
     /// samples so a sample allocates nothing.
     seen: Vec<MethodId>,
+    /// Per native method: how many calls in a row finished in under
+    /// [`QUICK_NATIVE_NANOS`]. At [`QUICK_NATIVE_STREAK`] the native is no
+    /// longer timed (`u8::MAX`): reading the clock around every `Math.Max`
+    /// cost more than the call and was charged to its caller.
+    native_quick: Vec<u8>,
 }
+
+/// A native call shorter than this counts as quick.
+const QUICK_NATIVE_NANOS: u64 = 50_000;
+/// Quick calls in a row after which a native is no longer timed.
+const QUICK_NATIVE_STREAK: u8 = 64;
 
 impl Profiler {
     /// A profiler sized for a program, sampling every `period_nanos`.
@@ -134,6 +144,7 @@ impl Profiler {
             arrays: vec![AllocProfile::default(); registry.type_count()],
             gc: GcProfile::default(),
             seen: Vec::with_capacity(64),
+            native_quick: Vec::new(),
         }
     }
 
@@ -197,10 +208,70 @@ impl Profiler {
         }
     }
 
-    /// Whether a sample taken at `now` would be recorded (a period passed).
+    /// Whether calls to `native` are still timed: every native is, until it
+    /// has finished quickly [`QUICK_NATIVE_STREAK`] times in a row.
     #[inline]
-    pub fn due(&self, now: u64) -> bool {
-        !self.running || now.saturating_sub(self.last_sample) >= self.period_nanos
+    pub fn times_native(&self, native: MethodId) -> bool {
+        self.native_quick.get(native.0 as usize).map_or(true, |&q| q < QUICK_NATIVE_STREAK)
+    }
+
+    /// A timed native call ran from `start` to `end`. A long one is charged
+    /// exactly: the time before it to `stack` (the calling frames), the time
+    /// inside it to `stack` + `native` -- otherwise a decoder that ran for
+    /// seconds landed on whatever interpreted frame was on top at the next
+    /// periodic sample. `stack` is built only when the call was long
+    /// (`stack_of` is called at most once).
+    pub fn native_call(&mut self, native: MethodId, start: u64, end: u64, stack_of: impl FnOnce() -> Vec<MethodId>) {
+        let index = native.0 as usize;
+        if index >= self.native_quick.len() {
+            self.native_quick.resize(index + 1, 0);
+        }
+        let took = end.saturating_sub(start);
+        if took < QUICK_NATIVE_NANOS {
+            self.native_quick[index] = self.native_quick[index].saturating_add(1);
+            return;
+        }
+        self.native_quick[index] = 0;
+        if took < self.period_nanos {
+            return; // the periodic sampler sees it well enough
+        }
+        let mut stack = stack_of();
+        self.charge_until(start, &stack);
+        stack.push(native);
+        self.charge_until(end, &stack);
+    }
+
+    /// Charges everything since the last sample, up to `now`, to `stack`.
+    fn charge_until(&mut self, now: u64, stack: &[MethodId]) {
+        if !self.running {
+            self.running = true;
+            self.started = now;
+            self.last_sample = now;
+            return;
+        }
+        let elapsed = now.saturating_sub(self.last_sample);
+        if elapsed == 0 {
+            return;
+        }
+        self.last_sample = now;
+        self.samples += 1;
+        self.sampled_nanos += elapsed;
+        if let Some(top) = stack.last() {
+            if let Some(entry) = self.methods.get_mut(top.0 as usize) {
+                entry.self_nanos += elapsed;
+                entry.self_samples += 1;
+            }
+        }
+        self.seen.clear();
+        for method in stack {
+            if self.seen.contains(method) {
+                continue;
+            }
+            self.seen.push(*method);
+            if let Some(entry) = self.methods.get_mut(method.0 as usize) {
+                entry.inclusive_nanos += elapsed;
+            }
+        }
     }
 
     /// Records a call. One increment; no lookup.
@@ -385,7 +456,37 @@ mod tests {
             arrays: Vec::new(),
             gc: GcProfile::default(),
             seen: Vec::new(),
+            native_quick: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_long_native_is_charged_to_itself_and_the_time_before_to_its_caller() {
+        let mut p = profiler(4);
+        p.sample(0, &[MethodId(0)]); // starts the clock
+        // caller 1 ran from 0 to 10_000, then native 2 ran until 5_000_000
+        p.native_call(MethodId(2), 10_000, 5_000_000, || vec![MethodId(0), MethodId(1)]);
+        assert_eq!(p.methods[1].self_nanos, 10_000);
+        assert_eq!(p.methods[2].self_nanos, 4_990_000);
+        assert_eq!(p.methods[0].inclusive_nanos, 5_000_000);
+    }
+
+    #[test]
+    fn a_native_that_keeps_finishing_quickly_stops_being_timed() {
+        let mut p = profiler(4);
+        for n in 0..QUICK_NATIVE_STREAK as u64 {
+            assert!(p.times_native(MethodId(3)));
+            p.native_call(MethodId(3), n * 100, n * 100 + 10, || panic!("no stack for a quick call"));
+        }
+        assert!(!p.times_native(MethodId(3)), "64 quick calls in a row: no longer timed");
+        assert!(p.times_native(MethodId(2)), "other natives still are");
+        // one slow call resets the streak
+        let mut q = profiler(4);
+        for _ in 0..10 {
+            q.native_call(MethodId(3), 0, 10, Vec::new);
+        }
+        q.native_call(MethodId(3), 0, 60_000, Vec::new);
+        assert_eq!(q.native_quick[3], 0);
     }
 
     #[test]

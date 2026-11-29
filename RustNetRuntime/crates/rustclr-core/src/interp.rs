@@ -1948,9 +1948,11 @@ impl Interpreter {
                         let mark = self.native_roots.len();
                         self.native_roots.extend(args.iter().cloned());
                         self.native_depth += 1;
+                        let timed = self.profiler.is_some() && self.profile_native_start(method);
+                        let started = if timed { self.host.monotonic_nanos() } else { 0 };
                         let mut result = f(self, args);
-                        if self.profiler.is_some() {
-                            self.profile_native_return(method);
+                        if timed {
+                            self.profile_native_end(method, started);
                         }
                         self.native_depth -= 1;
                         // A void method has nothing to push. A native that
@@ -1990,9 +1992,11 @@ impl Interpreter {
                 if let Some(f) = self.natives.get(&key).copied() {
                     self.stats.native_calls += 1;
                     let previous = self.current_native.replace(method);
+                    let timed = self.profiler.is_some() && self.profile_native_start(method);
+                    let started = if timed { self.host.monotonic_nanos() } else { 0 };
                     let result = f(self, args);
-                    if self.profiler.is_some() {
-                        self.profile_native_return(method);
+                    if timed {
+                        self.profile_native_end(method, started);
                     }
                     self.current_native = previous;
                     return result;
@@ -2123,33 +2127,30 @@ impl Interpreter {
         }
     }
 
-    /// After a native call while profiling: counts it, and if a sampling
-    /// period has passed since the last sample, takes one with the native on
-    /// top of the calling frames -- so a native that ran for seconds is
-    /// charged to itself, not to whatever interpreted frame is on top when
-    /// the next periodic sample comes round. One clock read per native call;
-    /// the frame stack is copied only when a sample is due (copying it at
-    /// both edges of every call made a `Math.Max` cost more than the method
-    /// calling it, and charged that to the caller). The time charged starts at
-    /// the previous sample, at most one period plus a few hundred
-    /// instructions before the call. Cold, like `profile_poll`.
+    /// Before a native call while profiling: counts it and says whether to
+    /// time it (natives that keep finishing quickly stop being timed: two
+    /// clock reads around every `Math.Max` cost more than the call).
     #[cold]
     #[inline(never)]
-    fn profile_native_return(&mut self, native: crate::MethodId) {
-        let now = self.host.monotonic_nanos();
-        let due = match self.profiler.as_mut() {
+    fn profile_native_start(&mut self, native: crate::MethodId) -> bool {
+        match self.profiler.as_mut() {
             Some(profiler) => {
                 profiler.entered(native);
-                profiler.due(now)
+                profiler.times_native(native)
             }
             None => false,
-        };
-        if due {
-            let mut stack: Vec<crate::MethodId> = self.frames.iter().map(|f| f.method).collect();
-            stack.push(native);
-            if let Some(profiler) = self.profiler.as_mut() {
-                profiler.sample(now, &stack);
-            }
+        }
+    }
+
+    /// After a timed native call: a long one is charged to the native itself
+    /// (see `Profiler::native_call`).
+    #[cold]
+    #[inline(never)]
+    fn profile_native_end(&mut self, native: crate::MethodId, started: u64) {
+        let now = self.host.monotonic_nanos();
+        let frames = &self.frames;
+        if let Some(profiler) = self.profiler.as_mut() {
+            profiler.native_call(native, started, now, || frames.iter().map(|f| f.method).collect());
         }
     }
 
