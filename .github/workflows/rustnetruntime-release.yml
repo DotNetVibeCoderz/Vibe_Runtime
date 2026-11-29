@@ -93,8 +93,8 @@ jobs:
           - { rid: win-arm64,   os: windows-11-arm,   target: aarch64-pc-windows-msvc,   archive: zip }
           - { rid: linux-x64,   os: ubuntu-22.04,     target: x86_64-unknown-linux-gnu,  archive: tar.gz }
           - { rid: linux-arm64, os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, archive: tar.gz }
-          - { rid: osx-arm64,   os: macos-14,         target: aarch64-apple-darwin,      archive: tar.gz }
-          - { rid: osx-x64,     os: macos-14,         target: x86_64-apple-darwin,       archive: tar.gz, cross: true }
+          - { rid: osx-arm64,   os: macos-15,         target: aarch64-apple-darwin,      archive: tar.gz }
+          - { rid: osx-x64,     os: macos-15,         target: x86_64-apple-darwin,       archive: tar.gz, cross: true }
     env:
       VERSION: ${{ needs.version.outputs.version }}
       RID: ${{ matrix.rid }}
@@ -126,7 +126,7 @@ jobs:
           rustnet="$PWD/target/$TARGET/release/rustnet$exe"
           "$rustnet" --version
           work="$RUNNER_TEMP/hello"
-          dotnet new console -n Hello -o "$work" --force
+          dotnet new console -n Hello -o "$work" --force --framework net10.0
           printf 'var sum = System.Linq.Enumerable.Sum(System.Linq.Enumerable.Range(1, 10));\nSystem.Console.WriteLine($"Hello from RustCLR, 1+..+10 = {sum}");\n' > "$work/Program.cs"
           dotnet build "$work" -c Release
           out="$("$rustnet" run "$work/bin/Release/net10.0/Hello.dll")"
@@ -229,7 +229,7 @@ jobs:
           dotnet tool install "$PACKAGE_ID" --version "$VERSION" --tool-path "$RUNNER_TEMP/tools" --add-source "$PWD/dist/nuget"
           "$RUNNER_TEMP/tools/rustnet" --version
           work="$RUNNER_TEMP/hello"
-          dotnet new console -n Hello -o "$work" --force
+          dotnet new console -n Hello -o "$work" --force --framework net10.0
           printf 'System.Console.WriteLine("Hello from the RustNetRuntime tool");\n' > "$work/Program.cs"
           dotnet build "$work" -c Release
           "$RUNNER_TEMP/tools/rustnet" run "$work/bin/Release/net10.0/Hello.dll" | tee "$RUNNER_TEMP/out.txt"

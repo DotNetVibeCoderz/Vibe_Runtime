@@ -26,6 +26,11 @@ pub enum MetadataError {
     BadSignature(&'static str),
     /// The image targets a PE format we do not decode (e.g. ROM images).
     UnsupportedPeMagic(u16),
+    /// The file could not be read at all: missing, a directory, no access.
+    /// Reported as such, not as "not a managed assembly" — a wrong path is by
+    /// far the likelier mistake, and the old message sent people looking at
+    /// the file's contents.
+    Unreadable(String),
 }
 
 impl fmt::Display for MetadataError {
@@ -37,6 +42,7 @@ impl fmt::Display for MetadataError {
             Self::BadMagic { what, found } => write!(f, "bad {what} signature: 0x{found:08x}"),
             Self::RvaNotMapped(rva) => write!(f, "RVA 0x{rva:08x} is not mapped by any section"),
             Self::NotManaged => write!(f, "image has no CLI header (not a managed assembly)"),
+            Self::Unreadable(why) => write!(f, "cannot read the file: {why}"),
             Self::MissingHeap(name) => write!(f, "metadata heap `{name}` is missing"),
             Self::RowOutOfRange { table, index } => {
                 write!(f, "row {index} is out of range for table `{table}`")

@@ -101,7 +101,8 @@ impl Image {
     #[cfg(feature = "std")]
     pub fn from_file(path: impl AsRef<std::path::Path>) -> Result<Self> {
         let path = path.as_ref();
-        let bytes = std::fs::read(path).map_err(|_| MetadataError::NotManaged)?;
+        let bytes = std::fs::read(path)
+            .map_err(|e| MetadataError::Unreadable(format!("{}: {e}", path.display())))?;
         let mut image = Self::from_bytes(bytes)?;
         image.path = Some(path.to_path_buf());
         Ok(image)
