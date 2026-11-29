@@ -206,6 +206,7 @@ fn print_stats(interp: &Interpreter, elapsed: std::time::Duration) {
     eprintln!("  throughput          {:>14.0} instr/s", ips);
     eprintln!("  managed calls       {:>14}", s.calls);
     eprintln!("  native calls        {:>14}", s.native_calls);
+    eprintln!("  trivial accessors   {:>14}", s.trivial_calls);
     if let Some(tier) = interp.native_tier.as_ref() {
         let (methods, bytes) = tier.stats();
         eprintln!("  compiled calls      {:>14}", s.native_tier_calls);

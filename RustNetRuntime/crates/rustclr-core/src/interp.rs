@@ -27,6 +27,16 @@ use rustclr_metadata::{ExceptionClause, HandlerKind, Token, TypeSig};
 use crate::prelude::*;
 
 
+/// What `enter` knows about a method body it can run without a frame.
+#[derive(Clone, Copy, Debug)]
+enum Trivial {
+    No,
+    /// `ldarg.0; ldfld F; ret`
+    Get(FieldId),
+    /// `ldarg.0; ldarg.1; stfld F; ret`
+    Set(FieldId),
+}
+
 /// A method decoded and prepared for execution.
 #[derive(Debug)]
 pub struct CompiledMethod {
@@ -234,6 +244,8 @@ pub struct ExecutionStats {
     pub native_tier_calls: u64,
     /// Calls an intrinsic answered instead of the method's IL.
     pub intrinsic_calls: u64,
+    /// Calls to a one-field getter / setter run without a frame.
+    pub trivial_calls: u64,
     /// Calls an intrinsic was offered and declined, so the IL ran.
     pub intrinsics_declined: u64,
 }
@@ -278,6 +290,9 @@ pub struct Interpreter {
     /// The native bound to each method, by method index, once looked up:
     /// `Some(None)` records a method with no native.
     native_cache: Vec<Option<Option<NativeFn>>>,
+    /// Per method: whether its body is a trivial field accessor that `enter`
+    /// runs without a frame (see `Trivial`). Filled on first call.
+    trivial_cache: Vec<Option<Trivial>>,
     /// Natives substituted for methods that have an IL body; see [`IntrinsicFn`].
     intrinsics: HashMap<String, IntrinsicFn>,
     /// [`Self::intrinsics`] by method index, as `native_cache` is.
@@ -528,6 +543,7 @@ impl Interpreter {
             stats: ExecutionStats::default(),
             natives: HashMap::new(),
             native_cache: Vec::new(),
+            trivial_cache: Vec::new(),
             intrinsics: HashMap::new(),
             intrinsic_cache: Vec::new(),
             field_slot_cache: HashMap::new(),
@@ -1840,6 +1856,27 @@ impl Interpreter {
         let info = self.loader.registry.method(method);
         let assembly = info.assembly;
 
+        // A property getter / setter whose body is one field access runs
+        // without a frame: building and tearing down a frame (locals, stack,
+        // pending lists) cost far more than the `ldfld` it wraps, and C# code
+        // is full of them. Same field resolution (the method's own assembly)
+        // and the same load / store as the instructions; on any error the
+        // call falls through to a real frame, so exceptions and stack traces
+        // are what they were. Not while a debugger is attached (it must be
+        // able to step into the accessor).
+        if self.debugger.is_none() {
+            if let Some(result) = self.try_trivial(method, &code, assembly, &args) {
+                if self.profiler.is_some() {
+                    if let Some(profiler) = self.profiler.as_mut() {
+                        profiler.entered(method);
+                    }
+                }
+                self.stats.trivial_calls += 1;
+                self.recycle(args);
+                return Ok(Entered::Native(result));
+            }
+        }
+
         // Missing arguments are a verifier error, but tolerate them as defaults
         // so a malformed call reports as a stack imbalance rather than panicking.
         let mut args = args;
@@ -2124,6 +2161,62 @@ impl Interpreter {
         let stack: Vec<crate::MethodId> = self.frames.iter().map(|f| f.method).collect();
         if let Some(profiler) = self.profiler.as_mut() {
             profiler.sample(now, &stack);
+        }
+    }
+
+    /// Runs `method` as a trivial accessor when its body is one, else `None`.
+    fn try_trivial(&mut self, method: MethodId, code: &CompiledMethod, assembly: crate::AssemblyId, args: &[Value]) -> Option<Option<Value>> {
+        let slot = method.index();
+        let kind = match self.trivial_cache.get(slot).copied().flatten() {
+            Some(k) => k,
+            None => {
+                let k = self.classify_trivial(code, assembly);
+                if slot >= self.trivial_cache.len() {
+                    self.trivial_cache.resize(slot + 1, None);
+                }
+                self.trivial_cache[slot] = Some(k);
+                k
+            }
+        };
+        match kind {
+            Trivial::No => None,
+            Trivial::Get(field) => {
+                let this = args.first()?;
+                if matches!(this, Value::Null) || this.as_handle().is_some_and(|h| h.is_null()) {
+                    return None;
+                }
+                self.load_field_id(this, field).ok().map(Some)
+            }
+            Trivial::Set(field) => {
+                let (this, value) = (args.first()?, args.get(1)?);
+                if matches!(this, Value::Null) || this.as_handle().is_some_and(|h| h.is_null()) {
+                    return None;
+                }
+                self.store_field_id(this, field, value.clone()).ok().map(|_| None)
+            }
+        }
+    }
+
+    fn classify_trivial(&self, code: &CompiledMethod, assembly: crate::AssemblyId) -> Trivial {
+        use crate::opcode::Op;
+        let ins = &code.instructions;
+        if !code.exception_clauses.is_empty() {
+            return Trivial::No;
+        }
+        let field_of = |i: &crate::opcode::Instruction| {
+            let token = i.operand.as_token()?;
+            let field = self.loader.resolve_field_token(self.loader.assembly(assembly), token)?;
+            if self.loader.registry.field(field).is_static { None } else { Some(field) }
+        };
+        let ops: Vec<Op> = ins.iter().map(|i| i.op).collect();
+        match ops.as_slice() {
+            [Op::Ldarg0, Op::Ldfld, Op::Ret] if code.arg_count == 1 => {
+                field_of(&ins[1]).map(Trivial::Get).unwrap_or(Trivial::No)
+            }
+            [Op::Ldarg0, Op::Ldarg1, Op::Stfld, Op::Ret] if code.arg_count == 2 => {
+                field_of(&ins[2]).map(Trivial::Set).unwrap_or(Trivial::No)
+            }
+            _ => Trivial::No,
         }
     }
 

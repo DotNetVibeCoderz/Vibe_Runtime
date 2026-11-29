@@ -1975,6 +1975,11 @@ impl Interpreter {
 
     fn load_field(&mut self, obj: &Value, token: Token) -> ExecResult<Value> {
         let field = self.resolve_field(token)?;
+        self.load_field_id(obj, field)
+    }
+
+    /// `ldfld` of an already resolved field.
+    pub(crate) fn load_field_id(&mut self, obj: &Value, field: FieldId) -> ExecResult<Value> {
         if self.loader.registry.field(field).is_static {
             self.ensure_cctor(self.loader.registry.field(field).declaring_type)?;
             return Ok(self.loader.static_value(field).clone());
@@ -2001,7 +2006,7 @@ impl Interpreter {
                 // so a read of one of its fields before anything wrote it is
                 // a read of a zero struct, not a null dereference.
                 let inner = self.promote_collapsed(inner, field);
-                self.load_field(&inner, token)
+                self.load_field_id(&inner, field)
             }
             Value::Struct(s) => {
                 let slot = self.field_slot(s.type_id, field).unwrap_or(0);
@@ -2013,6 +2018,11 @@ impl Interpreter {
 
     fn store_field(&mut self, obj: &Value, token: Token, value: Value) -> ExecResult<()> {
         let field = self.resolve_field(token)?;
+        self.store_field_id(obj, field, value)
+    }
+
+    /// `stfld` of an already resolved field.
+    pub(crate) fn store_field_id(&mut self, obj: &Value, field: FieldId, value: Value) -> ExecResult<()> {
         if self.loader.registry.field(field).is_static {
             self.ensure_cctor(self.loader.registry.field(field).declaring_type)?;
             self.loader.set_static(field, value);

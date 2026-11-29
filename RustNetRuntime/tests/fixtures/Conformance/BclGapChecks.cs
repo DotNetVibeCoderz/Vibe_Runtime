@@ -15,6 +15,17 @@ static partial class Program
     static double neverAssignedRatio;
     static long neverAssignedTotal;
 
+    sealed class AccessorBox
+    {
+        public int Size { get; set; }
+        public AccessorSpot Spot;
+    }
+
+    struct AccessorSpot
+    {
+        public int X { get; set; }
+    }
+
     static void BclGapChecks()
     {
         CheckStr("an unassigned static int interpolates as 0", $"{neverAssignedCount}", "0");
@@ -63,6 +74,26 @@ static partial class Program
         try { Array.Copy(new int[2], 1, new int[4], 0, 2); } catch (ArgumentException) { shortSource = true; }
         try { Array.Copy(new int[4], 0, new int[2], 1, 2); } catch (ArgumentException) { shortDest = true; }
         Check("Array.Copy past either end throws ArgumentException", shortSource && shortDest);
+
+        // One-field accessors (the interpreter runs `ldarg.0; ldfld; ret` and
+        // `ldarg.0; ldarg.1; stfld; ret` without a frame): through a class,
+        // a struct local, an array element and a field, and a null receiver.
+        var box = new AccessorBox { Size = 3 };
+        box.Size = box.Size + 4;
+        CheckEq("auto-property get/set on a class", box.Size, 7);
+        var spot = new AccessorSpot();
+        spot.X = 5;
+        spot.X = spot.X * 2;
+        CheckEq("auto-property get/set on a struct local", spot.X, 10);
+        var spots = new AccessorSpot[2];
+        spots[1].X = 6;
+        CheckEq("setter on a struct array element", spots[1].X + spots[0].X, 6);
+        box.Spot.X = 9; // a field of a class: the struct is changed in place
+        CheckEq("setter on a struct field of a class", box.Spot.X, 9);
+        AccessorBox? none = null;
+        bool threw = false;
+        try { int n = none!.Size; Check("unreachable", n < 0); } catch (NullReferenceException) { threw = true; }
+        CheckEq("a getter on null throws NullReferenceException", threw ? 1 : 0, 1);
 
         CheckStr("StringBuilder.Append(string, int, int)", new StringBuilder().Append("hello world", 6, 5).ToString(), "world");
         CheckStr("StringBuilder.Append(char[], int, int)", new StringBuilder().Append(new[] { 'a', 'b', 'c', 'd' }, 1, 2).ToString(), "bc");
