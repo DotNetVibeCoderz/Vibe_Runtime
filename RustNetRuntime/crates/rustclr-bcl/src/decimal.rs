@@ -530,7 +530,7 @@ pub fn decode(v: &Value) -> Dec {
 pub fn encode(i: &Interpreter, d: Dec) -> Value {
     let type_id = decimal_type(i).unwrap_or(i.loader.core().object);
     let hi = ((d.mant >> 64) as u64 & 0xFFFF_FFFF) | (d.scale as u64) << 32 | ((d.neg && d.mant != 0) as u64) << 63;
-    Value::Struct(Box::new(StructValue { type_id, fields: vec![Value::I64(d.mant as u64 as i64), Value::I64(hi as i64)] }))
+    Value::Struct(rustclr_core::StructRef::new(StructValue { type_id, fields: vec![Value::I64(d.mant as u64 as i64), Value::I64(hi as i64)] }))
 }
 
 /// A value as a decimal, converting numbers: what an operator's operand is.

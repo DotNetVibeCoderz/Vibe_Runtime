@@ -1103,7 +1103,7 @@ fn wrap_nullable(interp: &Interpreter, sig: &rustclr_core::metadata::TypeSig, ow
         return value;
     }
     let has_value = !value.is_null();
-    Value::Struct(Box::new(rustclr_core::StructValue {
+    Value::Struct(rustclr_core::StructRef::new(rustclr_core::StructValue {
         type_id: nullable,
         fields: vec![Value::I32(has_value as i32), if has_value { value } else { Value::I32(0) }],
     }))

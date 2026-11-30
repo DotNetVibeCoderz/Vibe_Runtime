@@ -78,6 +78,23 @@ impl Interpreter {
     }
 
     pub(super) fn binary_numeric(&mut self, op: Op, unsigned: bool) -> ExecResult<()> {
+        // int32 add / sub / mul in place: the result overwrites the left
+        // operand and the right one is dropped (no Result, no push).
+        if let Some((x, y)) = self.top_two_i32() {
+            let r = match op {
+                Op::Add => Some(x.wrapping_add(y)),
+                Op::Sub => Some(x.wrapping_sub(y)),
+                Op::Mul => Some(x.wrapping_mul(y)),
+                _ => None,
+            };
+            if let Some(r) = r {
+                let stack = &mut self.frame().stack;
+                stack.pop();
+                let n = stack.len() - 1;
+                stack[n] = Value::I32(r);
+                return Ok(());
+            }
+        }
         let (a, b) = self.pop2()?;
 
         // Same-typed operands are nearly every case; settle them before the

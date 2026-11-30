@@ -3618,7 +3618,7 @@ impl Loader {
             // A native value type with no fields (DateTime, TimeSpan) is one slot.
             return Value::I32(0);
         }
-        Value::Struct(Box::new(crate::value::StructValue { type_id: ty, fields }))
+        Value::Struct(crate::value::StructRef::new(crate::value::StructValue { type_id: ty, fields }))
     }
 
     /// The zero of a field signature, for the kinds a field can hold.

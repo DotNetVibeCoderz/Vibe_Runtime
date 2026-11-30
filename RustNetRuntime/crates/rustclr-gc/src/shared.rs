@@ -220,10 +220,7 @@ mod sharded {
         #[inline]
         fn lock(&self, shard: usize) -> MutexGuard<'_, ShardState> {
             let cell = &self.inner.shards[shard].0;
-            // On the line the lock is on, which this thread has just taken, so
-            // counting costs little and shares nothing with other shards.
-            self.inner.shards[shard].1.fetch_add(1, Ordering::Relaxed);
-            match cell.try_lock() {
+            let guard = match cell.try_lock() {
                 Ok(guard) => guard,
                 // Counted only on this path, so the uncontended lock — nearly
                 // every one — costs what it always did.
@@ -231,7 +228,14 @@ mod sharded {
                     self.inner.contended.fetch_add(1, Ordering::Relaxed);
                     cell.lock().expect("the managed heap is poisoned")
                 }
-            }
+            };
+            // Counted with the lock held, so only this thread writes the
+            // counter: a plain load and store, not a locked read-modify-write
+            // on every heap access. On the line the lock is on, which this
+            // thread has just taken, so it shares nothing with other shards.
+            let count = &self.inner.shards[shard].1;
+            count.store(count.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+            guard
         }
 
         fn policy(&self) -> MutexGuard<'_, Policy> {

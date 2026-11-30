@@ -124,7 +124,7 @@ fn make_range(interp: &Interpreter, start: i32, end: i32) -> Value {
         .find_type_by_name("System.Range")
         .unwrap_or(interp.loader.core().object);
 
-    Value::Struct(Box::new(StructValue {
+    Value::Struct(rustclr_core::StructRef::new(StructValue {
         type_id,
         fields: vec![Value::I32(start), Value::I32(end)],
     }))
@@ -165,7 +165,7 @@ fn tuple_ctor(interp: &mut Interpreter, args: &[Value]) -> ExecResult<Option<Val
         fields.push(arg(interp, args, index)?);
     }
 
-    let tuple = Value::Struct(Box::new(StructValue { type_id, fields }));
+    let tuple = Value::Struct(rustclr_core::StructRef::new(StructValue { type_id, fields }));
     write_through(interp, args, tuple)
 }
 
@@ -216,7 +216,7 @@ fn nullable(interp: &Interpreter, has: bool, payload: Value) -> Value {
         .registry
         .find_type_by_name("System.Nullable`1")
         .unwrap_or(interp.loader.core().object);
-    Value::Struct(Box::new(StructValue {
+    Value::Struct(rustclr_core::StructRef::new(StructValue {
         type_id,
         fields: vec![Value::I32(has as i32), payload],
     }))

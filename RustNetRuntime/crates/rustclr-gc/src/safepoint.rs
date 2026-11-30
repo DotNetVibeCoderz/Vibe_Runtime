@@ -186,6 +186,13 @@ impl Mutators {
     /// The closure is only called when the roots are actually needed, so a
     /// mutator pays nothing for polling in the common case.
     pub fn poll(&self, roots: impl FnOnce() -> Vec<Handle>) {
+        // The lock-free mirror first: the interpreter polls at every return,
+        // and taking the mutex there each time cost more than the rest of the
+        // check (a stale `false` is caught at the next poll, see
+        // `Inner::stopping_flag`).
+        if self.inner.stopping_flag.load(core::sync::atomic::Ordering::Relaxed) == 0 {
+            return;
+        }
         let mut state = self.inner.state.lock().expect("mutator registry poisoned");
         if !state.stopping {
             return;

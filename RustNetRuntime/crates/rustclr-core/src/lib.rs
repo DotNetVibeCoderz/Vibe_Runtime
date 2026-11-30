@@ -123,7 +123,7 @@ pub use types::{
     AssemblyId, CctorState, FieldId, FieldInfo, IlBody, MethodId, MethodInfo, MethodKind, Primitive,
     PropertyId, PropertyInfo, RuntimeType, TypeId, TypeKind, TypeRegistry,
 };
-pub use value::{ByRef, StructValue, Value, RawPtr};
+pub use value::{ByRef, StructRef, StructValue, Value, RawPtr};
 
 pub use rustclr_gc as gc;
 /// The task pool's scheduling policy. See `rustclr_sched::run_queue`.

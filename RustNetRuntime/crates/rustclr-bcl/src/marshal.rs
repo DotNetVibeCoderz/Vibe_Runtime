@@ -95,7 +95,7 @@ pub fn register(interp: &mut Interpreter) {
             for (offset, width) in layout(i, type_id)? {
                 fields.push(i.read_pointer(source.offset_by(offset as i64), width)?);
             }
-            Ok(Some(Value::Struct(alloc::boxed::Box::new(StructValue {
+            Ok(Some(Value::Struct(rustclr_core::StructRef::new(StructValue {
                 type_id,
                 fields,
             }))))

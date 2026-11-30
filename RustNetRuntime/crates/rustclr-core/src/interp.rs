@@ -2410,9 +2410,17 @@ impl Interpreter {
     fn step(&mut self) -> ExecResult<StepOutcome> {
         let top = self.frames.len() - 1;
         let pc = self.frames[top].pc;
-        // Borrow the instruction rather than the method: cloning the `Arc`
-        // here was an atomic increment and decrement on every instruction.
-        let Some(instruction) = self.frames[top].code.instructions.get(pc).cloned() else {
+        // Borrow the instruction in place: cloning the `Arc` here was an
+        // atomic increment and decrement on every instruction, and cloning the
+        // instruction a copy plus the operand's drop glue.
+        let code: *const CompiledMethod = Arc::as_ptr(&self.frames[top].code);
+        // SAFETY: every `CompiledMethod` a frame runs comes from `compile`,
+        // which keeps it in `code_cache` for as long as the interpreter lives
+        // (entries are never removed or replaced), so the instruction outlives
+        // this step even when `execute` pops the frame (`ret`, an exception)
+        // or grows `frames`. Nothing mutates a compiled method after `compile`.
+        debug_assert!(self.code_cache.get(self.frames[top].method.index()).is_some_and(|c| c.as_ref().is_some_and(|c| Arc::as_ptr(c) == code)));
+        let Some(instruction) = (unsafe { &*code }).instructions.get(pc) else {
             // Falling off the end without `ret` is invalid IL; return void
             // rather than spinning.
             return self.do_return(None);
@@ -2438,7 +2446,7 @@ impl Interpreter {
 
         self.stats.instructions_executed += 1;
         self.frames[top].pc = pc + 1;
-        self.execute(&instruction)
+        self.execute(instruction)
     }
 
     // -- frame accessors -----------------------------------------------------
@@ -2458,21 +2466,46 @@ impl Interpreter {
         self.frame().stack.push(v);
     }
 
+    #[inline]
     fn pop(&mut self) -> ExecResult<Value> {
-        let method = self.frame_ref().method;
-        self.frame().stack.pop().ok_or_else(|| {
-            let name = self.loader.registry.method(method).qualified_name.clone();
-            ExecutionError::StackImbalance {
-                at: name,
-                detail: "pop from an empty evaluation stack".into(),
-            }
-        })
+        match self.frame().stack.pop() {
+            Some(v) => Ok(v),
+            None => Err(self.empty_stack()),
+        }
     }
 
+    /// The error of a pop from an empty stack, out of line: the method's name
+    /// was looked up on every pop when it sat in the happy path.
+    #[cold]
+    #[inline(never)]
+    fn empty_stack(&self) -> ExecutionError {
+        let method = self.frame_ref().method;
+        ExecutionError::StackImbalance {
+            at: self.loader.registry.method(method).qualified_name.clone(),
+            detail: "pop from an empty evaluation stack".into(),
+        }
+    }
+
+    #[inline]
     fn pop2(&mut self) -> ExecResult<(Value, Value)> {
-        let b = self.pop()?;
-        let a = self.pop()?;
-        Ok((a, b))
+        let stack = &mut self.frame().stack;
+        if stack.len() >= 2 {
+            let b = stack.pop().expect("two values");
+            let a = stack.pop().expect("two values");
+            return Ok((a, b));
+        }
+        Err(self.empty_stack())
+    }
+
+    /// The two top values as integers, when both are `int32` (the common
+    /// case of arithmetic and comparisons), without popping them.
+    #[inline]
+    fn top_two_i32(&mut self) -> Option<(i32, i32)> {
+        let stack = &self.frame_ref().stack;
+        match stack.len().checked_sub(2).map(|n| (&stack[n], &stack[n + 1])) {
+            Some((Value::I32(a), Value::I32(b))) => Some((*a, *b)),
+            _ => None,
+        }
     }
 
     fn branch_to(&mut self, offset: u32) -> ExecResult<()> {

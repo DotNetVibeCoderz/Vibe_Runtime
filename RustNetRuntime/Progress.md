@@ -19,6 +19,32 @@ PrimeSieve     IDENTICAL   (written by Jack from a prompt)
 SensorGateway  IDENTICAL   (edited by Jack from a prompt)
 ```
 
+## 2026-11-30 — Interpreter: per-instruction and struct costs, measured
+
+Found with a sampling profiler (samply, symbols through dbghelp) on a
+call/struct micro-benchmark and Buitenzorg's managed app suite:
+
+- **Struct values are copy on write.** `Value::Struct` held a `Box`, so every
+  load of a struct local, argument or field was two allocations and two frees;
+  it now holds a [`StructRef`] (`Arc` with threads or `std`, `make_mut` before
+  a write -- the compiler enforces it, `Arc` has no `DerefMut`). Chips without
+  threads keep a box behind the same `new` / `make_mut`.
+- **No clone of the instruction per step**: it is borrowed from the compiled
+  method, which `code_cache` keeps for the interpreter's life.
+- `pop` / `pop2` inline, the empty-stack error (which looked up the method's
+  name on *every* pop) out of line; int32 add / sub / mul and int32
+  compare-and-branch work in place on the stack; the `constrained.` prefix is
+  read before it is taken (no store per instruction).
+- The safe point at every `ret` read the stop flag under a mutex; it reads the
+  lock-free mirror first. A heap shard counts its acquisitions with a plain
+  store under the lock instead of a locked add before it.
+- Micro-benchmark (ns per iteration, best of 4): loop 281 -> 169, static call
+  484 -> 367, getter 489 -> 357, virtual call 662 -> 503, struct local 1674 ->
+  676, struct field 570 -> 302, struct method 691 -> 494. Buitenzorg's
+  `managed --selftest all` on the host: 22-28 s -> ~16 s.
+- `cargo test --workspace` 496 passed; `tests/embedded.sh` green; Conformance
+  753, ModernSyntax 35.
+
 ## 2026-11-29 — Milestone 8.7: BCL gaps an embedder met
 
 Buitenzorg OS runs its managed apps on RustCLR and had been coding around these

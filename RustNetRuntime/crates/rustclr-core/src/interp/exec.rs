@@ -15,7 +15,9 @@ use crate::prelude::*;
 impl Interpreter {
     pub(super) fn execute(&mut self, ins: &Instruction) -> ExecResult<StepOutcome> {
         // The `constrained.` prefix applies to the next call only.
-        let constrained = if ins.op == Op::Constrained {
+        // (read before taking: a store per instruction for a prefix that
+        // nearly never is there)
+        let constrained = if ins.op == Op::Constrained || self.frame_ref().constrained.is_none() {
             None
         } else {
             self.frame().constrained.take()
@@ -245,6 +247,30 @@ impl Interpreter {
             Op::Beq | Op::BeqS | Op::BneUn | Op::BneUnS | Op::Bge | Op::BgeS | Op::Bgt
             | Op::BgtS | Op::Ble | Op::BleS | Op::Blt | Op::BltS | Op::BgeUn | Op::BgeUnS
             | Op::BgtUn | Op::BgtUnS | Op::BleUn | Op::BleUnS | Op::BltUn | Op::BltUnS => {
+                // two int32s: compare without the general promotion (a loop's
+                // `i < n` is this, every iteration)
+                if let Some((x, y)) = self.top_two_i32() {
+                    let taken = match ins.op {
+                        Op::Beq | Op::BeqS => x == y,
+                        Op::BneUn | Op::BneUnS => x != y,
+                        Op::Bge | Op::BgeS => x >= y,
+                        Op::Bgt | Op::BgtS => x > y,
+                        Op::Ble | Op::BleS => x <= y,
+                        Op::Blt | Op::BltS => x < y,
+                        Op::BgeUn | Op::BgeUnS => (x as u32) >= (y as u32),
+                        Op::BgtUn | Op::BgtUnS => (x as u32) > (y as u32),
+                        Op::BleUn | Op::BleUnS => (x as u32) <= (y as u32),
+                        _ => (x as u32) < (y as u32),
+                    };
+                    let stack = &mut self.frame().stack;
+                    let n = stack.len() - 2;
+                    stack.truncate(n);
+                    if taken {
+                        let t = ins.operand.as_target().ok_or_else(|| self.bad_operand(ins))?;
+                        self.branch_to(t)?;
+                    }
+                    return Ok(StepOutcome::Continue);
+                }
                 let (a, b) = self.pop2()?;
                 if self.conditional_branch_taken(ins.op, &a, &b)? {
                     let t = ins.operand.as_target().ok_or_else(|| self.bad_operand(ins))?;
@@ -2056,7 +2082,7 @@ impl Interpreter {
                 self.slot_mut(r, &mut |v| {
                     if let Value::Struct(s) = v {
                         if slot < s.fields.len() {
-                            s.fields[slot] = value.take().expect("stored once");
+                            crate::value::StructRef::make_mut(s).fields[slot] = value.take().expect("stored once");
                         }
                     }
                 });
@@ -2131,6 +2157,7 @@ impl Interpreter {
 
         match target {
             Value::Struct(s) => {
+                let s = crate::value::StructRef::make_mut(s);
                 if s.fields.len() <= slot {
                     s.fields.resize(slot + 1, Value::Null);
                 }
@@ -2406,7 +2433,7 @@ impl Interpreter {
                 let mut ran = false;
                 let reached = self.slot_mut(base, &mut |v| {
                     if let Value::Struct(s) = v {
-                        if let Some(inner) = s.fields.get_mut(at) {
+                        if let Some(inner) = crate::value::StructRef::make_mut(s).fields.get_mut(at) {
                             f(inner);
                             ran = true;
                         }
@@ -2502,7 +2529,7 @@ impl Interpreter {
                 let mut container = self.load_indirect((*base).clone())?;
                 match &mut container {
                     Value::Struct(s) => {
-                        if let Some(f) = s.fields.get_mut(slot as usize) {
+                        if let Some(f) = crate::value::StructRef::make_mut(s).fields.get_mut(slot as usize) {
                             *f = value;
                         }
                     }
@@ -2618,8 +2645,9 @@ impl Interpreter {
                         if ty.is_named("System", "Nullable`1") && argument_fits {
                             if let Value::Struct(mut s) = self.zero_of(target) {
                                 if s.fields.len() >= 2 {
-                                    s.fields[0] = Value::I32(1);
-                                    s.fields[1] = inner;
+                                    let m = crate::value::StructRef::make_mut(&mut s);
+                                    m.fields[0] = Value::I32(1);
+                                    m.fields[1] = inner;
                                     return Ok(Value::Struct(s));
                                 }
                             }
@@ -2678,7 +2706,7 @@ impl Interpreter {
         if fields.is_empty() {
             Value::I32(0)
         } else {
-            Value::Struct(Box::new(StructValue {
+            Value::Struct(crate::value::StructRef::new(StructValue {
                 type_id,
                 fields: fields
                     .iter()

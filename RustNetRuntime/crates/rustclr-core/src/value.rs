@@ -62,7 +62,10 @@ pub enum Value {
     /// `&`: a managed pointer.
     Ref(ByRef),
     /// An unboxed value-type instance living directly in the slot.
-    Struct(Box<StructValue>),
+    /// Shared until written ([`StructRef::make_mut`]): copying a struct --
+    /// a load, an argument, a field read -- is a reference count, not two
+    /// allocations.
+    Struct(StructRef),
     /// A method pointer produced by `ldftn` / `ldvirtftn`.
     FnPtr(crate::types::MethodId),
     /// An unmanaged pointer: a byte offset into a buffer on the managed heap.
@@ -100,6 +103,34 @@ impl RawPtr {
 
     pub fn offset_by(self, bytes: i64) -> RawPtr {
         RawPtr { buffer: self.buffer, offset: self.offset + bytes }
+    }
+}
+
+/// What a [`Value::Struct`] holds: copy on write.
+#[cfg(any(feature = "std", feature = "threads"))]
+pub type StructRef = alloc::sync::Arc<StructValue>;
+/// What a [`Value::Struct`] holds on a chip without threads: a box, copied
+/// in full (no atomics for an `Arc`, and the statics that hold values need
+/// them `Send`), behind the same `new` / `make_mut` as the shared version.
+#[cfg(not(any(feature = "std", feature = "threads")))]
+#[derive(Debug, Clone, PartialEq)]
+pub struct StructRef(alloc::boxed::Box<StructValue>);
+
+#[cfg(not(any(feature = "std", feature = "threads")))]
+impl StructRef {
+    pub fn new(v: StructValue) -> Self {
+        StructRef(alloc::boxed::Box::new(v))
+    }
+    pub fn make_mut(this: &mut Self) -> &mut StructValue {
+        &mut this.0
+    }
+}
+
+#[cfg(not(any(feature = "std", feature = "threads")))]
+impl core::ops::Deref for StructRef {
+    type Target = StructValue;
+    fn deref(&self) -> &StructValue {
+        &self.0
     }
 }
 
@@ -256,7 +287,7 @@ mod tests {
 
     #[test]
     fn tracing_finds_handles_nested_in_structs() {
-        let inner = Value::Struct(Box::new(StructValue {
+        let inner = Value::Struct(StructRef::new(StructValue {
             type_id: TypeId(1),
             fields: vec![Value::I32(3), Value::Obj(Handle::from_bits(0x1_0000_0001))],
         }));
