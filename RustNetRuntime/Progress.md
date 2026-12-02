@@ -19,6 +19,72 @@ PrimeSieve     IDENTICAL   (written by Jack from a prompt)
 SensorGateway  IDENTICAL   (edited by Jack from a prompt)
 ```
 
+## 2026-12-02 — `float` is single precision; casts to integers saturate
+
+Found while writing Rustzor's ahead-of-time compiler, whose answers have to be the
+interpreter's and .NET's:
+
+- **`float` arithmetic was done in double precision.** The interpreter now rounds
+  the result of every `float` operation to single precision, as .NET does. Which
+  operations those are is worked out once per method, from the instruction before
+  each arithmetic one (`CompiledMethod.single_precision`).
+- **The JIT declines any method that uses `float`**: a slot holds a double, and it
+  did not round. It also stopped compiling `float` fields as doubles.
+- **Floating point to integer saturates** (`conv.i4` and the rest), as on .NET 9 and
+  later, in the interpreter and in the JIT, which clamped nothing: `(int)1e12` gave
+  `int.MinValue` compiled.
+- `float.ToString("R")` and `"G"` printed the `double` digits of a `float`
+  (`5.520000457763672` for `5.5200005`).
+- `new T[-1]` throws `OverflowException`; `Math.Min`, `Max` and `Clamp` treat NaN and
+  `-0.0` as .NET does, and `Clamp` with `min > max` throws .NET's message; `s[-1]`
+  throws `IndexOutOfRangeException`.
+- **The current culture is per program.** It was one value for the process, so two
+  interpreters on two threads (the JIT's differential tests run that way) set each
+  other's: a test restoring the invariant culture made another print `1.5`. It is now
+  kept per heap (`SharedHeap::key`); a thread that has not run a native of any
+  program reads the culture set last, as before.
+- `Type.EmptyTypes` (made on first use by a native class constructor) and
+  `Type.GetConstructor(Type[])`, which Rustzor's hot reload needs.
+- `Dictionary.Remove(key, out value)`; `TryGetValue` and it give a missing value
+  type's default (`0`), not null.
+- For the AOT tier of a host: `NativeTier::needs_init`, so a tier can ask for a
+  `beforefieldinit` static constructor before a call; `Loader::static_slot`;
+  `numerics::elementary`, the interpreter's own maths functions by number.
+- Verified: Conformance 900 checks on .NET and RustCLR (new: NaN in `Min`/`Max`,
+  `Clamp` refusals, single precision, saturating casts in hot code, negative array
+  lengths, `float` `"R"` and `"G"`, `Type.EmptyTypes`, `GetConstructor`, `Dictionary.Remove`);
+  `cargo test --workspace --release` (504 passed); `tests/embedded.sh`.
+
+## 2026-12-02 — Cultures, generic bases, and the class library a browser app needs
+
+For Rustzor, which runs Blazor-style apps on RustCLR in the browser:
+
+- **Cultures** (`culture.rs`, feature `cultures`, on by default, off for boards):
+  `CultureInfo`, `NumberFormatInfo`, `DateTimeFormatInfo`, `TextInfo.ToTitleCase`,
+  `FormattableString`. 48 cultures plus the invariant one, from a table that
+  `tools/cultures/cultures.cs` writes out of .NET. Formatting and parsing of numbers,
+  `decimal`, dates, `string.Format`, `string.Create` and `StringBuilder.Append` follow
+  the provider, or `CurrentCulture`, which starts as the invariant one. A comparison
+  of 8,298 lines (every culture, 19 numeric and 21 date formats, round trips)
+  differs from .NET in about a dozen: dates .NET refuses to read back, and
+  `CultureNotFoundException`, which is an `ArgumentException` here.
+  Also fixed: `"G4"` in scientific notation, `(-0.3m).ToString("#,##0")`, `"C"` of a
+  negative number in the invariant culture, `decimal` currency without a detour
+  through `double`, `DateTime.Parse` of month names and AM/PM.
+- **A generic base has its own identity**: `D<int> : B<int>` and `D<string> :
+  B<string>` shared one `B<T>`, so `typeof(T)` and a `T` field in the base were wrong.
+- **Identity hashes** used only a handle's generation, so nearly all objects hashed
+  alike and a dictionary keyed by reference was a list.
+- `T?` inside generic code, `isinst T?`, reflection over inherited and generic
+  fields, format strings on C#-written `IFormattable`, an `await` among five or more
+  interpolated arguments.
+- **Managed parts**: `RustBCL.Core` (`Uri` helpers, `DateOnly`, `TimeOnly`, `Version`,
+  `IServiceProvider`, `FormattableString`, ...) and `RustBCL.ObjectModel`; `Timer`,
+  `CancelAfter`, `DateTime.Kind`, ordering by any `IComparable`.
+- `FULL_BCL_BYTES` 692,000 -> 730,000, measured with `std` and `cultures`.
+- Verified: `cargo test --workspace --release` 504 passed; Conformance 890 checks on
+  .NET and RustCLR; `tests/embedded.sh` builds every crate on all four targets.
+
 ## 2026-11-30 — Interpreter: per-instruction and struct costs, measured
 
 Found with a sampling profiler (samply, symbols through dbghelp) on a

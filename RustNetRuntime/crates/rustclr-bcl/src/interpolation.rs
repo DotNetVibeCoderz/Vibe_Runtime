@@ -60,6 +60,7 @@ pub(crate) fn take_handler_text(interp: &mut Interpreter, handler: &Value) -> Ex
             t
         })
         .unwrap_or_default();
+    crate::culture::end_handler(handle);
     Ok(text)
 }
 
@@ -130,6 +131,7 @@ fn ctor(interp: &mut Interpreter, args: &[Value]) -> ExecResult<Option<Value>> {
         units: Vec::with_capacity(literal_length + formatted_count * 8),
     };
     let handle = interp.alloc_clr_string(accumulator);
+    crate::culture::begin_handler(interp, args, handle);
 
     store_handle(interp, args, handle)?;
     Ok(None)
@@ -164,6 +166,7 @@ fn append_formatted(interp: &mut Interpreter, args: &[Value]) -> ExecResult<Opti
         }
     }
 
+    let _culture = crate::culture::handler_scope(load_handle(interp, args).ok());
     let text = if bound.contains("AppendFormatted(bool") {
         render(interp, &value, true, false)
     } else if bound.contains("AppendFormatted(char") {
@@ -187,6 +190,7 @@ fn to_string_and_clear(interp: &mut Interpreter, args: &[Value]) -> ExecResult<O
         .heap.with::<ClrString, _>(handle, |s| s.units.clone())
         .unwrap_or_default();
 
+    crate::culture::end_handler(handle);
     // The result must be an independent string: the handler is cleared and its
     // storage reused by the next interpolation in the same method.
     let result = interp.alloc_clr_string(ClrString { units });

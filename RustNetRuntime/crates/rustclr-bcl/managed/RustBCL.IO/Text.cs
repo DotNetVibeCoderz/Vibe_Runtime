@@ -1,4 +1,5 @@
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace System.IO
@@ -55,7 +56,13 @@ namespace System.IO
 
         public virtual Task<string> ReadLineAsync() => Task.FromResult(ReadLine());
 
+        public virtual ValueTask<string> ReadLineAsync(CancellationToken cancellationToken) => new ValueTask<string>(ReadLineAsync());
+
         public virtual Task<string> ReadToEndAsync() => Task.FromResult(ReadToEnd());
+
+        public virtual Task<string> ReadToEndAsync(CancellationToken cancellationToken) => ReadToEndAsync();
+
+        public virtual Task<int> ReadAsync(char[] buffer, int index, int count) => Task.FromResult(Read(buffer, index, count));
 
         public virtual void Close() => Dispose(true);
 
@@ -342,8 +349,14 @@ namespace System.IO
         private Encoding _encoding;
         private readonly bool _detect;
         private readonly bool _leaveOpen;
-        private string _text;
+        // What has been decoded, from _pos on not yet read. Reading
+        // synchronously decodes the whole stream at once; reading
+        // asynchronously takes what each read of the stream brings.
+        private string _text = string.Empty;
         private int _pos;
+        private bool _started;
+        private bool _ended;
+        private byte[] _partial = new byte[0];
 
         public StreamReader(Stream stream) : this(stream, Encoding.UTF8, true, -1, false) { }
         public StreamReader(Stream stream, bool detectEncodingFromByteOrderMarks) : this(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks, -1, false) { }
@@ -376,25 +389,143 @@ namespace System.IO
 
         public void DiscardBufferedData()
         {
-            _text = null;
+            _text = string.Empty;
             _pos = 0;
+            _ended = false;
+            _partial = new byte[0];
+        }
+
+        private void EnsureOpen()
+        {
+            if (_stream == null) throw new ObjectDisposedException(null, "Cannot read from a closed TextReader.");
         }
 
         private void Load()
         {
-            if (_text != null) return;
-            if (_stream == null) throw new ObjectDisposedException(null, "Cannot read from a closed TextReader.");
+            if (_ended) return;
+            EnsureOpen();
             MemoryStream all = new MemoryStream();
             _stream.CopyTo(all);
-            byte[] bytes = all.ToArray();
-            int skip = 0;
-            if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF && (_detect || _encoding.CodePage == 65001))
+            Decode(all.ToArray(), true);
+        }
+
+        private async Task<bool> MoreAsync(CancellationToken cancellationToken)
+        {
+            if (_ended) return false;
+            EnsureOpen();
+            byte[] buffer = new byte[4096];
+            int n = await _stream.ReadAsync(buffer, 0, buffer.Length, cancellationToken);
+            byte[] bytes = new byte[n];
+            Array.Copy(buffer, 0, bytes, 0, n);
+            Decode(bytes, n == 0);
+            return true;
+        }
+
+        private void Decode(byte[] read, bool last)
+        {
+            byte[] bytes = read;
+            if (_partial.Length > 0)
             {
-                skip = 3;
-                _encoding = Encoding.UTF8;
+                bytes = new byte[_partial.Length + read.Length];
+                Array.Copy(_partial, 0, bytes, 0, _partial.Length);
+                Array.Copy(read, 0, bytes, _partial.Length, read.Length);
+                _partial = new byte[0];
             }
-            _text = skip == bytes.Length ? string.Empty : _encoding.GetString(bytes, skip, bytes.Length - skip);
+            int skip = 0;
+            if (!_started)
+            {
+                if (bytes.Length < 3 && !last)
+                {
+                    _partial = bytes;
+                    return;
+                }
+                _started = true;
+                if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF && (_detect || _encoding.CodePage == 65001))
+                {
+                    skip = 3;
+                    _encoding = Encoding.UTF8;
+                }
+            }
+            int end = bytes.Length;
+            if (last) _ended = true;
+            else end -= Unfinished(bytes);
+            if (end < bytes.Length)
+            {
+                _partial = new byte[bytes.Length - end];
+                Array.Copy(bytes, end, _partial, 0, _partial.Length);
+            }
+            string text = end <= skip ? string.Empty : _encoding.GetString(bytes, skip, end - skip);
+            _text = _pos >= _text.Length ? text : _text.Substring(_pos) + text;
             _pos = 0;
+        }
+
+        // How many bytes at the end begin a character that is not all there.
+        private int Unfinished(byte[] bytes)
+        {
+            if (_encoding.CodePage == 1200 || _encoding.CodePage == 1201) return bytes.Length % 2;
+            if (_encoding.CodePage != 65001) return 0;
+            for (int back = 1; back <= 3 && back <= bytes.Length; back++)
+            {
+                byte b = bytes[bytes.Length - back];
+                if (b < 0x80) return 0;
+                if (b < 0xC0) continue;
+                int wanted = b >= 0xF0 ? 4 : b >= 0xE0 ? 3 : 2;
+                return back < wanted ? back : 0;
+            }
+            return 0;
+        }
+
+        private string TakeLine()
+        {
+            string s = _text;
+            int at = _pos;
+            while (at < s.Length && s[at] != '\r' && s[at] != '\n') at++;
+            // A \r at the very end may be half of a \r\n.
+            if (at >= s.Length || (s[at] == '\r' && at + 1 == s.Length && !_ended)) return null;
+            string line = s.Substring(_pos, at - _pos);
+            _pos = at + (s[at] == '\r' && at + 1 < s.Length && s[at + 1] == '\n' ? 2 : 1);
+            return line;
+        }
+
+        public override async Task<string> ReadLineAsync() => await ReadLineAsync(CancellationToken.None);
+
+        public override async ValueTask<string> ReadLineAsync(CancellationToken cancellationToken)
+        {
+            while (true)
+            {
+                string line = TakeLine();
+                if (line != null) return line;
+                if (await MoreAsync(cancellationToken)) continue;
+                if (_pos >= _text.Length) return null;
+                line = _text.Substring(_pos);
+                _pos = _text.Length;
+                return line;
+            }
+        }
+
+        public override Task<string> ReadToEndAsync() => ReadToEndAsync(CancellationToken.None);
+
+        public override async Task<string> ReadToEndAsync(CancellationToken cancellationToken)
+        {
+            StringBuilder all = new StringBuilder();
+            do
+            {
+                all.Append(_text, _pos, _text.Length - _pos);
+                _pos = _text.Length;
+            }
+            while (await MoreAsync(cancellationToken));
+            return all.ToString();
+        }
+
+        public override async Task<int> ReadAsync(char[] buffer, int index, int count)
+        {
+            IoErrors.CheckRange(buffer, index, count);
+            while (_pos >= _text.Length && await MoreAsync(CancellationToken.None)) { }
+            int n = Math.Min(count, _text.Length - _pos);
+            if (n <= 0) return 0;
+            _text.CopyTo(_pos, buffer, index, n);
+            _pos += n;
+            return n;
         }
 
         public override int Peek()

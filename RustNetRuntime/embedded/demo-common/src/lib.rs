@@ -71,7 +71,10 @@ use rustclr_metadata::{Image, TableId};
 /// Raised to 690,700 (measured 690,461) for System.IO.File / Directory,
 /// Path.GetTempPath / separators, AppContext.BaseDirectory and
 /// Environment.ProcessId; no firmware's heap lies in between.
-pub const FULL_BCL_BYTES: usize = 690_700;
+/// Raised to 720,000 (measured 700,847) for `Uri`, host timers, the member
+/// descriptions of reflection, the keyed LINQ operators with a comparer and
+/// `DateTime.Kind`, with room for the next few; still no firmware in between.
+pub const FULL_BCL_BYTES: usize = 730_000;
 
 /// Peak allocation with only the bindings a console program needs.
 ///
@@ -107,7 +110,9 @@ pub const FULL_BCL_BYTES: usize = 690_700;
 /// the type `Vec` past 256 entries, doubling it: +73 KB of peak) and the
 /// interpreter gained its zero-value and accessor caches. The 288 KiB boards
 /// (ESP32, Meadow F7) stay on this tier.
-pub const MINIMAL_BCL_BYTES: usize = 290_900;
+/// Raised to 292,000 (measured 291,311): `Dictionary` and `HashSet` keep their
+/// comparer. The 288 KiB boards (294,912 bytes) stay on this tier.
+pub const MINIMAL_BCL_BYTES: usize = 292_000;
 
 /// What a board's memory budget allows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -194,7 +194,7 @@ pub trait Backend {
     }
 
     /// `dst = (long) src`, truncating toward zero as `conv.i8` does.
-    fn float_to_int(&mut self, _dst: u8, _src: u8) {
+    fn float_to_int(&mut self, _dst: u8, _src: u8, _wide: bool) {
         unreachable!("a backend without float support was asked to convert")
     }
 
@@ -429,7 +429,8 @@ fn field_kind(sig: &rustclr_metadata::TypeSig) -> Option<i64> {
             crate::alloc::FIELD_I4
         }
         T::I8 | T::U8 => crate::alloc::FIELD_I8,
-        T::R8 | T::R4 => crate::alloc::FIELD_R8,
+        // Not `float`: see `floats::infer`.
+        T::R8 => crate::alloc::FIELD_R8,
         T::Class(_) | T::Object => crate::alloc::FIELD_REF,
         // A struct field is stored as a `Value::Struct`, which is not one
         // word and has no register representation here.
@@ -1368,7 +1369,7 @@ fn one<B: Backend>(
                 // pattern* — `(int)3.5` came out 0, because the low 32 bits of
                 // 3.5's representation are zero.
                 (ConvI4, true) => {
-                    b.float_to_int(t0, t0);
+                    b.float_to_int(t0, t0, false);
                     b.unop(UnOp::SignExtend32, t0, t0);
                 }
                 _ => b.unop(op, t0, t0),
@@ -1381,7 +1382,7 @@ fn one<B: Backend>(
         ConvI8 | ConvI => {
             if floats.is_float_op(ins.offset) {
                 read_slot(b, t0, depth - 1);
-                b.float_to_int(t0, t0);
+                b.float_to_int(t0, t0, true);
                 write_slot(b, depth - 1, t0);
             }
         }

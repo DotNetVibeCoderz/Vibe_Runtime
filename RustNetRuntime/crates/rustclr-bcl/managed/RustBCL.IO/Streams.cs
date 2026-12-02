@@ -49,7 +49,7 @@ namespace System.IO
     /// A sequence of bytes. Everything is synchronous underneath: the async
     /// methods run the synchronous one and return a completed task.
     /// </summary>
-    public abstract class Stream : IDisposable
+    public abstract class Stream : IDisposable, IAsyncDisposable
     {
         public static readonly Stream Null = new NullStream();
 
@@ -146,20 +146,23 @@ namespace System.IO
                 destination.Write(buffer, 0, n);
         }
 
-        public Task CopyToAsync(Stream destination)
+        public Task CopyToAsync(Stream destination) => CopyToAsync(destination, 81920, CancellationToken.None);
+
+        public Task CopyToAsync(Stream destination, int bufferSize) => CopyToAsync(destination, bufferSize, CancellationToken.None);
+
+        public Task CopyToAsync(Stream destination, CancellationToken cancellationToken) => CopyToAsync(destination, 81920, cancellationToken);
+
+        public virtual async Task CopyToAsync(Stream destination, int bufferSize, CancellationToken cancellationToken)
         {
-            CopyTo(destination);
-            return Task.CompletedTask;
+            if (destination == null) throw new ArgumentNullException("destination");
+            if (bufferSize <= 0) throw new ArgumentOutOfRangeException("bufferSize", "Positive number required.");
+            byte[] buffer = new byte[bufferSize];
+            int n;
+            while ((n = await ReadAsync(buffer, 0, buffer.Length, cancellationToken)) > 0)
+                await destination.WriteAsync(buffer, 0, n, cancellationToken);
         }
 
-        public Task CopyToAsync(Stream destination, CancellationToken cancellationToken)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            CopyTo(destination);
-            return Task.CompletedTask;
-        }
-
-        public Task<int> ReadAsync(byte[] buffer, int offset, int count) => Task.FromResult(Read(buffer, offset, count));
+        public Task<int> ReadAsync(byte[] buffer, int offset, int count) => ReadAsync(buffer, offset, count, CancellationToken.None);
 
         public virtual Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
         {
@@ -167,11 +170,15 @@ namespace System.IO
             return Task.FromResult(Read(buffer, offset, count));
         }
 
-        public Task WriteAsync(byte[] buffer, int offset, int count)
+        public virtual async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
         {
-            Write(buffer, offset, count);
-            return Task.CompletedTask;
+            byte[] bytes = new byte[buffer.Length];
+            int n = await ReadAsync(bytes, 0, bytes.Length, cancellationToken);
+            for (int i = 0; i < n; i++) buffer.Span[i] = bytes[i];
+            return n;
         }
+
+        public Task WriteAsync(byte[] buffer, int offset, int count) => WriteAsync(buffer, offset, count, CancellationToken.None);
 
         public virtual Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
         {
@@ -180,17 +187,25 @@ namespace System.IO
             return Task.CompletedTask;
         }
 
-        public Task FlushAsync()
+        public virtual async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
         {
-            Flush();
-            return Task.CompletedTask;
+            byte[] bytes = buffer.ToArray();
+            await WriteAsync(bytes, 0, bytes.Length, cancellationToken);
         }
+
+        public Task FlushAsync() => FlushAsync(CancellationToken.None);
 
         public virtual Task FlushAsync(CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
             Flush();
             return Task.CompletedTask;
+        }
+
+        public virtual ValueTask DisposeAsync()
+        {
+            Dispose();
+            return default;
         }
 
         public virtual void Close()

@@ -399,18 +399,16 @@ fn fault(interp: &mut Interpreter, task: Handle, exception: Value) -> ExecResult
 }
 
 /// Cancels a task that is still pending. Reports whether it did.
-fn cancel(interp: &mut Interpreter, task: Handle) -> ExecResult<bool> {
+///
+/// `source` is what the exception's `CancellationToken` answers; null for none.
+fn cancel(interp: &mut Interpreter, task: Handle, source: Handle) -> ExecResult<bool> {
     if status_of(interp, task) != PENDING {
         return Ok(false);
     }
     // Allocated before the lock: allocating can collect, and a collection
     // must not start while this thread holds the task lock.
-    let exception = new_exception(
-        interp,
-        "System.Threading.Tasks.TaskCanceledException",
-        "A task was canceled.",
-        Handle::NULL,
-    );
+    let mut error = crate::exceptions::canceled(interp, true, "A task was canceled.", source);
+    let exception = interp.materialise_exception(&mut error);
     interp.with_roots(&[Value::Obj(exception)], |i| {
         transition(i, task, CANCELED, Value::Obj(exception))
     })
@@ -910,14 +908,17 @@ fn register_task(interp: &mut Interpreter) {
         delay_then(i, ms, task);
         Ok(Some(Value::Obj(task)))
     });
-    // Without threads there is nothing to overlap with, so the delay is a sleep
-    // and the task comes back finished.
+    // Without threads the host's event loop is the timer; a host with none has
+    // nothing to overlap with, so the delay is a sleep and the task comes back
+    // finished. See `timers`.
     #[cfg(not(feature = "threads"))]
     interp.register_native(key(&format!("{TASKS}.Task"), "Delay(int)"), |i, a| {
-        let ms = arg_i32(i, a, 0)?.max(0) as u64;
-        sleep_millis(i, ms);
+        let ms = arg_i32(i, a, 0)?;
         let task = new_task(i, false);
-        set_field(i, task, STATUS, Value::I32(COMPLETED));
+        // `Timeout.Infinite` never completes.
+        if ms >= 0 {
+            delay_then(i, ms as u64, task);
+        }
         Ok(Some(Value::Obj(task)))
     });
     interp.register_native(key(&format!("{TASKS}.Task"), "Yield()"), |i, _a| {
@@ -1015,7 +1016,7 @@ fn delay_with(interp: &mut Interpreter, args: &[Value]) -> ExecResult<Option<Val
     let token = if args.len() > 1 { arg(interp, args, 1)? } else { Value::Null };
     let task = new_task(interp, false);
     if crate::cancellation::token_is_canceled(interp, &token) {
-        cancel(interp, task)?;
+        cancel(interp, task, token.as_handle().unwrap_or(Handle::NULL))?;
         return Ok(Some(Value::Obj(task)));
     }
     crate::cancellation::cancel_task_on(interp, &token, task)?;
@@ -1034,8 +1035,17 @@ fn delay_then(interp: &mut Interpreter, ms: u64, task: Handle) {
 
 #[cfg(not(feature = "threads"))]
 fn delay_then(interp: &mut Interpreter, ms: u64, task: Handle) {
+    if ms > 0 && crate::timers::arm(interp, ms, task, crate::timers::Due::CompleteTask) {
+        return;
+    }
     sleep_millis(interp, ms);
     let _ = transition(interp, task, COMPLETED, Value::Null);
+}
+
+/// A delay's time has come. A delay cancelled meanwhile stays cancelled.
+#[cfg(not(feature = "threads"))]
+pub(crate) fn complete_delay(interp: &mut Interpreter, task: Handle) -> ExecResult<()> {
+    transition(interp, task, COMPLETED, Value::Null).map(|_| ())
 }
 
 /// A timeout argument in milliseconds: an `int`, or a `TimeSpan` (ticks).
@@ -2142,14 +2152,16 @@ fn register_completion_source(interp: &mut Interpreter) {
             interp.register_native(key(full, member), |i, a| {
                 let this = arg_handle(i, a, 0)?;
                 let task = field_handle(i, this, 0);
-                Ok(Some(Value::I32(cancel(i, task)? as i32)))
+                let source = a.get(1).and_then(|t| t.as_handle()).unwrap_or(Handle::NULL);
+                Ok(Some(Value::I32(cancel(i, task, source)? as i32)))
             });
         }
         for member in ["SetCanceled()", "SetCanceled/1"] {
             interp.register_native(key(full, member), |i, a| {
                 let this = arg_handle(i, a, 0)?;
                 let task = field_handle(i, this, 0);
-                if cancel(i, task)? {
+                let source = a.get(1).and_then(|t| t.as_handle()).unwrap_or(Handle::NULL);
+                if cancel(i, task, source)? {
                     Ok(None)
                 } else {
                     Err(already_final())
@@ -2170,6 +2182,6 @@ fn register_completion_source(interp: &mut Interpreter) {
 }
 
 /// Completes `task` as cancelled. For `cancellation`, which owns the tokens.
-pub(crate) fn cancel_task(interp: &mut Interpreter, task: Handle) -> ExecResult<bool> {
-    cancel(interp, task)
+pub(crate) fn cancel_task(interp: &mut Interpreter, task: Handle, source: Handle) -> ExecResult<bool> {
+    cancel(interp, task, source)
 }

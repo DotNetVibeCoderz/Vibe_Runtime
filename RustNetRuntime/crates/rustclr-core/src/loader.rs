@@ -119,6 +119,14 @@ pub struct LoadedAssembly {
     pub method_impls: HashMap<(TypeId, MethodId), MethodId>,
     /// Signature blobs of `TypeSpec` rows, kept for generic instantiation.
     pub type_specs: RowMap<TypeSig>,
+    /// `TypeDef` row to the `TypeSpec` rows of its constructed interfaces.
+    ///
+    /// The type itself lists the erased interface, which is what a cast asks
+    /// about. `Type.GetInterfaces` has to know that it is `IEnumerable<int>`.
+    pub interface_specs: HashMap<u32, Vec<u32>>,
+    /// `(MethodDef row, position)` to the default of an optional parameter, as
+    /// an element type and its bytes.
+    pub param_defaults: HashMap<(u32, u16), (u8, Vec<u8>)>,
     /// `TypeSpec` rows that name a closed construction of a generic type
     /// declared in this assembly, mapped to the type built for it.
     ///
@@ -168,6 +176,15 @@ pub struct CustomAttribute {
     pub constructor: MethodId,
     /// The encoded arguments, as ECMA-335 II.23.3 defines them.
     pub value: Vec<u8>,
+}
+
+/// A type written in terms of a generic definition's own parameters.
+#[derive(Clone, Debug)]
+enum OpenType {
+    Fixed(TypeId),
+    Parameter(u32),
+    Array(Box<OpenType>),
+    Generic(TypeId, Vec<OpenType>),
 }
 
 /// Resolves assemblies and owns the type registry.
@@ -240,6 +257,9 @@ pub struct Loader {
     /// then searched by argument list, so a lookup needs no `Vec` built just
     /// to ask: `frame_type_of_sig` asks on every call that names a generic.
     generic_constructions: HashMap<TypeId, Vec<(Vec<TypeId>, TypeId)>>,
+    /// `D<T> : B<T>`: the base of a definition in terms of its own parameters,
+    /// from which each construction's base is made. See [`OpenType`].
+    open_bases: HashMap<TypeId, OpenType>,
     /// `T[]` as reflection names it, one per element type. See `array_type_of`.
     array_types: HashMap<TypeId, TypeId>,
     /// Framework assemblies written in C#, offered but not yet loaded.
@@ -342,6 +362,7 @@ impl Loader {
             thread_values: core::cell::RefCell::new(HashMap::new()),
             interned_calls: HashMap::new(),
             generic_constructions: HashMap::new(),
+            open_bases: HashMap::new(),
             array_types: HashMap::new(),
             framework_offers: Vec::new(),
             method_instantiations: HashMap::new(),
@@ -467,6 +488,22 @@ impl Loader {
             .unwrap_or(Value::Null)
     }
 
+    /// Where a static field lives, for a compiled tier that reads and writes
+    /// it in place. `None` for a `[ThreadStatic]` field, which has no one place.
+    ///
+    /// Good until static storage grows, which only loading a type does: a tier
+    /// asks again for every call it runs.
+    pub fn static_slot(&self, field: FieldId) -> Option<*mut Value> {
+        if self.thread_static_defaults.contains_key(&(field.index() as u32)) {
+            return None;
+        }
+        let mut statics = self.statics.lock();
+        if statics.len() <= field.index() {
+            statics.resize(field.index() + 1, Value::Null);
+        }
+        Some(&mut statics[field.index()] as *mut Value)
+    }
+
     /// Writes a static field. `&self`, because the storage is shared.
     pub fn set_static(&self, field: FieldId, value: Value) {
         if !self.thread_static_defaults.is_empty()
@@ -538,6 +575,8 @@ impl Loader {
             method_impls: HashMap::new(),
             attributes: HashMap::new(),
             type_specs: RowMap::new(),
+            interface_specs: HashMap::new(),
+            param_defaults: HashMap::new(),
             generic_instances: HashMap::new(),
             member_ref_owner: RowMap::new(),
             member_ref_open_class: RowMap::new(),
@@ -898,6 +937,7 @@ impl Loader {
             ("System.Collections", "IList", 0),
             ("System.Collections", "IStructuralEquatable", 0),
             ("System", "IEquatable`1", 1),
+            ("System", "IComparable`1", 1),
         ] {
             let id = self.add_native_type(ns, name, TypeKind::Interface, None, synth());
             self.registry.ty_mut(id).generic_param_count = arity;
@@ -914,8 +954,8 @@ impl Loader {
             ("List`1", 1u32, &["_items"][..]),
             ("Queue`1", 1, &["_items"]),
             ("Stack`1", 1, &["_items"]),
-            ("HashSet`1", 1, &["_buckets", "_next", "_items"]),
-            ("Dictionary`2", 2, &["_buckets", "_next", "_keys", "_values"]),
+            ("HashSet`1", 1, &["_buckets", "_next", "_items", "_comparer"]),
+            ("Dictionary`2", 2, &["_buckets", "_next", "_keys", "_comparer", "_values"]),
         ] {
             let id = self.add_native_type_with_fields_of_kind(
                 GENERIC,
@@ -1047,6 +1087,7 @@ impl Loader {
                     field_type: TypeId::INVALID,
                     is_static: false,
                     is_literal: false,
+                    flags: 0x6,
                     slot: 0,
                     offset: None,
                     constant: None,
@@ -1268,6 +1309,15 @@ impl Loader {
             synth(),
         );
 
+        // `CollectionsMarshal` is how `List<T> x = [a, b];` is compiled.
+        self.add_native_type(
+            "System.Runtime.InteropServices",
+            "CollectionsMarshal",
+            TypeKind::Class,
+            Some(object),
+            synth(),
+        );
+
         // `MemoryExtensions` holds `AsSpan` and `AsMemory`.
         self.add_native_type("System", "MemoryExtensions", TypeKind::Class, Some(object), synth());
 
@@ -1295,12 +1345,14 @@ impl Loader {
         self.add_native_type(TASKS, "Parallel", TypeKind::Class, Some(object), synth());
         // `catch (OperationCanceledException)` must also catch a task's
         // cancellation, as on .NET.
-        let canceled = self.add_native_type(
+        let canceled = self.add_native_type_with_fields_of_kind(
             "System",
             "OperationCanceledException",
             TypeKind::Class,
             Some(self.core.exception),
             synth(),
+            &["_cancellationToken"],
+            self.bcl,
         );
         self.add_native_type(
             TASKS,
@@ -1468,6 +1520,7 @@ impl Loader {
                 field_type: TypeId::INVALID,
                 is_static: true,
                 is_literal: false,
+                    flags: 0x6,
                 slot: 0,
                 offset: None,
                 constant: None,
@@ -1531,6 +1584,7 @@ impl Loader {
                     field_type: TypeId::INVALID,
                     is_static: false,
                     is_literal: false,
+                    flags: 0x6,
                     slot: slot as u32,
                     offset: None,
                     constant: None,
@@ -1705,6 +1759,8 @@ impl Loader {
             method_impls: HashMap::new(),
             attributes: HashMap::new(),
             type_specs: RowMap::new(),
+            interface_specs: HashMap::new(),
+            param_defaults: HashMap::new(),
             generic_instances: HashMap::new(),
             member_ref_owner: RowMap::new(),
             member_ref_open_class: RowMap::new(),
@@ -1814,10 +1870,13 @@ impl Loader {
         }
 
         let mut constants: HashMap<u32, (u8, Vec<u8>)> = HashMap::new();
+        let mut param_constants: HashMap<u32, (u8, Vec<u8>)> = HashMap::new();
         for row in 1..=md.row_count(TableId::Constant) {
             let c = md.constant(row).map_err(ExecutionError::Metadata)?;
             if c.parent.table() == Some(TableId::Field) {
                 constants.insert(c.parent.row(), (c.element_type, c.value.to_vec()));
+            } else if c.parent.table() == Some(TableId::Param) {
+                param_constants.insert(c.parent.row(), (c.element_type, c.value.to_vec()));
             }
         }
 
@@ -1861,6 +1920,7 @@ impl Loader {
                         field_type: TypeId::INVALID,
                         is_static,
                         is_literal: f.is_literal(),
+                        flags: f.flags,
                         slot,
                         offset: None,
                         constant,
@@ -1994,6 +2054,9 @@ impl Loader {
                         if let Some(slot) = param_names.get_mut(index) {
                             *slot = param.name.to_string();
                         }
+                        if let Some(default) = param_constants.remove(&param_row) {
+                            assembly.param_defaults.insert((method_row, index as u16), default);
+                        }
                     }
                 }
 
@@ -2058,6 +2121,9 @@ impl Loader {
             if let Some(iface) = self.resolve_type_token(&assembly, ii.interface) {
                 self.registry.ty_mut(class).interfaces.push(iface);
             }
+            if ii.interface.table() == Some(TableId::TypeSpec) {
+                assembly.interface_specs.entry(ii.class.row()).or_default().push(ii.interface.row());
+            }
         }
 
         for row in 1..=md.row_count(TableId::ClassLayout) {
@@ -2104,10 +2170,8 @@ impl Loader {
             if self.registry.ty(open).assembly == self.bcl {
                 continue;
             }
-            let resolved: Vec<TypeId> = args
-                .iter()
-                .filter_map(|a| self.resolve_type_sig(&assembly, a))
-                .collect();
+            let resolved: Vec<TypeId> =
+                args.iter().filter_map(|a| self.argument_type_sig(&assembly, a)).collect();
             if resolved.len() != args.len() {
                 continue;
             }
@@ -2129,7 +2193,13 @@ impl Loader {
             let type_id = assembly.type_by_row[&type_row];
             // `D<T> : B<T>` names a construction over its own parameter, which
             // has no single runtime type; the open `B` has the same layout and
-            // methods, because generics are erased for execution.
+            // methods, because generics are erased for execution. Each `D<int>`
+            // gets its own `B<int>`, or a method of `B` running on one would
+            // not know what its `T` is.
+            let spec = assembly.type_specs.get(&td.extends.row()).filter(|s| mentions_generic_parameter(s)).cloned();
+            if let Some(shape) = spec.and_then(|s| self.open_type(&assembly, &s)) {
+                self.open_bases.insert(type_id, shape);
+            }
             let base = self.resolve_type_token(&assembly, td.extends).or_else(|| {
                 match assembly.type_specs.get(&td.extends.row())? {
                     TypeSig::GenericInst { definition, .. } => self.resolve_type_token(&assembly, *definition),
@@ -2142,14 +2212,16 @@ impl Loader {
         }
         // Constructions made in pass 7b copied their definition before its
         // base was corrected; give them the corrected one.
-        let constructions: Vec<(TypeId, TypeId)> = self
+        let mut constructions: Vec<(TypeId, TypeId)> = self
             .generic_constructions
             .values()
             .flat_map(|list| list.iter().map(|(_, c)| *c))
             .filter_map(|c| self.registry.ty(c).generic_definition.map(|d| (c, d)))
             .collect();
+        constructions.sort_by_key(|(c, _)| c.index());
         for (construction, definition) in constructions {
-            let base = self.registry.ty(definition).base;
+            let args = self.registry.ty(construction).generic_args.clone();
+            let base = self.closed_base(definition, &args).or(self.registry.ty(definition).base);
             self.registry.ty_mut(construction).base = base;
         }
 
@@ -2301,16 +2373,21 @@ impl Loader {
                     };
                     // Resolve each argument to a real type id. This is what
                     // the instantiation knows and the open definition does not,
-                    // and it is what `!!N` reads at run time.
+                    // and it is what `!!N` reads at run time. A native asks
+                    // only which erased type it was given.
+                    let mut clone = base.clone();
+                    let native = self.is_framework_type(clone.declaring_type);
                     let resolved: Vec<TypeId> = arguments
                         .iter()
                         .map(|a| {
-                            self.resolve_type_sig(&assembly, a)
+                            // Of a `T?` a native has to know the `T`, to print one.
+                            let erased = self.resolve_type_sig(&assembly, a);
+                            let keep = !native || erased.is_some_and(|t| self.registry.ty(t).is_named("System", "Nullable`1"));
+                            if keep { self.argument_type_sig(&assembly, a) } else { erased }
                                 .unwrap_or_else(|| self.core.object)
                         })
                         .collect();
-                    let mut clone = base.clone();
-                    clone.qualified_name = native_key_typed(&declaring, &base.name, &concrete);
+                    clone.qualified_name = native_key_typed(&declaring, &clone.name, &concrete);
                     clone.signature = concrete;
                     clone.generic_args = resolved;
                     Some(self.registry.add_method(clone))
@@ -2636,6 +2713,20 @@ impl Loader {
                     if info.name != name {
                         continue;
                     }
+                    // Conversion operators are the one thing C# overloads by
+                    // what they return: `(string)node` and `(int)node` take
+                    // the same parameter.
+                    if matches!(name, "op_Explicit" | "op_Implicit") {
+                        let (a, b) = (info.signature.return_type.unwrap_modifiers(), sig.return_type.unwrap_modifiers());
+                        let same = match self.assembly_opt(info.assembly) {
+                            Some(defined_in) if exact => self.type_sigs_match_exactly(a, defined_in, b, from),
+                            Some(defined_in) => self.type_sigs_match_across(a, defined_in, b, from),
+                            None => true,
+                        };
+                        if !same {
+                            continue;
+                        }
+                    }
                     // A natively-registered framework method has no tables, so
                     // there is nothing to resolve its signature against and the
                     // structural comparison is already the right one.
@@ -2856,10 +2947,8 @@ impl Loader {
 
         for (ns, name) in [
             ("System", "EventArgs"),
-            ("System", "Uri"),
             ("System", "StringComparer"),
-            ("System.Globalization", "CultureInfo"),
-            ("System.Globalization", "NumberFormatInfo"),
+            ("System.Globalization", "TextInfo"),
             // `dictionary.GetValueOrDefault(key)` is an extension method here.
             ("System.Collections.Generic", "CollectionExtensions"),
             // `KeyValuePair.Create(k, v)`: the static half of `KeyValuePair<,>`.
@@ -2868,6 +2957,30 @@ impl Loader {
             ("System.Net", "WebUtility"),
         ] {
             self.add_native_type(ns, name, TypeKind::Class, Some(object), synth());
+        }
+        // A culture is its name and two objects; those are a string each, which
+        // RustBCL's culture.rs reads.
+        let provider = self.registry.find_type_by_name("System.IFormatProvider");
+        for (name, fields) in [
+            ("CultureInfo", &["name", "numbers", "dates"][..]),
+            ("NumberFormatInfo", &["record", "readOnly"][..]),
+            ("DateTimeFormatInfo", &["record", "readOnly"][..]),
+        ] {
+            let id = self.add_native_type_with_fields_of_kind(
+                "System.Globalization",
+                name,
+                TypeKind::Class,
+                Some(object),
+                synth(),
+                fields,
+                self.bcl,
+            );
+            self.registry.ty_mut(id).interfaces.extend(provider);
+            if name == "CultureInfo" {
+                for field in ["invariant", "current", "currentUI"] {
+                    self.add_native_static_field(id, field, synth());
+                }
+            }
         }
         self.add_native_type("System", "HashCode", TypeKind::ValueType, Some(value_type), synth());
         // One 64-bit slot, like `DateTime`: the instant as UTC ticks, plus a
@@ -2888,6 +3001,21 @@ impl Loader {
                 self.add_native_static_field(comparer, name, synth());
             }
         }
+        if let Some(encoding) = self.registry.find_type_by_name("System.Text.Encoding") {
+            self.add_native_type("System.Text", "UTF8Encoding", TypeKind::Class, Some(encoding), synth());
+        }
+        // The text a `Uri` was made from and its normalised absolute form.
+        self.add_native_type_with_fields_of_kind(
+            "System",
+            "Uri",
+            TypeKind::Class,
+            Some(object),
+            synth(),
+            &["original", "absolute"],
+            self.bcl,
+        );
+        let format = self.registry.find_type_by_name("System.FormatException").unwrap_or(self.core.exception);
+        self.add_native_type("System", "UriFormatException", TypeKind::Class, Some(format), synth());
         // `EventArgs.Empty` is a static field; RustBCL fills it at install.
         if let Some(event_args) = self.registry.find_type_by_name("System.EventArgs") {
             self.add_native_static_field(event_args, "Empty", synth());
@@ -2899,6 +3027,9 @@ impl Loader {
             ("System.DateTime", &["MinValue", "MaxValue", "UnixEpoch"][..]),
             ("System.DateTimeOffset", &["MinValue", "MaxValue", "UnixEpoch"][..]),
             ("System.Guid", &["Empty"][..]),
+            // `Type.EmptyTypes`, for `GetConstructor(Type.EmptyTypes)`: made by
+            // a native class constructor in RustBCL, on first use.
+            ("System.Type", &["EmptyTypes"][..]),
             ("System.Diagnostics.Stopwatch", &["Frequency", "IsHighResolution"][..]),
             ("System.Decimal", &["Zero", "One", "MinusOne", "MaxValue", "MinValue"][..]),
             ("System.IO.Path", &["DirectorySeparatorChar", "AltDirectorySeparatorChar", "PathSeparator", "VolumeSeparatorChar"][..]),
@@ -3144,7 +3275,59 @@ impl Loader {
 
         let id = self.registry.add_constructed_type(constructed);
         self.generic_constructions.entry(open).or_default().push((args.to_vec(), id));
+        // Once it can be found: `A<T> : B<A<T>>` names itself in its base.
+        if let Some(base) = self.closed_base(open, args) {
+            self.registry.ty_mut(id).base = Some(base);
+        }
         id
+    }
+
+    /// A signature over type parameters, with everything else resolved, so it
+    /// can be closed later without the assembly it was read from.
+    fn open_type(&mut self, assembly: &LoadedAssembly, sig: &TypeSig) -> Option<OpenType> {
+        if !mentions_generic_parameter(sig) {
+            return self.argument_type_sig(assembly, sig).map(OpenType::Fixed);
+        }
+        Some(match sig.unwrap_modifiers() {
+            TypeSig::Var(index) => OpenType::Parameter(*index),
+            TypeSig::SzArray(element) => OpenType::Array(Box::new(self.open_type(assembly, element)?)),
+            TypeSig::GenericInst { definition, args, .. } => {
+                let open = self.resolve_type_token(assembly, *definition)?;
+                let open = self.registry.ty(open).generic_definition.unwrap_or(open);
+                let mut shapes = Vec::with_capacity(args.len());
+                for a in args {
+                    shapes.push(self.open_type(assembly, a)?);
+                }
+                OpenType::Generic(open, shapes)
+            }
+            _ => return None,
+        })
+    }
+
+    /// The base of `open<args>`, when it depends on `args`.
+    fn closed_base(&mut self, open: TypeId, args: &[TypeId]) -> Option<TypeId> {
+        let shape = self.open_bases.get(&open)?.clone();
+        let base = self.close_type(&shape, args)?;
+        Some(self.execution_type(base))
+    }
+
+    /// Runs inside a growth event as well, so it must not start one of its own.
+    fn close_type(&mut self, shape: &OpenType, args: &[TypeId]) -> Option<TypeId> {
+        match shape {
+            OpenType::Fixed(ty) => Some(*ty),
+            OpenType::Parameter(index) => args.get(*index as usize).copied(),
+            OpenType::Array(element) => {
+                let element = self.close_type(element, args)?;
+                Some(self.array_type_now(element))
+            }
+            OpenType::Generic(open, shapes) => {
+                let mut closed = Vec::with_capacity(shapes.len());
+                for s in shapes {
+                    closed.push(self.close_type(s, args)?);
+                }
+                Some(self.construct_generic_now(*open, &closed))
+            }
+        }
     }
 
     /// `T[]` as a type reflection can name: `System.Array` with an element type.
@@ -3189,20 +3372,27 @@ impl Loader {
     /// `GetGenericArguments()` is `[Item]`, and `int[]` with an element type.
     /// Neither changes how an instance is allocated; see `Activator`.
     pub fn reflect_type_sig(&mut self, assembly: AssemblyId, sig: &TypeSig) -> Option<TypeId> {
+        self.reflect_type_sig_in(assembly, sig, &[])
+    }
+
+    /// [`Self::reflect_type_sig`] where the declaring type's parameters are
+    /// known: the `Items` of a `Page<Order>` is a `List<Order>`.
+    pub fn reflect_type_sig_in(&mut self, assembly: AssemblyId, sig: &TypeSig, class_args: &[TypeId]) -> Option<TypeId> {
         match sig.unwrap_modifiers() {
+            TypeSig::Var(n) if (*n as usize) < class_args.len() => Some(class_args[*n as usize]),
             TypeSig::GenericInst { definition, args, .. } => {
                 let open = self.resolve_type_token(self.assembly(assembly), *definition)?;
                 let open = self.registry.ty(open).generic_definition.unwrap_or(open);
                 let args = args.clone();
                 let mut resolved = Vec::with_capacity(args.len());
                 for a in &args {
-                    resolved.push(self.reflect_type_sig(assembly, a)?);
+                    resolved.push(self.reflect_type_sig_in(assembly, a, class_args)?);
                 }
                 Some(self.construct_generic(open, &resolved))
             }
             TypeSig::SzArray(inner) => {
                 let inner = (**inner).clone();
-                let element = self.reflect_type_sig(assembly, &inner)?;
+                let element = self.reflect_type_sig_in(assembly, &inner, class_args)?;
                 Some(self.array_type_of(element))
             }
             other => {
@@ -3210,6 +3400,86 @@ impl Loader {
                 self.resolve_type_sig(self.assembly(assembly), &other)
             }
         }
+    }
+
+    /// The interfaces a type implements, its bases' and theirs included, with
+    /// their type arguments.
+    pub fn reflect_interfaces(&mut self, ty: TypeId) -> Vec<TypeId> {
+        let mut found: Vec<TypeId> = Vec::new();
+        let mut next = Some(ty);
+        while let Some(t) = next {
+            next = self.registry.ty(t).base;
+            self.collect_interfaces(t, &mut found);
+        }
+        found
+    }
+
+    fn collect_interfaces(&mut self, ty: TypeId, found: &mut Vec<TypeId>) {
+        let info = self.registry.ty(ty);
+        let args = info.generic_args.clone();
+        let definition = self.registry.ty(info.generic_definition.unwrap_or(ty));
+        let (assembly, row) = (definition.assembly, definition.token.row());
+        let mut direct = definition.interfaces.clone();
+        let specs = self.assembly(assembly).interface_specs.get(&row).cloned().unwrap_or_default();
+        for spec in specs {
+            let Some(sig) = self.assembly(assembly).type_specs.get(&spec).cloned() else { continue };
+            let Some(closed) = self.reflect_type_sig_in(assembly, &sig, &args) else { continue };
+            let open = self.registry.ty(closed).generic_definition;
+            // The erased entry the cast machinery uses stands for this one.
+            direct.retain(|d| Some(*d) != open && self.registry.ty(*d).generic_definition != open);
+            direct.push(closed);
+        }
+        for interface in direct {
+            if !found.contains(&interface) {
+                found.push(interface);
+                self.collect_interfaces(interface, found);
+            }
+        }
+    }
+
+    /// A type in *argument* position: what `T` is.
+    ///
+    /// Execution erases a framework generic to its definition, since one native
+    /// serves every `List<T>`. But what a program passes as `T` it can ask for
+    /// back: `Deserialize<List<Item>>()` reads `typeof(T)` to learn what to
+    /// build. So an argument keeps its own arguments and element type, and
+    /// [`Self::execution_type`] erases it again where it is executed on.
+    ///
+    /// A signature that still names a type parameter has no such type at load
+    /// time; it resolves to the placeholder it always did.
+    fn argument_type_sig(&mut self, assembly: &LoadedAssembly, sig: &TypeSig) -> Option<TypeId> {
+        if mentions_generic_parameter(sig) {
+            return self.resolve_type_sig(assembly, sig);
+        }
+        match sig.unwrap_modifiers() {
+            TypeSig::GenericInst { definition, args, .. } => {
+                let open = self.resolve_type_token(assembly, *definition)?;
+                let open = self.registry.ty(open).generic_definition.unwrap_or(open);
+                let mut resolved = Vec::with_capacity(args.len());
+                for a in args {
+                    resolved.push(self.argument_type_sig(assembly, a)?);
+                }
+                Some(self.construct_generic(open, &resolved))
+            }
+            TypeSig::SzArray(element) => {
+                let element = self.argument_type_sig(assembly, element)?;
+                Some(self.array_type_of(element))
+            }
+            other => self.resolve_type_sig(assembly, other),
+        }
+    }
+
+    /// The type execution uses for an argument: a framework generic's
+    /// definition, `System.Array` for a vector, and anything else as it is.
+    pub fn execution_type(&self, ty: TypeId) -> TypeId {
+        let info = self.registry.ty(ty);
+        if let Some(open) = info.generic_definition.filter(|d| self.is_framework_type(*d)) {
+            return open;
+        }
+        if info.kind == TypeKind::SzArray && info.element_type.is_some() {
+            return self.core.array;
+        }
+        ty
     }
 
     /// The resolved type arguments of a `TypeSpec`, if it names a construction.
@@ -4146,7 +4416,7 @@ fn substitute_method_generics(sig: &TypeSig, arguments: &[TypeSig]) -> TypeSig {
 }
 
 /// Decodes a `Constant` table blob into a runtime value.
-fn decode_constant(element_type: u8, bytes: &[u8]) -> Option<Value> {
+pub fn decode_constant(element_type: u8, bytes: &[u8]) -> Option<Value> {
     use rustclr_metadata::signature::element_type as et;
     Some(match element_type {
         et::BOOLEAN => Value::I32(*bytes.first()? as i32),

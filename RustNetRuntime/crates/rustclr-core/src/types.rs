@@ -189,6 +189,8 @@ pub struct FieldInfo {
     pub field_type: TypeId,
     pub is_static: bool,
     pub is_literal: bool,
+    /// `FieldAttributes`, for reflection.
+    pub flags: u16,
     /// Index into the instance-field vector, or the static-storage vector.
     pub slot: u32,
     /// Byte offset, for explicit-layout types and interop marshalling.
@@ -560,6 +562,13 @@ impl TypeRegistry {
         self.by_name.entry(full_name).or_insert(id);
     }
 
+    /// `Outer+Nested`, for a nested type. Its own name is the bare `Nested`;
+    /// only [`Self::add_type_alias`] knows the rest, so this looks it up the
+    /// slow way round.
+    pub fn nested_name(&self, id: TypeId) -> Option<&str> {
+        self.by_name.iter().find(|(name, t)| **t == id && name.contains('+')).map(|(name, _)| name.as_str())
+    }
+
     pub fn find_type_by_name(&self, full_name: &str) -> Option<TypeId> {
         self.by_name.get(full_name).copied()
     }
@@ -592,10 +601,36 @@ impl TypeRegistry {
         self.methods.iter()
     }
 
+    /// The open definition of a closed *framework* generic such as `List<int>`.
+    pub fn framework_definition(&self, id: TypeId) -> Option<TypeId> {
+        if !id.is_valid() || id.index() >= self.types.len() {
+            return None;
+        }
+        // The framework is the first assembly a loader makes.
+        self.ty(id).generic_definition.filter(|d| self.ty(*d).assembly == AssemblyId(0))
+    }
+
+    /// Whether two types are the same as far as this runtime can tell: an
+    /// object of a framework generic knows only its definition, so
+    /// `list.GetType() == typeof(List<int>)` holds for any list.
+    pub fn same_type(&self, a: TypeId, b: TypeId) -> bool {
+        a == b || self.framework_definition(a) == Some(b) || self.framework_definition(b) == Some(a)
+    }
+
     /// True when `derived` is `base` or inherits from it, or implements it.
     pub fn is_assignable_to(&self, derived: TypeId, base: TypeId) -> bool {
         if derived == base {
             return true;
+        }
+        // `typeof(List<int>).IsInstanceOfType(list)`: the object knows only that
+        // it is a `List<T>`, and an interface list read from metadata names the
+        // definition too. Two constructions are compared exactly.
+        if let Some(open) = self.framework_definition(base) {
+            if self.ty(derived).assembly == AssemblyId(0) {
+                return self.base_chain(derived).any(|t| t == open || self.builtin_implements(t, base));
+            }
+            return self.is_assignable_to(derived, open)
+                || self.base_chain(derived).any(|t| self.builtin_implements(t, base));
         }
         let mut current = Some(derived);
         while let Some(id) = current {

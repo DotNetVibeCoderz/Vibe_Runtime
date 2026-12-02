@@ -30,9 +30,11 @@ static partial class Program
 
         decimal price = 19.99m;
         int qty = 3;
+        // Not a constant: what a compiler folds `(decimal)0.1` to changed with C# 15.
+        double tenth = qty * 0 + 0.1;
         double asDouble = (double)price;
         CheckStr("decimal conversions",
-            $"{(int)price}|{asDouble.ToString(inv)}|{(decimal)0.1}|{(decimal)2.5f}|{(long)-7.9m}|{Convert.ToDecimal("12.50", inv)}|{decimal.Parse("1,234.56", inv)}|{decimal.TryParse("nope", out _)}|{price * qty}|{(decimal)qty / 4}",
+            $"{(int)price}|{asDouble.ToString(inv)}|{(decimal)tenth}|{(decimal)2.5f}|{(long)-7.9m}|{Convert.ToDecimal("12.50", inv)}|{decimal.Parse("1,234.56", inv)}|{decimal.TryParse("nope", out _)}|{price * qty}|{(decimal)qty / 4}",
             DecimalConversionExpected);
 
         CheckStr("decimal formatting",

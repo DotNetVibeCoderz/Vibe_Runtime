@@ -62,6 +62,7 @@ const RDX: u8 = 2;
 /// is enough for every operation the float path emits.
 const XMM0: u8 = 0;
 const XMM1: u8 = 1;
+const XMM2: u8 = 2;
 const RBX: u8 = 3;
 const RSP: u8 = 4;
 const RBP: u8 = 5;
@@ -795,6 +796,20 @@ impl Assembler {
         self.byte(0x0F);
         self.byte(0x2C);
         self.modrm(0b11, gp, xmm);
+    }
+
+    /// `cmpsd xmm1, xmm2, predicate`: all ones in the low half if it holds.
+    fn cmpsd(&mut self, dst: u8, src: u8, predicate: u8) {
+        self.sse_sd(0xC2, dst, src);
+        self.byte(predicate);
+    }
+
+    /// `andpd xmm1, xmm2`, for registers below 8.
+    fn andpd(&mut self, dst: u8, src: u8) {
+        self.byte(0x66);
+        self.byte(0x0F);
+        self.byte(0x54);
+        self.modrm(0b11, dst, src);
     }
 
     /// `xorpd xmm1, xmm2`, used to flip a sign bit.
@@ -1644,9 +1659,34 @@ impl Backend for X64Emitter {
         self.asm.movq_gp_from_xmm(dst, XMM0);
     }
 
-    fn float_to_int(&mut self, dst: u8, src: u8) {
+    /// Saturating, with NaN as zero: what .NET has done since .NET 9 and what
+    /// the interpreter does. `cvttsd2si` alone answers `i64::MIN` for anything
+    /// it cannot hold.
+    fn float_to_int(&mut self, dst: u8, src: u8, wide: bool) {
         self.asm.movq_xmm_from_gp(XMM0, src);
-        self.asm.cvttsd2si(dst, XMM0);
+        // NaN is the one value not ordered with itself: the mask clears it.
+        self.asm.movq_xmm_from_gp(XMM2, src);
+        self.asm.cmpsd(XMM2, XMM2, 7);
+        self.asm.andpd(XMM0, XMM2);
+        if wide {
+            // At 2^63 and above the answer should be i64::MAX, which is what
+            // `cvttsd2si` gives with every bit flipped.
+            self.asm.mov_ri(dst, 9_223_372_036_854_775_808.0f64.to_bits() as i64);
+            self.asm.movq_xmm_from_gp(XMM1, dst);
+            self.asm.cmpsd(XMM1, XMM0, 2);
+            self.asm.cvttsd2si(dst, XMM0);
+            self.asm.movq_xmm_from_gp(XMM0, dst);
+            self.asm.xorpd(XMM0, XMM1);
+            self.asm.movq_gp_from_xmm(dst, XMM0);
+        } else {
+            self.asm.mov_ri(dst, f64::from(i32::MAX).to_bits() as i64);
+            self.asm.movq_xmm_from_gp(XMM1, dst);
+            self.asm.sse_sd(0x5D, XMM0, XMM1); // minsd
+            self.asm.mov_ri(dst, f64::from(i32::MIN).to_bits() as i64);
+            self.asm.movq_xmm_from_gp(XMM1, dst);
+            self.asm.sse_sd(0x5F, XMM0, XMM1); // maxsd
+            self.asm.cvttsd2si(dst, XMM0);
+        }
     }
 
     fn supports_arrays(&self) -> bool {

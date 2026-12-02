@@ -93,10 +93,12 @@ pub fn string_value(interp: &mut Interpreter, s: &str) -> Value {
 pub fn display(interp: &mut Interpreter, v: &Value) -> String {
     match v {
         Value::Null => String::new(),
+        Value::I32(i) if *i < 0 => crate::culture::plain(i.to_string()),
+        Value::I64(i) if *i < 0 => crate::culture::plain(i.to_string()),
         Value::I32(i) => i.to_string(),
         Value::I64(i) => i.to_string(),
         Value::NativeInt(i) => i.to_string(),
-        Value::F(f) => format_double(*f),
+        Value::F(f) => crate::culture::plain(format_double(*f)),
         Value::FnPtr(_) => "System.IntPtr".into(),
         // .NET renders a pointer as its address. There is no address here, so
         // the offset stands in: it is what distinguishes two pointers into the
@@ -115,7 +117,7 @@ pub fn display(interp: &mut Interpreter, v: &Value) -> String {
                 String::new()
             }
         }
-        Value::Struct(_) if crate::decimal::is_decimal(interp, v) => crate::decimal::decode(v).plain(),
+        Value::Struct(_) if crate::decimal::is_decimal(interp, v) => crate::culture::plain(crate::decimal::decode(v).plain()),
         // A struct's own `ToString` — every `record struct` has one — runs
         // with `this` pointing at a copy in a one-slot cell, as `newobj` does
         // for a struct constructor.
@@ -157,7 +159,7 @@ fn display_handle(interp: &mut Interpreter, h: Handle) -> String {
         }
         // Dates and durations are tick counts in a slot; print them as such.
         match interp.loader.registry.ty(type_id).full_name().as_str() {
-            "System.DateTime" => return crate::format::format_date(inner.as_i64().unwrap_or(0), ""),
+            "System.DateTime" => return crate::datetime::text(interp, inner.as_i64().unwrap_or(0), ""),
             "System.TimeSpan" => return crate::format::format_timespan(inner.as_i64().unwrap_or(0), ""),
             "System.DateTimeOffset" => return crate::extras::format_datetimeoffset(interp, inner.as_i64().unwrap_or(0), ""),
             // A char and a bool share the int32 slot; the box says which.
@@ -166,6 +168,8 @@ fn display_handle(interp: &mut Interpreter, h: Handle) -> String {
                 return char::from_u32(inner.as_i32().unwrap_or(0) as u32).unwrap_or('\u{fffd}').to_string();
             }
             "System.Boolean" => return if inner.is_truthy() { "True".into() } else { "False".into() },
+            "System.UInt32" => return (inner.as_i32().unwrap_or(0) as u32).to_string(),
+            "System.UInt64" => return (inner.as_i64().unwrap_or(0) as u64).to_string(),
             _ => {}
         }
         return display(interp, &inner);
@@ -181,6 +185,10 @@ fn display_handle(interp: &mut Interpreter, h: Handle) -> String {
         return format!("{element}[]");
     }
 
+    if let Some(named) = interp.type_from_object(h) {
+        return crate::reflection::type_text(interp, named);
+    }
+
     // A managed object may override ToString; call it when it does.
     if let Some(type_id) = interp.type_of(h) {
         // A StringBuilder has no IL; its ToString is its text.
@@ -191,6 +199,9 @@ fn display_handle(interp: &mut Interpreter, h: Handle) -> String {
                 _ => String::new(),
             };
         }
+        if interp.loader.registry.ty(type_id).full_name() == "System.Uri" {
+            return crate::uri::text(interp, h);
+        }
         if let Some(method) = find_to_string(interp, type_id) {
             if let Ok(Some(Value::Obj(result))) = interp.invoke(method, vec![Value::Obj(h)]) {
                 if let Some(s) = interp.string_value(result) {
@@ -198,9 +209,39 @@ fn display_handle(interp: &mut Interpreter, h: Handle) -> String {
                 }
             }
         }
-        return interp.loader.registry.ty(type_id).full_name();
+        return crate::reflection::type_text(interp, type_id);
     }
     "System.Object".into()
+}
+
+/// `value.ToString(spec, null)` of a type written in C# that is `IFormattable`.
+/// `None` when it has no such method, or that failed.
+pub(crate) fn format_managed(interp: &mut Interpreter, value: &Value, spec: &str) -> Option<String> {
+    let (type_id, this) = match value {
+        Value::Struct(s) => {
+            let object_type = interp.loader.core().object;
+            let mut cell = rustclr_core::ClrObject::new(object_type, 1);
+            cell.fields[0] = value.clone();
+            let cell = interp.alloc_clr_object(cell);
+            (s.type_id, Value::Ref(rustclr_core::ByRef::Field { object: cell, slot: 0 }))
+        }
+        Value::Obj(h) if !h.is_null() => (interp.type_of(*h)?, value.clone()),
+        _ => return None,
+    };
+    let registry = &interp.loader.registry;
+    let method = registry.base_chain(type_id).find_map(|t| {
+        registry.ty(t).methods.iter().copied().find(|m| {
+            let info = registry.method(*m);
+            matches!(info.name.as_str(), "ToString" | "System.IFormattable.ToString")
+                && info.signature.params.len() == 2
+                && matches!(info.kind, rustclr_core::MethodKind::Il(_))
+        })
+    })?;
+    let spec = string_value(interp, spec);
+    match interp.invoke(method, vec![this, spec, Value::Null]) {
+        Ok(Some(Value::Obj(text))) => interp.string_value(text),
+        _ => None,
+    }
 }
 
 /// Finds a user-declared `ToString()` override, if any.
@@ -238,6 +279,9 @@ pub fn format_double(f: f64) -> String {
     }
     if f.is_infinite() {
         return if f > 0.0 { "∞".into() } else { "-∞".into() };
+    }
+    if f == 0.0 && f.is_sign_negative() {
+        return "-0".into();
     }
     if f == crate::fmath::trunc(f) && crate::fmath::abs(f) < 1e15 {
         return format!("{}", f as i64);
@@ -278,6 +322,9 @@ pub fn format_single(f: f32) -> String {
     }
     if f.is_infinite() {
         return if f > 0.0 { "∞".into() } else { "-∞".into() };
+    }
+    if f == 0.0 && f.is_sign_negative() {
+        return "-0".into();
     }
     if f == crate::fmath::trunc_f32(f) && crate::fmath::abs_f32(f) < 1e7 {
         return format!("{}", f as i64);

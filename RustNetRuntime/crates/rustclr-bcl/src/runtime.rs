@@ -39,8 +39,8 @@ fn register_object(interp: &mut Interpreter) {
         Ok(Some(Value::I32(match boxed {
             Some(Value::I32(v)) => v,
             Some(Value::I64(v)) | Some(Value::NativeInt(v)) => (v as i32) ^ ((v >> 32) as i32),
-            Some(v) => crate::collections::value_hash(i, &v) as i32,
-            None => h.to_bits() as i32,
+            Some(v) => crate::equality::hash(i, &v)? as i32,
+            None => h.identity_hash(),
         })))
     });
     interp.register_native("System.Object::Equals(object)", |i, a| {
@@ -52,7 +52,7 @@ fn register_object(interp: &mut Interpreter) {
         let left = i.heap.with::<rustclr_core::ClrBox, _>(x, |b| (b.type_id, b.value.clone()));
         let right = i.heap.with::<rustclr_core::ClrBox, _>(y, |b| (b.type_id, b.value.clone()));
         Ok(Some(Value::I32(match (left, right) {
-            (Some((tx, vx)), Some((ty, vy))) => (tx == ty && crate::collections::values_equal(i, &vx, &vy)) as i32,
+            (Some((tx, vx)), Some((ty, vy))) => (tx == ty && crate::equality::equal(i, &vx, &vy)?) as i32,
             _ => 0,
         })))
     });
@@ -100,6 +100,13 @@ fn register_compiler_services(interp: &mut Interpreter) {
         "System.Runtime.CompilerServices.RuntimeHelpers::InitializeArray/2",
         initialize_array,
     );
+    // By identity, whatever the object overrides.
+    interp.register_native("System.Runtime.CompilerServices.RuntimeHelpers::GetHashCode/1", |_i, a| {
+        Ok(Some(Value::I32(match a.first() {
+            Some(Value::Obj(h)) if !h.is_null() => h.identity_hash(),
+            _ => 0,
+        })))
+    });
     interp.register_native("System.Runtime.CompilerServices.RuntimeHelpers::RunClassConstructor/1", |_i, _a| {
         Ok(None)
     });
@@ -623,7 +630,7 @@ fn set_exception_message(
 }
 
 /// Stores `message` on the exception `this`, whichever shape it has.
-fn store_exception_message(interp: &mut Interpreter, this: Handle, message: String) {
+pub(crate) fn store_exception_message(interp: &mut Interpreter, this: Handle, message: String) {
     // `message` is moved into the exception when there is one, so it is
     // handed to the closure and taken back if the handle names something else.
     let mut message = Some(message);

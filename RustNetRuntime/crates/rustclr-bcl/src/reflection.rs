@@ -25,6 +25,7 @@
 
 use crate::collections::{field, set_field};
 use crate::support::*;
+use rustclr_core::types::Primitive;
 use rustclr_core::{
     AssemblyId, ClrArray, ClrExceptionKind, ExecResult, ExecutionError, FieldId, Interpreter,
     MethodId, PropertyId, TypeId, TypeKind, Value,
@@ -68,12 +69,43 @@ fn described(interp: &mut Interpreter, args: &[Value], index: usize) -> ExecResu
     })
 }
 
+fn bad_handle(what: &str) -> ExecutionError {
+    ExecutionError::exception(
+        ClrExceptionKind::NotSupported,
+        format!("this {what} handle names a member of a framework type that has no metadata on this runtime"),
+    )
+}
+
 fn register_type(interp: &mut Interpreter) {
     const TYPE: &str = "System.Type";
 
     // `typeof(T)` is `ldtoken T; call GetTypeFromHandle`, and `ldtoken` has
     // already produced the Type object — so this is the identity function.
     interp.register_native(key(TYPE, "GetTypeFromHandle/1"), |i, a| Ok(Some(arg(i, a, 0)?)));
+
+    // Member handles, which C# writes only when it builds an expression tree:
+    // `() => model.Name` is `ldtoken` of the getter. They are raw tokens of the
+    // assembly that is running.
+    for member in ["GetFieldFromHandle/1", "GetFieldFromHandle/2"] {
+        interp.register_native(format!("{REFLECT}.FieldInfo::{member}"), |i, a| {
+            let token = rustclr_core::metadata::Token(arg_i32(i, a, 0)? as u32);
+            let field = i.current_assembly().and_then(|at| i.loader.resolve_field_token(i.loader.assembly(at), token));
+            let Some(field) = field else { return Err(bad_handle("field")) };
+            let declaring = i.loader.registry.field(field).declaring_type;
+            Ok(Some(new_member(i, "FieldInfo", field.0, declaring)))
+        });
+    }
+    for member in ["GetMethodFromHandle/1", "GetMethodFromHandle/2"] {
+        interp.register_native(format!("{REFLECT}.MethodBase::{member}"), |i, a| {
+            let token = rustclr_core::metadata::Token(arg_i32(i, a, 0)? as u32);
+            let method = i.current_assembly().and_then(|at| i.loader.resolve_method_token(i.loader.assembly(at), token));
+            let Some(method) = method else { return Err(bad_handle("method")) };
+            let info = i.loader.registry.method(method);
+            let kind = if info.name == ".ctor" { "ConstructorInfo" } else { "MethodInfo" };
+            let declaring = info.declaring_type;
+            Ok(Some(new_member(i, kind, method.0, declaring)))
+        });
+    }
 
     interp.register_native(key(TYPE, "get_Name()"), |i, a| {
         let id = described(i, a, 0)?;
@@ -82,12 +114,22 @@ fn register_type(interp: &mut Interpreter) {
     });
     interp.register_native(key(TYPE, "get_FullName()"), |i, a| {
         let id = described(i, a, 0)?;
-        let name = i.loader.registry.ty(id).full_name();
+        let name = outer_name(i, id);
         Ok(Some(string_value(i, &name)))
+    });
+    interp.register_native(key(TYPE, "get_IsNested()"), |i, a| {
+        let id = described(i, a, 0)?;
+        Ok(Some(Value::I32(outer_name(i, id).contains('+') as i32)))
+    });
+    interp.register_native(key(TYPE, "get_DeclaringType()"), |i, a| {
+        let id = described(i, a, 0)?;
+        let name = outer_name(i, id);
+        let outer = name.rsplit_once('+').and_then(|(outer, _)| i.loader.registry.find_type_by_name(outer));
+        Ok(Some(outer.map(|t| Value::Obj(i.type_object(t))).unwrap_or(Value::Null)))
     });
     interp.register_native(key(TYPE, "ToString()"), |i, a| {
         let id = described(i, a, 0)?;
-        let name = i.loader.registry.ty(id).full_name();
+        let name = type_text(i, id);
         Ok(Some(string_value(i, &name)))
     });
     interp.register_native(key(TYPE, "get_Namespace()"), |i, a| {
@@ -159,7 +201,9 @@ fn register_type(interp: &mut Interpreter) {
         Ok(Some(Value::I32(same_type(i, a)? as i32)))
     });
     interp.register_native(key(TYPE, "GetHashCode()"), |i, a| {
+        // Types that may compare equal hash alike: see `same_type`.
         let id = described(i, a, 0)?;
+        let id = i.loader.registry.framework_definition(id).unwrap_or(id);
         Ok(Some(Value::I32(id.0 as i32)))
     });
 
@@ -326,8 +370,38 @@ fn register_type(interp: &mut Interpreter) {
     });
     interp.register_native(key(TYPE, "GetConstructors()"), |i, a| {
         let id = described(i, a, 0)?;
-        let members = declared_methods(i, id, true);
+        let mut members = declared_methods(i, id, true);
+        members.retain(|m| {
+            let info = i.loader.registry.method(*m);
+            !info.is_static() && info.flags & 0x7 == 6
+        });
         Ok(Some(member_array(i, "ConstructorInfo", id, &members)))
+    });
+    // `GetConstructor(Type[])`: the public instance constructor whose
+    // parameters are exactly those types, or null.
+    interp.register_native(key(TYPE, "GetConstructor/1"), |i, a| {
+        let id = described(i, a, 0)?;
+        let handle = arg(i, a, 1)?.as_handle().filter(|h| !h.is_null()).ok_or_else(ExecutionError::null_reference)?;
+        let mut wanted = Vec::new();
+        for element in array_values(i, handle) {
+            match element.as_handle().filter(|h| !h.is_null()).and_then(|h| i.type_from_object(h)) {
+                Some(t) => wanted.push(t),
+                None => return Err(ExecutionError::exception(ClrExceptionKind::ArgumentNull, "Value cannot be null. (Parameter 'types')")),
+            }
+        }
+        let closed = i.loader.registry.ty(id).generic_args.clone();
+        for m in declared_methods(i, id, true) {
+            let info = i.loader.registry.method(m);
+            if info.is_static() || info.flags & 0x7 != 6 || info.name != ".ctor" || info.signature.params.len() != wanted.len() {
+                continue;
+            }
+            let (assembly, params) = (info.assembly, info.signature.params.clone());
+            let same = params.iter().zip(&wanted).all(|(sig, w)| i.loader.reflect_type_sig_in(assembly, sig, &closed) == Some(*w));
+            if same {
+                return Ok(Some(new_member(i, "ConstructorInfo", m.0, id)));
+            }
+        }
+        Ok(Some(Value::Null))
     });
     interp.register_native(key(TYPE, "GetMethod(string)"), |i, a| {
         let id = described(i, a, 0)?;
@@ -394,29 +468,26 @@ fn register_type(interp: &mut Interpreter) {
         });
     }
 
-    interp.register_native(key(TYPE, "GetFields()"), |i, a| {
-        let id = described(i, a, 0)?;
-        let members = declared_fields(i, id);
-        let ids: Vec<u32> = members.iter().map(|f| f.0).collect();
-        Ok(Some(id_array(i, "FieldInfo", id, &ids)))
-    });
-    interp.register_native(key(TYPE, "GetFields/1"), |i, a| {
-        let id = described(i, a, 0)?;
-        let members = declared_fields(i, id);
-        let ids: Vec<u32> = members.iter().map(|f| f.0).collect();
-        Ok(Some(id_array(i, "FieldInfo", id, &ids)))
-    });
-    interp.register_native(key(TYPE, "GetField(string)"), |i, a| {
-        let id = described(i, a, 0)?;
-        let name = arg_string_or_empty(i, a, 1)?;
-        match declared_fields(i, id)
-            .into_iter()
-            .find(|f| i.loader.registry.field(*f).name == name)
-        {
-            Some(f) => Ok(Some(new_member(i, "FieldInfo", f.0, id))),
-            None => Ok(Some(Value::Null)),
-        }
-    });
+    for member in ["GetFields()", "GetFields/1"] {
+        interp.register_native(key(TYPE, member), |i, a| {
+            let id = described(i, a, 0)?;
+            let flags = if a.len() > 1 { arg_i32(i, a, 1)? } else { PUBLIC_MEMBERS };
+            let ids: Vec<u32> = fields_of(i, id, flags).iter().map(|f| f.0).collect();
+            Ok(Some(id_array(i, "FieldInfo", id, &ids)))
+        });
+    }
+    for member in ["GetField(string)", "GetField/2"] {
+        interp.register_native(key(TYPE, member), |i, a| {
+            let id = described(i, a, 0)?;
+            let name = arg_string_or_empty(i, a, 1)?;
+            let flags = if a.len() > 2 { arg_i32(i, a, 2)? } else { PUBLIC_MEMBERS };
+            let found = fields_of(i, id, flags).into_iter().find(|f| i.loader.registry.field(*f).name == name);
+            Ok(Some(match found {
+                Some(f) => new_member(i, "FieldInfo", f.0, id),
+                None => Value::Null,
+            }))
+        });
+    }
 
     for member in ["GetCustomAttributes/1", "GetCustomAttributes/2"] {
         interp.register_native(key(TYPE, member), |i, a| {
@@ -434,6 +505,34 @@ fn register_type(interp: &mut Interpreter) {
         let instances = attribute_instances(i, assembly, token)?;
         Ok(Some(Value::I32(!matching(i, a, &instances).is_empty() as i32)))
     })
+}
+
+/// The full name as reflection spells it: `Ns.Outer+Nested`.
+pub(crate) fn outer_name(interp: &Interpreter, id: TypeId) -> String {
+    let ty = interp.loader.registry.ty(id);
+    // A nested type has no namespace of its own, so only those are searched.
+    if ty.namespace.is_empty() {
+        if let Some(name) = interp.loader.registry.nested_name(ty.generic_definition.unwrap_or(id)) {
+            return name.into();
+        }
+    }
+    ty.full_name()
+}
+
+/// `Type.ToString()`: the full name, with the type arguments in brackets.
+pub(crate) fn type_text(interp: &Interpreter, id: TypeId) -> String {
+    let ty = interp.loader.registry.ty(id);
+    if ty.kind == TypeKind::SzArray {
+        if let Some(element) = ty.element_type {
+            return format!("{}[]", type_text(interp, element));
+        }
+    }
+    let name = outer_name(interp, id);
+    if ty.generic_definition.is_none() || ty.generic_args.is_empty() || name.contains('[') {
+        return name;
+    }
+    let arguments: Vec<String> = ty.generic_args.iter().map(|t| type_text(interp, *t)).collect();
+    format!("{name}[{}]", arguments.join(","))
 }
 
 /// Narrows attribute instances to the requested type, when one was given.
@@ -534,7 +633,11 @@ fn same_type(interp: &mut Interpreter, args: &[Value]) -> ExecResult<bool> {
     let left = arg(interp, args, 0)?.as_handle();
     let right = arg(interp, args, 1)?.as_handle();
     Ok(match (left, right) {
-        (Some(a), Some(b)) => a == b,
+        (Some(a), Some(b)) if a == b => true,
+        (Some(a), Some(b)) => match (interp.type_from_object(a), interp.type_from_object(b)) {
+            (Some(a), Some(b)) => interp.loader.registry.same_type(a, b),
+            _ => false,
+        },
         _ => false,
     })
 }
@@ -558,9 +661,32 @@ fn declared_methods(interp: &Interpreter, type_id: TypeId, constructors: bool) -
         .collect()
 }
 
-fn declared_fields(interp: &Interpreter, type_id: TypeId) -> Vec<FieldId> {
-    let ty = interp.loader.registry.ty(type_id);
-    ty.instance_fields.iter().chain(&ty.static_fields).copied().collect()
+/// `BindingFlags.Public | Instance | Static`, what the overloads without flags use.
+const PUBLIC_MEMBERS: i32 = 4 | 8 | 16;
+
+/// The fields `GetFields(flags)` gives: a type's own, then what it inherits,
+/// which leaves out a base's private and static ones.
+fn fields_of(interp: &Interpreter, type_id: TypeId, flags: i32) -> Vec<FieldId> {
+    const DECLARED_ONLY: i32 = 2;
+    const FLATTEN: i32 = 64;
+    let registry = &interp.loader.registry;
+    let mut found = Vec::new();
+    for (level, t) in registry.base_chain(type_id).enumerate() {
+        if level > 0 && flags & DECLARED_ONLY != 0 {
+            break;
+        }
+        let ty = registry.ty(t);
+        for f in ty.instance_fields.iter().chain(&ty.static_fields) {
+            let info = registry.field(*f);
+            let access = info.flags & 0x7;
+            let visible = if access == 6 { flags & 16 != 0 } else { flags & 32 != 0 && (level == 0 || access > 1) };
+            let bound = if info.is_static { flags & 8 != 0 && (level == 0 || flags & FLATTEN != 0) } else { flags & 4 != 0 };
+            if visible && bound && !found.contains(f) {
+                found.push(*f);
+            }
+        }
+    }
+    found
 }
 
 /// Allocates a member handle: the id of what it describes, plus its type.
@@ -681,6 +807,139 @@ fn parameter_name(interp: &Interpreter, method: MethodId, position: usize) -> St
         .filter(|n| !n.is_empty())
         .cloned()
         .unwrap_or_else(|| format!("arg{position}"))
+}
+
+/// The construction of `declaring` that `reached` is or derives from.
+fn construction_of(interp: &Interpreter, reached: TypeId, declaring: TypeId) -> Option<TypeId> {
+    let registry = &interp.loader.registry;
+    registry.base_chain(reached).find(|t| *t == declaring || registry.ty(*t).generic_definition == Some(declaring))
+}
+
+/// What the declaring type's parameters are for a member handle: `T` is
+/// `Order` for a property reached through `typeof(Page<Order>)`.
+fn class_arguments(interp: &mut Interpreter, args: &[Value], declaring: TypeId) -> Vec<TypeId> {
+    let Some(handle) = arg(interp, args, 0).ok().and_then(|v| v.as_handle()).filter(|h| !h.is_null()) else { return Vec::new() };
+    let reached = TypeId(field(interp, handle, 1).as_i32().unwrap_or(-1) as u32);
+    if !reached.is_valid() || reached.index() >= interp.loader.registry.type_count() {
+        return Vec::new();
+    }
+    construction_of(interp, reached, declaring)
+        .map(|t| interp.loader.registry.ty(t).generic_args.clone())
+        .unwrap_or_default()
+}
+
+/// Visibility, accessors, defaults and interfaces: what a serializer asks
+/// before it writes or builds an object.
+fn register_descriptions(interp: &mut Interpreter) {
+    const TYPE: &str = "System.Type";
+    const ACCESS: u16 = 0x7;
+    const PUBLIC: u16 = 0x6;
+    for type_name in ["MethodInfo", "ConstructorInfo", "MethodBase"] {
+        let full: &'static str = Box::leak(format!("{REFLECT}.{type_name}").into_boxed_str());
+        interp.register_native(key(full, "get_IsPublic()"), |i, a| {
+            let id = MethodId(member_id(i, a)?);
+            Ok(Some(Value::I32((i.loader.registry.method(id).flags & ACCESS == PUBLIC) as i32)))
+        });
+        interp.register_native(key(full, "get_IsAbstract()"), |i, a| {
+            let id = MethodId(member_id(i, a)?);
+            Ok(Some(Value::I32(i.loader.registry.method(id).is_abstract() as i32)))
+        });
+    }
+    const FIELD: &str = "System.Reflection.FieldInfo";
+    interp.register_native(key(FIELD, "get_IsPublic()"), |i, a| {
+        let id = FieldId(member_id(i, a)?);
+        Ok(Some(Value::I32((i.loader.registry.field(id).flags & ACCESS == PUBLIC) as i32)))
+    });
+    interp.register_native(key(FIELD, "get_IsInitOnly()"), |i, a| {
+        let id = FieldId(member_id(i, a)?);
+        Ok(Some(Value::I32((i.loader.registry.field(id).flags & 0x20 != 0) as i32)))
+    });
+    interp.register_native(key(FIELD, "get_IsLiteral()"), |i, a| {
+        let id = FieldId(member_id(i, a)?);
+        Ok(Some(Value::I32(i.loader.registry.field(id).is_literal as i32)))
+    });
+
+    // `SetMethod` answers for a private accessor too; `GetSetMethod()` does not.
+    const PROPERTY: &str = "System.Reflection.PropertyInfo";
+    fn accessor(i: &mut Interpreter, a: &[Value], setter: bool, hidden: bool) -> ExecResult<Option<Value>> {
+        let id = PropertyId(member_id(i, a)?);
+        let property = i.loader.registry.property(id);
+        let declaring = property.declaring_type;
+        let method = if setter { property.setter } else { property.getter };
+        let method = method.filter(|m| hidden || i.loader.registry.method(*m).flags & ACCESS == PUBLIC);
+        Ok(Some(match method {
+            Some(m) => new_member(i, "MethodInfo", m.0, declaring),
+            None => Value::Null,
+        }))
+    }
+    interp.register_native(key(PROPERTY, "get_GetMethod()"), |i, a| accessor(i, a, false, true));
+    interp.register_native(key(PROPERTY, "get_SetMethod()"), |i, a| accessor(i, a, true, true));
+    interp.register_native(key(PROPERTY, "GetGetMethod()"), |i, a| accessor(i, a, false, false));
+    interp.register_native(key(PROPERTY, "GetSetMethod()"), |i, a| accessor(i, a, true, false));
+    interp.register_native(key(PROPERTY, "GetGetMethod/1"), |i, a| {
+        let hidden = arg_i32(i, a, 1)? != 0;
+        accessor(i, a, false, hidden)
+    });
+    interp.register_native(key(PROPERTY, "GetSetMethod/1"), |i, a| {
+        let hidden = arg_i32(i, a, 1)? != 0;
+        accessor(i, a, true, hidden)
+    });
+
+    const PARAMETER: &str = "System.Reflection.ParameterInfo";
+    fn default_of(i: &Interpreter, packed: u32) -> Option<(u8, Vec<u8>)> {
+        let (method, position) = unpack_parameter(packed);
+        let info = i.loader.registry.method(method);
+        i.loader.assembly(info.assembly).param_defaults.get(&(info.token.row(), position as u16)).cloned()
+    }
+    for member in ["get_HasDefaultValue()", "get_IsOptional()"] {
+        interp.register_native(key(PARAMETER, member), |i, a| {
+            let id = member_id(i, a)?;
+            Ok(Some(Value::I32(default_of(i, id).is_some() as i32)))
+        });
+    }
+    interp.register_native(key(PARAMETER, "get_DefaultValue()"), |i, a| {
+        use rustclr_core::metadata::signature::element_type as et;
+        let id = member_id(i, a)?;
+        let Some((element, bytes)) = default_of(i, id) else { return Ok(Some(Value::Null)) };
+        if element == et::STRING {
+            let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            return Ok(Some(string_value(i, &String::from_utf16_lossy(&units))));
+        }
+        let Some(value) = rustclr_core::loader::decode_constant(element, &bytes) else { return Ok(Some(Value::Null)) };
+        // Boxed as what the parameter is: an enum's default is the enum.
+        let (method, position) = unpack_parameter(id);
+        let info = i.loader.registry.method(method);
+        let (assembly, sig) = (info.assembly, info.signature.params.get(position).cloned());
+        let ty = sig.and_then(|s| i.loader.reflect_type_sig(assembly, &s));
+        let ty = ty.map(|t| i.loader.registry.ty(t).generic_args.first().copied().unwrap_or(t));
+        Ok(Some(crate::collections::box_for_object(i, value, ty)))
+    });
+
+    interp.register_native(key(TYPE, "GetInterfaces()"), |i, a| {
+        let id = described(i, a, 0)?;
+        let interfaces = i.loader.reflect_interfaces(id);
+        let objects: Vec<Value> = interfaces.into_iter().map(|t| Value::Obj(i.type_object(t))).collect();
+        let array = i.alloc_value_array(0);
+        i.heap.with_mut::<ClrArray, _>(array, |a| {
+            if let Some(v) = a.storage.values_mut() {
+                *v = objects;
+                a.dimensions = vec![v.len() as u32];
+            }
+        });
+        Ok(Some(Value::Obj(array)))
+    });
+    interp.register_native(key(TYPE, "GetConstructors/1"), |i, a| {
+        let id = described(i, a, 0)?;
+        let flags = arg_i32(i, a, 1)?;
+        let mut members = declared_methods(i, id, true);
+        members.retain(|m| {
+            let info = i.loader.registry.method(*m);
+            let visible = if info.flags & ACCESS == PUBLIC { 16 } else { 32 };
+            let binding = if info.is_static() { 8 } else { 4 };
+            flags & visible != 0 && flags & binding != 0
+        });
+        Ok(Some(member_array(i, "ConstructorInfo", id, &members)))
+    });
 }
 
 /// Packs a method id and a parameter position into one member id.
@@ -839,8 +1098,9 @@ fn register_members(interp: &mut Interpreter) {
         let info = i.loader.registry.method(method);
         let assembly = info.assembly;
         let signature = info.signature.params.get(position).cloned();
+        let closed = class_arguments(i, a, info.declaring_type);
         let resolved = signature
-            .and_then(|sig| i.loader.reflect_type_sig(assembly, &sig))
+            .and_then(|sig| i.loader.reflect_type_sig_in(assembly, &sig, &closed))
             .unwrap_or_else(|| i.loader.core().object);
         let handle = i.type_object(resolved);
         Ok(Some(Value::Obj(handle)))
@@ -879,6 +1139,8 @@ fn register_members(interp: &mut Interpreter) {
     interp.register_native(key(property, "get_PropertyType()"), |i, a| {
         let id = PropertyId(member_id(i, a)?);
         let property = i.loader.registry.property(id);
+        let closed = class_arguments(i, a, property.declaring_type);
+        let property = i.loader.registry.property(id);
         // The type comes from whichever accessor exists: a getter's return
         // type, or a setter's last parameter.
         // `reflect_type_sig` keeps type arguments and array element types, so
@@ -888,13 +1150,13 @@ fn register_members(interp: &mut Interpreter) {
                 let info = i.loader.registry.method(getter);
                 let assembly = info.assembly;
                 let sig = info.signature.return_type.clone();
-                i.loader.reflect_type_sig(assembly, &sig)
+                i.loader.reflect_type_sig_in(assembly, &sig, &closed)
             }
             (None, Some(setter)) => {
                 let info = i.loader.registry.method(setter);
                 let assembly = info.assembly;
                 let sig = info.signature.params.last().cloned();
-                sig.and_then(|s| i.loader.reflect_type_sig(assembly, &s))
+                sig.and_then(|s| i.loader.reflect_type_sig_in(assembly, &s, &closed))
             }
             (None, None) => None,
         };
@@ -911,12 +1173,13 @@ fn register_members(interp: &mut Interpreter) {
                     format!("property {} has no getter", property.name),
                 ));
             };
+            let declaring = property.declaring_type;
             let is_static = i.loader.registry.method(getter).is_static();
             let target = arg(i, a, 1).unwrap_or(Value::Null);
             // `GetValue` returns `object`: a value-typed property comes back
             // boxed, typed by the getter's signature.
             let receiver_type = target.as_handle().filter(|h| !h.is_null()).and_then(|h| i.type_of(h));
-            let args = if is_static { Vec::new() } else { vec![target] };
+            let args = if is_static { Vec::new() } else { vec![receiver_of(i, target)] };
             let value = i.invoke(getter, args)?.unwrap_or(Value::Null);
             let info = i.loader.registry.method(getter);
             let (ret, owner) = (info.signature.return_type.clone(), info.assembly);
@@ -924,8 +1187,9 @@ fn register_members(interp: &mut Interpreter) {
             // n-th type argument.
             let hint = match ret.unwrap_modifiers() {
                 rustclr_core::metadata::TypeSig::Var(n) => receiver_type
+                    .and_then(|t| construction_of(i, t, declaring))
                     .and_then(|t| i.loader.registry.ty(t).generic_args.get(*n as usize).copied()),
-                _ => i.loader.resolve_type_sig(i.loader.assembly(owner), &ret),
+                _ => i.loader.reflect_type_sig(owner, &ret),
             };
             Ok(Some(crate::collections::box_for_object(i, value, hint)))
         });
@@ -941,20 +1205,14 @@ fn register_members(interp: &mut Interpreter) {
                 ));
             };
             let is_static = i.loader.registry.method(setter).is_static();
+            let declaring = property.declaring_type;
             let target = arg(i, a, 1).unwrap_or(Value::Null);
             let mut value = arg(i, a, 2).unwrap_or(Value::Null);
-            // A boxed primitive must be unboxed before it reaches a setter that
-            // takes one, or every later read comes back zero — the same trap
-            // `MethodInfo.Invoke` fell into.
-            // A boxed primitive must be unboxed before it reaches a setter
-            // that takes one, or every later read comes back zero — the same
-            // trap `MethodInfo.Invoke` fell into.
-            value = unbox(i, value);
-            // A `T?` setter takes a Nullable struct, not the bare value.
             if let Some(param) = i.loader.registry.method(setter).signature.params.first().cloned() {
                 let owner = i.loader.registry.method(setter).assembly;
-                value = wrap_nullable(i, &param, owner, value);
+                value = as_member_argument(i, &param, owner, (&target, declaring), value);
             }
+            let target = receiver_of(i, target);
             let args = if is_static { vec![value] } else { vec![target, value] };
             i.invoke(setter, args)?;
             Ok(None)
@@ -962,6 +1220,7 @@ fn register_members(interp: &mut Interpreter) {
     }
 
     register_assembly(interp);
+    register_descriptions(interp);
 
     let field_type: &'static str = Box::leak(format!("{REFLECT}.FieldInfo").into_boxed_str());
     interp.register_native(key(field_type, "get_Name()"), |i, a| {
@@ -978,7 +1237,8 @@ fn register_members(interp: &mut Interpreter) {
         let info = i.loader.registry.field(id);
         let (sig, declaring) = (info.signature.clone(), info.declaring_type);
         let assembly = i.loader.registry.ty(declaring).assembly;
-        let resolved = i.loader.reflect_type_sig(assembly, &sig).unwrap_or_else(|| i.loader.core().object);
+        let closed = class_arguments(i, a, declaring);
+        let resolved = i.loader.reflect_type_sig_in(assembly, &sig, &closed).unwrap_or_else(|| i.loader.core().object);
         let handle = i.type_object(resolved);
         Ok(Some(Value::Obj(handle)))
     });
@@ -990,9 +1250,11 @@ fn register_members(interp: &mut Interpreter) {
     });
     interp.register_native(key(field_type, "GetValue(object)"), |i, a| {
         let id = FieldId(member_id(i, a)?);
+        let receiver_type = arg(i, a, 1).ok().and_then(|v| v.as_handle()).filter(|h| !h.is_null()).and_then(|h| i.type_of(h));
         let info = i.loader.registry.field(id);
         let sig = info.signature.clone();
-        let owner = i.loader.registry.ty(info.declaring_type).assembly;
+        let declaring = info.declaring_type;
+        let owner = i.loader.registry.ty(declaring).assembly;
         let value = if info.is_static {
             i.loader.static_value(id).clone()
         } else {
@@ -1000,23 +1262,31 @@ fn register_members(interp: &mut Interpreter) {
                 .as_handle()
                 .filter(|h| !h.is_null())
                 .ok_or_else(ExecutionError::null_reference)?;
-            let slot = field_slot(i, target, id)?;
-            field(i, target, slot)
+            match boxed_field(i, target, id) {
+                Some(r) => i.load_indirect_public(r)?,
+                None => {
+                    let slot = field_slot(i, target, id)?;
+                    field(i, target, slot)
+                }
+            }
         };
         // `GetValue` returns `object`, so a value-typed field comes back boxed.
-        let hint = i.loader.resolve_type_sig(i.loader.assembly(owner), &sig);
+        let hint = match sig.unwrap_modifiers() {
+            rustclr_core::metadata::TypeSig::Var(n) => receiver_type
+                .and_then(|t| construction_of(i, t, declaring))
+                .and_then(|t| i.loader.registry.ty(t).generic_args.get(*n as usize).copied()),
+            _ => i.loader.reflect_type_sig(owner, &sig),
+        };
         Ok(Some(crate::collections::box_for_object(i, value, hint)))
     });
     interp.register_native(key(field_type, "SetValue(object,object)"), |i, a| {
         let id = FieldId(member_id(i, a)?);
-        // `SetValue` takes `object`, so an `int` arrives boxed. The field slot
-        // holds the value, not the box — storing the box would make every
-        // later read of that field return zero.
         let value = arg(i, a, 2)?;
-        let value = unbox(i, value);
         let field_sig = i.loader.registry.field(id).signature.clone();
-        let owner = i.loader.registry.ty(i.loader.registry.field(id).declaring_type).assembly;
-        let value = wrap_nullable(i, &field_sig, owner, value);
+        let declaring = i.loader.registry.field(id).declaring_type;
+        let owner = i.loader.registry.ty(declaring).assembly;
+        let target = arg(i, a, 1).unwrap_or(Value::Null);
+        let value = as_member_argument(i, &field_sig, owner, (&target, declaring), value);
         if i.loader.registry.field(id).is_static {
             i.loader.set_static(id, value);
             return Ok(None);
@@ -1025,6 +1295,10 @@ fn register_members(interp: &mut Interpreter) {
             .as_handle()
             .filter(|h| !h.is_null())
             .ok_or_else(ExecutionError::null_reference)?;
+        if let Some(r) = boxed_field(i, target, id) {
+            i.store_indirect_public(r, value)?;
+            return Ok(None);
+        }
         let slot = field_slot(i, target, id)?;
         set_field(i, target, slot, value);
         Ok(None)
@@ -1072,16 +1346,92 @@ fn invoke_method(interp: &mut Interpreter, args: &[Value]) -> ExecResult<Option<
         if target.is_null() {
             return Err(ExecutionError::null_reference());
         }
-        call_args.push(target);
+        call_args.push(receiver_of(interp, target));
     }
-    // `Invoke` takes `object[]`, so an `int` argument arrives boxed. The method
-    // itself expects the value, not the box — passing the box through would
-    // hand a primitive parameter a reference and quietly compute nonsense.
-    call_args.extend(supplied.into_iter().map(|v| unbox(interp, v)));
-    interp.invoke(id, call_args)
+    call_args.extend(as_arguments(interp, id, supplied));
+    let info = interp.loader.registry.method(id);
+    let (ret, owner) = (info.signature.return_type.clone(), info.assembly);
+    let Some(value) = interp.invoke(id, call_args)? else { return Ok(Some(Value::Null)) };
+    let hint = interp.loader.reflect_type_sig(owner, &ret);
+    Ok(Some(crate::collections::box_for_object(interp, value, hint)))
 }
 
-/// Unwraps a boxed primitive, leaving anything else alone.
+/// What a method found by reflection runs on: a boxed struct is called through
+/// a pointer into its box, so a setter's write lands there.
+fn receiver_of(interp: &Interpreter, target: Value) -> Value {
+    match target {
+        Value::Obj(h) if interp.heap.with::<rustclr_core::ClrBox, _>(h, |_| ()).is_some() => {
+            Value::Ref(rustclr_core::ByRef::Boxed { object: h })
+        }
+        other => other,
+    }
+}
+
+/// A field of a boxed struct.
+fn boxed_field(interp: &Interpreter, target: Handle, field: FieldId) -> Option<rustclr_core::ByRef> {
+    interp.heap.with::<rustclr_core::ClrBox, _>(target, |_| ())?;
+    let slot = interp.loader.registry.field(field).slot;
+    Some(rustclr_core::ByRef::StructField { base: Box::new(rustclr_core::ByRef::Boxed { object: target }), slot })
+}
+
+/// Reflection passes `object`, so an `int` arrives boxed. A parameter or field
+/// of a value type holds the value itself — passing the box through would hand
+/// it a reference and quietly compute nonsense — while one declared as
+/// `object`, a class or an interface keeps the box, which knows its type.
+pub(crate) fn as_argument(interp: &Interpreter, sig: &rustclr_core::metadata::TypeSig, owner: AssemblyId, value: Value) -> Value {
+    use rustclr_core::metadata::TypeSig as T;
+    match sig.unwrap_modifiers() {
+        T::Object | T::Class(_) | T::GenericInst { is_value_type: false, .. } => value,
+        _ => {
+            let value = unbox(interp, value);
+            wrap_nullable(interp, sig, owner, value)
+        }
+    }
+}
+
+/// [`as_argument`] for a member whose type may be the class's own `T`, which
+/// only the object it is set on knows: the `T?` of an `Input<decimal?>` holds
+/// the two-field struct, and an `object` keeps its box.
+fn as_member_argument(
+    interp: &Interpreter,
+    sig: &rustclr_core::metadata::TypeSig,
+    owner: AssemblyId,
+    (target, declaring): (&Value, TypeId),
+    value: Value,
+) -> Value {
+    if let rustclr_core::metadata::TypeSig::Var(n) = sig.unwrap_modifiers() {
+        let argument = target
+            .as_handle()
+            .filter(|h| !h.is_null())
+            .and_then(|h| interp.type_of(h))
+            .and_then(|t| construction_of(interp, t, declaring))
+            .and_then(|t| interp.loader.registry.ty(t).generic_args.get(*n as usize).copied());
+        if let Some(argument) = argument {
+            let ty = interp.loader.registry.ty(argument);
+            if ty.is_named("System", "Nullable`1") {
+                let nullable = ty.generic_definition.unwrap_or(argument);
+                return nullable_of(nullable, unbox(interp, value));
+            }
+            return if ty.kind.is_value_like() { unbox(interp, value) } else { value };
+        }
+    }
+    as_argument(interp, sig, owner, value)
+}
+
+/// [`as_argument`] for every argument of a method.
+pub(crate) fn as_arguments(interp: &Interpreter, method: MethodId, supplied: Vec<Value>) -> Vec<Value> {
+    let info = interp.loader.registry.method(method);
+    let (params, owner) = (info.signature.params.clone(), info.assembly);
+    supplied
+        .into_iter()
+        .enumerate()
+        .map(|(n, v)| match params.get(n) {
+            Some(sig) => as_argument(interp, sig, owner, v),
+            None => unbox(interp, v),
+        })
+        .collect()
+}
+
 /// A value written into a `Nullable<T>` slot through reflection arrives as
 /// the bare `T` (or null, from a boxed `T?` without a value). The slot holds
 /// the two-field struct, so wrap it; without this `HasValue` reads false for a
@@ -1099,7 +1449,11 @@ fn wrap_nullable(interp: &Interpreter, sig: &rustclr_core::metadata::TypeSig, ow
             == Some(nullable),
         _ => false,
     };
-    if !is_nullable || matches!(value, Value::Struct(_)) {
+    if is_nullable { nullable_of(nullable, value) } else { value }
+}
+
+fn nullable_of(nullable: TypeId, value: Value) -> Value {
+    if matches!(&value, Value::Struct(s) if s.type_id == nullable) {
         return value;
     }
     let has_value = !value.is_null();
@@ -1109,6 +1463,7 @@ fn wrap_nullable(interp: &Interpreter, sig: &rustclr_core::metadata::TypeSig, ow
     }))
 }
 
+/// Unwraps a boxed primitive, leaving anything else alone.
 fn unbox(interp: &Interpreter, value: Value) -> Value {
     match &value {
         Value::Obj(h) => interp
@@ -1128,8 +1483,10 @@ fn register_activator(interp: &mut Interpreter) {
     // which after erasure arrives with no argument at all — so the type comes
     // from the binding key the loader chose for the instantiation.
     interp.register_native(key(ACTIVATOR, "CreateInstance/1"), |i, a| {
+        // Declared `object`, so a value type comes back boxed as itself.
         let id = described(i, a, 0)?;
-        Ok(Some(construct(i, id)?))
+        let made = construct(i, id)?;
+        Ok(Some(crate::collections::box_for_object(i, made, Some(id))))
     });
     // `new T()` inside generic code: the instantiation this call went
     // through carries `T` — resolved from the caller's frame when the caller
@@ -1256,36 +1613,154 @@ impl<'a> Blob<'a> {
     }
 }
 
-/// Reads one argument of the given signature type.
-///
-/// Returns `None` for a shape this runtime does not decode — arrays, `Type`
-/// arguments and boxed objects. The caller abandons the whole attribute rather
-/// than constructing it with a wrong value in that slot.
-fn read_argument(
-    interp: &mut Interpreter,
-    blob: &mut Blob<'_>,
-    signature: &rustclr_core::metadata::TypeSig,
-) -> Option<Value> {
+/// What an attribute argument is, which decides how many bytes it takes.
+/// The constructor's signature says it for a positional argument; the blob
+/// itself does for a named or a boxed one.
+enum ArgumentKind {
+    Primitive(Primitive),
+    String,
+    Type,
+    /// Declared `object`: the blob carries the kind, then the value.
+    Object,
+    Enum(TypeId, Primitive),
+    Array(Box<ArgumentKind>),
+}
+
+impl ArgumentKind {
+    fn of(interp: &Interpreter, assembly: AssemblyId, signature: &rustclr_core::metadata::TypeSig) -> Option<Self> {
+        use rustclr_core::metadata::TypeSig as T;
+        let sig = signature.unwrap_modifiers();
+        Some(match sig {
+            T::String => Self::String,
+            T::Object => Self::Object,
+            // The only class an attribute argument can be.
+            T::Class(_) => Self::Type,
+            T::SzArray(element) => Self::Array(Box::new(Self::of(interp, assembly, element)?)),
+            T::ValueType(_) => {
+                let ty = interp.loader.resolve_type_sig(interp.loader.assembly(assembly), sig)?;
+                Self::Enum(ty, crate::runtime::enum_underlying(interp, ty).unwrap_or(Primitive::Int32))
+            }
+            _ => Self::Primitive(primitive_of(sig)?),
+        })
+    }
+
+    /// The kind an element-type byte (and what follows it) denotes.
+    fn read(interp: &Interpreter, blob: &mut Blob<'_>) -> Option<Self> {
+        let element = blob.u8()?;
+        Some(match element {
+            0x0E => Self::String,
+            0x1D => Self::Array(Box::new(Self::read(interp, blob)?)),
+            0x50 => Self::Type,
+            0x51 => Self::Object,
+            0x55 => {
+                let ty = type_named(interp, &blob.string()??)?;
+                Self::Enum(ty, crate::runtime::enum_underlying(interp, ty).unwrap_or(Primitive::Int32))
+            }
+            _ => Self::Primitive(primitive_of(&element_signature(element)?)?),
+        })
+    }
+
+    /// The type a value of this kind boxes to, and an array of it holds.
+    fn type_id(&self, interp: &Interpreter) -> TypeId {
+        match self {
+            Self::Primitive(p) => interp.loader.primitive_type(*p),
+            Self::Enum(ty, _) => *ty,
+            Self::String => interp.loader.core().string,
+            Self::Type => interp
+                .loader
+                .registry
+                .find_type_by_name("System.Type")
+                .unwrap_or(interp.loader.core().object),
+            Self::Object | Self::Array(_) => interp.loader.core().object,
+        }
+    }
+}
+
+fn primitive_of(sig: &rustclr_core::metadata::TypeSig) -> Option<Primitive> {
     use rustclr_core::metadata::TypeSig as T;
-    Some(match signature.unwrap_modifiers() {
-        T::Boolean => Value::I32((blob.u8()? != 0) as i32),
-        T::I1 => Value::I32(blob.u8()? as i8 as i32),
-        T::U1 => Value::I32(blob.u8()? as i32),
-        T::Char | T::U2 => Value::I32(blob.u16()? as i32),
-        T::I2 => Value::I32(blob.u16()? as i16 as i32),
-        T::I4 => Value::I32(i32::from_le_bytes(blob.take(4)?.try_into().ok()?)),
-        T::U4 => Value::I32(u32::from_le_bytes(blob.take(4)?.try_into().ok()?) as i32),
-        T::I8 | T::U8 => Value::I64(i64::from_le_bytes(blob.take(8)?.try_into().ok()?)),
-        T::R4 => Value::F(f32::from_le_bytes(blob.take(4)?.try_into().ok()?) as f64),
-        T::R8 => Value::F(f64::from_le_bytes(blob.take(8)?.try_into().ok()?)),
-        T::String => match blob.string()? {
+    Some(match sig {
+        T::Boolean => Primitive::Boolean,
+        T::Char => Primitive::Char,
+        T::I1 => Primitive::SByte,
+        T::U1 => Primitive::Byte,
+        T::I2 => Primitive::Int16,
+        T::U2 => Primitive::UInt16,
+        T::I4 => Primitive::Int32,
+        T::U4 => Primitive::UInt32,
+        T::I8 => Primitive::Int64,
+        T::U8 => Primitive::UInt64,
+        T::R4 => Primitive::Single,
+        T::R8 => Primitive::Double,
+        _ => return None,
+    })
+}
+
+/// A type by the name a blob gives it: `Ns.Outer+Inner, Assembly, Version=...`.
+/// Type arguments are dropped, so `List<int>` answers the open `List<T>`.
+fn type_named(interp: &Interpreter, name: &str) -> Option<TypeId> {
+    let name = name.split(['[', ',']).next()?.trim();
+    interp.loader.registry.find_type_by_name(name)
+}
+
+/// Reads one argument.
+///
+/// Returns `None` for a shape this runtime does not decode, and for a type it
+/// does not have. The caller abandons the whole attribute rather than
+/// constructing it with a wrong value in that slot.
+fn read_argument(interp: &mut Interpreter, blob: &mut Blob<'_>, kind: &ArgumentKind) -> Option<Value> {
+    Some(match kind {
+        ArgumentKind::Primitive(p) | ArgumentKind::Enum(_, p) => match p {
+            Primitive::Boolean => Value::I32((blob.u8()? != 0) as i32),
+            Primitive::SByte => Value::I32(blob.u8()? as i8 as i32),
+            Primitive::Byte => Value::I32(blob.u8()? as i32),
+            Primitive::Char | Primitive::UInt16 => Value::I32(blob.u16()? as i32),
+            Primitive::Int16 => Value::I32(blob.u16()? as i16 as i32),
+            Primitive::Int32 | Primitive::UInt32 => Value::I32(i32::from_le_bytes(blob.take(4)?.try_into().ok()?)),
+            Primitive::Int64 | Primitive::UInt64 => Value::I64(i64::from_le_bytes(blob.take(8)?.try_into().ok()?)),
+            Primitive::Single => Value::F(f32::from_le_bytes(blob.take(4)?.try_into().ok()?) as f64),
+            Primitive::Double => Value::F(f64::from_le_bytes(blob.take(8)?.try_into().ok()?)),
+            _ => return None,
+        },
+        ArgumentKind::String => match blob.string()? {
             Some(text) => string_value(interp, &text),
             None => Value::Null,
         },
-        // An enum argument is encoded as its underlying type. Only the common
-        // 32-bit case is decoded; anything else is refused rather than guessed.
-        T::ValueType(_) => Value::I32(i32::from_le_bytes(blob.take(4)?.try_into().ok()?)),
-        _ => return None,
+        ArgumentKind::Type => match blob.string()? {
+            Some(name) => {
+                let ty = type_named(interp, &name)?;
+                Value::Obj(interp.type_object(ty))
+            }
+            None => Value::Null,
+        },
+        ArgumentKind::Object => {
+            let actual = ArgumentKind::read(interp, blob)?;
+            let value = read_argument(interp, blob, &actual)?;
+            match actual {
+                ArgumentKind::Primitive(_) | ArgumentKind::Enum(..) => {
+                    let ty = actual.type_id(interp);
+                    Value::Obj(interp.box_value(ty, value))
+                }
+                _ => value,
+            }
+        }
+        ArgumentKind::Array(element) => {
+            let count = u32::from_le_bytes(blob.take(4)?.try_into().ok()?);
+            if count == u32::MAX {
+                return Some(Value::Null);
+            }
+            let mut values = Vec::new();
+            for _ in 0..count {
+                values.push(read_argument(interp, blob, element)?);
+            }
+            let ty = element.type_id(interp);
+            let array = interp.alloc_array(ty, values.len());
+            interp.heap.with_mut::<ClrArray, _>(array, |a| {
+                for (n, v) in values.iter().enumerate() {
+                    a.storage.set(n, v);
+                }
+            });
+            Value::Obj(array)
+        }
     })
 }
 
@@ -1313,8 +1788,12 @@ fn attribute_instances(
 
         let mut arguments = Vec::with_capacity(parameters.len());
         let mut decoded = true;
+        // The signature's tokens belong to the assembly that declared the
+        // attribute, not the one that applied it.
+        let owner = interp.loader.registry.ty(declaring).assembly;
         for parameter in &parameters {
-            match read_argument(interp, &mut blob, parameter) {
+            let kind = ArgumentKind::of(interp, owner, parameter);
+            match kind.and_then(|k| read_argument(interp, &mut blob, &k)) {
                 Some(v) => arguments.push(v),
                 None => {
                     decoded = false;
@@ -1336,12 +1815,18 @@ fn attribute_instances(
         call_args.extend(arguments);
         // A framework attribute has no managed constructor; its arguments are
         // still decoded, there is simply nothing to run.
-        if is_managed {
-            interp.invoke(attribute.constructor, call_args)?;
-        }
-
-        apply_named_arguments(interp, &mut blob, instance);
+        //
+        // Everything built so far is reachable only from here while the
+        // constructor and the setters run.
         out.push(Value::Obj(instance));
+        let roots: Vec<Value> = out.iter().chain(call_args.iter()).cloned().collect();
+        interp.with_roots(&roots, |interp| {
+            if is_managed {
+                interp.invoke(attribute.constructor, call_args)?;
+            }
+            apply_named_arguments(interp, &mut blob, instance);
+            Ok::<_, ExecutionError>(())
+        })?;
     }
     Ok(out)
 }
@@ -1356,13 +1841,11 @@ fn apply_named_arguments(interp: &mut Interpreter, blob: &mut Blob<'_>, instance
 
     for _ in 0..count {
         let Some(kind) = blob.u8() else { return };
-        let Some(element) = blob.u8() else { return };
-        let Some(Some(name)) = blob.string() else { return };
-
         // An unreadable element type means the rest of the blob cannot be
         // located either, so stop rather than misread what follows.
-        let Some(signature) = element_signature(element) else { return };
-        let Some(value) = read_argument(interp, blob, &signature) else { return };
+        let Some(argument) = ArgumentKind::read(interp, blob) else { return };
+        let Some(Some(name)) = blob.string() else { return };
+        let Some(value) = read_argument(interp, blob, &argument) else { return };
 
         match kind {
             FIELD => {
@@ -1380,14 +1863,13 @@ fn apply_named_arguments(interp: &mut Interpreter, blob: &mut Blob<'_>, instance
                 // A property is set through its accessor, so the attribute's
                 // own logic runs rather than being bypassed.
                 let setter = format!("set_{name}");
-                let method = interp
-                    .loader
-                    .registry
-                    .ty(type_id)
-                    .methods
-                    .iter()
-                    .copied()
-                    .find(|m| interp.loader.registry.method(*m).name == setter);
+                // Often inherited: `ErrorMessage` belongs to the base of every
+                // validation attribute.
+                let registry = &interp.loader.registry;
+                let method = registry
+                    .base_chain(type_id)
+                    .flat_map(|t| registry.ty(t).methods.iter().copied())
+                    .find(|m| registry.method(*m).name == setter);
                 if let Some(method) = method {
                     let _ = interp.invoke(method, vec![Value::Obj(instance), value]);
                 }

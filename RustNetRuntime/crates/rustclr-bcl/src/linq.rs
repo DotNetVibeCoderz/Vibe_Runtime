@@ -31,11 +31,11 @@
 
 use crate::collections::{
     as_number, elements, field, field_handle, invalid_operation, named_type, new_list,
-    sequence_values, set_field, value_hash, values_equal, with_values,
+    sequence_values, set_field, value_hash, with_values,
 };
 use crate::support::*;
 use rustclr_core::{
-    ClrArray, ClrDelegate, ClrString, ExecResult, ExecutionError, Interpreter, Value,
+    ClrArray, ClrDelegate, ExecResult, ExecutionError, Interpreter, Value,
 };
 use rustclr_gc::Handle;
 
@@ -57,6 +57,7 @@ pub fn register(interp: &mut Interpreter) {
     register_grouping(interp);
     register_conversions(interp);
     register_generators(interp);
+    crate::linq_keys::register(interp);
 }
 
 // -- calling back into managed code ------------------------------------------
@@ -214,17 +215,6 @@ fn register_filters(interp: &mut Interpreter) {
         Ok(Some(new_list(i, out)))
     });
 
-    interp.register_native(key("Distinct/1"), |i, a| {
-        let items = source(i, a, 0);
-        let mut out: Vec<Value> = Vec::new();
-        for item in items {
-            if !out.iter().any(|seen| values_equal(i, seen, &item)) {
-                out.push(item);
-            }
-        }
-        Ok(Some(new_list(i, out)))
-    });
-
     interp.register_native(key("Reverse/1"), |i, a| {
         let mut items = source(i, a, 0);
         items.reverse();
@@ -304,14 +294,6 @@ fn register_aggregates(interp: &mut Interpreter) {
             }
         }
         Ok(Some(Value::I32(1)))
-    });
-
-    interp.register_native(key("Contains/2"), |i, a| {
-        let items = source(i, a, 0);
-        let needle = arg(i, a, 1)?;
-        Ok(Some(Value::I32(
-            items.iter().any(|v| values_equal(i, v, &needle)) as i32,
-        )))
     });
 
     interp.register_native(key("Sum/1"), |i, a| {
@@ -439,48 +421,12 @@ fn extreme(
     }
     let mut best = items[0].clone();
     for item in items.into_iter().skip(1) {
-        let order = compare(interp, &item, &best)?;
+        let order = crate::collections::compare_values(interp, &item, &best)?;
         if (smallest && order < 0) || (!smallest && order > 0) {
             best = item;
         }
     }
     Ok(Some(best))
-}
-
-/// Ordering for LINQ: numbers numerically, strings ordinally.
-///
-/// Anything else is refused rather than ordered arbitrarily — a silently wrong
-/// sort is far harder to notice than a failed one.
-pub(crate) fn compare(interp: &Interpreter, x: &Value, y: &Value) -> ExecResult<i32> {
-    if crate::decimal::is_decimal(interp, x) && crate::decimal::is_decimal(interp, y) {
-        return Ok(crate::decimal::decode(x).cmp(&crate::decimal::decode(y)) as i32);
-    }
-    if let (Some(a), Some(b)) = (as_number(x), as_number(y)) {
-        return Ok(match a.partial_cmp(&b) {
-            Some(core::cmp::Ordering::Less) => -1,
-            Some(core::cmp::Ordering::Greater) => 1,
-            _ => 0,
-        });
-    }
-    if let (Value::Obj(a), Value::Obj(b)) = (x, y) {
-        if let (Some(sa), Some(sb)) = (
-            interp.heap.with::<ClrString, _>(*a, |s| s.units.clone()),
-            interp.heap.with::<ClrString, _>(*b, |s| s.units.clone()),
-        ) {
-            return Ok(match sa.cmp(&sb) {
-                core::cmp::Ordering::Less => -1,
-                core::cmp::Ordering::Greater => 1,
-                core::cmp::Ordering::Equal => 0,
-            });
-        }
-    }
-    if matches!(x, Value::Null) && matches!(y, Value::Null) {
-        return Ok(0);
-    }
-    Err(invalid_operation(
-        "ordering on this runtime compares numbers and strings; \
-         for any other key type supply a comparer, which is not yet supported",
-    ))
 }
 
 // -- element access ----------------------------------------------------------
@@ -622,6 +568,11 @@ fn order_by(
     for item in &items {
         keys.push(call(interp, &selector, &[item.clone()])?);
     }
+    // Sorting happens when the result is read, where an error has nowhere to
+    // go. A key that cannot be ordered shows on the first comparison.
+    if let [first, second, ..] = &keys[..] {
+        crate::collections::compare_values(interp, first, second)?;
+    }
     let key_array = interp.alloc_value_array(0);
     with_values(interp, key_array, |v| *v = keys);
 
@@ -671,62 +622,25 @@ pub(crate) fn ordered_values(interp: &mut Interpreter, handle: Handle) -> Vec<Va
         .collect();
     let descending: Vec<bool> = flags.iter().map(truthy).collect();
 
-    let mut order: Vec<usize> = (0..items.len()).collect();
-    // A comparison that cannot be made leaves the order untouched rather than
-    // panicking inside the sort.
-    order.sort_by(|a, b| {
+    let order: Vec<Value> = (0..items.len()).map(|n| Value::I32(n as i32)).collect();
+    let sorted = crate::collections::merge_sort_by(interp, order.clone(), &mut |i, a, b| {
+        let (a, b) = (a.as_i32().unwrap_or(0) as usize, b.as_i32().unwrap_or(0) as usize);
         for (level, key_values) in keys.iter().enumerate() {
-            let (Some(ka), Some(kb)) = (key_values.get(*a), key_values.get(*b)) else {
-                continue;
-            };
-            let Ok(result) = compare(interp, ka, kb) else { continue };
-            if result != 0 {
-                let ordering = if result < 0 {
-                    core::cmp::Ordering::Less
-                } else {
-                    core::cmp::Ordering::Greater
-                };
-                return if descending.get(level).copied().unwrap_or(false) {
-                    ordering.reverse()
-                } else {
-                    ordering
-                };
+            let (Some(ka), Some(kb)) = (key_values.get(a), key_values.get(b)) else { continue };
+            let result = crate::collections::compare_values(i, ka, kb)?.cmp(&0);
+            if result.is_ne() {
+                return Ok(if descending.get(level).copied().unwrap_or(false) { result.reverse() } else { result });
             }
         }
-        core::cmp::Ordering::Equal
+        Ok(core::cmp::Ordering::Equal)
     });
-
-    order.into_iter().filter_map(|i| items.get(i).cloned()).collect()
+    // `order_by` has already refused keys that cannot be compared.
+    sorted.unwrap_or(order).into_iter().filter_map(|n| items.get(n.as_i32()? as usize).cloned()).collect()
 }
 
 // -- grouping ----------------------------------------------------------------
 
 fn register_grouping(interp: &mut Interpreter) {
-    interp.register_native(key("GroupBy/2"), |i, a| {
-        let items = source(i, a, 0);
-        let selector = a.get(1).cloned().unwrap_or(Value::Null);
-
-        // Groups are emitted in first-appearance order, as .NET does.
-        let mut keys: Vec<Value> = Vec::new();
-        let mut buckets: Vec<Vec<Value>> = Vec::new();
-        for item in items {
-            let k = call(i, &selector, &[item.clone()])?;
-            match keys.iter().position(|existing| values_equal(i, existing, &k)) {
-                Some(index) => buckets[index].push(item),
-                None => {
-                    keys.push(k);
-                    buckets.push(vec![item]);
-                }
-            }
-        }
-
-        let mut groups = Vec::with_capacity(keys.len());
-        for (k, members) in keys.into_iter().zip(buckets) {
-            groups.push(new_grouping(i, k, members));
-        }
-        Ok(Some(new_list(i, groups)))
-    });
-
     interp.register_native("System.Linq.Grouping`2::get_Key()", |i, a| {
         let this = arg_handle(i, a, 0)?;
         Ok(Some(field(i, this, 0)))
@@ -744,7 +658,7 @@ fn register_grouping(interp: &mut Interpreter) {
     });
 }
 
-fn new_grouping(interp: &mut Interpreter, k: Value, members: Vec<Value>) -> Value {
+pub(crate) fn new_grouping(interp: &mut Interpreter, k: Value, members: Vec<Value>) -> Value {
     let Some(type_id) = interp.loader.registry.find_type_by_name("System.Linq.Grouping`2") else {
         return Value::Null;
     };
@@ -773,48 +687,6 @@ fn register_conversions(interp: &mut Interpreter) {
         with_values(i, array, |v| *v = items);
         Ok(Some(Value::Obj(array)))
     });
-
-    interp.register_native(key("ToHashSet/1"), |i, a| {
-        let items = source(i, a, 0);
-        let mut out: Vec<Value> = Vec::new();
-        for item in items {
-            if !out.iter().any(|seen| values_equal(i, seen, &item)) {
-                out.push(item);
-            }
-        }
-        Ok(Some(new_list(i, out)))
-    });
-
-    // `ToDictionary(keySelector)` and `ToDictionary(keySelector, valueSelector)`.
-    interp.register_native(key("ToDictionary/2"), |i, a| to_dictionary(i, a, false));
-    interp.register_native(key("ToDictionary/3"), |i, a| to_dictionary(i, a, true));
-}
-
-fn to_dictionary(
-    interp: &mut Interpreter,
-    args: &[Value],
-    with_value_selector: bool,
-) -> ExecResult<Option<Value>> {
-    let items = source(interp, args, 0);
-    let key_selector = args.get(1).cloned().unwrap_or(Value::Null);
-    let value_selector = args.get(2).cloned().unwrap_or(Value::Null);
-
-    let Some(type_id) = named_type(interp, "Dictionary`2") else {
-        return Ok(Some(Value::Null));
-    };
-    let handle = interp.alloc_object(type_id);
-    crate::collections::reset_dictionary(interp, handle);
-
-    for item in items {
-        let k = call(interp, &key_selector, &[item.clone()])?;
-        let v = if with_value_selector {
-            call(interp, &value_selector, &[item])?
-        } else {
-            item
-        };
-        crate::collections::dictionary_set(interp, handle, k, v);
-    }
-    Ok(Some(Value::Obj(handle)))
 }
 
 // -- generators --------------------------------------------------------------

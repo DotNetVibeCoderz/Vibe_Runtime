@@ -26,10 +26,10 @@ pub fn register(interp: &mut Interpreter) {
         let h = arg_handle(i, a, 0)?;
         let index = arg_i32(i, a, 1)?;
         let unit = i
-            .heap.with::<ClrString, _>(h, |s| s.char_at(index.max(0) as usize)).flatten();
+            .heap.with::<ClrString, _>(h, |s| usize::try_from(index).ok().and_then(|n| s.char_at(n))).flatten();
         match unit {
             Some(u) => Ok(Some(Value::I32(u as i32))),
-            None => Err(out_of_range("index")),
+            None => Err(rustclr_core::ExecutionError::index_out_of_range(index as i64, 0)),
         }
     });
 
@@ -926,6 +926,19 @@ fn span_ctor(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
     // loader now records it — see `Loader::member_ref_type_args`.
     if matches!(a.get(1), Some(Value::Ptr(_))) {
         return crate::spans::raw_span(i, a);
+    }
+    // The same constructor over constant bytes in the image: `"text"u8`.
+    if a.len() > 2 {
+        if let Some(Value::Ref(rustclr_core::ByRef::Static { type_id, slot })) = a.get(1) {
+            return crate::spans::literal_span(i, a, *type_id, *slot);
+        }
+    }
+    // `new ReadOnlySpan<T>(in x)`, which is how one item is passed for a
+    // `params ReadOnlySpan<T>`.
+    if a.len() == 2 {
+        if let Some(window) = crate::spans::single_span(i, a)? {
+            return Ok(window);
+        }
     }
     {
         let text = match a.get(1) {

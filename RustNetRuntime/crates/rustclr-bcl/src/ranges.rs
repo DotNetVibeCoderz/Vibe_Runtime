@@ -199,7 +199,11 @@ fn register_nullable(interp: &mut Interpreter) {
     });
 
     interp.register_native(leak(format!("{T}::GetValueOrDefault()")), |i, a| {
-        if has_value(i, a)? { payload(i, a) } else { Ok(Some(Value::I32(0))) }
+        if has_value(i, a)? {
+            return payload(i, a);
+        }
+        let zero = crate::extras::type_arg(i, 0).map(|t| i.zero_of(t));
+        Ok(Some(zero.unwrap_or(Value::I32(0))))
     });
     interp.register_native(leak(format!("{T}::GetValueOrDefault/1")), |i, a| {
         if has_value(i, a)? { payload(i, a) } else { Ok(Some(arg(i, a, 1)?)) }

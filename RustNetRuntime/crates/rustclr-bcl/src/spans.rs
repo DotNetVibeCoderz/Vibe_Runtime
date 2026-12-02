@@ -19,6 +19,8 @@
 //! Every accessor below takes both, because a `ReadOnlySpan<char>` really can
 //! arrive as either and refusing one of them would break string building.
 
+#[allow(unused_imports)]
+use crate::prelude::*;
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
@@ -144,9 +146,13 @@ pub fn register(interp: &mut Interpreter) {
                         taken,
                         width,
                     )?))),
-                    Source::Text(_) => Err(ExecutionError::MissingImplementation(
-                        "slicing a span over a string".into(),
-                    )),
+                    Source::Text(units) => {
+                        let from = (start + offset) as usize;
+                        let part = String::from_utf16_lossy(&units[from..from + taken as usize]);
+                        let array = crate::support::char_array(i, &part);
+                        let length = array_length(i, array)?;
+                        Ok(Some(Value::Obj(new_window(i, array, 0, length)?)))
+                    }
                 }
             });
         }
@@ -160,29 +166,31 @@ pub fn register(interp: &mut Interpreter) {
                     "Destination is too short.",
                 ));
             }
-            let (Source::Array(from), Source::Array(to)) = (from, to) else {
+            let (Source::Array(to) | Source::Raw { buffer: to, width: 1 }) = to else {
                 return Err(ExecutionError::MissingImplementation(
-                    "copying to or from a span over a string".into(),
+                    "copying to a span over stackalloc memory wider than a byte".into(),
                 ));
             };
-            for n in 0..from_length {
-                let value = element(i, from, from_start + n);
-                i.heap.with_mut::<ClrArray, _>(to, |arr| {
-                    arr.storage.set((to_start + n) as usize, &value)
-                });
+            // Read before writing: the two may overlap.
+            for (n, value) in contents(i, from, from_start, from_length)?.into_iter().enumerate() {
+                i.heap.with_mut::<ClrArray, _>(to, |arr| arr.storage.set(to_start as usize + n, &value));
             }
             Ok(None)
         });
 
         interp.register_native(key(name, "ToArray()"), |i, a| {
             let (source, start, length) = window_of(i, a, 0)?;
-            let Source::Array(array) = source else {
-                return Err(ExecutionError::MissingImplementation(
-                    "ToArray on a span over a string".into(),
-                ));
+            let element_type = match &source {
+                Source::Array(h) if !h.is_null() => i.heap.with::<ClrArray, _>(*h, |x| x.element_type),
+                Source::Array(_) => None,
+                Source::Raw { .. } => Some(i.loader.primitive_type(rustclr_core::Primitive::Byte)),
+                Source::Text(_) => Some(i.loader.primitive_type(rustclr_core::Primitive::Char)),
             };
-            let values: Vec<Value> = (0..length).map(|n| element(i, array, start + n)).collect();
-            let copy = i.alloc_value_array(values.len());
+            let values = contents(i, source, start, length)?;
+            let copy = match element_type {
+                Some(t) => i.alloc_array(t, values.len()),
+                None => i.alloc_value_array(values.len()),
+            };
             for (n, v) in values.into_iter().enumerate() {
                 i.heap.with_mut::<ClrArray, _>(copy, |arr| arr.storage.set(n, &v));
             }
@@ -201,9 +209,20 @@ pub fn register(interp: &mut Interpreter) {
     // path, and `Add` walks it to the nth field of whatever it names.
 
     for member in ["As(!!0&)", "As/1", "AsRef(!!0&)", "AsRef/1"] {
-        interp.register_native(key("System.Runtime.CompilerServices.Unsafe", member), |_i, a| {
+        interp.register_native(key("System.Runtime.CompilerServices.Unsafe", member), |i, a| {
             // Identity: the path is unchanged, only the type it is read at.
-            Ok(Some(args_raw(a, 0).unwrap_or(Value::Null)))
+            let given = args_raw(a, 0).unwrap_or(Value::Null);
+            // Except for a buffer kept in a field, as where an `await` stands
+            // among the arguments: the reference is then to its first element,
+            // or stepping on from it would walk through the fields around it.
+            if let Value::Ref(r @ ByRef::StructField { .. }) = &given {
+                if let Value::Struct(s) = i.load_indirect_public(r.clone())? {
+                    if i.loader.registry.ty(s.type_id).name.contains("InlineArray") {
+                        return Ok(Some(Value::Ref(ByRef::StructField { base: alloc::boxed::Box::new(r.clone()), slot: 0 })));
+                    }
+                }
+            }
+            Ok(Some(given))
         });
     }
 
@@ -283,31 +302,119 @@ pub fn register(interp: &mut Interpreter) {
     });
 }
 
-/// `MemoryExtensions.Contains` over a span. Full tier only: the minimal tier's
-/// binding table sits just under a capacity step of the host's map, and a
-/// search over arrays is not what a 192 KB board runs.
-pub(crate) fn register_contains(interp: &mut Interpreter) {
-    // `array.Contains(x)` binds to `MemoryExtensions.Contains<T>(ReadOnlySpan<T>, T)`
-    // on .NET 10 (the array converts to a span first), not to LINQ's
-    // `Enumerable.Contains` — so `args.Contains("--fast")` landed here.
-    // Elements compare the way `EqualityComparer<T>.Default` does.
-    for member in ["Contains/2", "Contains(!!0)"] {
-        interp.register_native(key("System.MemoryExtensions", member), |i, a| {
-            let subject = arg(i, a, 0)?;
-            let needle = arg(i, a, 1)?;
-            let items = match values(i, &subject) {
-                Some(items) => items,
-                None => match subject.as_handle().filter(|h| !h.is_null()) {
-                    Some(h) if i.heap.with::<ClrArray, _>(h, |_| ()).is_some() => {
-                        crate::support::array_values(i, h)
-                    }
-                    _ => window_values(i, subject).unwrap_or_default(),
-                },
-            };
-            let found = items.iter().any(|v| crate::collections::values_equal(i, v, &needle));
-            Ok(Some(Value::I32(found as i32)))
-        });
+/// The searches of `MemoryExtensions`: `Contains`, `IndexOf`, `LastIndexOf`,
+/// `Count`, `StartsWith`, `EndsWith` and `SequenceEqual`. Full tier only: the
+/// minimal tier's binding table sits just under a capacity step of the host's
+/// map, and a search over arrays is not what a 192 KB board runs.
+///
+/// `array.Contains(x)` binds to these on .NET 10 (the array converts to a span
+/// first), not to LINQ's `Enumerable.Contains` — so `args.Contains("--fast")`
+/// landed here. Elements compare the way `EqualityComparer<T>.Default` does,
+/// or as the comparer in a third argument says.
+pub(crate) fn register_searches(interp: &mut Interpreter) {
+    macro_rules! searches {
+        ($($name:literal $what:ident),*) => {$(
+            interp.register_native(key("System.MemoryExtensions", $name), |i, a| search(i, a, Search::$what));
+        )*};
     }
+    searches!(
+        "Contains/2" Contains, "Contains(!!0)" Contains, "Contains/3" Contains,
+        "IndexOf/2" First, "IndexOf/3" First, "LastIndexOf/2" Last, "LastIndexOf/3" Last,
+        "Count/2" Count, "Count/3" Count,
+        "StartsWith/2" Start, "StartsWith/3" Start, "EndsWith/2" End, "EndsWith/3" End,
+        "SequenceEqual/2" Same, "SequenceEqual/3" Same
+    );
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Search {
+    Contains,
+    First,
+    Last,
+    Count,
+    Start,
+    End,
+    Same,
+}
+
+/// The elements of a span argument, or of the array or string it was made from.
+fn searched(i: &mut Interpreter, v: &Value) -> Option<Vec<Value>> {
+    if let Some(items) = values(i, v) {
+        return Some(items);
+    }
+    match v.as_handle().filter(|h| !h.is_null()) {
+        Some(h) if i.heap.with::<ClrArray, _>(h, |_| ()).is_some() => Some(crate::support::array_values(i, h)),
+        _ => window_values(i, v.clone()),
+    }
+}
+
+fn search(i: &mut Interpreter, a: &[Value], what: Search) -> ExecResult<Option<Value>> {
+    let (subject, needle) = (arg(i, a, 0)?, arg(i, a, 1)?);
+    let compare = if a.len() > 2 {
+        let third = arg(i, a, 2)?;
+        // `StartsWith(span, StringComparison)`: odd members ignore case.
+        match third {
+            Value::I32(n) => crate::equality::Keying::Text(n % 2 == 1),
+            other => crate::equality::Keying::of(i, &other)?,
+        }
+    } else {
+        crate::equality::Keying::Natural
+    };
+    let items = searched(i, &subject).unwrap_or_default();
+    // What is looked for is one element or a run of them. An element is never
+    // a span itself.
+    let run = matches!(what, Search::Start | Search::End | Search::Same);
+    let wanted = match values(i, &needle) {
+        Some(w) => w,
+        None if run => searched(i, &needle).unwrap_or_default(),
+        None => vec![needle],
+    };
+    let at = |i: &mut Interpreter, start: usize| -> ExecResult<bool> {
+        for (n, w) in wanted.iter().enumerate() {
+            if !compare.equal(i, &items[start + n], w)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    let Some(last) = items.len().checked_sub(wanted.len()) else {
+        return Ok(Some(Value::I32(if matches!(what, Search::First | Search::Last) { -1 } else { 0 })));
+    };
+    let answer = match what {
+        Search::Start => at(i, 0)? as i32,
+        Search::End => at(i, last)? as i32,
+        Search::Same => (last == 0 && at(i, 0)?) as i32,
+        Search::Count => {
+            let (mut n, mut count) = (0, 0);
+            while !wanted.is_empty() && n <= last {
+                let here = at(i, n)?;
+                count += here as i32;
+                n += if here { wanted.len() } else { 1 };
+            }
+            count
+        }
+        Search::Last => {
+            let mut found = -1;
+            for n in (0..=last).rev() {
+                if at(i, n)? {
+                    found = n as i32;
+                    break;
+                }
+            }
+            found
+        }
+        Search::First | Search::Contains => {
+            let mut found = -1;
+            for n in 0..=last {
+                if at(i, n)? {
+                    found = n as i32;
+                    break;
+                }
+            }
+            if what == Search::Contains { (found >= 0) as i32 } else { found }
+        }
+    };
+    Ok(Some(Value::I32(answer)))
 }
 
 /// `new Span<T>(void* pointer, int length)` — a span over `stackalloc` memory.
@@ -375,8 +482,7 @@ pub(crate) fn values(interp: &mut Interpreter, span: &Value) -> Option<Vec<Value
         return None;
     }
     let (source, start, length) = window_of(interp, &[span.clone()], 0).ok()?;
-    let Source::Array(array) = source else { return None };
-    Some((0..length).map(|n| element(interp, array, start + n)).collect())
+    contents(interp, source, start, length).ok()
 }
 
 /// Argument `n` without dereferencing it.
@@ -466,6 +572,22 @@ fn element(interp: &mut Interpreter, array: Handle, index: i32) -> Value {
         .unwrap_or(Value::Null)
 }
 
+/// The elements a span shows. `stackalloc` memory knows only bytes, so wider
+/// elements are refused: the same four could be an `int` or a `float`.
+fn contents(interp: &mut Interpreter, source: Source, start: i32, length: i32) -> ExecResult<Vec<Value>> {
+    match source {
+        Source::Array(array) | Source::Raw { buffer: array, width: 1 } => {
+            Ok((0..length).map(|n| element(interp, array, start + n)).collect())
+        }
+        Source::Text(units) => {
+            Ok(units.iter().skip(start as usize).take(length as usize).map(|u| Value::I32(*u as i32)).collect())
+        }
+        Source::Raw { .. } => Err(ExecutionError::MissingImplementation(
+            "reading a span over stackalloc memory wider than a byte as values".into(),
+        )),
+    }
+}
+
 /// Reads argument `index` as a span: source, start and length.
 fn window_of(
     interp: &mut Interpreter,
@@ -507,7 +629,7 @@ fn array_length(interp: &mut Interpreter, handle: Handle) -> ExecResult<i32> {
         .ok_or_else(|| ExecutionError::MissingImplementation("not an array".into()))
 }
 
-fn new_window(
+pub(crate) fn new_window(
     interp: &mut Interpreter,
     array: Handle,
     start: i32,
@@ -635,6 +757,56 @@ fn create_span(interp: &mut Interpreter, args: &[Value]) -> ExecResult<Option<Va
             "RuntimeHelpers.CreateSpan<T> was called without its type argument",
         )));
     };
+    let window = constant_window(interp, element, data)?;
+    Ok(Some(Value::Obj(window)))
+}
+
+/// `"text"u8` and constant byte spans: `ldsflda` of a field whose data lies in
+/// the image, its length, and `new ReadOnlySpan<T>(void*, int)`. Such a field
+/// is never written, so a copy of the bytes reads the same.
+pub(crate) fn literal_span(
+    interp: &mut Interpreter,
+    args: &[Value],
+    type_id: rustclr_core::types::TypeId,
+    slot: u32,
+) -> ExecResult<Option<Value>> {
+    let length = arg(interp, args, 2)?.as_i32().unwrap_or(0).max(0) as usize;
+    // A static reference carries the field's id as its slot.
+    let registry = &interp.loader.registry;
+    let token = registry.field(rustclr_core::types::FieldId(slot)).token;
+    let data = interp.loader.field_initial_data(registry.ty(type_id).assembly, token).map(|d| d.to_vec());
+    let (Some(data), Some(element)) = (data, interp.current_type_arguments().first().copied()) else {
+        return Err(ExecutionError::Unsupported("a span over a static field that is not constant data".into()));
+    };
+    let bytes = (length * element_width(interp, element)?).min(data.len());
+    let window = constant_window(interp, element, &data[..bytes])?;
+    write_this(interp, args, window)
+}
+
+/// A span over the one value a reference points at. An array element is
+/// windowed in place; anything else is copied, so a write through the span
+/// does not reach the variable. None for characters, which the caller makes
+/// into text.
+pub(crate) fn single_span(interp: &mut Interpreter, args: &[Value]) -> ExecResult<Option<Option<Value>>> {
+    let Some(Value::Ref(target)) = args.get(1).cloned() else { return Ok(None) };
+    let Some(element) = interp.current_type_arguments().first().copied() else { return Ok(None) };
+    if interp.loader.registry.ty(element).primitive == Some(rustclr_core::types::Primitive::Char) {
+        return Ok(None);
+    }
+    let window = match target {
+        rustclr_core::ByRef::ArrayElement { array, index } => new_window(interp, array, index as i32, 1)?,
+        target => {
+            let value = interp.load_indirect_public(target)?;
+            let array = interp.alloc_array(element, 1);
+            interp.heap.with_mut::<ClrArray, _>(array, |a| a.storage.set(0, &value));
+            new_window(interp, array, 0, 1)?
+        }
+    };
+    Ok(Some(write_this(interp, args, window)?))
+}
+
+/// A window over an array of `element` holding the constant `data`.
+fn constant_window(interp: &mut Interpreter, element: rustclr_core::types::TypeId, data: &[u8]) -> ExecResult<Handle> {
     let width = element_width(interp, element)?;
     let count = data.len() / width;
     let array = interp.alloc_array(element, count);
@@ -645,7 +817,7 @@ fn create_span(interp: &mut Interpreter, args: &[Value]) -> ExecResult<Option<Va
         (rustclr_core::ArrayStorage::Values(values), Some(p)) => crate::runtime::copy_enum_data(values, p, blob),
         (storage, _) => crate::runtime::copy_initial_data(storage, blob),
     });
-    Ok(Some(Value::Obj(new_window(interp, array, 0, count as i32)?)))
+    new_window(interp, array, 0, count as i32)
 }
 
 /// Bytes per element of a constant span: a primitive's size, or an enum's

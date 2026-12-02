@@ -61,9 +61,24 @@ pub struct CompiledMethod {
     /// — an async method's state machine, `Pair<T>` — which only the frame can
     /// zero properly, since their construction depends on the call.
     pub generic_struct_locals: Vec<(usize, TypeSig)>,
+    /// Which arithmetic instructions work on `float`, by instruction index, a
+    /// bit each; empty when none does, which is nearly every method.
+    ///
+    /// The evaluation stack holds every floating value as a `double`. .NET
+    /// rounds each `float` operation to single precision, and a program sees
+    /// the difference: `s += 0.1f` a thousand times, or one printed product.
+    /// Rounding the `double` result of one operation on two floats gives
+    /// exactly the single-precision answer, so this is all it takes.
+    pub single_precision: Vec<u64>,
 }
 
 impl CompiledMethod {
+    /// Whether the instruction at `index` is arithmetic on `float`.
+    #[inline]
+    pub fn is_single(&self, index: usize) -> bool {
+        self.single_precision.get(index / 64).is_some_and(|bits| bits >> (index % 64) & 1 != 0)
+    }
+
     fn index_for(&self, offset: u32) -> ExecResult<usize> {
         match self.index_of_offset.get(offset as usize) {
             Some(&i) if i != u32::MAX => Ok(i as usize),
@@ -179,6 +194,17 @@ pub trait NativeTier: Send {
         mutators: &Mutators,
         interpreter_roots: &mut dyn FnMut() -> Vec<Handle>,
     ) -> Option<ExecResult<Option<Value>>>;
+
+    /// A type whose static constructor must have run before `method` is
+    /// offered to [`NativeTier::try_execute`], if one has not.
+    ///
+    /// Compiled code that reads a static of another type cannot run that
+    /// type's constructor, because it cannot call the interpreter. Asked until
+    /// the answer is `None`; a type named here whose constructor throws is left
+    /// failed, and the tier is expected to decline the call.
+    fn needs_init(&mut self, _loader: &Loader, _method: MethodId) -> Option<TypeId> {
+        None
+    }
 
     /// Methods compiled and bytes emitted, for `--stats`.
     fn stats(&self) -> (usize, usize);
@@ -1633,7 +1659,9 @@ impl Interpreter {
         } else {
             Vec::new()
         };
+        let single_precision = self.single_precision(assembly, info, body, &instructions);
         let compiled = Arc::new(CompiledMethod {
+            single_precision,
             local_defaults,
             generic_struct_locals,
             method,
@@ -1650,6 +1678,71 @@ impl Interpreter {
         }
         self.code_cache[method.index()] = Some(compiled.clone());
         Ok(compiled)
+    }
+
+    /// See [`CompiledMethod::single_precision`]. Both operands of C# float
+    /// arithmetic are `float`, and the right one is what the instruction just
+    /// before left on the stack, so that instruction's result type decides.
+    fn single_precision(
+        &self,
+        assembly: crate::AssemblyId,
+        info: &crate::types::MethodInfo,
+        body: &crate::types::IlBody,
+        instructions: &[Instruction],
+    ) -> Vec<u64> {
+        use crate::opcode::Op::*;
+        let is_r4 = |sig: &TypeSig| matches!(sig.unwrap_modifiers(), TypeSig::R4);
+        let local = |n: u32| body.locals.get(n as usize).is_some_and(is_r4);
+        let argument = |n: u32| {
+            let n = if info.is_static() { Some(n as usize) } else { (n as usize).checked_sub(1) };
+            n.and_then(|n| info.signature.params.get(n)).is_some_and(is_r4)
+        };
+        let here = self.loader.assembly(assembly);
+        let mut single = false;
+        let mut bits: Vec<u64> = Vec::new();
+        for (i, ins) in instructions.iter().enumerate() {
+            // `single` is still about the previous instruction here.
+            single = match ins.op {
+                Add | Sub | Mul | Div | Rem => {
+                    if single {
+                        if bits.is_empty() {
+                            bits = vec![0; instructions.len().div_ceil(64)];
+                        }
+                        bits[i / 64] |= 1 << (i % 64);
+                    }
+                    single
+                }
+                Neg | Dup | Nop => single,
+                LdcR4 | ConvR4 | LdelemR4 | LdindR4 => true,
+                Ldloc0 => local(0),
+                Ldloc1 => local(1),
+                Ldloc2 => local(2),
+                Ldloc3 => local(3),
+                LdlocS | Ldloc => ins.operand.as_var().is_some_and(local),
+                Ldarg0 => argument(0),
+                Ldarg1 => argument(1),
+                Ldarg2 => argument(2),
+                Ldarg3 => argument(3),
+                LdargS | Ldarg => ins.operand.as_var().is_some_and(argument),
+                Ldfld | Ldsfld => ins
+                    .operand
+                    .as_token()
+                    .and_then(|t| self.loader.resolve_field_token(here, t))
+                    .is_some_and(|f| is_r4(&self.loader.registry.field(f).signature)),
+                Call | Callvirt => ins
+                    .operand
+                    .as_token()
+                    .and_then(|t| self.loader.resolve_method_token(here, t))
+                    .is_some_and(|m| is_r4(&self.loader.registry.method(m).signature.return_type)),
+                Ldobj | Ldelem => ins
+                    .operand
+                    .as_token()
+                    .and_then(|t| self.loader.resolve_type_token(here, t))
+                    .is_some_and(|t| t == self.loader.primitive_type(crate::types::Primitive::Single)),
+                _ => false,
+            };
+        }
+        bits
     }
 
     // -- entry points --------------------------------------------------------
@@ -1820,6 +1913,14 @@ impl Interpreter {
             // and put back after. Splitting the borrow any other way would
             // mean the roots closure could not see the frames.
             let mut tier = self.native_tier.take().expect("checked above");
+            while let Some(type_id) = tier.needs_init(&self.loader, method) {
+                self.native_tier = Some(tier);
+                let ran = self.ensure_cctor(type_id).is_ok();
+                tier = self.native_tier.take().expect("put back above");
+                if !ran {
+                    break;
+                }
+            }
             let mutators = self.mutators.clone();
             let frames = &self.frames;
             let loader = &self.loader;

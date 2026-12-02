@@ -529,6 +529,6 @@ fn register_operating_system(interp: &mut Interpreter) {
         Ok(Some(Value::I32(cfg!(target_os = "macos") as i32)))
     });
     interp.register_native("System.OperatingSystem::IsBrowser()", |_i, _a| {
-        Ok(Some(Value::I32(0)))
+        Ok(Some(Value::I32(cfg!(target_arch = "wasm32") as i32)))
     });
 }

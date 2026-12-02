@@ -126,7 +126,8 @@ immediately rather than returning an iterator that runs as it is consumed.
 For everything else the results are identical, which is what the conformance
 suite checks.
 
-**Ordering** compares numbers and strings. A key of any other type is *refused*
+**Ordering** compares numbers numerically, strings ordinally, tuples field by
+field and any other type by its own `CompareTo`. A type without one is *refused*
 with a clear error rather than ordered arbitrarily — a silently wrong sort is
 much harder to notice than a failed one.
 
@@ -801,10 +802,28 @@ heap follows it.
 When the heap genuinely cannot satisfy a request, compiled code takes the same
 trap path a failed bounds check takes and the tier raises the exception.
 
-**What is still declined:** `float[]`, whose four-byte elements would have to
-widen on every load and round on every store; `rem` on doubles, which is IEEE
-remainder and has had no single x86 instruction since SSE replaced x87's
-`fprem`; `decimal`; and anything else the integer path already declines.
+**What is still declined:** any method that uses `float` at all (a `float`
+parameter, local, result, constant, conversion or array). A slot holds a double,
+and .NET rounds a `float` result to single precision after every operation;
+compiled code that left that rounding out would answer with digits .NET does
+not have, so the method stays interpreted, where the rounding is done. Also
+`rem` on doubles, which is IEEE remainder and has had no single x86 instruction
+since SSE replaced x87's `fprem`; `decimal`; and anything else the integer path
+already declines.
+
+**Floating point to integer saturates**, compiled and interpreted, as .NET has
+done since .NET 9: `(int)1e12` is `int.MaxValue`, `(int)double.NaN` is 0,
+`(long)-1e30` is `long.MinValue`. `cvttsd2si` alone answers the "integer
+indefinite" value for all three, so the code generator clamps first.
+
+### `float` is single precision
+
+The interpreter keeps a `float` in the same eight-byte slot as a `double`, and
+rounds the result of every `float` operation to single precision, as .NET does:
+`0.1f * 3` is `0.3f` (`0.30000001192…`), not the unrounded `0.30000000447…`.
+Which operations are `float` is decided when a method is first prepared, from
+the instruction that produced each operand. `float.ToString()`, `"R"` and `"G"`
+print the shortest text that reads back as the same `float`.
 
 ---
 
@@ -819,8 +838,11 @@ An offset that is neither zero nor the host's (`new DateTimeOffset(..., TimeSpan
 on a machine at UTC+1, or `Parse("...+07:00")`) keeps the **instant** exactly,
 so comparisons, `UtcTicks` and `ToUnixTimeMilliseconds` are right. Its `Offset`
 then reads as zero, so `Hour` and `ToString` show the UTC clock. Convert with
-`ToOffset` only to UTC or the local offset. `DateTime` does not track `Kind`,
-so `new DateTimeOffset(dateTime)` takes the clock as UTC.
+`ToOffset` only to UTC or the local offset.
+
+`DateTime` keeps its `Kind` up to the year 9602; a later date, such as
+`DateTime.MaxValue`, always reads as `Unspecified`. Local times use the host's
+*current* offset, also for dates on the other side of a daylight-saving change.
 
 ---
 
@@ -887,8 +909,8 @@ something .NET does not promise — but it is the one place output is not
 byte-identical by construction. `OrderBy`, which .NET *does* document as stable,
 agrees exactly.
 
-`Sort()` with no comparer still orders numbers and strings only, and refuses
-anything else rather than leaving it in an arbitrary order.
+`Sort()` with no comparer orders numbers, strings, tuples and anything with a
+`CompareTo`, and refuses the rest rather than leaving it in an arbitrary order.
 
 ---
 
@@ -973,6 +995,13 @@ All of that runs: names and namespaces, base types, the `IsValueType` /
 `MethodInfo.Invoke`, `FieldInfo` get and set, `PropertyInfo` get and set, and
 `Activator.CreateInstance`. A boxed value reports the type it holds rather than
 `System.Object`.
+
+`Type.GetConstructor(Type[])` finds a public instance constructor by its
+parameter types, and `Type.EmptyTypes` is there for the parameterless one. Both
+see the constructors of types in your assemblies and in the managed parts of
+the class library; a type the runtime implements in Rust, such as
+`StringBuilder`, reports no constructor through `GetConstructor`, though `new`
+and `Activator.CreateInstance` make one.
 
 **Properties come from metadata, not from method names.** C# compiles `p.X` to a
 call to `get_X`, so nothing is needed to *run* a property — what reflection needs
@@ -1652,6 +1681,16 @@ type's own `GetHashCode` all hash as .NET does (`EqualityComparer<T>.Default`
 was fixed to, which it had not). A `string`'s hash is *randomised per
 process* on .NET, so a string-keyed `ImmutableDictionary` has no order two
 runs of `dotnet` agree on either.
+
+## Cultures: 48 of them, and the invariant one first
+
+`CurrentCulture` is the invariant culture until a program sets another; .NET takes the
+machine's. `new CultureInfo("id-ID")` has .NET's own formats and names for the 48 cultures
+in `crates/rustclr-bcl/src/cultures.txt`. Another name gets the data of its language
+(`de-LU` reads as `de-DE`) or the invariant data. There is one calendar, the Gregorian, so
+`th-TH` and `ar-SA` are not in the table. `CurrentCulture` belongs to the process, not to a
+thread. `TimeSpan` formats, casing and comparison do not depend on the culture. Boards are
+built without the `cultures` feature and have the invariant culture only.
 
 ## String comparison is ordinal
 

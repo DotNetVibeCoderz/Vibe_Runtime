@@ -40,6 +40,20 @@ pub trait Host: Send {
     fn monotonic_nanos(&mut self) -> u64 {
         self.monotonic_millis().saturating_mul(1_000_000)
     }
+
+    /// Asks an event loop to call back after `millis`, for a runtime without
+    /// threads (a browser tab).
+    ///
+    /// `Task.Delay` and `CancellationTokenSource.CancelAfter` arm one of these.
+    /// A host that answers `true` promises to call
+    /// `rustclr_bcl::timers::fire(interp, ticket)` once the time has passed
+    /// and no managed code is running. `false`, the default, means there is no
+    /// loop to come back from: a delay then sleeps where it stands.
+    fn arm_timer(&mut self, ticket: u32, millis: u64) -> bool {
+        let _ = (ticket, millis);
+        false
+    }
+
     /// Command-line arguments visible to the program.
     fn args(&self) -> &[String] {
         &[]

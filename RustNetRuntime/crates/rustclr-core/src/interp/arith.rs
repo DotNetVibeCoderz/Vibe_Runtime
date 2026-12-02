@@ -77,6 +77,19 @@ impl Interpreter {
         }
     }
 
+    /// The result of the arithmetic instruction being executed, in single
+    /// precision if that is what it works on.
+    #[inline]
+    fn rounded(&self, x: f64) -> f64 {
+        let frame = self.frame_ref();
+        // `pc` is already past the instruction.
+        if !frame.code.single_precision.is_empty() && frame.code.is_single(frame.pc.saturating_sub(1)) {
+            x as f32 as f64
+        } else {
+            x
+        }
+    }
+
     pub(super) fn binary_numeric(&mut self, op: Op, unsigned: bool) -> ExecResult<()> {
         // int32 add / sub / mul in place: the result overwrites the left
         // operand and the right one is dropped (no Result, no push).
@@ -113,7 +126,10 @@ impl Interpreter {
             (Value::F(x), Value::F(y), Op::Div) => Some(Value::F(x / y)),
             _ => None,
         };
-        if let Some(v) = fast {
+        if let Some(mut v) = fast {
+            if let Value::F(x) = &mut v {
+                *x = self.rounded(*x);
+            }
             self.push(v);
             return Ok(());
         }
@@ -130,7 +146,7 @@ impl Interpreter {
             Promoted::Float => {
                 let x = as_f(&a);
                 let y = as_f(&b);
-                Value::F(match op {
+                Value::F(self.rounded(match op {
                     Op::Add => x + y,
                     Op::Sub => x - y,
                     Op::Mul => x * y,
@@ -138,7 +154,7 @@ impl Interpreter {
                     // IEEE remainder as `rem` defines it for floats.
                     Op::Rem | Op::RemUn => x % y,
                     _ => return Err(self.unsupported_arith(op)),
-                })
+                }))
             }
             Promoted::I32 => {
                 let x = a.as_i32().unwrap_or(0);
@@ -402,12 +418,17 @@ impl Interpreter {
         }
 
         Ok(match op {
-            Op::ConvI1 => Value::I32(to_i64(v) as i8 as i32),
-            Op::ConvU1 => Value::I32(to_i64(v) as u8 as i32),
-            Op::ConvI2 => Value::I32(to_i64(v) as i16 as i32),
-            Op::ConvU2 => Value::I32(to_i64(v) as u16 as i32),
-            Op::ConvI4 => Value::I32(to_i64(v) as i32),
-            Op::ConvU4 => Value::I32(to_i64(v) as u32 as i32),
+            // From floating point these saturate, as .NET has done everywhere
+            // since .NET 9; the narrow ones go through `int`.
+            Op::ConvI1 => Value::I32(to_i32(v) as i8 as i32),
+            Op::ConvU1 => Value::I32(to_i32(v) as u8 as i32),
+            Op::ConvI2 => Value::I32(to_i32(v) as i16 as i32),
+            Op::ConvU2 => Value::I32(to_i32(v) as u16 as i32),
+            Op::ConvI4 => Value::I32(to_i32(v)),
+            Op::ConvU4 => Value::I32(match v {
+                Value::F(x) => *x as u32 as i32,
+                _ => to_i64(v) as u32 as i32,
+            }),
             Op::ConvI8 => Value::I64(to_i64(v)),
             Op::ConvU8 => Value::I64(to_u64(v) as i64),
             Op::ConvI => Value::NativeInt(to_i64(v)),
@@ -623,6 +644,13 @@ fn as_f(v: &Value) -> f64 {
     match v {
         Value::F(x) => *x,
         other => to_i64(other) as f64,
+    }
+}
+
+fn to_i32(v: &Value) -> i32 {
+    match v {
+        Value::F(x) => *x as i32,
+        _ => to_i64(v) as i32,
     }
 }
 

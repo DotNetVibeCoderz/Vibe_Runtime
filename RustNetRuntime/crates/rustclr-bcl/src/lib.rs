@@ -117,6 +117,13 @@ pub(crate) mod fmath {
 }
 
 pub mod collections;
+#[cfg_attr(not(feature = "cultures"), path = "culture_none.rs")]
+pub mod culture;
+mod datetime;
+mod encoding;
+mod equality;
+mod exceptions;
+mod linq_keys;
 pub mod format;
 pub mod extras;
 pub mod graphics;
@@ -140,7 +147,10 @@ pub mod runtime;
 pub mod spans;
 pub mod strings;
 pub mod tasks;
+#[cfg(not(feature = "threads"))]
+pub mod timers;
 pub mod threading;
+mod uri;
 pub mod cancellation;
 pub mod paths;
 pub mod files;
@@ -160,7 +170,7 @@ pub fn install(interp: &mut Interpreter) {
     ranges::register(interp);
     strings::register(interp);
     spans::register(interp);
-    spans::register_contains(interp);
+    spans::register_searches(interp);
     marshal::register(interp);
     numerics::register(interp);
     threading::register(interp);
@@ -168,6 +178,8 @@ pub fn install(interp: &mut Interpreter) {
     linq::register(interp);
     tasks::register(interp);
     reflection::register(interp);
+    uri::register(interp);
+    encoding::register(interp);
     hal::register(interp);
     storage::register(interp);
     security::register(interp);
@@ -178,6 +190,7 @@ pub fn install(interp: &mut Interpreter) {
     extras::register(interp);
     extras::register_surrogates(interp);
     cancellation::register(interp);
+    exceptions::register(interp);
     // After extras: its `Math.Round/2` and friends dispatch decimal and double.
     decimal::register(interp);
     intrinsics::register(interp);
@@ -207,6 +220,17 @@ pub static IMMUTABLE: &[u8] = include_bytes!(env!("RUSTBCL_IMMUTABLE_DLL"));
 #[cfg(managed_io)]
 pub static IO: &[u8] = include_bytes!(env!("RUSTBCL_IO_DLL"));
 
+/// `RustBCL.Core.dll`: `DateOnly`, `TimeOnly`, `Version` and the typed half of
+/// custom attributes, in C#. See `managed/RustBCL.Core`.
+#[cfg(managed_core)]
+pub static CORE: &[u8] = include_bytes!(env!("RUSTBCL_CORE_DLL"));
+
+/// `RustBCL.ObjectModel.dll`: `ObservableCollection<T>`,
+/// `INotifyPropertyChanged` and their like, in C#. See
+/// `managed/RustBCL.ObjectModel`.
+#[cfg(managed_objectmodel)]
+pub static OBJECT_MODEL: &[u8] = include_bytes!(env!("RUSTBCL_OBJECTMODEL_DLL"));
+
 /// Offers the managed framework assemblies to the loader.
 ///
 /// Offered, not loaded: the loader brings one in only when an assembly names
@@ -227,7 +251,15 @@ pub fn offer_managed(interp: &mut Interpreter) {
     if let Err(e) = interp.loader.offer_framework_assembly(IO) {
         panic!("RustBCL.IO cannot be offered: {e}");
     }
-    #[cfg(not(any(managed_bcl, managed_immutable, managed_io)))]
+    #[cfg(managed_core)]
+    if let Err(e) = interp.loader.offer_framework_assembly(CORE) {
+        panic!("RustBCL.Core cannot be offered: {e}");
+    }
+    #[cfg(managed_objectmodel)]
+    if let Err(e) = interp.loader.offer_framework_assembly(OBJECT_MODEL) {
+        panic!("RustBCL.ObjectModel cannot be offered: {e}");
+    }
+    #[cfg(not(any(managed_bcl, managed_immutable, managed_io, managed_objectmodel, managed_core)))]
     let _ = interp;
 }
 

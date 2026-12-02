@@ -1541,6 +1541,7 @@ static partial class Program
         FloatMathChecks();
         GcEventChecks();
         SpanParseChecks();
+        ObjectModelChecks();
         CheckEq("LINQ callbacks that allocate", LinqUnderCollection(300), 3029);
         var guid = Guid.Parse("{0F8FAD5B-D9CB-469F-A165-70867728950E}");
         CheckStr("Guid formats and parsing",
@@ -1628,6 +1629,9 @@ static partial class Program
 
     static void Main()
     {
+        // The same on every machine; CultureChecks picks others.
+        System.Globalization.CultureInfo.CurrentCulture = System.Globalization.CultureInfo.InvariantCulture;
+
         // arithmetic and control flow
         CheckEq("fib", Fib(15), 610);
         CheckEq("loop", SumArray(new int[] { 1, 2, 3, 4, 5 }), 15);

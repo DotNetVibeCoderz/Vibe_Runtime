@@ -68,6 +68,18 @@ pub fn infer(
     locals: &[TypeSig],
     return_type: &TypeSig,
 ) -> Option<FloatMap> {
+    // `float` is declined. A slot holds a double, and every single-precision
+    // operation would have to be followed by a rounding this does not emit:
+    // the method would answer with digits .NET does not have.
+    let single = |sig: &TypeSig| matches!(sig.unwrap_modifiers(), TypeSig::R4);
+    if params.iter().chain(locals).chain([return_type]).any(single)
+        || instructions.iter().any(|i| {
+            matches!(i.op, Op::LdcR4 | Op::ConvR4 | Op::LdindR4 | Op::StindR4 | Op::LdelemR4 | Op::StelemR4)
+        })
+    {
+        return None;
+    }
+
     let kind_of = |sig: &TypeSig| if is_float_sig(sig) { Kind::Float } else { Kind::Int };
     let param_kinds: Vec<Kind> = params.iter().map(kind_of).collect();
     let local_kinds: Vec<Kind> = locals.iter().map(kind_of).collect();

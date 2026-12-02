@@ -154,6 +154,12 @@ mod sharded {
             Self::build(heap, false)
         }
 
+        /// The same number for every handle to one heap, and another for
+        /// another heap while both exist: state kept per program outside it.
+        pub fn key(&self) -> usize {
+            Arc::as_ptr(&self.inner) as *const u8 as usize
+        }
+
         /// One shard, as a heap without threads has.
         ///
         /// For measuring what a board pays: a board has no threads, so its
@@ -591,6 +597,11 @@ mod single {
     impl SharedHeap {
         pub fn new(heap: Heap) -> Self {
             Self { inner: Rc::new(RefCell::new(heap)) }
+        }
+
+        /// The same number for every handle to one heap.
+        pub fn key(&self) -> usize {
+            Rc::as_ptr(&self.inner) as *const u8 as usize
         }
 
         /// The same as [`Self::new`]: without threads there are no shards.

@@ -503,7 +503,7 @@ impl Interpreter {
                     if !has_value {
                         self.push(Value::Null);
                     } else {
-                        let underlying = self.nullable_argument(token).unwrap_or_else(|| match &inner {
+                        let underlying = self.frame_nullable_argument(token).unwrap_or_else(|| match &inner {
                             Value::I64(_) => self.loader.primitive_type(Primitive::Int64),
                             Value::F(_) => self.loader.primitive_type(Primitive::Double),
                             Value::Struct(s) => s.type_id,
@@ -562,7 +562,11 @@ impl Interpreter {
             Op::Isinst => {
                 let token = ins.operand.as_token().ok_or_else(|| self.bad_operand(ins))?;
                 let v = self.pop()?;
-                let target = self.resolve_type(token)?;
+                let mut target = self.resolve_type(token)?;
+                // There is no boxed `T?`: an object is one when it is a `T`.
+                if self.loader.registry.ty(target).is_named("System", "Nullable`1") {
+                    target = self.frame_nullable_argument(token).unwrap_or(target);
+                }
                 match v.as_handle() {
                     Some(h) if !h.is_null() => {
                         let actual = self.type_of(h).unwrap_or(TypeId::INVALID);
@@ -581,10 +585,7 @@ impl Interpreter {
                 let token = ins.operand.as_token().ok_or_else(|| self.bad_operand(ins))?;
                 let count = self.pop()?.as_i64().unwrap_or(-1);
                 if count < 0 {
-                    return Err(ExecutionError::exception(
-                        ClrExceptionKind::ArgumentOutOfRange,
-                        "Non-negative number required.",
-                    ));
+                    return Err(ExecutionError::overflow());
                 }
                 let element = self.resolve_type(token)?;
                 let h = self.alloc_array(element, count as usize);
@@ -719,16 +720,15 @@ impl Interpreter {
                         ));
                     }
                     // `typeof(float[])` is the vector type `Single[]`, the
-                    // same object `GetType()` returns for a `float[]`, not
-                    // the erased `System.Array` execution resolves it to.
+                    // same object `GetType()` returns for a `float[]`, and
+                    // `typeof(List<Item>)` knows its `Item` - also through a
+                    // `T` that is one. Execution erases both.
                     if let (Some(TableId::TypeSpec), Some(assembly)) = (token.table(), self.current_assembly()) {
                         let sig = self.loader.assembly(assembly).type_specs.get(&token.row()).cloned();
-                        if let Some(sig @ TypeSig::SzArray(_)) = sig {
-                            if let Some(type_id) = self.loader.reflect_type_sig(assembly, &sig) {
-                                let handle = self.type_object(type_id);
-                                self.push(Value::Obj(handle));
-                                return Ok(StepOutcome::Continue);
-                            }
+                        if let Some(type_id) = sig.and_then(|sig| self.frame_argument_of_sig(&sig)) {
+                            let handle = self.type_object(type_id);
+                            self.push(Value::Obj(handle));
+                            return Ok(StepOutcome::Continue);
                         }
                     }
                     if let Ok(type_id) = self.resolve_type(token) {
@@ -868,7 +868,10 @@ impl Interpreter {
         // though the shared body does not. Consulting it here is what makes
         // `typeof(T)`, `default(T)` and `x is T` work inside a generic method.
         if let Some(resolved) = self.frame_generic_argument(token) {
-            return Ok(resolved);
+            // A vector stays one: `x is T` with `T = string[]` has to tell an
+            // `int[]` from it.
+            let vector = self.loader.registry.ty(resolved).kind == TypeKind::SzArray;
+            return Ok(if vector { resolved } else { self.loader.execution_type(resolved) });
         }
         let assembly = self.frame_ref().assembly;
         // `(ComponentStore<T>)x` inside a generic method: a program's own
@@ -1100,22 +1103,10 @@ impl Interpreter {
         field
     }
 
-    /// The `T` of a `Nullable<T>` named by a `TypeSpec`. Framework generics
-    /// are erased, so the argument is read from the signature itself.
-    fn nullable_argument(&self, token: Token) -> Option<TypeId> {
-        if token.table() != Some(TableId::TypeSpec) {
-            return None;
-        }
-        let assembly = self.frame_ref().assembly;
-        let loaded = self.loader.assembly(assembly);
-        match loaded.type_specs.get(&token.row())? {
-            TypeSig::GenericInst { args, .. } => self.loader.resolve_type_sig(loaded, args.first()?),
-            _ => None,
-        }
-    }
-
-    /// [`Self::nullable_argument`] read in the executing frame, so the `T` of
-    /// `(T?)o` is what `T` is here rather than a placeholder.
+    /// The `T` of a `Nullable<T>` named by a `TypeSpec`, or by a type parameter
+    /// that stands for one. Framework generics
+    /// are erased, so the argument is read from the signature itself -- in the
+    /// executing frame, so the `T` of `(T?)o` is what `T` is here.
     fn frame_nullable_argument(&mut self, token: Token) -> Option<TypeId> {
         if token.table() != Some(TableId::TypeSpec) {
             return None;
@@ -1123,6 +1114,12 @@ impl Interpreter {
         let assembly = self.frame_ref().assembly;
         let argument = match self.loader.assembly(assembly).type_specs.get(&token.row())? {
             TypeSig::GenericInst { args, .. } => args.first()?.clone(),
+            sig @ (TypeSig::Var(_) | TypeSig::MVar(_)) => {
+                let sig = sig.clone();
+                let nullable = self.frame_argument_of_sig(&sig)?;
+                let ty = self.loader.registry.ty(nullable);
+                return ty.is_named("System", "Nullable`1").then(|| ty.generic_args.first().copied()).flatten();
+            }
             _ => return None,
         };
         self.frame_type_of_sig(&argument)
@@ -1200,11 +1197,10 @@ impl Interpreter {
     /// A signature resolved against the executing frame, `!n` and `!!n` included.
     pub(super) fn frame_type_of_sig(&mut self, sig: &TypeSig) -> Option<TypeId> {
         match sig.unwrap_modifiers() {
-            TypeSig::MVar(index) => {
-                let method = self.frame_ref().method;
-                self.loader.registry.method(method).generic_args.get(*index as usize).copied()
+            TypeSig::MVar(_) | TypeSig::Var(_) => {
+                let argument = self.frame_argument_of_sig(sig)?;
+                Some(self.loader.execution_type(argument))
             }
-            TypeSig::Var(index) => self.frame_class_argument(*index),
             TypeSig::SzArray(element) if crate::loader::mentions_generic_parameter(element) => {
                 let element = (**element).clone();
                 let e = self.frame_type_of_sig(&element)?;
@@ -1221,15 +1217,48 @@ impl Interpreter {
                 if args.len() <= 4 {
                     let mut inline = [TypeId::INVALID; 4];
                     for (n, a) in args.iter().enumerate() {
-                        inline[n] = self.frame_type_of_sig(a)?;
+                        inline[n] = self.frame_argument_of_sig(a)?;
                     }
                     return Some(self.loader.construct_generic(open, &inline[..args.len()]));
                 }
                 let mut resolved = Vec::with_capacity(args.len());
                 for a in args {
-                    resolved.push(self.frame_type_of_sig(a)?);
+                    resolved.push(self.frame_argument_of_sig(a)?);
                 }
                 Some(self.loader.construct_generic(open, &resolved))
+            }
+            other => {
+                let assembly = self.frame_ref().assembly;
+                self.loader.resolve_type_sig(self.loader.assembly(assembly), other)
+            }
+        }
+    }
+
+    /// [`Self::frame_type_of_sig`] for a type in argument position, which keeps
+    /// what execution erases. See `Loader::argument_type_sig`.
+    fn frame_argument_of_sig(&mut self, sig: &TypeSig) -> Option<TypeId> {
+        match sig.unwrap_modifiers() {
+            TypeSig::MVar(index) => {
+                let method = self.frame_ref().method;
+                self.loader.registry.method(method).generic_args.get(*index as usize).copied()
+            }
+            TypeSig::Var(index) => self.frame_class_argument(*index),
+            TypeSig::SzArray(element) => {
+                let e = self.frame_argument_of_sig(element)?;
+                Some(self.loader.array_type_of(e))
+            }
+            TypeSig::GenericInst { definition, args, .. } => {
+                let assembly = self.frame_ref().assembly;
+                let open = self.loader.resolve_type_token(self.loader.assembly(assembly), *definition)?;
+                let open = self.loader.registry.ty(open).generic_definition.unwrap_or(open);
+                let mut inline = [TypeId::INVALID; 4];
+                let mut spilled = Vec::new();
+                for (n, a) in args.iter().enumerate() {
+                    let t = self.frame_argument_of_sig(a)?;
+                    if args.len() <= inline.len() { inline[n] = t } else { spilled.push(t) }
+                }
+                let resolved = if spilled.is_empty() { &inline[..args.len()] } else { &spilled[..] };
+                Some(self.loader.construct_generic(open, resolved))
             }
             other => {
                 let assembly = self.frame_ref().assembly;
@@ -1358,9 +1387,22 @@ impl Interpreter {
                 let mut inline = [TypeId::INVALID; 8];
                 let mut spilled = Vec::new();
                 let mut complete = true;
+                // A native asks only which erased type it was given.
+                let native = self.loader.is_framework_type(self.loader.registry.method(open).declaring_type);
                 for n in 0..count {
                     let sig = self.loader.assembly(assembly).method_spec_open.get(&row).map(|(_, a)| a[n].clone());
-                    match sig.and_then(|sig| self.frame_type_of_sig(&sig)) {
+                    let resolved = sig.and_then(|sig| {
+                        if !native {
+                            return self.frame_argument_of_sig(&sig);
+                        }
+                        // But of a `T?` it has to know the `T`, to print one.
+                        let erased = self.frame_type_of_sig(&sig)?;
+                        if self.loader.registry.ty(erased).is_named("System", "Nullable`1") {
+                            return self.frame_argument_of_sig(&sig);
+                        }
+                        Some(erased)
+                    });
+                    match resolved {
                         Some(t) if count <= inline.len() => inline[n] = t,
                         Some(t) => spilled.push(t),
                         None => {
@@ -1512,8 +1554,35 @@ impl Interpreter {
         // `A + "x"` in a struct's `ToString` threw NullReferenceException).
         let mut direct: Option<MethodId> = None;
         if let Some(ct) = constrained {
-            let type_id = self.resolve_type(ct)?;
+            let mut type_id = self.resolve_type(ct)?;
             let value_like = self.loader.registry.ty(type_id).kind.is_value_like();
+            // `Nullable<T>` overrides `ToString`, `Equals` and `GetHashCode`
+            // with what its value does, or what an absent one does.
+            if self.loader.registry.ty(type_id).is_named("System", "Nullable`1") {
+                if let Some(Value::Ref(r)) = args.first().cloned() {
+                    let held = match self.load_indirect(r)? {
+                        Value::Struct(s) if s.fields.first().is_some_and(|f| f.is_truthy()) => s.fields.get(1).cloned(),
+                        _ => None,
+                    };
+                    match held {
+                        Some(inner) => {
+                            type_id = self.frame_nullable_argument(ct).unwrap_or(type_id);
+                            args[0] = Value::Obj(self.box_value(type_id, inner));
+                        }
+                        None => {
+                            let result = match self.loader.registry.method(declared).name.as_str() {
+                                "ToString" => Some(Value::Obj(self.alloc_string(""))),
+                                "GetHashCode" => Some(Value::I32(0)),
+                                "Equals" => Some(Value::I32(args.get(1).is_some_and(|o| o.is_null()) as i32)),
+                                _ => None,
+                            };
+                            let Some(result) = result else { return Err(ExecutionError::null_reference()) };
+                            self.push(result);
+                            return Ok(StepOutcome::Continue);
+                        }
+                    }
+                }
+            }
             if let Some(first) = args.first_mut() {
                 if let Value::Ref(r) = first.clone() {
                     let inner = self.load_indirect(r.clone())?;
@@ -2660,7 +2729,7 @@ impl Interpreter {
                 if any {
                     // `unbox.any` on a reference type is a cast.
                     let actual = self.type_of(h).unwrap_or(TypeId::INVALID);
-                    if self.loader.registry.is_assignable_to(actual, target) {
+                    if self.is_instance(h, actual, target) {
                         return Ok(Value::Obj(h));
                     }
                     let from = self.type_name_of(h);
@@ -2702,6 +2771,14 @@ impl Interpreter {
 
     /// `zero_of` for a value type that is not a primitive, uncached.
     fn compute_zero(&self, type_id: TypeId) -> Value {
+        // An enum is its number everywhere else, not a struct around `value__`.
+        let ty = self.loader.registry.ty(type_id);
+        if ty.kind == TypeKind::Enum {
+            return match ty.underlying {
+                Some(Primitive::Int64) | Some(Primitive::UInt64) => Value::I64(0),
+                _ => Value::I32(0),
+            };
+        }
         let fields = self.instance_fields(type_id);
         if fields.is_empty() {
             Value::I32(0)

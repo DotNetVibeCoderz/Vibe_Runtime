@@ -8,10 +8,9 @@
 //!
 //! # Culture
 //!
-//! Always invariant: `.` for decimals, `,` for groups, English month and day
-//! names, `¤` for currency. A program that passes a `CultureInfo` gets the
-//! invariant rendering, which is what `CultureInfo.InvariantCulture` asks for
-//! and what most server and browser code uses for data anyway.
+//! The one in effect, which [`crate::culture`] keeps: the provider of the call
+//! being made, or the current culture, which is the invariant one until a
+//! program sets another.
 //!
 //! # Rounding
 //!
@@ -27,41 +26,32 @@
 
 #[allow(unused_imports)]
 use crate::prelude::*;
+use crate::culture::{self, Style};
 
 // ── numbers ──────────────────────────────────────────────────────────────────
 
 /// Formats a double with a .NET format string. `None` means the format is
 /// not one this understands, and the caller should fall back to the default.
 pub fn format_f64(value: f64, format: &str) -> Option<String> {
-    if format.is_empty() {
-        return Some(crate::support::format_double(value));
-    }
-    if !value.is_finite() {
-        return Some(crate::support::format_double(value));
+    if format.is_empty() || !value.is_finite() {
+        return Some(culture::plain(crate::support::format_double(value)));
     }
     if let Some((kind, precision)) = standard(format) {
         return Some(match kind {
-            'F' => fixed(value, precision.unwrap_or(2)),
-            'N' => group(&fixed(value, precision.unwrap_or(2))),
-            'P' => format!("{} %", group(&fixed(value * 100.0, precision.unwrap_or(2)))),
-            'C' => {
-                let body = group(&fixed(value.abs(), precision.unwrap_or(2)));
-                if value < 0.0 && body.bytes().any(|b| b.is_ascii_digit() && b != b'0') {
-                    format!("-¤{body}")
-                } else {
-                    format!("¤{body}")
-                }
-            }
-            'E' | 'e' => scientific(value, precision.unwrap_or(6), kind == 'E'),
+            'F' => culture::plain(fixed(value, precision.unwrap_or_else(|| digits(Style::Number)))),
+            'N' => styled(&fixed(value, precision.unwrap_or_else(|| digits(Style::Number))), Style::Number),
+            'P' => styled(&fixed(value * 100.0, precision.unwrap_or_else(|| digits(Style::Percent))), Style::Percent),
+            'C' => styled(&fixed(value, precision.unwrap_or_else(|| digits(Style::Currency))), Style::Currency),
+            'E' | 'e' => culture::plain(scientific(value, precision.unwrap_or(6), kind == 'E')),
             'D' => {
                 // `D` is integer-only in .NET; a double throws there. Render
                 // the integer part rather than refuse.
-                pad_integer(value as i64, precision.unwrap_or(0))
+                culture::plain(pad_integer(value as i64, precision.unwrap_or(0)))
             }
-            'G' | 'R' => match precision {
+            'G' | 'R' => culture::plain(match precision {
                 Some(p) if p > 0 => general(value, p),
                 _ => crate::support::format_double(value),
-            },
+            }),
             'X' | 'x' => return None,
             _ => return None,
         });
@@ -69,14 +59,34 @@ pub fn format_f64(value: f64, format: &str) -> Option<String> {
     Some(custom(value, format))
 }
 
+/// `-1234.50` with the groups, symbol and pattern of `N`, `C` or `P`.
+pub(crate) fn styled(plain: &str, style: Style) -> String {
+    if let Some(n) = culture::numbers() {
+        return n.styled(plain, style);
+    }
+    match style {
+        Style::Number => group(plain),
+        Style::Percent => format!("{} %", group(plain)),
+        Style::Currency => match plain.strip_prefix('-') {
+            Some(body) => format!("(¤{})", group(body)),
+            None => format!("¤{}", group(plain)),
+        },
+    }
+}
+
+/// The decimals a standard format has when it does not say.
+pub(crate) fn digits(style: Style) -> usize {
+    culture::numbers().map_or(2, |n| n.digits(style))
+}
+
 /// Formats an integer with a .NET format string.
 pub fn format_i64(value: i64, format: &str, unsigned_bits: Option<u32>) -> Option<String> {
     if format.is_empty() {
-        return Some(value.to_string());
+        return Some(culture::plain(value.to_string()));
     }
     if let Some((kind, precision)) = standard(format) {
         return Some(match kind {
-            'D' => pad_integer(value, precision.unwrap_or(0)),
+            'D' => culture::plain(pad_integer(value, precision.unwrap_or(0))),
             'X' | 'x' => {
                 // Hex shows the two's-complement bits of the declared width.
                 let bits = unsigned_bits.unwrap_or(if value < i32::MIN as i64 || value > u32::MAX as i64 { 64 } else { 32 });
@@ -85,9 +95,7 @@ pub fn format_i64(value: i64, format: &str, unsigned_bits: Option<u32>) -> Optio
                 let width = precision.unwrap_or(0);
                 if text.len() < width { format!("{}{text}", "0".repeat(width - text.len())) } else { text }
             }
-            'N' => group(&fixed(value as f64, precision.unwrap_or(2))),
-            'F' => fixed(value as f64, precision.unwrap_or(2)),
-            'G' | 'R' => value.to_string(),
+            'G' | 'R' if precision.unwrap_or(0) == 0 => culture::plain(value.to_string()),
             _ => return format_f64(value as f64, format),
         });
     }
@@ -207,8 +215,12 @@ fn general(value: f64, significant: usize) -> String {
     }
     let magnitude = crate::fmath::floor(crate::fmath::log10(value.abs())) as i32;
     if magnitude < -5 || magnitude >= significant as i32 {
-        let s = scientific(value, significant.saturating_sub(1), true);
-        return s;
+        // `G` drops the zeros at the end and writes two digits of exponent.
+        let text = scientific(value, significant.saturating_sub(1), true);
+        let (mantissa, exponent) = text.split_once('E').unwrap_or((&text, "+000"));
+        let mantissa = if mantissa.contains('.') { mantissa.trim_end_matches('0').trim_end_matches('.') } else { mantissa };
+        let digits = exponent[1..].trim_start_matches('0');
+        return format!("{mantissa}E{}{digits:0>2}", &exponent[..1]);
     }
     let decimals = (significant as i32 - 1 - magnitude).max(0) as usize;
     let text = fixed(value, decimals);
@@ -231,23 +243,26 @@ fn custom(value: f64, format: &str) -> String {
         let int_places = mantissa_spec.split('.').next().unwrap_or("").chars().filter(|c| *c == '0' || *c == '#').count().max(1) as i32;
         let magnitude = value.abs();
         let mut exponent = if magnitude == 0.0 { 0 } else { crate::fmath::floor(crate::fmath::log10(magnitude)) as i32 - (int_places - 1) };
+        let numbers = culture::numbers();
+        let point = numbers.as_ref().map_or(".", |n| n.decimal());
         let mut mantissa_text = custom(magnitude / pow10(exponent), &mantissa_spec);
         // Rounding can carry into another digit (9.9995 -> 10.00); shift once.
-        let int_digits = mantissa_text.split('.').next().unwrap_or("").chars().filter(|c| c.is_ascii_digit()).count() as i32;
+        let int_digits = mantissa_text.split(point).next().unwrap_or("").chars().filter(|c| c.is_ascii_digit()).count() as i32;
         if magnitude != 0.0 && int_digits > int_places {
             exponent += 1;
             mantissa_text = custom(magnitude / pow10(exponent), &mantissa_spec);
         }
         let mut out = String::new();
+        let minus = numbers.as_ref().map_or("-", |n| n.negative());
         if value < 0.0 && !explicit_negative {
-            out.push('-');
+            out.push_str(minus);
         }
         out.push_str(&mantissa_text);
         out.push(marker);
         if exponent < 0 {
-            out.push('-');
+            out.push_str(minus);
         } else if always_sign {
-            out.push('+');
+            out.push_str(numbers.as_ref().map_or("+", |n| n.positive()));
         }
         let digits = exponent.unsigned_abs().to_string();
         for _ in digits.len()..min_digits {
@@ -315,12 +330,16 @@ fn custom(value: f64, format: &str) -> String {
     while int_digits.len() < min_int {
         int_digits.insert(0, '0');
     }
+    let numbers = culture::numbers();
     if grouping && !int_digits.is_empty() {
-        int_digits = group(&int_digits);
+        int_digits = match &numbers {
+            Some(n) => n.grouped(&int_digits, Style::Number),
+            None => group(&int_digits),
+        };
     }
     let mut digits = int_digits;
     if !frac_digits.is_empty() {
-        digits.push('.');
+        digits.push_str(numbers.as_ref().map_or(".", |n| n.decimal()));
         digits.push_str(&frac_digits);
     }
 
@@ -349,6 +368,7 @@ fn custom(value: f64, format: &str) -> String {
                     placed = true;
                 }
             }
+            '%' => out.push_str(numbers.as_ref().map_or("%", |n| n.percent())),
             other => out.push(other),
         }
     }
@@ -356,7 +376,7 @@ fn custom(value: f64, format: &str) -> String {
         out.push_str(&digits);
     }
     if negative && !explicit_negative {
-        out.insert(0, '-');
+        out.insert_str(0, numbers.as_ref().map_or("-", |n| n.negative()));
     }
     out
 }
@@ -576,6 +596,26 @@ pub fn add_months(ticks: i64, months: i64) -> i64 {
     days_from_civil(year, month, day) * TICKS_PER_DAY + ticks.rem_euclid(TICKS_PER_DAY)
 }
 
+/// `DateTimeKind`.
+pub const UNSPECIFIED: i64 = 0;
+pub const UTC: i64 = 1;
+pub const LOCAL: i64 = 2;
+
+/// From here on (the year 9602) a date is stored without its kind: three times
+/// the last ticks of year 9999 would not fit in 64 bits.
+const KIND_LIMIT: i64 = 3_030_000_000_000_000_000;
+
+/// The slot of a `DateTime`: ordered as the ticks are, with the kind in what is
+/// left over. A zeroed slot is `default(DateTime)`.
+pub fn encode_date(ticks: i64, kind: i64) -> i64 {
+    if ticks < KIND_LIMIT { ticks * 3 + kind.clamp(UNSPECIFIED, LOCAL) } else { KIND_LIMIT * 2 + ticks }
+}
+
+/// The ticks and the kind of a `DateTime` slot.
+pub fn decode_date(raw: i64) -> (i64, i64) {
+    if raw < KIND_LIMIT * 3 { (raw.div_euclid(3), raw.rem_euclid(3)) } else { (raw - KIND_LIMIT * 2, UNSPECIFIED) }
+}
+
 // ── date formatting ──────────────────────────────────────────────────────────
 
 /// Expands a one-letter standard date format to its invariant pattern.
@@ -599,9 +639,45 @@ pub fn date_pattern(format: &str) -> &str {
     }
 }
 
+/// The pattern of a format in the culture in effect.
+fn cultural_pattern(format: &str) -> String {
+    culture::dates().and_then(|d| d.pattern(format)).unwrap_or_else(|| date_pattern(format).into())
+}
+
+/// Whether a pattern names a day of the month, after which some languages put
+/// the month in the genitive.
+fn has_day(pattern: &[char]) -> bool {
+    let (mut i, mut quote) = (0, None);
+    while i < pattern.len() {
+        let c = pattern[i];
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '\'' || c == '"' => quote = Some(c),
+            None if c == '\\' => i += 1,
+            None if c == 'd' => {
+                let run = pattern[i..].iter().take_while(|x| **x == 'd').count();
+                if run <= 2 {
+                    return true;
+                }
+                i += run;
+                continue;
+            }
+            None => {}
+        }
+        i += 1;
+    }
+    false
+}
+
 pub fn format_date(ticks: i64, format: &str) -> String {
     let p = parts(ticks);
-    let pattern = date_pattern(format);
+    // RFC 1123 and the sortable formats are the same everywhere.
+    let dates = if matches!(format, "r" | "R" | "s" | "u" | "o" | "O") { None } else { culture::dates() };
+    let pattern: String = match &dates {
+        Some(d) => d.pattern(format).unwrap_or_else(|| date_pattern(format).into()),
+        None => date_pattern(format).into(),
+    };
     let chars: Vec<char> = pattern.chars().collect();
     let mut out = String::with_capacity(pattern.len() + 8);
     let mut i = 0;
@@ -622,12 +698,16 @@ pub fn format_date(ticks: i64, format: &str) -> String {
             'M' => match run {
                 1 => out.push_str(&p.month.to_string()),
                 2 => out.push_str(&format!("{:02}", p.month)),
+                3 | 4.. if dates.is_some() => {
+                    out.push_str(dates.as_ref().map_or("", |d| d.month(p.month, run == 3, has_day(&chars))));
+                }
                 3 => out.push_str(&MONTHS[(p.month - 1) as usize][..3]),
                 _ => out.push_str(MONTHS[(p.month - 1) as usize]),
             },
             'd' => match run {
                 1 => out.push_str(&p.day.to_string()),
                 2 => out.push_str(&format!("{:02}", p.day)),
+                3 | 4.. if dates.is_some() => out.push_str(dates.as_ref().map_or("", |d| d.day(p.day_of_week, run == 3))),
                 3 => out.push_str(&DAYS[p.day_of_week as usize][..3]),
                 _ => out.push_str(DAYS[p.day_of_week as usize]),
             },
@@ -648,8 +728,22 @@ pub fn format_date(ticks: i64, format: &str) -> String {
                 out.push_str(&part);
             }
             't' => {
-                let am = if p.hour < 12 { "AM" } else { "PM" };
-                out.push_str(if run == 1 { &am[..1] } else { am });
+                let half = match &dates {
+                    Some(d) => d.half(p.hour >= 12),
+                    None if p.hour < 12 => "AM",
+                    None => "PM",
+                };
+                out.extend(half.chars().take(if run == 1 { 1 } else { usize::MAX }));
+            }
+            '/' if dates.is_some() => {
+                for _ in 0..run {
+                    out.push_str(dates.as_ref().map_or("/", |d| d.date_separator()));
+                }
+            }
+            ':' if dates.is_some() => {
+                for _ in 0..run {
+                    out.push_str(dates.as_ref().map_or(":", |d| d.time_separator()));
+                }
             }
             'z' | 'K' => {
                 if c == 'z' {
@@ -693,11 +787,35 @@ pub fn format_date(ticks: i64, format: &str) -> String {
 pub fn format_date_offset(clock: i64, offset_minutes: i64, format: &str) -> String {
     let utc = clock - offset_minutes * TICKS_PER_MINUTE;
     let pattern = match format {
-        "" | "G" => "MM/dd/yyyy HH:mm:ss zzz",
-        "o" | "O" => "yyyy'-'MM'-'dd'T'HH':'mm':'ss'.'fffffffzzz",
+        "" | "G" => cultural_pattern("G") + " zzz",
+        "o" | "O" => "yyyy'-'MM'-'dd'T'HH':'mm':'ss'.'fffffffzzz".into(),
         "u" | "r" | "R" => return format_date(utc, format),
-        other => date_pattern(other),
+        other => cultural_pattern(other),
     };
+    with_offset(clock, offset_minutes, None, &pattern)
+}
+
+/// `DateTime.ToString`: `K` is `Z` for UTC, the host's offset for local time
+/// and nothing for an unspecified kind; `z` is an offset in any case.
+pub fn format_date_kind(ticks: i64, kind: i64, offset_minutes: i64, format: &str) -> String {
+    let pattern = match format {
+        "o" | "O" => "yyyy'-'MM'-'dd'T'HH':'mm':'ss'.'fffffffK",
+        other => other,
+    };
+    if !pattern.contains(['K', 'z']) {
+        return format_date(ticks, pattern);
+    }
+    let zone = match kind {
+        UTC => Some("Z"),
+        LOCAL => None,
+        _ => Some(""),
+    };
+    with_offset(ticks, offset_minutes, zone, pattern)
+}
+
+/// `pattern` with its offsets filled in; `zone` is what `K` prints where that
+/// is not the offset.
+fn with_offset(clock: i64, offset_minutes: i64, zone: Option<&str>, pattern: &str) -> String {
     let sign = if offset_minutes < 0 { '-' } else { '+' };
     let (h, m) = (offset_minutes.abs() / 60, offset_minutes.abs() % 60);
     let mut out = String::with_capacity(pattern.len() + 8);
@@ -726,7 +844,7 @@ pub fn format_date_offset(clock: i64, offset_minutes: i64, format: &str) -> Stri
             'z' if run >= 3 => Some(format!("{sign}{h:02}:{m:02}")),
             'z' if run == 2 => Some(format!("{sign}{h:02}")),
             'z' => Some(format!("{sign}{h}")),
-            'K' => Some(format!("{sign}{h:02}:{m:02}")),
+            'K' => Some(zone.map(String::from).unwrap_or_else(|| format!("{sign}{h:02}:{m:02}"))),
             _ => None,
         };
         match literal {
@@ -844,7 +962,37 @@ pub fn format_timespan(ticks: i64, format: &str) -> String {
 /// `2026-03-09`, `2026-03-09T14:05[:07[.123]][Z]`, `2026-03-09 14:05`,
 /// `03/09/2026 [14:05[:07]]` and `2026/03/09`.
 pub fn parse_date(text: &str) -> Option<i64> {
-    let text = text.trim().trim_end_matches('Z');
+    parse_digits(text).or_else(|| parse_words(text))
+}
+
+/// Dates with the month's name in them: `2 Desember 2026`, `Dec 2, 2026 14:05`.
+fn parse_words(text: &str) -> Option<i64> {
+    let text = text.trim();
+    let digits_only = !text.chars().any(char::is_alphabetic);
+    if digits_only && culture::dates().is_none() {
+        return None;
+    }
+    let standard = ["d", "D", "G", "g", "F", "f"];
+    let found = standard.iter().find_map(|p| parse_exact(text, p));
+    if digits_only {
+        return found.map(|d| d.ticks);
+    }
+    found.filter(|d| d.has_date).map(|d| d.ticks).or_else(|| {
+        for day in ["d MMMM yyyy", "d MMM yyyy", "d-MMM-yyyy", "MMMM d, yyyy", "MMM d, yyyy", "MMMM d yyyy", "MMM d yyyy", "dddd, d MMMM yyyy", "ddd, d MMM yyyy", "dddd, MMMM d, yyyy", "MMMM yyyy", "MMM yyyy"] {
+            for time in ["", " H:mm", " H:mm:ss", " h:mm tt", " h:mm:ss tt"] {
+                if let Some(d) = parse_exact(text, &format!("{day}{time}")) {
+                    return Some(d.ticks);
+                }
+            }
+        }
+        None
+    })
+}
+
+fn parse_digits(text: &str) -> Option<i64> {
+    // An offset is the caller's to apply; see `split_offset`.
+    let (text, _) = split_offset(text);
+    let dates = culture::dates();
     let (date, time) = match text.find(|c| c == 'T' || c == ' ') {
         Some(at) => (&text[..at], text[at + 1..].trim()),
         None => (text, ""),
@@ -854,30 +1002,49 @@ pub fn parse_date(text: &str) -> Option<i64> {
         return None;
     }
     let nums: Vec<i64> = fields.iter().map(|f| f.parse::<i64>().ok()).collect::<Option<Vec<_>>>()?;
-    let (year, month, day) = if fields[0].len() == 4 { (nums[0], nums[1], nums[2]) } else { (nums[2], nums[0], nums[1]) };
+    let (mut year, month, day) = match &dates {
+        _ if fields[0].len() == 4 => (nums[0], nums[1], nums[2]),
+        Some(d) if d.year_first() && fields[2].len() <= 2 => (nums[0], nums[1], nums[2]),
+        Some(d) if d.day_first() => (nums[2], nums[1], nums[0]),
+        _ => (nums[2], nums[0], nums[1]),
+    };
+    if year < 100 && fields.iter().all(|f| f.len() <= 2) {
+        // .NET's TwoDigitYearMax is 2049.
+        year += if year < 50 { 2000 } else { 1900 };
+    }
     if !(1..=12).contains(&month) || day < 1 || day > days_in_month(year, month) || !(1..=9999).contains(&year) {
         return None;
     }
-    let (mut hour, mut minute, mut second, mut ms) = (0, 0, 0, 0);
+    let (mut hour, mut minute, mut second, mut fraction) = (0, 0, 0, 0);
     if !time.is_empty() {
-        // Drop a trailing offset; times are taken as given.
-        let time = time.split(|c| c == '+').next().unwrap_or(time);
-        let pieces: Vec<&str> = time.split(':').collect();
+        let (time, afternoon) = match time.char_indices().rev().nth(1) {
+            Some((at, 'A' | 'a')) if time[at + 1..].eq_ignore_ascii_case("m") => (time[..at].trim_end(), Some(false)),
+            Some((at, 'P' | 'p')) if time[at + 1..].eq_ignore_ascii_case("m") => (time[..at].trim_end(), Some(true)),
+            _ => (time, None),
+        };
+        let dotted = !time.contains(':') && dates.as_ref().is_some_and(|d| d.time_separator() == ".");
+        let pieces: Vec<&str> = time.split(if dotted { '.' } else { ':' }).collect();
         hour = pieces.first()?.parse().ok()?;
         minute = pieces.get(1).map(|m| m.parse().ok()).unwrap_or(Some(0))?;
         if let Some(s) = pieces.get(2) {
             let (whole, frac) = s.split_once('.').unwrap_or((s, ""));
             second = whole.parse().ok()?;
             if !frac.is_empty() {
-                let three: String = frac.chars().chain(core::iter::repeat('0')).take(3).collect();
-                ms = three.parse().ok()?;
+                let seven: String = frac.chars().chain(core::iter::repeat('0')).take(7).collect();
+                fraction = seven.parse().ok()?;
             }
+        }
+        if let Some(afternoon) = afternoon {
+            if !(1..=12).contains(&hour) {
+                return None;
+            }
+            hour = hour % 12 + if afternoon { 12 } else { 0 };
         }
         if hour > 23 || minute > 59 || second > 59 {
             return None;
         }
     }
-    Some(ticks_from(year, month, day, hour, minute, second, ms))
+    Some(ticks_from(year, month, day, hour, minute, second, 0) + fraction)
 }
 
 /// A date read by `ParseExact`: its ticks, and whether the format named a
@@ -885,14 +1052,19 @@ pub fn parse_date(text: &str) -> Option<i64> {
 pub struct ExactDate {
     pub ticks: i64,
     pub has_date: bool,
+    /// Minutes ahead of UTC, where the text named an offset or `Z`.
+    pub offset: Option<i64>,
 }
 
-/// `DateTime.ParseExact` with the invariant culture: the text must match the
+/// `DateTime.ParseExact` in the culture in effect: the text must match the
 /// format exactly. Custom specifiers (`yyyy yy MM M MMM MMMM dd d ddd dddd
 /// HH H hh h mm m ss s f… F… tt t z… K`, quoted and escaped literals) and the
 /// standard formats `d D t T g G s u o M Y` are understood.
 pub fn parse_exact(text: &str, format: &str) -> Option<ExactDate> {
+    let dates = if matches!(format, "s" | "u" | "o" | "O" | "r" | "R") { None } else { culture::dates() };
+    let cultural = dates.as_ref().and_then(|d| d.pattern(format));
     let expanded = match format {
+        _ if cultural.is_some() => cultural.as_deref().unwrap_or(format),
         "d" => "MM/dd/yyyy",
         "D" => "dddd, dd MMMM yyyy",
         "t" => "HH:mm",
@@ -902,6 +1074,7 @@ pub fn parse_exact(text: &str, format: &str) -> Option<ExactDate> {
         "s" => "yyyy-MM-ddTHH:mm:ss",
         "u" => "yyyy-MM-dd HH:mm:ss'Z'",
         "o" | "O" => "yyyy-MM-ddTHH:mm:ss.fffffffK",
+        "r" | "R" => "ddd, dd MMM yyyy HH:mm:ss 'GMT'",
         "M" | "m" => "MMMM dd",
         "Y" | "y" => "yyyy MMMM",
         other => other,
@@ -912,6 +1085,7 @@ pub fn parse_exact(text: &str, format: &str) -> Option<ExactDate> {
     let (mut year, mut month, mut day) = (1i64, 1i64, 1i64);
     let (mut hour, mut minute, mut second, mut fraction) = (0i64, 0i64, 0i64, 0i64);
     let (mut has_date, mut pm, mut twelve) = (false, None::<bool>, false);
+    let mut offset = None;
 
     // Reads between `min` and `max` digits.
     let digits = |pos: &mut usize, min: usize, max: usize| -> Option<i64> {
@@ -926,7 +1100,7 @@ pub fn parse_exact(text: &str, format: &str) -> Option<ExactDate> {
     };
     // Matches one of `names` (case-insensitively), longest first; returns its index.
     let name = |pos: &mut usize, names: &[&str]| -> Option<usize> {
-        let rest: String = t[*pos..].iter().collect::<String>().to_lowercase();
+        let rest: String = t.get(*pos..)?.iter().collect::<String>().to_lowercase();
         let mut best: Option<(usize, usize)> = None;
         for (n, candidate) in names.iter().enumerate() {
             let lower = candidate.to_lowercase();
@@ -961,6 +1135,12 @@ pub fn parse_exact(text: &str, format: &str) -> Option<ExactDate> {
                 month = match run {
                     1 => digits(&mut pos, 1, 2)?,
                     2 => digits(&mut pos, 2, 2)?,
+                    3 | 4.. if dates.is_some() => {
+                        let d = dates.as_ref()?;
+                        let names: Vec<&str> =
+                            [false, true].iter().flat_map(|g| (1..=12).map(|m| d.month(m, run == 3, *g))).collect();
+                        (name(&mut pos, &names)? % 12) as i64 + 1
+                    }
                     3 => {
                         let short: Vec<String> = MONTHS.iter().map(|m| m[..3].to_string()).collect();
                         let refs: Vec<&str> = short.iter().map(|s| s.as_str()).collect();
@@ -973,6 +1153,9 @@ pub fn parse_exact(text: &str, format: &str) -> Option<ExactDate> {
                 if run <= 2 {
                     has_date = true;
                     day = digits(&mut pos, run, 2)?;
+                } else if let Some(d) = &dates {
+                    let names: Vec<&str> = (0..7).map(|n| d.day(n, run == 3)).collect();
+                    name(&mut pos, &names)?;
                 } else if run == 3 {
                     let short: Vec<String> = DAYS.iter().map(|d| d[..3].to_string()).collect();
                     let refs: Vec<&str> = short.iter().map(|s| s.as_str()).collect();
@@ -997,6 +1180,20 @@ pub fn parse_exact(text: &str, format: &str) -> Option<ExactDate> {
                 let read = (pos - start) as u32;
                 fraction = value * 10i64.pow(7 - read);
             }
+            't' if dates.is_some() => {
+                let d = dates.as_ref()?;
+                pm = Some(name(&mut pos, &[d.half(false), d.half(true)])? == 1);
+            }
+            '/' | ':' if dates.is_some() => {
+                let d = dates.as_ref()?;
+                let separator = if c == '/' { d.date_separator() } else { d.time_separator() };
+                for literal in separator.chars().cycle().take(separator.chars().count() * run) {
+                    if t.get(pos) != Some(&literal) {
+                        return None;
+                    }
+                    pos += 1;
+                }
+            }
             't' => {
                 let first = t.get(pos)?.to_ascii_uppercase();
                 if first != 'A' && first != 'P' {
@@ -1012,18 +1209,22 @@ pub fn parse_exact(text: &str, format: &str) -> Option<ExactDate> {
                 pm = Some(first == 'P');
             }
             'z' | 'K' => {
-                // An offset or "Z". Times are taken as given, as in Parse.
                 match t.get(pos) {
-                    Some('Z') => pos += 1,
-                    Some('+') | Some('-') => {
+                    Some('Z') => {
                         pos += 1;
-                        digits(&mut pos, 1, 2)?;
+                        offset = Some(0);
+                    }
+                    Some(sign @ ('+' | '-')) => {
+                        pos += 1;
+                        let h = digits(&mut pos, 1, 2)?;
+                        let mut m = 0;
                         if t.get(pos) == Some(&':') {
                             pos += 1;
-                            digits(&mut pos, 2, 2)?;
+                            m = digits(&mut pos, 2, 2)?;
                         } else if run >= 3 || c == 'K' {
-                            digits(&mut pos, 0, 2);
+                            m = digits(&mut pos, 0, 2).unwrap_or(0);
                         }
+                        offset = Some(if *sign == '-' { -(h * 60 + m) } else { h * 60 + m });
                     }
                     _ if c == 'K' => {}
                     _ => return None,
@@ -1081,7 +1282,7 @@ pub fn parse_exact(text: &str, format: &str) -> Option<ExactDate> {
     if !(1..=9999).contains(&year) || !(1..=12).contains(&month) || day < 1 || day > days_in_month(year, month) || hour > 23 || minute > 59 || second > 59 {
         return None;
     }
-    Some(ExactDate { ticks: ticks_from(year, month, day, hour, minute, second, 0) + fraction, has_date })
+    Some(ExactDate { ticks: ticks_from(year, month, day, hour, minute, second, 0) + fraction, has_date, offset })
 }
 
 /// Parses `TimeSpan.ToString()` output and the shapes people type:
@@ -1135,12 +1336,26 @@ pub fn parse_timespan(text: &str) -> Option<i64> {
     Some(if negative { -ticks } else { ticks })
 }
 
+/// Typed text in the invariant culture: `(¤1,234.50)` is a negative number,
+/// and a `,` is an error where the styles do not allow groups.
+pub fn typed(text: &str, groups: bool) -> String {
+    let t = text.trim();
+    if let Some(inner) = t.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+        return format!("-{}", typed(inner, groups));
+    }
+    let t = t.replace('¤', "");
+    if groups { t } else { t.replace(',', "?") }
+}
+
 /// Parses a number the invariant way: optional sign, digits, one `.`, an
 /// exponent, and `,` group separators.
 pub fn parse_number(text: &str) -> Option<f64> {
     let cleaned: String = text.trim().chars().filter(|c| *c != ',').collect();
     if cleaned.is_empty() {
         return None;
+    }
+    if let "∞" | "-∞" = cleaned.as_str() {
+        return Some(if cleaned.starts_with('-') { f64::NEG_INFINITY } else { f64::INFINITY });
     }
     cleaned.parse::<f64>().ok()
 }
@@ -1167,6 +1382,7 @@ mod tests {
         assert_eq!(format_i64(255, "X", None).unwrap(), "FF");
         assert_eq!(format_i64(-1, "x", Some(32)).unwrap(), "ffffffff");
         assert_eq!(format_f64(1234.5, "E2").unwrap(), "1.23E+003");
+        assert_eq!(format_f64(-1234.5, "C").unwrap(), "(¤1,234.50)");
     }
 
     #[test]
@@ -1234,6 +1450,23 @@ mod tests {
         assert_eq!(exact("2026-10-11 ", "yyyy-MM-dd"), None);
         assert_eq!(exact("2026-02-30", "yyyy-MM-dd"), None);
         assert!(!parse_exact("14:05", "HH:mm").unwrap().has_date);
+        assert_eq!(parse_date("2026-01-15T08:30:05.1234567"), Some(ticks_from(2026, 1, 15, 8, 30, 5, 123) + 4567));
         assert_eq!(parse_date("nonsense"), None);
+    }
+
+    #[test]
+    fn a_date_slot_keeps_order_and_kind() {
+        let late = ticks_from(9999, 12, 31, 23, 59, 59, 999) + 9999;
+        let dates = [0, 1, ticks_from(2026, 12, 2, 0, 0, 0, 0), KIND_LIMIT - 1, KIND_LIMIT, late];
+        assert_eq!(encode_date(0, UNSPECIFIED), 0, "a zeroed slot is default(DateTime)");
+        for pair in dates.windows(2) {
+            assert!(encode_date(pair[0], LOCAL) < encode_date(pair[1], UNSPECIFIED));
+        }
+        for t in dates {
+            for kind in [UNSPECIFIED, UTC, LOCAL] {
+                let kept = if t < KIND_LIMIT { kind } else { UNSPECIFIED };
+                assert_eq!(decode_date(encode_date(t, kind)), (t, kept));
+            }
+        }
     }
 }

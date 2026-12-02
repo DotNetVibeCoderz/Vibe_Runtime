@@ -56,6 +56,13 @@ impl Handle {
         self.0 as u32
     }
 
+    /// A hash by identity. The low half of the bits alone is the generation,
+    /// which nearly every object shares.
+    #[inline]
+    pub const fn identity_hash(self) -> i32 {
+        ((self.0 >> 32) as u32 ^ (self.0 as u32).rotate_right(8)) as i32
+    }
+
     /// The opaque bit pattern, for embedding in an interpreter stack slot.
     #[inline]
     pub const fn to_bits(self) -> u64 {

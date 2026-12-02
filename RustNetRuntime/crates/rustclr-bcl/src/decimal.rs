@@ -14,6 +14,8 @@
 use rustclr_core::{ClrExceptionKind, ExecResult, ExecutionError, Interpreter, StructValue, TypeId, Value};
 
 use crate::support::*;
+use crate::culture::{self, Style};
+use crate::format::styled;
 
 #[allow(unused_imports)]
 use crate::prelude::*;
@@ -449,16 +451,28 @@ impl Dec {
             _ => (' ', None),
         };
         match (spec, kind) {
-            ("", _) | (_, 'G') if precision.is_none() => self.plain(),
-            (_, 'F') => self.round(precision.unwrap_or(2), 1).padded(precision.unwrap_or(2)).plain(),
-            (_, 'N') => group(&self.round(precision.unwrap_or(2), 1).padded(precision.unwrap_or(2)).plain()),
+            ("", _) | (_, 'G') if precision.is_none() => culture::plain(self.plain()),
+            (_, 'F') => culture::plain(self.fixed(precision, Style::Number)),
+            (_, 'N') => styled(&self.fixed(precision, Style::Number), Style::Number),
+            (_, 'C') => styled(&self.fixed(precision, Style::Currency), Style::Currency),
             (_, 'P') => {
                 let hundred = Dec::from_i64(100);
                 let v = self.mul(&hundred).unwrap_or(*self);
-                format!("{} %", group(&v.round(precision.unwrap_or(2), 1).padded(precision.unwrap_or(2)).plain()))
+                styled(&v.fixed(precision, Style::Percent), Style::Percent)
             }
-            _ => crate::format::format_f64(self.to_f64(), spec).unwrap_or_else(|| self.plain()),
+            _ => {
+                let shown = |x: f64| crate::format::format_f64(x, spec).unwrap_or_else(|| self.plain());
+                let text = shown(self.to_f64());
+                // A decimal that rounds to zero has no sign, unlike a double.
+                if self.neg && !text.contains(|c: char| ('1'..='9').contains(&c)) { shown(-self.to_f64()) } else { text }
+            }
         }
+    }
+
+    /// Rounded to the places asked for, or to the culture's.
+    fn fixed(&self, precision: Option<u32>, style: Style) -> String {
+        let places = precision.unwrap_or_else(|| crate::format::digits(style) as u32);
+        self.round(places, 1).padded(places).plain()
     }
 
     /// Zeros appended so exactly `places` digits follow the point.
@@ -483,24 +497,12 @@ impl core::fmt::Display for Dec {
     }
 }
 
-/// `1234567.50` → `1,234,567.50`.
-fn group(plain: &str) -> String {
-    let (sign, rest) = match plain.strip_prefix('-') {
-        Some(r) => ("-", r),
-        None => ("", plain),
-    };
-    let (int, frac) = match rest.find('.') {
-        Some(at) => (&rest[..at], &rest[at..]),
-        None => (rest, ""),
-    };
-    let mut out = String::new();
-    for (n, c) in int.chars().enumerate() {
-        if n > 0 && (int.len() - n) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(c);
+/// Whether the styles among the arguments of a parse let groups through.
+pub(crate) fn groups(a: &[Value]) -> bool {
+    match a.get(1) {
+        Some(Value::I32(styles)) if a.len() > 2 => styles & 64 != 0,
+        _ => true,
     }
-    format!("{sign}{out}{frac}")
 }
 
 // ── values ─────────────────────────────────────────────────────────────────
@@ -517,6 +519,14 @@ pub fn is_decimal(i: &Interpreter, v: &Value) -> bool {
             t.name == "Decimal" && t.namespace == "System"
         }
         _ => false,
+    }
+}
+
+/// A decimal slot's value as the struct it normally is; see `box_for_object`.
+pub(crate) fn as_decimal(i: &Interpreter, v: Value) -> Value {
+    match v {
+        Value::I32(_) | Value::I64(_) | Value::Null => encode(i, Dec::ZERO),
+        other => other,
     }
 }
 
@@ -749,8 +759,14 @@ pub fn register(interp: &mut Interpreter) {
     });
     interp.register_native(key("Equals/1"), |i, a| {
         let x = dec_arg(i, a, 0)?;
-        let other = arg(i, a, 1)?;
-        let other = crate::extras::unbox_value(i, &other);
+        let mut other = arg(i, a, 1)?;
+        if let Value::Obj(h) = other {
+            let boxed = i.heap.with::<rustclr_core::ClrBox, _>(h, |b| (b.type_id, b.value.clone()));
+            other = match boxed {
+                Some((t, v)) if Some(t) == decimal_type(i) => as_decimal(i, v),
+                _ => Value::Null,
+            };
+        }
         Ok(Some(Value::I32((is_decimal(i, &other) && decode(&other).cmp(&x).is_eq()) as i32)))
     });
     interp.register_native(key("Equals/2"), |i, a| {
@@ -853,13 +869,15 @@ pub fn register(interp: &mut Interpreter) {
                 Value::Obj(h) => i.string_value(h).unwrap_or_default(),
                 _ => String::new(),
             };
+            let _culture = culture::scope(i, a);
             Ok(Some(string_value(i, &x.format(&spec))))
         });
     }
     for name in ["Parse/1", "Parse/2", "Parse/3"] {
         interp.register_native(key(name), |i, a| {
             let s = arg_string(i, a, 0)?;
-            match Dec::parse(&s) {
+            let _culture = culture::scope(i, a);
+            match Dec::parse(&culture::typed(&s, groups(a))) {
                 Some(d) => ret(i, d),
                 None => Err(ExecutionError::exception(ClrExceptionKind::Format, &format!("The input string '{s}' was not in a correct format."))),
             }
@@ -868,7 +886,8 @@ pub fn register(interp: &mut Interpreter) {
     for name in ["TryParse/2", "TryParse/3", "TryParse/4"] {
         interp.register_native(key(name), |i, a| {
             let s = arg_string_or_empty(i, a, 0)?;
-            let parsed = Dec::parse(&s);
+            let _culture = culture::scope(i, a);
+            let parsed = Dec::parse(&culture::typed(&s, groups(a)));
             let value = encode(i, parsed.unwrap_or(Dec::ZERO));
             if let Some(Value::Ref(r)) = a.last() {
                 i.store_indirect_public(r.clone(), value)?;
@@ -884,7 +903,8 @@ pub fn register(interp: &mut Interpreter) {
             let v = crate::extras::unbox_value(i, &v);
             if let Value::Obj(h) = &v {
                 if let Some(s) = i.string_value(*h) {
-                    return match Dec::parse(&s) {
+                    let _culture = culture::scope(i, a);
+                    return match Dec::parse(&culture::typed(&s, true)) {
                         Some(d) => ret(i, d),
                         None => Err(ExecutionError::exception(ClrExceptionKind::Format, &format!("The input string '{s}' was not in a correct format."))),
                     };
@@ -899,10 +919,12 @@ pub fn register(interp: &mut Interpreter) {
         ("System.Convert::ToDouble/1", "System.Double"),
         ("System.Convert::ToInt32/1", "System.Int32"),
         ("System.Convert::ToInt64/1", "System.Int64"),
+        ("System.Convert::ToUInt64/1", "System.UInt64"),
     ] {
         let f: rustclr_core::NativeFn = match target {
             "System.Double" => |i, a| convert_any(i, a, "System.Double"),
             "System.Int32" => |i, a| convert_any(i, a, "System.Int32"),
+            "System.UInt64" => |i, a| convert_any(i, a, "System.UInt64"),
             _ => |i, a| convert_any(i, a, "System.Int64"),
         };
         // Only the decimal overloads reach an arity key; the others have
@@ -954,6 +976,25 @@ fn convert_any(i: &mut Interpreter, a: &[Value], target: &str) -> ExecResult<Opt
         // Convert rounds half to even; a cast truncates.
         let d = if target == "System.Double" { d } else { d.round(0, 0) };
         return convert_out(i, d, target);
+    }
+    if let Some(text) = v.as_handle().filter(|h| !h.is_null()).and_then(|h| i.string_value(h)) {
+        let parsed = text.trim().parse::<f64>().ok();
+        let whole = text.trim().parse::<i128>().ok();
+        return match (target, parsed, whole) {
+            ("System.Double", Some(f), _) => Ok(Some(Value::F(f))),
+            ("System.Int32", _, Some(n)) if i32::try_from(n).is_ok() => Ok(Some(Value::I32(n as i32))),
+            ("System.Int64", _, Some(n)) if i64::try_from(n).is_ok() => Ok(Some(Value::I64(n as i64))),
+            ("System.UInt64", _, Some(n)) if u64::try_from(n).is_ok() => Ok(Some(Value::I64(n as u64 as i64))),
+            _ => Err(crate::support::bad_format(&text)),
+        };
+    }
+    // An integer is already exact; going through a double would round a long.
+    if let (Some(n), None) = (v.as_i64(), v.as_f64()) {
+        return Ok(Some(match target {
+            "System.Double" => Value::F(n as f64),
+            "System.Int32" => Value::I32(n as i32),
+            _ => Value::I64(n),
+        }));
     }
     Ok(Some(match target {
         "System.Double" => Value::F(v.as_f64().unwrap_or(0.0)),

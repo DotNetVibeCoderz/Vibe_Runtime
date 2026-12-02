@@ -12,6 +12,57 @@ pub fn register(interp: &mut Interpreter) {
     register_primitives(interp);
 }
 
+/// `Math.Max` / `Math.Min`: a NaN on either side is the answer, and `-0.0` is
+/// less than `0.0`. Rust's `max` and `min` drop the NaN.
+pub(crate) fn max_f64(x: f64, y: f64) -> f64 {
+    if x.is_nan() || (x == y && !x.is_sign_negative()) || x > y { x } else { y }
+}
+pub(crate) fn min_f64(x: f64, y: f64) -> f64 {
+    if x.is_nan() || (x == y && x.is_sign_negative()) || x < y { x } else { y }
+}
+
+/// `Math.Clamp` on floating values; `None` when `min > max`.
+pub(crate) fn clamp_f64(v: f64, lo: f64, hi: f64) -> Option<f64> {
+    if lo > hi {
+        return None;
+    }
+    Some(if v < lo { lo } else if v > hi { hi } else { v })
+}
+
+pub(crate) fn bad_clamp(lo: &str, hi: &str) -> rustclr_core::ExecutionError {
+    rustclr_core::ExecutionError::exception(rustclr_core::ClrExceptionKind::Argument, bad_clamp_message(lo, hi))
+}
+
+pub fn bad_clamp_message(lo: &str, hi: &str) -> String {
+    format!("'{lo}' cannot be greater than {hi}.")
+}
+
+/// The elementary functions by number, for a compiled tier: it has to get the
+/// bits the interpreter gets, so it calls the same code. `None` for a number
+/// that is not one.
+pub fn elementary(op: u32, x: f64, y: f64) -> Option<f64> {
+    use crate::fmath as m;
+    Some(match op {
+        0 => m::sin(x),
+        1 => m::cos(x),
+        2 => m::tan(x),
+        3 => m::asin(x),
+        4 => m::acos(x),
+        5 => m::atan(x),
+        6 => m::exp(x),
+        7 => m::ln(x),
+        8 => m::log10(x),
+        9 => m::log2(x),
+        10 => m::cbrt(x),
+        11 => round_half_even(x, 0),
+        20 => m::powf(x, y),
+        21 => m::atan2(x, y),
+        22 => x % y,
+        23 => m::ln(x) / m::ln(y),
+        _ => return None,
+    })
+}
+
 fn register_math(interp: &mut Interpreter) {
     macro_rules! unary_f64 {
         ($key:literal, $f:expr) => {
@@ -82,10 +133,10 @@ fn register_math(interp: &mut Interpreter) {
     }
     binary_f32!("System.MathF::Pow(float,float)", crate::fmath::powf);
     binary_f32!("System.MathF::Atan2(float,float)", crate::fmath::atan2);
-    binary_f32!("System.MathF::Min(float,float)", |x, y| x.min(y));
-    binary_f32!("System.MathF::Max(float,float)", |x, y| x.max(y));
-    binary_f32!("System.Math::Min(float,float)", |x, y| x.min(y));
-    binary_f32!("System.Math::Max(float,float)", |x, y| x.max(y));
+    binary_f32!("System.MathF::Min(float,float)", min_f64);
+    binary_f32!("System.MathF::Max(float,float)", max_f64);
+    binary_f32!("System.Math::Min(float,float)", min_f64);
+    binary_f32!("System.Math::Max(float,float)", max_f64);
     for key in ["System.MathF::Sign(float)", "System.Math::Sign(float)"] {
         interp.register_native(key, |i, a| {
             let x = arg_f64(i, a, 0)?;
@@ -94,7 +145,10 @@ fn register_math(interp: &mut Interpreter) {
     }
     interp.register_native("System.Math::Clamp(float,float,float)", |i, a| {
         let (x, lo, hi) = (arg_f64(i, a, 0)?, arg_f64(i, a, 1)?, arg_f64(i, a, 2)?);
-        Ok(Some(Value::F((if x < lo { lo } else if x > hi { hi } else { x }) as f32 as f64)))
+        match clamp_f64(x, lo, hi) {
+            Some(v) => Ok(Some(Value::F(v as f32 as f64))),
+            None => Err(bad_clamp(&format_single(lo as f32), &format_single(hi as f32))),
+        }
     });
 
     interp.register_native("System.Math::Abs(int)", |i, a| {
@@ -129,10 +183,10 @@ fn register_math(interp: &mut Interpreter) {
         Ok(Some(Value::I64(arg_i64(i, a, 0)?.min(arg_i64(i, a, 1)?))))
     });
     interp.register_native("System.Math::Max(double,double)", |i, a| {
-        Ok(Some(Value::F(arg_f64(i, a, 0)?.max(arg_f64(i, a, 1)?))))
+        Ok(Some(Value::F(max_f64(arg_f64(i, a, 0)?, arg_f64(i, a, 1)?))))
     });
     interp.register_native("System.Math::Min(double,double)", |i, a| {
-        Ok(Some(Value::F(arg_f64(i, a, 0)?.min(arg_f64(i, a, 1)?))))
+        Ok(Some(Value::F(min_f64(arg_f64(i, a, 0)?, arg_f64(i, a, 1)?))))
     });
     interp.register_native("System.Math::Pow(double,double)", |i, a| {
         Ok(Some(Value::F(crate::fmath::powf(arg_f64(i, a, 0)?, arg_f64(i, a, 1)?))))
@@ -195,7 +249,7 @@ fn register_convert(interp: &mut Interpreter) {
     });
     interp.register_native("System.Convert::ToDouble(string)", |i, a| {
         let s = arg_string_or_empty(i, a, 0)?;
-        s.trim().parse::<f64>().map(|v| Some(Value::F(v))).map_err(|_| bad_format(&s))
+        crate::format::parse_number(&crate::culture::typed(&s, true)).map(|v| Some(Value::F(v))).ok_or_else(|| bad_format(&s))
     });
     interp.register_native("System.Convert::ToBoolean(string)", |i, a| {
         let s = arg_string_or_empty(i, a, 0)?;
@@ -207,13 +261,16 @@ fn register_convert(interp: &mut Interpreter) {
     });
     interp.register_native("System.Convert::ToString(double)", |i, a| {
         let v = arg_f64(i, a, 0)?;
-        Ok(Some(string_value(i, &format_double(v))))
+        Ok(Some(string_value(i, &crate::culture::plain(format_double(v)))))
     });
-    interp.register_native("System.Convert::ToString(object)", |i, a| {
-        let v = arg(i, a, 0)?;
-        let s = display(i, &v);
-        Ok(Some(string_value(i, &s)))
-    });
+    for name in ["System.Convert::ToString(object)", "System.Convert::ToString/2"] {
+        interp.register_native(name, |i, a| {
+            let v = arg(i, a, 0)?;
+            let _culture = crate::culture::scope(i, a);
+            let s = display(i, &v);
+            Ok(Some(string_value(i, &s)))
+        });
+    }
 }
 
 fn register_primitives(interp: &mut Interpreter) {
@@ -223,7 +280,7 @@ fn register_primitives(interp: &mut Interpreter) {
             Box::leak(format!("System.{ty}::ToString()").into_boxed_str()) as &str,
             |i, a| {
                 let v = arg_i32(i, a, 0)?;
-                Ok(Some(string_value(i, &v.to_string())))
+                Ok(Some(string_value(i, &crate::culture::plain(v.to_string()))))
             },
         );
     }
@@ -233,7 +290,7 @@ fn register_primitives(interp: &mut Interpreter) {
     });
     interp.register_native("System.Int64::ToString()", |i, a| {
         let v = arg_i64(i, a, 0)?;
-        Ok(Some(string_value(i, &v.to_string())))
+        Ok(Some(string_value(i, &crate::culture::plain(v.to_string()))))
     });
     interp.register_native("System.UInt64::ToString()", |i, a| {
         let v = arg_i64(i, a, 0)? as u64;
@@ -241,11 +298,11 @@ fn register_primitives(interp: &mut Interpreter) {
     });
     interp.register_native("System.Double::ToString()", |i, a| {
         let v = arg_f64(i, a, 0)?;
-        Ok(Some(string_value(i, &format_double(v))))
+        Ok(Some(string_value(i, &crate::culture::plain(format_double(v)))))
     });
     interp.register_native("System.Single::ToString()", |i, a| {
         let v = arg_f64(i, a, 0)? as f32;
-        Ok(Some(string_value(i, &format_single(v))))
+        Ok(Some(string_value(i, &crate::culture::plain(format_single(v)))))
     });
     interp.register_native("System.Boolean::ToString()", |i, a| {
         let v = arg_bool(i, a, 0)?;
@@ -263,43 +320,45 @@ fn register_primitives(interp: &mut Interpreter) {
     });
     interp.register_native("System.Double::Parse(string)", |i, a| {
         let s = arg_string_or_empty(i, a, 0)?;
-        s.trim().parse::<f64>().map(|v| Some(Value::F(v))).map_err(|_| bad_format(&s))
+        crate::format::parse_number(&crate::culture::typed(&s, true)).map(|v| Some(Value::F(v))).ok_or_else(|| bad_format(&s))
     });
 
     // `TryParse` writes through an `out` parameter, which arrives as a `&`.
     interp.register_native("System.Int32::TryParse(string,int&)", |i, a| {
         let s = arg_string_or_empty(i, a, 0)?;
-        let parsed = s.trim().parse::<i32>().ok();
+        let parsed = crate::culture::typed(&s, false).trim().parse::<i32>().ok();
         write_out_param(i, a, 1, Value::I32(parsed.unwrap_or(0)))?;
         Ok(Some(Value::I32(parsed.is_some() as i32)))
     });
     interp.register_native("System.Int64::TryParse(string,long&)", |i, a| {
         let s = arg_string_or_empty(i, a, 0)?;
-        let parsed = s.trim().parse::<i64>().ok();
+        let parsed = crate::culture::typed(&s, false).trim().parse::<i64>().ok();
         write_out_param(i, a, 1, Value::I64(parsed.unwrap_or(0)))?;
         Ok(Some(Value::I32(parsed.is_some() as i32)))
     });
     interp.register_native("System.Double::TryParse(string,double&)", |i, a| {
         let s = arg_string_or_empty(i, a, 0)?;
-        let parsed = s.trim().parse::<f64>().ok();
+        let parsed = crate::format::parse_number(&crate::culture::typed(&s, true));
         write_out_param(i, a, 1, Value::F(parsed.unwrap_or(0.0)))?;
         Ok(Some(Value::I32(parsed.is_some() as i32)))
     });
 
     // -- Equals / GetHashCode / CompareTo ---------------------------------
+    interp.register_native("System.Int32::Equals(object)", equals_boxed::<0>);
+    interp.register_native("System.Int64::Equals(object)", equals_boxed::<1>);
+    interp.register_native("System.Double::Equals(object)", equals_boxed::<2>);
+    interp.register_native("System.Boolean::Equals(object)", equals_boxed::<3>);
+    interp.register_native("System.Char::Equals(object)", equals_boxed::<4>);
     for ty in ["Int32", "Int64", "Double", "Boolean", "Char"] {
-        let equals = Box::leak(format!("System.{ty}::Equals(object)").into_boxed_str()) as &str;
-        interp.register_native(equals, |i, a| {
-            let x = arg(i, a, 0)?;
-            let y = arg(i, a, 1)?;
-            Ok(Some(Value::I32(numeric_equal(&x, &y) as i32)))
-        });
         let hash = Box::leak(format!("System.{ty}::GetHashCode()").into_boxed_str()) as &str;
         interp.register_native(hash, |i, a| {
             let x = arg(i, a, 0)?;
             Ok(Some(Value::I32(x.as_i64().unwrap_or(0) as i32)))
         });
     }
+    interp.register_native("System.Boolean::CompareTo(bool)", |i, a| {
+        Ok(Some(Value::I32(arg_i32(i, a, 0)? - arg_i32(i, a, 1)?)))
+    });
     interp.register_native("System.Int32::CompareTo(int)", |i, a| {
         let x = arg_i32(i, a, 0)?;
         let y = arg_i32(i, a, 1)?;
@@ -311,8 +370,27 @@ fn register_primitives(interp: &mut Interpreter) {
     });
 }
 
+const BOXED: [&str; 12] = [
+    "System.Int32", "System.Int64", "System.Double", "System.Boolean", "System.Char", "System.Byte",
+    "System.SByte", "System.Int16", "System.UInt16", "System.UInt32", "System.UInt64", "System.Single",
+];
+
+/// `x.Equals(object)` of the primitive `BOXED[T]`: true only for a box of that
+/// very type holding the same value. Either side may arrive as its box.
+pub(crate) fn equals_boxed<const T: usize>(i: &mut Interpreter, a: &[Value]) -> rustclr_core::ExecResult<Option<Value>> {
+    let (x, y) = (arg(i, a, 0)?, arg(i, a, 1)?);
+    let open = |v: &Value| match v {
+        Value::Obj(h) => i.heap.with::<rustclr_core::ClrBox, _>(*h, |b| (Some(b.type_id), b.value.clone())),
+        other => Some((None, other.clone())),
+    };
+    let (Some((_, x)), Some((ty, y))) = (open(&x), open(&y)) else { return Ok(Some(Value::I32(0))) };
+    let same_type = ty.map(|t| i.loader.registry.ty(t).full_name() == BOXED[T]).unwrap_or(true);
+    let nan = matches!((&x, &y), (Value::F(x), Value::F(y)) if x.is_nan() && y.is_nan());
+    Ok(Some(Value::I32((same_type && (nan || numeric_equal(&x, &y))) as i32)))
+}
+
 /// Writes to an `out`/`ref` parameter.
-fn write_out_param(
+pub(crate) fn write_out_param(
     interp: &mut Interpreter,
     args: &[Value],
     index: usize,
@@ -364,7 +442,8 @@ fn styles_arg(i: &mut Interpreter, a: &[Value], n: usize) -> i32 {
 /// Parses with the subset of `NumberStyles` an app meets: hex digits (which
 /// wrap like .NET's, so `FFFFFFFF` is -1), thousands separators, white space and a sign.
 fn parse_styled(text: &str, styles: i32, wide: bool, lenient: bool) -> Option<i64> {
-    let t = text.trim();
+    let local = if styles & HEX != 0 { String::from(text) } else { crate::culture::typed(text, lenient || styles & THOUSANDS != 0) };
+    let t = local.trim();
     if styles & HEX != 0 {
         if t.is_empty() || t.len() > if wide { 16 } else { 8 } {
             return None;
@@ -384,6 +463,7 @@ fn number(v: i64, wide: bool) -> Value {
 pub(crate) fn parse_styled_native(i: &mut Interpreter, a: &[Value], wide: bool) -> rustclr_core::ExecResult<Option<Value>> {
     let text = text_arg(i, a, 0)?;
     let styles = styles_arg(i, a, 1);
+    let _culture = crate::culture::scope(i, a);
     parse_styled(&text, styles, wide, true).map(|v| Some(number(v, wide))).ok_or_else(|| bad_format(&text))
 }
 
@@ -392,9 +472,77 @@ pub(crate) fn try_parse_styled_native(i: &mut Interpreter, a: &[Value], wide: bo
     let text = text_arg(i, a, 0)?;
     let out = a.len() - 1;
     let styles = if a.len() == 4 { styles_arg(i, a, 1) } else { INTEGER };
+    let _culture = crate::culture::scope(i, a);
     let parsed = parse_styled(&text, styles, wide, false);
     write_out_param(i, a, out, number(parsed.unwrap_or(0), wide))?;
     Ok(Some(Value::I32(parsed.is_some() as i32)))
+}
+
+/// The type the running native belongs to, where one function serves several.
+pub(crate) fn declaring_name(i: &Interpreter) -> String {
+    i.current_native_method()
+        .map(|m| {
+            let declaring = i.loader.registry.method(m).declaring_type;
+            i.loader.registry.ty(declaring).full_name()
+        })
+        .unwrap_or_default()
+}
+
+/// The small and the unsigned integers, which have a range of their own:
+/// `byte.Parse("300")` overflows. A `ulong` travels as the bits of an `i64`.
+fn parse_in_range(i: &mut Interpreter, text: &str, styles: i32) -> Result<Value, bool> {
+    let (low, high, digits): (i128, i128, usize) = match declaring_name(i).as_str() {
+        "System.SByte" => (i8::MIN as i128, i8::MAX as i128, 2),
+        "System.Byte" => (0, u8::MAX as i128, 2),
+        "System.Int16" => (i16::MIN as i128, i16::MAX as i128, 4),
+        "System.UInt16" => (0, u16::MAX as i128, 4),
+        "System.UInt32" => (0, u32::MAX as i128, 8),
+        _ => (0, u64::MAX as i128, 16),
+    };
+    let local = if styles & HEX != 0 { String::from(text) } else { crate::culture::typed(text, styles & THOUSANDS != 0) };
+    let t = local.trim();
+    let value = if styles & HEX != 0 {
+        if t.is_empty() || t.len() > digits {
+            return Err(!t.is_empty());
+        }
+        let raw = u64::from_str_radix(t, 16).map_err(|_| false)? as i128;
+        // A signed type takes the bits: `FF` is an sbyte of -1.
+        if raw > high { raw - (1i128 << (digits * 4)) } else { raw }
+    } else {
+        let plain = if styles & THOUSANDS != 0 { t.replace(',', "") } else { String::from(t) };
+        let digits_only = plain.trim_start_matches(['+', '-']);
+        let shaped = !digits_only.is_empty() && digits_only.bytes().all(|b| b.is_ascii_digit());
+        plain.parse::<i128>().map_err(|_| shaped)?
+    };
+    if value < low || value > high {
+        return Err(true);
+    }
+    Ok(if digits == 16 { Value::I64(value as u64 as i64) } else { Value::I32(value as i64 as i32) })
+}
+
+pub(crate) fn parse_ranged(i: &mut Interpreter, a: &[Value]) -> rustclr_core::ExecResult<Option<Value>> {
+    let text = text_arg(i, a, 0)?;
+    let styles = styles_arg(i, a, 1);
+    let _culture = crate::culture::scope(i, a);
+    match parse_in_range(i, &text, styles) {
+        Ok(v) => Ok(Some(v)),
+        Err(true) => Err(rustclr_core::ExecutionError::exception(
+            rustclr_core::ClrExceptionKind::Overflow,
+            "Value was either too large or too small for the type.",
+        )),
+        Err(false) => Err(bad_format(&text)),
+    }
+}
+
+pub(crate) fn try_parse_ranged(i: &mut Interpreter, a: &[Value]) -> rustclr_core::ExecResult<Option<Value>> {
+    let text = text_arg(i, a, 0)?;
+    let styles = if a.len() == 4 { styles_arg(i, a, 1) } else { INTEGER };
+    let _culture = crate::culture::scope(i, a);
+    let wide = declaring_name(i) == "System.UInt64";
+    let parsed = parse_in_range(i, &text, styles).ok();
+    let ok = parsed.is_some();
+    write_out_param(i, a, a.len() - 1, parsed.unwrap_or(number(0, wide)))?;
+    Ok(Some(Value::I32(ok as i32)))
 }
 
 fn parse_i32(s: &str) -> rustclr_core::ExecResult<i32> {

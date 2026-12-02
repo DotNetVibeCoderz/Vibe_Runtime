@@ -72,7 +72,7 @@ const CANCEL_TASK: i32 = 1;
 /// A list entry that cancels the linked source in its state slot.
 const CANCEL_SOURCE: i32 = 2;
 
-fn cancel(i: &mut Interpreter, source: Handle) -> ExecResult<()> {
+pub(crate) fn cancel(i: &mut Interpreter, source: Handle) -> ExecResult<()> {
     if source.is_null() {
         return Ok(());
     }
@@ -101,7 +101,7 @@ fn cancel(i: &mut Interpreter, source: Handle) -> ExecResult<()> {
         // Last registered runs first, as on .NET.
         for pair in pending.chunks(2).rev() {
             if let [entry, state] = pair {
-                if let Err(e) = run(i, entry, state) {
+                if let Err(e) = run(i, source, entry, state) {
                     first_error.get_or_insert(e);
                 }
             }
@@ -114,11 +114,11 @@ fn cancel(i: &mut Interpreter, source: Handle) -> ExecResult<()> {
 }
 
 /// Runs one entry: a delegate, or one of the native kinds.
-fn run(i: &mut Interpreter, entry: &Value, state: &Value) -> ExecResult<()> {
+fn run(i: &mut Interpreter, source: Handle, entry: &Value, state: &Value) -> ExecResult<()> {
     match entry {
         Value::I32(CANCEL_TASK) => {
             if let Some(task) = state.as_handle().filter(|h| !h.is_null()) {
-                crate::tasks::cancel_task(i, task)?;
+                crate::tasks::cancel_task(i, task, source)?;
             }
             Ok(())
         }
@@ -166,7 +166,7 @@ fn add(i: &mut Interpreter, source: Handle, entry: Value, state: Value) -> ExecR
             Ok(Value::Obj(registration))
         }
         None => {
-            run(i, &entry, &state)?;
+            run(i, source, &entry, &state)?;
             Ok(Value::Null)
         }
     }
@@ -240,10 +240,12 @@ fn cancel_after(i: &mut Interpreter, source: Handle, millis: u64) {
 
 #[cfg(not(feature = "threads"))]
 fn cancel_after(i: &mut Interpreter, source: Handle, millis: u64) {
-    // Nothing runs concurrently without threads, so a deadline cannot arrive
-    // while the program runs. Cancelling at once would be wrong for a long
-    // deadline; ignoring it is what a deadline that never fires looks like.
-    let _ = (i, source, millis);
+    // The host's event loop is the clock. A host with none runs nothing
+    // concurrently, so a deadline cannot arrive while the program runs, and
+    // ignoring it is what a deadline that never fires looks like.
+    // A second call replaces the first deadline, as on .NET.
+    crate::timers::disarm(i, source);
+    crate::timers::arm(i, millis, source, crate::timers::Due::CancelSource);
 }
 
 /// A `CancelAfter` / timed-constructor argument: `int` milliseconds or a
@@ -276,7 +278,11 @@ fn arm(i: &mut Interpreter, source: Handle, delay: &Value) -> ExecResult<()> {
             cancel_after(i, source, ms);
             Ok(())
         }
-        None => Ok(()),
+        None => {
+            #[cfg(not(feature = "threads"))]
+            crate::timers::disarm(i, source);
+            Ok(())
+        }
     }
 }
 
@@ -315,7 +321,14 @@ pub fn register(interp: &mut Interpreter) {
             Ok(None)
         });
     }
-    interp.register_native(key(SOURCE, "Dispose()"), |_i, _a| Ok(None));
+    interp.register_native(key(SOURCE, "Dispose()"), |i, a| {
+        // A disposed source no longer cancels itself.
+        let source = source_of(i, a)?;
+        #[cfg(not(feature = "threads"))]
+        crate::timers::disarm(i, source);
+        let _ = source;
+        Ok(None)
+    });
     interp.register_native(key(SOURCE, "TryReset()"), |i, a| {
         let s = source_of(i, a)?;
         Ok(Some(Value::I32(!is_canceled(i, s) as i32)))
@@ -375,10 +388,7 @@ pub fn register(interp: &mut Interpreter) {
     interp.register_native(key(TOKEN, "ThrowIfCancellationRequested()"), |i, a| {
         let s = source_of(i, a)?;
         if is_canceled(i, s) {
-            return Err(ExecutionError::exception(
-                rustclr_core::ClrExceptionKind::Managed("System.OperationCanceledException".into()),
-                "The operation was canceled.",
-            ));
+            return Err(crate::exceptions::canceled(i, false, "The operation was canceled.", s));
         }
         Ok(None)
     });

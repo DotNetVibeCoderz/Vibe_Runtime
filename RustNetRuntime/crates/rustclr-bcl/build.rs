@@ -1,10 +1,14 @@
 //! Builds the parts of RustBCL written in C# and embeds them.
 //!
-//! Three projects live under `managed/`:
+//! Five projects live under `managed/`:
 //!
 //! * `RustBCL.Concurrent` — `System.Collections.Concurrent`,
 //!   `System.Threading.Channels`, `SemaphoreSlim` and `ThreadLocal<T>`;
+//! * `RustBCL.Core` — `DateOnly`, `TimeOnly`, `Version` and
+//!   `GetCustomAttribute<T>`;
 //! * `RustBCL.Immutable` — `System.Collections.Immutable`;
+//! * `RustBCL.ObjectModel` — `Collection<T>`, `ObservableCollection<T>` and
+//!   the interfaces a view model announces its changes through;
 //! * `RustBCL.IO` — `System.IO` streams: `Stream`, `MemoryStream`,
 //!   `BinaryReader`/`BinaryWriter`, `TextReader`/`TextWriter` and the string
 //!   and stream readers and writers.
@@ -35,6 +39,18 @@ const PROJECTS: &[(&str, &str, &str, &str)] = &[
         "RUSTBCL_IMMUTABLE_DLL",
         "managed_immutable",
         "System.Collections.Immutable",
+    ),
+    (
+        "RustBCL.Core",
+        "RUSTBCL_CORE_DLL",
+        "managed_core",
+        "DateOnly, TimeOnly, Version and GetCustomAttribute<T>",
+    ),
+    (
+        "RustBCL.ObjectModel",
+        "RUSTBCL_OBJECTMODEL_DLL",
+        "managed_objectmodel",
+        "ObservableCollection and INotifyPropertyChanged",
     ),
     (
         "RustBCL.IO",
