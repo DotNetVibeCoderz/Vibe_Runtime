@@ -115,9 +115,45 @@ For Rustzor, which runs Blazor-style apps on RustCLR in the browser:
   288 -> 213, `Math.Max` 268 -> 165. 18 Buitenzorg app self-tests 4.9 -> 4.5 s.
 - Still to do for a full register machine: one register file shared by all
   frames (arguments in place, no per-call vectors) -- the rest of a call's
-  ~170 ns -- and moving the per-instruction checks to block boundaries.
+  ~170 ns -- and moving the per-instruction checks to block boundaries (both
+  followed up on 2026-12-08, below).
 - `cargo test --workspace` 504 passed; `tests/embedded.sh` green; Conformance
   900, ModernSyntax 35.
+
+## 2026-12-08 — Per-instruction checks off the hot path; cheaper calls; a register file measured and rejected
+
+- **Per-instruction checks behind one flag** (the "block boundaries" item
+  above): the debugger, profiler, device-service and instruction-budget hooks
+  run only while `Interpreter::attention` is set (`refresh_attention`, on
+  entering `run_until` and after every native call -- the only places those
+  fields can change during a run), in a cold `watch_step`. Without one the loop
+  tests that byte and nothing else, and reads the `cancel` flag every 1024
+  instructions instead of on each. A build with the checks deleted outright was
+  measured first as the upper bound: this reaches it.
+- **Calls**: a frame borrows its `CompiledMethod` from the code cache instead
+  of holding an `Arc` (two atomic operations per call; `step` already relied on
+  the cache never dropping a method); arguments move from the caller's stack
+  with one bitwise copy instead of `extend(drain(..))` (8 % of a static call);
+  `ret` reads `returns_void` from the compiled method instead of comparing the
+  signature's return type (1-2 %).
+- ns per iteration (best of 6, same host session), before -> after: loop
+  38 -> 29, static call 212 -> 177, getter 258 -> 230, virtual 382 -> 353,
+  struct field 200 -> 183, `struct new` 490 -> 420, `Math.Max` 160 -> 143.
+  Buitenzorg's 26 app self-tests on the host are load-dominated (~120 ms each)
+  and move by ~1 %.
+- **One register file for all frames, measured and not taken.** Arguments,
+  locals and evaluation stacks of every frame in one `Vec<Value>`, the
+  caller's top stack slots becoming the callee's arguments (no copy): static
+  calls got 5-10 % faster, but fused instructions 20-35 % slower (the frame
+  bounds then live in interpreter fields the fused paths reload; reading them
+  from the frame recovered most of it, not all), and the app suite moved by 1 %.
+  The pooled per-frame vectors were already cheap; what a call still costs is
+  spread over resolution, `Frame` construction, the cctor check and dropping
+  locals.
+- `cargo test --workspace` 504 passed; `tests/embedded.sh` green; Conformance
+  900 and ModernSyntax 35, also with `RUSTCLR_FUSE=0` and
+  `RUSTCLR_SITECHECK=1`; all 26 Buitenzorg app self-tests pass under
+  `rustnet run --no-jit`.
 
 ## 2026-11-30 — Interpreter: per-instruction and struct costs, measured
 

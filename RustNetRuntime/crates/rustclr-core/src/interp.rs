@@ -72,6 +72,9 @@ pub struct CompiledMethod {
     pub single_precision: Vec<u64>,
     /// The fused run each instruction starts, if any (`interp/fused.rs`).
     pub(crate) fused: Vec<fused::Fused>,
+    /// The method returns `void`, read by every `ret` (the signature
+    /// comparison it replaces was 1-2 % of a call).
+    pub returns_void: bool,
 }
 
 impl CompiledMethod {
@@ -95,7 +98,7 @@ pub struct Frame {
     pub assembly: AssemblyId,
     /// Identity used by managed pointers into this frame.
     pub id: u32,
-    code: Arc<CompiledMethod>,
+    code: CodeRef,
     pub args: Vec<Value>,
     pub locals: Vec<Value>,
     pub stack: Vec<Value>,
@@ -136,6 +139,35 @@ pub struct Frame {
 
 /// Sentinel `finally_resume` meaning "resume unwinding" rather than "branch".
 pub(crate) const PROPAGATE: u32 = u32::MAX;
+
+/// How many instructions run between two looks at `Interpreter::cancel` when
+/// nothing else needs per-instruction checks (microseconds of work).
+const CANCEL_POLL: u32 = 1024;
+
+/// A frame's compiled method, borrowed from `Interpreter::code_cache`.
+///
+/// A frame used to hold an `Arc` of it: an atomic increment on every call and
+/// an atomic decrement on every return. `compile` keeps every method it
+/// compiles in `code_cache` for as long as the interpreter lives (entries are
+/// never removed or replaced, and moving the `Arc` within the cache does not
+/// move the method), and a frame never outlives its interpreter, so a plain
+/// pointer stays valid. `step` relied on this already.
+#[derive(Clone, Copy)]
+pub(crate) struct CodeRef(*const CompiledMethod);
+
+// SAFETY: a `CompiledMethod` is immutable after `compile` and is itself
+// shared between threads through `Arc`; the pointer is only a borrow of it.
+unsafe impl Send for CodeRef {}
+unsafe impl Sync for CodeRef {}
+
+impl core::ops::Deref for CodeRef {
+    type Target = CompiledMethod;
+    #[inline]
+    fn deref(&self) -> &CompiledMethod {
+        // SAFETY: see the type's documentation.
+        unsafe { &*self.0 }
+    }
+}
 
 impl Frame {
     fn current_offset(&self) -> u32 {
@@ -450,6 +482,13 @@ pub struct Interpreter {
     /// A `&'static` is also the shape a firmware wants: the flag is a `static`
     /// in the firmware image, not something allocated per run.
     pub cancel: Option<&'static core::sync::atomic::AtomicBool>,
+    /// Something wants a look at every instruction: a debugger, the
+    /// profiler, a device service or an instruction budget. Without one, the
+    /// instruction loop tests this byte and nothing else, and polls `cancel`
+    /// every [`CANCEL_POLL`] instructions instead of on each one -- those
+    /// checks were ~20 % of a tight loop. Recomputed by `refresh_attention`
+    /// where they can have changed: entering `run_until` and after a native.
+    attention: bool,
     /// Where the program should stop.
     pub breakpoints: crate::debug::Breakpoints,
     /// What the interpreter is stepping towards, between stops.
@@ -615,6 +654,7 @@ impl Interpreter {
             host_factory: None,
             debugger: None,
             cancel: None,
+            attention: false,
             device: None,
             breakpoints: crate::debug::Breakpoints::new(),
             stepping: None,
@@ -1678,7 +1718,9 @@ impl Interpreter {
         };
         let single_precision = self.single_precision(assembly, info, body, &instructions);
         let fused = fused::fuse(&instructions);
+        let returns_void = info.returns_void();
         let compiled = Arc::new(CompiledMethod {
+            returns_void,
             single_precision,
             fused,
             local_defaults,
@@ -1897,6 +1939,8 @@ impl Interpreter {
         let kind_is_il = matches!(self.loader.registry.method(method).kind, MethodKind::Il(_));
         if !kind_is_il {
             let value = self.call_non_il(method, &args);
+            // a native may have attached a debugger, a profiler or a device
+            self.refresh_attention();
             self.recycle(args);
             return Ok(Entered::Native(value?));
         }
@@ -1977,7 +2021,10 @@ impl Interpreter {
             ));
         }
 
-        let code = self.compile(method)?;
+        let code = match self.code_cache.get(method.index()) {
+            Some(Some(c)) => CodeRef(Arc::as_ptr(c)),
+            _ => CodeRef(Arc::as_ptr(&self.compile(method)?)),
+        };
         let info = self.loader.registry.method(method);
         let assembly = info.assembly;
 
@@ -2485,23 +2532,41 @@ impl Interpreter {
         self.stepping = None;
     }
 
+    /// Re-reads whether anything needs per-instruction checks (see `attention`).
+    #[inline]
+    pub(crate) fn refresh_attention(&mut self) {
+        self.attention = self.debugger.is_some()
+            || self.profiler.is_some()
+            || self.device.is_some()
+            || self.limits.max_instructions.is_some();
+    }
+
     fn run_until(&mut self, base_depth: usize) -> ExecResult<Option<Value>> {
         let mut result = None;
+        self.refresh_attention();
+        let mut tick: u32 = 0;
 
         while self.frames.len() > base_depth {
-            if let Some(budget) = self.limits.max_instructions {
-                if self.stats.instructions_executed >= budget {
-                    return Err(ExecutionError::InstructionBudgetExceeded(budget));
-                }
-            }
-
             // Between instructions, where every live value is rooted and no
             // frame is mid-update -- the same property that makes this a safe
             // point for collection makes it the only safe place to abandon a
             // program from outside it.
-            if let Some(cancel) = self.cancel.as_ref() {
-                if cancel.load(core::sync::atomic::Ordering::Relaxed) {
-                    return Err(ExecutionError::Cancelled);
+            let poll_cancel = if self.attention {
+                if let Some(budget) = self.limits.max_instructions {
+                    if self.stats.instructions_executed >= budget {
+                        return Err(ExecutionError::InstructionBudgetExceeded(budget));
+                    }
+                }
+                true
+            } else {
+                tick = tick.wrapping_add(1);
+                tick % CANCEL_POLL == 0
+            };
+            if poll_cancel {
+                if let Some(cancel) = self.cancel.as_ref() {
+                    if cancel.load(core::sync::atomic::Ordering::Relaxed) {
+                        return Err(ExecutionError::Cancelled);
+                    }
                 }
             }
 
@@ -2533,7 +2598,7 @@ impl Interpreter {
         // Borrow the instruction in place: cloning the `Arc` here was an
         // atomic increment and decrement on every instruction, and cloning the
         // instruction a copy plus the operand's drop glue.
-        let code: *const CompiledMethod = Arc::as_ptr(&self.frames[top].code);
+        let code: *const CompiledMethod = self.frames[top].code.0;
         // SAFETY: every `CompiledMethod` a frame runs comes from `compile`,
         // which keeps it in `code_cache` for as long as the interpreter lives
         // (entries are never removed or replaced), so the instruction outlives
@@ -2546,10 +2611,35 @@ impl Interpreter {
             return self.do_return(None);
         };
 
+        // Debugger, profiler and device hooks: one predictable branch when none
+        // is attached.
+        let mut fuse = self.fused_enabled;
+        if self.attention {
+            fuse = self.watch_step(top, instruction, fuse);
+        }
+
+        if fuse {
+            // SAFETY: as for `instruction` above
+            let code = unsafe { &*code };
+            let f = code.fused[pc];
+            if f != fused::Fused::None && self.run_fused(f, pc, code)? {
+                return Ok(StepOutcome::Continue);
+            }
+        }
+
+        self.stats.instructions_executed += 1;
+        self.frames[top].pc = pc + 1;
+        self.execute(instruction)
+    }
+
+    /// The per-instruction hooks, run only while `attention` is set. Returns
+    /// whether fused runs may still be used for this instruction.
+    #[cold]
+    #[inline(never)]
+    fn watch_step(&mut self, top: usize, instruction: &crate::opcode::Instruction, mut fuse: bool) -> bool {
         // The debug hook, before the instruction rather than after: a
         // breakpoint means "stop *at* this", and a debugger that saw it having
         // already run could not step into the call it makes.
-        let mut fuse = self.fused_enabled;
         if self.debugger.is_some() {
             // a debugger stops on every instruction: no runs
             fuse = false;
@@ -2566,25 +2656,11 @@ impl Interpreter {
                 ops.count(frame, instruction.op);
             }
         }
-        // The device service is polled on the same principle: a check that
-        // costs a branch when nothing is attached, and a cold call when
-        // something is.
+        // The device service is polled on the same principle.
         if self.device.is_some() {
             self.device_poll();
         }
-
-        if fuse {
-            // SAFETY: as for `instruction` above
-            let code = unsafe { &*code };
-            let f = code.fused[pc];
-            if f != fused::Fused::None && self.run_fused(f, pc, code)? {
-                return Ok(StepOutcome::Continue);
-            }
-        }
-
-        self.stats.instructions_executed += 1;
-        self.frames[top].pc = pc + 1;
-        self.execute(instruction)
+        fuse
     }
 
     // -- frame accessors -----------------------------------------------------
