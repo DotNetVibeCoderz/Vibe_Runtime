@@ -102,8 +102,8 @@ fn run() -> ExitCode {
         Command::Disasm { assembly, filter } => commands::disasm(&assembly, filter.as_deref()),
         Command::Verify { assembly } => commands::verify(&assembly),
         Command::Jit { assembly } => commands::jit(&assembly),
-        Command::Profile { assembly, args, top, period_us, json, jit, board } => {
-            commands::profile(&assembly, args, top, period_us, json, jit, board.as_deref())
+        Command::Profile { assembly, args, top, period_us, json, ops, jit, board } => {
+            commands::profile(&assembly, args, top, period_us, json, ops, jit, board.as_deref())
         }
         Command::Debug { assembly, breakpoints, step, dap } => {
             commands::debug(&assembly, &breakpoints, step, dap)

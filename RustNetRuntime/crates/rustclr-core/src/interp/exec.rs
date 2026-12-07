@@ -1508,22 +1508,50 @@ impl Interpreter {
     ) -> ExecResult<StepOutcome> {
         // Read before entering: these ask the *calling* frame which assembly
         // the token belongs to.
-        if let Some(outcome) = self.md_array_call(token)? {
-            return Ok(outcome);
-        }
-        // A call written inside a generic type to one of its own statics —
-        // `Box<T>.Check(k)` from `Box<T>.Add` — names `Box<!0>`, which only the
-        // calling frame can close. Loading bound it to a placeholder,
-        // `Box<object>`, so the callee boxed `!0` as nothing and `k == null`
-        // was true for `0`. The frame's answer comes first, the load-time
-        // one only for a reference that was closed already.
-        let construction = match self.frame_construction(token) {
-            Some(c) => Some(c),
-            None => self.constructed_owner(token),
+        // The site seen before: a token that means the same thing on every
+        // call (see `site_is_fixed`) was resolved the first time.
+        let (method_index, site) = {
+            let f = self.frame_ref();
+            (f.method.index(), f.pc.wrapping_sub(1))
         };
-        let call_site_args = self.call_site_type_arguments(token);
-
-        let declared = self.resolve_method(token)?;
+        let cached = self.site_cache.get(method_index).and_then(|v| v.get(site)).copied().flatten();
+        let (declared, construction, call_site_args) = match cached {
+            Some(c) if !self.site_check => (c.declared, c.construction, Vec::new()),
+            _ => {
+                if let Some(outcome) = self.md_array_call(token)? {
+                    return Ok(outcome);
+                }
+                // A call written inside a generic type to one of its own statics —
+                // `Box<T>.Check(k)` from `Box<T>.Add` — names `Box<!0>`, which only the
+                // calling frame can close. Loading bound it to a placeholder,
+                // `Box<object>`, so the callee boxed `!0` as nothing and `k == null`
+                // was true for `0`. The frame's answer comes first, the load-time
+                // one only for a reference that was closed already.
+                let construction = match self.frame_construction(token) {
+                    Some(c) => Some(c),
+                    None => self.constructed_owner(token),
+                };
+                let call_site_args = self.call_site_type_arguments(token);
+                let declared = self.resolve_method(token)?;
+                let fresh = CallSite { declared, construction };
+                if let Some(c) = cached {
+                    assert_eq!(c, fresh, "cached call site {token:?} at {method_index}:{site} disagrees with a fresh resolution");
+                } else if call_site_args.is_empty() && self.site_is_fixed(token) {
+                    let len = self.frame_ref().code.instructions.len();
+                    if method_index >= self.site_cache.len() {
+                        self.site_cache.resize_with(method_index + 1, Vec::new);
+                    }
+                    let sites = &mut self.site_cache[method_index];
+                    if sites.len() < len {
+                        sites.resize(len, None);
+                    }
+                    if let Some(slot) = sites.get_mut(site) {
+                        *slot = Some(fresh);
+                    }
+                }
+                (declared, construction, call_site_args)
+            }
+        };
         // `Cache<string>.N()` resolves to the definition's method; the
         // construction the call site named is the type to initialise.
         if let Some(construction) = construction {
@@ -1533,11 +1561,17 @@ impl Interpreter {
         let arg_count = info.arg_count();
         let has_this = info.signature.has_this;
 
+        // the arguments are the top `arg_count` values, first argument deepest:
+        // moved over in one copy, already in order
         let mut args = self.frame_vec();
-        for _ in 0..arg_count {
-            args.push(self.pop()?);
+        {
+            let stack = &mut self.frames.last_mut().expect("a frame is active").stack;
+            if stack.len() < arg_count {
+                return Err(self.empty_stack());
+            }
+            let from = stack.len() - arg_count;
+            args.extend(stack.drain(from..));
         }
-        args.reverse();
 
         // `constrained.` hands the call a managed pointer to the receiver, and
         // ECMA-335 III.2.1 says what to do with it: box a value type so the
@@ -1669,6 +1703,25 @@ impl Interpreter {
                 Ok(StepOutcome::Continue)
             }
             Entered::Native(None) => Ok(StepOutcome::Continue),
+        }
+    }
+
+    /// Whether a call token resolves the same way from every frame: a method
+    /// definition, or a member reference that is not a multi-dimensional
+    /// array accessor and whose owner is not a generic instantiation (which
+    /// the calling frame may close differently) and carries no type
+    /// arguments. A `MethodSpec` never is.
+    fn site_is_fixed(&self, token: Token) -> bool {
+        match token.table() {
+            Some(TableId::MethodDef) => true,
+            Some(TableId::MemberRef) => {
+                let assembly = self.frame_ref().assembly;
+                let loaded = self.loader.assembly(assembly);
+                self.md_array_ref(token).is_none()
+                    && !loaded.member_ref_open_class.contains_key(&token.row())
+                    && self.loader.member_ref_type_args(assembly, token).is_none_or(|a| a.is_empty())
+            }
+            _ => false,
         }
     }
 
@@ -2068,7 +2121,7 @@ impl Interpreter {
 
     // -- fields ------------------------------------------------------------------
 
-    fn load_field(&mut self, obj: &Value, token: Token) -> ExecResult<Value> {
+    pub(super) fn load_field(&mut self, obj: &Value, token: Token) -> ExecResult<Value> {
         let field = self.resolve_field(token)?;
         self.load_field_id(obj, field)
     }

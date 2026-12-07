@@ -54,6 +54,8 @@ pub enum Command {
         period_us: u64,
         /// Emit the report as JSON instead of tables.
         json: bool,
+        /// Also count executed opcodes and runs of 2-4 (`--ops`).
+        ops: bool,
         /// Let the code generator compile hot methods. Off by default: the
         /// profiler cannot see inside compiled code.
         jit: bool,
@@ -206,6 +208,7 @@ pub fn parse(argv: &[String]) -> Result<Command, ParseError> {
             let mut board = None;
             let json = argv.iter().any(|a| a == "--json");
             let jit = argv.iter().any(|a| a == "--jit");
+            let ops = argv.iter().any(|a| a == "--ops");
             let mut rest = argv[1..].iter().peekable();
             while let Some(arg) = rest.next() {
                 match arg.as_str() {
@@ -245,7 +248,7 @@ pub fn parse(argv: &[String]) -> Result<Command, ParseError> {
                         })?;
                         board = Some(v.to_string());
                     }
-                    "--json" | "--jit" => {}
+                    "--json" | "--jit" | "--ops" => {}
                     other if !other.starts_with('-') && assembly.is_none() => {
                         assembly = Some(other.to_string());
                     }
@@ -256,7 +259,7 @@ pub fn parse(argv: &[String]) -> Result<Command, ParseError> {
             }
             let assembly = assembly
                 .ok_or_else(|| ParseError("profile needs an assembly path".into()))?;
-            Ok(Command::Profile { assembly, args: program_args, top, period_us, json, jit, board })
+            Ok(Command::Profile { assembly, args: program_args, top, period_us, json, ops, jit, board })
         }
 
         "serve" => {
@@ -426,7 +429,7 @@ COMMANDS
         Report which methods the native code generator compiles, and why it
         declines the rest. A declined method is interpreted, not a failure.
 
-    profile <assembly> [--top N] [--period-us N] [--json] [--jit] [-- args...]
+    profile <assembly> [--top N] [--period-us N] [--json] [--ops] [--jit] [-- args...]
         Run under the sampling profiler: where the time went, by method, and
         what was allocated, by type. Everything is interpreted unless --jit is
         given, because the profiler cannot see inside compiled code.

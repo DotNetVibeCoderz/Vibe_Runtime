@@ -1603,6 +1603,7 @@ pub fn profile(
     top: usize,
     period_us: u64,
     json: bool,
+    ops: bool,
     jit: bool,
     board: Option<&str>,
 ) -> Result<i32> {
@@ -1628,6 +1629,11 @@ pub fn profile(
         &interp.loader.registry,
         period_us.saturating_mul(1_000),
     ));
+    if ops {
+        if let Some(p) = interp.profiler.as_mut() {
+            p.ops = Some(Box::new(rustclr_core::profile::OpStats::new()));
+        }
+    }
 
     let started = std::time::Instant::now();
     let outcome = interp.run_entry_point(id);
@@ -1656,7 +1662,26 @@ pub fn profile(
     } else {
         print_profile(&report, &interp, elapsed, top);
     }
+    if let Some(stats) = interp.profiler.as_ref().and_then(|p| p.ops.as_ref()) {
+        print_op_stats(stats, top);
+    }
     Ok(exit_code)
+}
+
+/// The opcode tables of `profile --ops`: each length, the share of all
+/// executed instructions that run covers.
+fn print_op_stats(stats: &rustclr_core::profile::OpStats, top: usize) {
+    let total = stats.total.max(1) as f64;
+    println!();
+    println!("Executed IL instructions: {}", stats.total);
+    for len in 1..=4 {
+        println!();
+        println!("{}", if len == 1 { "Opcodes".to_string() } else { format!("Runs of {len} (same frame)") });
+        for (ops, n) in stats.top(len, top.max(25)) {
+            let names: Vec<&str> = ops.iter().map(|o| o.name()).collect();
+            println!("  {:6.2}%  {:>12}  {}", n as f64 * 100.0 / total, n, names.join("  "));
+        }
+    }
 }
 
 /// Nanoseconds as a human reads them.

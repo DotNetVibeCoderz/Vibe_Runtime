@@ -86,6 +86,10 @@ pub struct GcProfile {
 
 /// The collector, sampling, and allocation attribution for one run.
 pub struct Profiler {
+    /// Opcode statistics, when asked for (`rustnet profile --ops`): what the
+    /// interpreter executes, alone and in runs within one frame -- the
+    /// evidence for which instruction sequences are worth fusing.
+    pub ops: Option<alloc::boxed::Box<OpStats>>,
     period_nanos: u64,
     /// Instructions left before the clock is read again.
     countdown: u32,
@@ -132,6 +136,7 @@ impl Profiler {
     /// that counts calls.
     pub fn new(registry: &TypeRegistry, period_nanos: u64) -> Self {
         Self {
+            ops: None,
             period_nanos: period_nanos.max(1),
             countdown: CHECK_INTERVAL,
             started: 0,
@@ -444,6 +449,7 @@ mod tests {
 
     fn profiler(methods: usize) -> Profiler {
         Profiler {
+            ops: None,
             period_nanos: 1_000,
             countdown: CHECK_INTERVAL,
             started: 0,
@@ -546,5 +552,79 @@ mod tests {
             }
         }
         assert_eq!(ticks, 4, "four intervals, four clock reads");
+    }
+}
+
+
+/// Executed opcodes: each alone, and runs of 2, 3 and 4 consecutive
+/// instructions of the same frame (a call or a return breaks the run).
+pub struct OpStats {
+    single: alloc::vec::Vec<u64>,
+    runs: [alloc::collections::BTreeMap<u64, u64>; 3],
+    frame: u32,
+    window: [u16; 3],
+    filled: usize,
+    pub total: u64,
+}
+
+impl Default for OpStats {
+    fn default() -> Self {
+        OpStats::new()
+    }
+}
+
+impl OpStats {
+    pub fn new() -> OpStats {
+        OpStats {
+            single: alloc::vec![0; 0x1_0000],
+            runs: [alloc::collections::BTreeMap::new(), alloc::collections::BTreeMap::new(), alloc::collections::BTreeMap::new()],
+            frame: u32::MAX,
+            window: [0; 3],
+            filled: 0,
+            total: 0,
+        }
+    }
+
+    /// One instruction about to run in frame `frame` (its id).
+    pub fn count(&mut self, frame: u32, op: crate::opcode::Op) {
+        let code = op.code();
+        self.total += 1;
+        self.single[code as usize] += 1;
+        if frame != self.frame {
+            self.frame = frame;
+            self.filled = 0;
+        }
+        // runs ending here: window[0] is the newest of the previous ones
+        let mut key = code as u64;
+        for n in 0..self.filled {
+            key = key << 16 | self.window[n] as u64;
+            *self.runs[n].entry(key).or_insert(0) += 1;
+        }
+        self.window = [code, self.window[0], self.window[1]];
+        self.filled = (self.filled + 1).min(3);
+    }
+
+    /// The `top` most frequent runs of length `len` (1..=4), oldest opcode
+    /// first, with their counts.
+    pub fn top(&self, len: usize, top: usize) -> alloc::vec::Vec<(alloc::vec::Vec<crate::opcode::Op>, u64)> {
+        let mut all: alloc::vec::Vec<(u64, u64)> = if len == 1 {
+            self.single.iter().enumerate().filter(|(_, n)| **n > 0).map(|(k, n)| (k as u64, *n)).collect()
+        } else {
+            self.runs[len - 2].iter().map(|(k, n)| (*k, *n)).collect()
+        };
+        all.sort_by(|a, b| b.1.cmp(&a.1));
+        all.truncate(top);
+        all.into_iter()
+            .map(|(k, n)| {
+                // the oldest opcode is in the low bits
+                let mut ops = alloc::vec::Vec::new();
+                for i in 0..len {
+                    if let Some(op) = crate::opcode::Op::from_code((k >> (16 * i)) as u16) {
+                        ops.push(op);
+                    }
+                }
+                (ops, n)
+            })
+            .collect()
     }
 }

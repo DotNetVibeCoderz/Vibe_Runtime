@@ -85,6 +85,40 @@ For Rustzor, which runs Blazor-style apps on RustCLR in the browser:
 - Verified: `cargo test --workspace --release` 504 passed; Conformance 890 checks on
   .NET and RustCLR; `tests/embedded.sh` builds every crate on all four targets.
 
+## 2026-12-07 — Toward a register machine: opcode statistics, fused instructions, call-site cache
+
+- **`rustnet profile --ops`** counts executed opcodes and runs of 2-4 within a
+  frame (`profile::OpStats`, inside the profiler's existing branch: free when
+  no profiler is attached). Over Buitenzorg's apps and the conformance suite
+  (each weighted equally; host-only fallback paths left out): loads of locals,
+  arguments and constants are ~45 % of what runs, calls ~17 %, and the top
+  runs are `ldarg.0; ldfld`, load-load-op-store, load-load-compare-branch,
+  `stloc x; ldloc x`.
+- **Fused instructions** (`interp/fused.rs`): when a method is compiled, an
+  instruction that starts one of those runs gets an entry naming its locals,
+  arguments and constants directly, register style -- `BinStore`, `Bin`,
+  `CmpBr`, `TestBr`, `ThisField`, `StoreLoad`, `Load2`. The IL instructions
+  stay in place (branch targets, handlers, stack traces and debuggers see the
+  originals); a fused entry is a fast path that declines unless its operands
+  fit (two `int32`s, an object `this`), and then the instruction runs the
+  ordinary way. Instruction counts are unchanged. Off under a debugger and
+  under `--ops`; `RUSTCLR_FUSE=0` turns it off for comparison.
+- **Call-site cache**: a `call` / `callvirt` whose token resolves the same way
+  from every frame (a `MethodDef`, or a `MemberRef` that is not an array
+  accessor, has no generic owner and no type arguments) keeps its target and
+  construction by (method, instruction); `RUSTCLR_SITECHECK=1` re-resolves
+  every cached site and asserts it agrees (Conformance, ModernSyntax and 30
+  Buitenzorg apps: no disagreement). Arguments move from the caller's stack in
+  one copy.
+- ns per iteration (best of 5, quiet host), before -> after: loop 168 -> 41,
+  static call 360 -> 210, getter 355 -> 254, virtual 509 -> 399, struct field
+  288 -> 213, `Math.Max` 268 -> 165. 18 Buitenzorg app self-tests 4.9 -> 4.5 s.
+- Still to do for a full register machine: one register file shared by all
+  frames (arguments in place, no per-call vectors) -- the rest of a call's
+  ~170 ns -- and moving the per-instruction checks to block boundaries.
+- `cargo test --workspace` 504 passed; `tests/embedded.sh` green; Conformance
+  900, ModernSyntax 35.
+
 ## 2026-11-30 — Interpreter: per-instruction and struct costs, measured
 
 Found with a sampling profiler (samply, symbols through dbghelp) on a

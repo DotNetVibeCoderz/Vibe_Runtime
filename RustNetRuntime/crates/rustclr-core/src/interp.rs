@@ -70,6 +70,8 @@ pub struct CompiledMethod {
     /// Rounding the `double` result of one operation on two floats gives
     /// exactly the single-precision answer, so this is all it takes.
     pub single_precision: Vec<u64>,
+    /// The fused run each instruction starts, if any (`interp/fused.rs`).
+    pub(crate) fused: Vec<fused::Fused>,
 }
 
 impl CompiledMethod {
@@ -333,6 +335,10 @@ pub struct Interpreter {
     /// Whether intrinsics are used at all. Off, every method runs its IL —
     /// which is how a substitution is checked against what it replaces.
     pub intrinsics_enabled: bool,
+    /// Whether fused instructions run (see `interp/fused.rs`). Off, every IL
+    /// instruction is dispatched by itself -- the reference the fused paths
+    /// are checked against (`RUSTCLR_FUSE=0`).
+    pub fused_enabled: bool,
     /// Spare frame vectors; see `frame_vec`.
     vec_pool: Vec<Vec<Value>>,
     /// One-slot cells a struct constructor ran against, kept for the next
@@ -535,6 +541,13 @@ pub struct Interpreter {
     /// arguments, and copying them into a fresh `Vec` was an allocation per
     /// call.
     pub(crate) type_args_pool: Vec<Vec<TypeId>>,
+    /// Resolved call sites, by method index and then instruction index: the
+    /// target and construction of a `call` / `callvirt` whose token means the
+    /// same thing every time (see `do_call`).
+    pub(crate) site_cache: Vec<Vec<Option<CallSite>>>,
+    /// Check every cached call site against a fresh resolution
+    /// (`RUSTCLR_SITECHECK=1`; tests).
+    site_check: bool,
     /// The method a native handler is currently servicing.
     ///
     /// Native methods are plain `fn` pointers with no user data, so a handler
@@ -579,6 +592,7 @@ impl Interpreter {
             intrinsic_cache: Vec::new(),
             field_slot_cache: HashMap::new(),
             intrinsics_enabled: intrinsics_from_environment(),
+            fused_enabled: fuse_from_environment(),
             vec_pool: Vec::new(),
             struct_cells: Vec::new(),
             native_tier: None,
@@ -631,6 +645,8 @@ impl Interpreter {
             current_native_type_args: Vec::new(),
             pending_type_args: Vec::new(),
             type_args_pool: Vec::new(),
+            site_cache: Vec::new(),
+            site_check: site_check_from_environment(),
         }
     }
 
@@ -1228,6 +1244,7 @@ impl Interpreter {
         worker.natives = self.natives.clone();
         worker.intrinsics = self.intrinsics.clone();
         worker.intrinsics_enabled = self.intrinsics_enabled;
+        worker.fused_enabled = self.fused_enabled;
         // Interned strings and `System.Type` instances are identity-bearing:
         // `typeof(T) == typeof(T)` and `ReferenceEquals` on an interned string
         // must hold across threads, so the caches come across rather than being
@@ -1660,8 +1677,10 @@ impl Interpreter {
             Vec::new()
         };
         let single_precision = self.single_precision(assembly, info, body, &instructions);
+        let fused = fused::fuse(&instructions);
         let compiled = Arc::new(CompiledMethod {
             single_precision,
+            fused,
             local_defaults,
             generic_struct_locals,
             method,
@@ -2530,19 +2549,37 @@ impl Interpreter {
         // The debug hook, before the instruction rather than after: a
         // breakpoint means "stop *at* this", and a debugger that saw it having
         // already run could not step into the call it makes.
+        let mut fuse = self.fused_enabled;
         if self.debugger.is_some() {
+            // a debugger stops on every instruction: no runs
+            fuse = false;
             self.debug_poll(instruction.offset);
         }
         // The profiler's own check is a decrement and a compare; the clock is
         // only read when that says an interval has passed.
         if self.profiler.is_some() {
             self.profile_poll();
+            let frame = self.frames[top].id;
+            if let Some(ops) = self.profiler.as_mut().and_then(|p| p.ops.as_mut()) {
+                // counting IL opcodes: each one dispatched by itself
+                fuse = false;
+                ops.count(frame, instruction.op);
+            }
         }
         // The device service is polled on the same principle: a check that
         // costs a branch when nothing is attached, and a cold call when
         // something is.
         if self.device.is_some() {
             self.device_poll();
+        }
+
+        if fuse {
+            // SAFETY: as for `instruction` above
+            let code = unsafe { &*code };
+            let f = code.fused[pc];
+            if f != fused::Fused::None && self.run_fused(f, pc, code)? {
+                return Ok(StepOutcome::Continue);
+            }
         }
 
         self.stats.instructions_executed += 1;
@@ -2686,6 +2723,7 @@ impl Interpreter {
 mod arith;
 mod eh;
 mod exec;
+mod fused;
 
 /// A service polled from the interpreter's instruction loop.
 ///
@@ -2714,6 +2752,36 @@ pub trait DevicePoll: Send {
 }
 
 /// Intrinsics are on unless `RUSTCLR_INTRINSICS=0`.
+fn site_check_from_environment() -> bool {
+    #[cfg(feature = "std")]
+    {
+        matches!(std::env::var("RUSTCLR_SITECHECK").as_deref(), Ok("1") | Ok("on"))
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        false
+    }
+}
+
+/// A call site resolved once: what `do_call` would work out from its token
+/// every time, for tokens that cannot mean anything else on a second call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CallSite {
+    pub(crate) declared: MethodId,
+    pub(crate) construction: Option<TypeId>,
+}
+
+fn fuse_from_environment() -> bool {
+    #[cfg(feature = "std")]
+    {
+        !matches!(std::env::var("RUSTCLR_FUSE").as_deref(), Ok("0") | Ok("off"))
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        true
+    }
+}
+
 fn intrinsics_from_environment() -> bool {
     #[cfg(feature = "std")]
     {
