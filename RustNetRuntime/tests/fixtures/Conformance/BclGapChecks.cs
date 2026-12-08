@@ -134,6 +134,11 @@ static partial class Program
         CheckStr("StringBuilder.Append(char[], int, int)", new StringBuilder().Append(new[] { 'a', 'b', 'c', 'd' }, 1, 2).ToString(), "bc");
         CheckEq("string.CompareOrdinal(a, i, b, j, n)", string.CompareOrdinal("xabc", 1, "abc", 0, 3), 0);
         Check("string.CompareOrdinal orders by code unit", string.CompareOrdinal("abc", "abd") < 0 && string.CompareOrdinal("b", "a") > 0);
+        var grid = new char[2, 3];
+        grid[1, 2] = '#';
+        int marks = 0, cells = 0;
+        foreach (char ch in grid) { cells++; if (ch == '#') marks++; }
+        Check("foreach over a 2-D array (GetLowerBound / GetUpperBound)", cells == 6 && marks == 1 && grid.GetUpperBound(0) == 1 && grid.GetUpperBound(1) == 2 && grid.GetLowerBound(1) == 0);
         CheckEq("Array.IndexOf(array, value, start, count)", Array.IndexOf(new byte[] { 1, 2, 3, 2, 1 }, (byte)2, 2, 3), 3);
         CheckEq("Array.IndexOf(array, value, start)", Array.IndexOf(new byte[] { 1, 2, 3, 2, 1 }, (byte)2, 2), 3);
         CheckEq("Array.LastIndexOf(array, value)", Array.LastIndexOf(new[] { 1, 2, 3, 2, 1 }, 2), 3);

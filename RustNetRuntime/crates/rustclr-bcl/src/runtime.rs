@@ -816,6 +816,17 @@ fn register_array(interp: &mut Interpreter) {
         Ok(Some(Value::I32(len as i32)))
     });
     interp.register_native("System.Array::Clear(#0,int,int)", |_i, _a| Ok(None));
+    // `foreach` over a multi-dimensional array walks GetLowerBound..GetUpperBound
+    // of each dimension; arrays here are always zero-based.
+    interp.register_native("System.Array::GetLowerBound(int)", |_i, _a| Ok(Some(Value::I32(0))));
+    interp.register_native("System.Array::GetUpperBound(int)", |i, a| {
+        let h = arg_handle(i, a, 0)?;
+        let dim = arg_i32(i, a, 1)?.max(0) as usize;
+        let len = i
+            .heap.with::<ClrArray, _>(h, |x| x.dimensions.get(dim).copied()).flatten()
+            .unwrap_or(0);
+        Ok(Some(Value::I32(len as i32 - 1)))
+    });
 }
 
 fn register_time(interp: &mut Interpreter) {
