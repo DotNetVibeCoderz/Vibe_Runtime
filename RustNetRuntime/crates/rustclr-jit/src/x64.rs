@@ -119,7 +119,9 @@ enum Pinnable {
 /// actually compiled is settled at run time, before the caller first runs.
 fn could_compile(loader: &Loader, callee: MethodId) -> bool {
     let info = loader.registry.method(callee);
-    if info.signature.has_this || !matches!(info.kind, MethodKind::Il(_)) {
+    // A runtime-async callee returns a task to its caller, which only the
+    // interpreter's frame knows how to make.
+    if info.signature.has_this || !matches!(info.kind, MethodKind::Il(_)) || info.is_runtime_async() {
         return false;
     }
     crate::translate::shape_might_compile_after_inlining(&loader.registry, callee)
@@ -372,6 +374,9 @@ impl Compiler for X64Backend {
         let MethodKind::Il(body) = &info.kind else {
             return Err(CompileError::NoBody);
         };
+        if info.is_runtime_async() {
+            return Err(CompileError::Unsupported("a runtime-async method returns a task only the interpreter makes".into()));
+        }
         let mut instructions = decode_all(&body.il)
             .map_err(|e| CompileError::Unsupported(format!("undecodable IL: {e}")))?;
         let mut locals = body.locals.len();

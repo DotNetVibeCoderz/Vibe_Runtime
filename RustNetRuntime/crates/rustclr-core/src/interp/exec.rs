@@ -292,7 +292,9 @@ impl Interpreter {
             // -- calls -------------------------------------------------------------
             Op::Call => {
                 let token = ins.operand.as_token().ok_or_else(|| self.bad_operand(ins))?;
-                return self.do_call(token, false, None);
+                // `constrained. T call I::M` is how a static abstract or
+                // static virtual interface member is called (C# 11).
+                return self.do_call(token, false, constrained);
             }
             Op::Callvirt => {
                 let token = ins.operand.as_token().ok_or_else(|| self.bad_operand(ins))?;
@@ -1499,6 +1501,89 @@ impl Interpreter {
             })
     }
 
+    /// `constrained. T call I::M` where `I` is a framework interface RustBCL
+    /// does not define — the generic-math interfaces, `INumberBase<T>` and
+    /// the rest. The reference cannot bind, but `T` can answer it:
+    ///
+    /// - a primitive through RustBCL's `GenericMath::{member}/{arity}`
+    ///   natives, which read `T` as their first type argument;
+    /// - any other type through its own static method of that name and arity.
+    ///
+    /// `None` when the reference did bind (the ordinary path handles it).
+    /// Neither answer existing is the "could not resolve token" error the
+    /// reference always gave.
+    fn static_member_of_unloaded_interface(&mut self, token: Token, ct: Token) -> ExecResult<Option<StepOutcome>> {
+        let assembly = self.frame_ref().assembly;
+        let loaded = self.loader.assembly(assembly);
+        let (row, method_args) = match token.table() {
+            Some(TableId::MemberRef) => (token.row(), Vec::new()),
+            Some(TableId::MethodSpec) => match loaded.unresolved_method_specs.get(&token.row()) {
+                Some((row, args)) => (*row, args.clone()),
+                None => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        let Some((name, arity)) = loaded.unresolved_method_shapes.get(&row).cloned() else { return Ok(None) };
+        let type_id = self.resolve_type(ct)?;
+        let mut type_args = vec![type_id];
+        for sig in &method_args {
+            let resolved = match self.frame_argument_of_sig(sig) {
+                Some(t) => t,
+                None => return Ok(None),
+            };
+            type_args.push(resolved);
+        }
+        let native = if self.loader.registry.ty(type_id).kind == TypeKind::Primitive {
+            self.native(&alloc::format!("GenericMath::{name}/{arity}"))
+        } else {
+            None
+        };
+        let user = match native {
+            Some(_) => None,
+            None => self.loader.registry.ty(type_id).methods.iter().copied().find(|m| {
+                let info = self.loader.registry.method(*m);
+                info.name == name && !info.signature.has_this && info.signature.params.len() == arity
+            }),
+        };
+        if native.is_none() && user.is_none() {
+            return Ok(None);
+        }
+        let mut args = Vec::with_capacity(arity);
+        {
+            let stack = &mut self.frames.last_mut().expect("a frame is active").stack;
+            if stack.len() < arity {
+                return Err(self.empty_stack());
+            }
+            let from = stack.len() - arity;
+            args.extend(stack.drain(from..));
+        }
+        if let Some(m) = user {
+            self.ensure_cctor(type_id)?;
+            let mut frame_args = self.frame_vec();
+            frame_args.extend(args);
+            return Ok(Some(match self.enter(m, frame_args)? {
+                Entered::Native(Some(v)) => {
+                    self.push(v);
+                    StepOutcome::Continue
+                }
+                Entered::Frame | Entered::Native(None) => StepOutcome::Continue,
+            }));
+        }
+        let f = native.expect("checked above");
+        let previous_native = self.current_native.take();
+        let previous_args = core::mem::replace(&mut self.current_native_type_args, type_args);
+        let mark = self.native_roots.len();
+        self.native_roots.extend(args.iter().cloned());
+        let result = f(self, &args);
+        self.native_roots.truncate(mark);
+        self.current_native = previous_native;
+        self.current_native_type_args = previous_args;
+        if let Some(v) = result? {
+            self.push(v);
+        }
+        Ok(Some(StepOutcome::Continue))
+    }
+
     fn do_call(
         &mut self,
         token: Token,
@@ -1514,6 +1599,11 @@ impl Interpreter {
             (f.method.index(), f.pc.wrapping_sub(1))
         };
         let cached = self.site_cache.get(method_index).and_then(|v| v.get(site)).copied().flatten();
+        if let (Some(ct), false, None) = (constrained, virtual_call, cached) {
+            if let Some(outcome) = self.static_member_of_unloaded_interface(token, ct)? {
+                return Ok(outcome);
+            }
+        }
         let (declared, construction, call_site_args) = match cached {
             Some(c) if !self.site_check => (c.declared, c.construction, Vec::new()),
             _ => {
@@ -1595,7 +1685,28 @@ impl Interpreter {
         // by-value `this` that `ldflda` could not take the address of:
         // `A + "x"` in a struct's `ToString` threw NullReferenceException).
         let mut direct: Option<MethodId> = None;
-        if let Some(ct) = constrained {
+        // A static interface member through `constrained. T`: the constrained
+        // type supplies the implementation (ECMA-335 III.2.1 as amended for
+        // static virtual methods) — explicitly, by name and shape, or not at
+        // all, in which case a `static virtual` member's own body runs.
+        if let (Some(ct), false) = (constrained, has_this) {
+            let declaring = self.loader.registry.method(declared).declaring_type;
+            if self.loader.registry.ty(declaring).kind == TypeKind::Interface {
+                let type_id = self.resolve_type(ct)?;
+                let found = self.resolve_virtual_uncached(type_id, declared)?;
+                let generic_args = self.loader.registry.method(declared).generic_args.clone();
+                direct = Some(if generic_args.is_empty() || found == declared {
+                    found
+                } else {
+                    self.instantiate_like(found, &generic_args)
+                });
+                if let Some(t) = direct.filter(|t| *t != declared) {
+                    let owner = self.loader.registry.method(t).declaring_type;
+                    self.ensure_cctor(owner)?;
+                }
+            }
+        }
+        if let (Some(ct), true) = (constrained, has_this) {
             let mut type_id = self.resolve_type(ct)?;
             let value_like = self.loader.registry.ty(type_id).kind.is_value_like();
             // `Nullable<T>` overrides `ToString`, `Equals` and `GetHashCode`

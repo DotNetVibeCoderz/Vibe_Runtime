@@ -414,6 +414,9 @@ impl Compiler for Arm64Backend {
         let MethodKind::Il(body) = &info.kind else {
             return Err(CompileError::NoBody);
         };
+        if info.is_runtime_async() {
+            return Err(CompileError::Unsupported("a runtime-async method returns a task only the interpreter makes".into()));
+        }
         if !crate::translate::shape_is_compilable(&loader.registry, method) {
             return Err(CompileError::Unsupported(
                 "this method's shape is outside the baseline backend".into(),

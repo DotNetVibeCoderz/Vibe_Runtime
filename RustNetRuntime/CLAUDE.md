@@ -4,9 +4,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Status: milestones 1-3 and 5 complete, 4 and 6 partly done, and it works
 
-The runtime executes real Roslyn-compiled assemblies. `cargo test --workspace` runs 492 tests;
-the conformance fixture prints `checks=729 failures=0` on RustCLR, byte-identical to `dotnet`,
-and `ModernSyntax` prints `checks=35 failures=0`. Generic collections, LINQ and
+The runtime executes real Roslyn-compiled assemblies. `cargo test --workspace` runs 504 tests;
+the conformance fixture prints `checks=920 failures=0` on RustCLR, byte-identical to `dotnet`,
+`ModernSyntax` prints `checks=35 failures=0`, and `Net11` — the one `net11.0` fixture, built
+with `runtime-async=on` — prints `checks=96 failures=0`. Generic collections, LINQ and
 `async`/`await` all run, `Span<T>` and `unsafe` pointers work, and reflection works on
 real `System.Type` objects.
 
@@ -78,6 +79,16 @@ Compiled calls are bounded by **bytes of machine stack**, not a frame count, and
 the CLI reserves that stack rather than hoping the host provided it.
 
 **Every benchmark row is now compiled or native**, none slower than 2.0×.
+
+**.NET 11 runs.** Runtime async (`runtime-async=on`: no state machine, `await` as
+`AsyncHelpers.Await`) suspends the *interpreter frame itself* into a GC-traced heap cell
+and resumes it on whichever thread completes the task — `interp/runtime_async.rs`. C# 15
+unions, labeled `break`/`continue` and `with(...)` run; so do `FullJoin`,
+`Random.NextInteger<T>`, `DivisionRounding`, `ToUpperOrdinal` and the `Rune` overloads.
+Getting there needed **static abstract interface members**, which had never worked, and
+**generic math on primitives**: a call through `INumber<T>` — an interface RustBCL does
+not define — goes to `GenericMath::*` natives keyed by member name and arity.
+`docs/limitations.md` lists what of .NET 11 is not in.
 
 **Concurrency is real.** `Thread.Start` spawns an OS thread; `Task.Run` and
 `Parallel.*` run on a pool of one worker per core; `await` suspends and the completing
@@ -261,13 +272,13 @@ swappable modules — do not hard-wire either into the rest of `RustCLR`.
 
 ## Commands
 
-Rust `1.97.1` / cargo `1.97.1`, .NET SDK `10.0.400`; every project targets `net10.0`. There is no `.sln`;
+Rust `1.97.1` / cargo `1.97.1`, .NET SDK `10.0.400` (and `11.0.100` for one fixture); every project targets `net10.0` except `tests/fixtures/Net11`, which must target `net11.0` to exist. There is no `.sln`;
 the C# side is one project built by path.
 
 ```bash
 # Runtime
 cargo build --release                      # produces target/release/rustnet
-cargo test --workspace                     # 492 tests; must stay green
+cargo test --workspace                     # 504 tests; must stay green
 bash tests/embedded.sh                     # 14 crates x 4 bare-metal targets; must stay green
 bash tests/firmware.sh                     # seven board firmwares; must stay green
 cargo test -p rustclr-core                 # one crate
@@ -289,7 +300,7 @@ Before claiming a runtime change works, run a real assembly through both runtime
 
 ```bash
 cd tests/fixtures/Conformance && dotnet build -c Release
-dotnet bin/Release/net10.0/Conformance.dll                    # expect: checks=729 failures=0
+dotnet bin/Release/net10.0/Conformance.dll                    # expect: checks=920 failures=0
 ../../../target/debug/rustnet.exe run bin/Release/net10.0/Conformance.dll
 ```
 

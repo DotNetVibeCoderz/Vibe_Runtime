@@ -167,6 +167,9 @@ impl Compiler for InterpreterTier {
         let MethodKind::Il(body) = &info.kind else {
             return Err(CompileError::NoBody);
         };
+        if info.is_runtime_async() {
+            return Err(CompileError::Unsupported("a runtime-async method returns a task only the interpreter makes".into()));
+        }
         let returns_value = !info.returns_void();
         let assembly = loader.assembly(info.assembly);
 

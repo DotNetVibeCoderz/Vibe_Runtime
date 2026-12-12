@@ -1193,12 +1193,17 @@ fn register_strings(interp: &mut Interpreter) {
         Ok(Some(Value::I32(find_units(&s[..end], &n, from, false))))
     });
     // IndexOf(string, StringComparison) and IndexOf(char, StringComparison).
+    // .NET 11 adds IndexOf(Rune, int): the same arity, a start index.
     interp.register_native(key("IndexOf/2"), |i, a| {
         let s = units(i, a, 0)?;
-        let needle = match arg(i, a, 1)? {
-            Value::I32(c) => vec![c as u16],
-            _ => units(i, a, 1)?,
-        };
+        let needle = needle(i, a, 1)?;
+        if !is_comparison(i, 1) {
+            let from = arg_i32(i, a, 2)?;
+            if from < 0 || from as usize > s.len() {
+                return Err(out_of_range("startIndex"));
+            }
+            return Ok(Some(Value::I32(find_units(&s, &needle, from as usize, false))));
+        }
         let comparison = arg_i32(i, a, 2)?;
         Ok(Some(Value::I32(find_units(&s, &needle, 0, ignores_case(comparison)))))
     });
@@ -1220,11 +1225,17 @@ fn register_strings(interp: &mut Interpreter) {
     // `IndexOf(string, int, int)` has its own exact key, so this one only sees the enum form.
     interp.register_native(key("IndexOf/3"), |i, a| {
         let s = units(i, a, 0)?;
-        let needle = match arg(i, a, 1)? {
-            Value::I32(c) => vec![c as u16],
-            _ => units(i, a, 1)?,
-        };
+        let needle = needle(i, a, 1)?;
         let from = arg_i32(i, a, 2)?;
+        // IndexOf(Rune, int, int): a start and a count.
+        if !is_comparison(i, 2) {
+            let count = arg_i32(i, a, 3)?;
+            if from < 0 || count < 0 || from as usize + count as usize > s.len() {
+                return Err(out_of_range("count"));
+            }
+            let end = from as usize + count as usize;
+            return Ok(Some(Value::I32(find_units(&s[..end], &needle, from as usize, false))));
+        }
         if from < 0 || from as usize > s.len() {
             return Err(out_of_range("startIndex"));
         }
@@ -1234,7 +1245,7 @@ fn register_strings(interp: &mut Interpreter) {
     // IndexOf(string, int, int, StringComparison).
     interp.register_native(key("IndexOf/4"), |i, a| {
         let s = units(i, a, 0)?;
-        let needle = units(i, a, 1)?;
+        let needle = needle(i, a, 1)?;
         let from = arg_i32(i, a, 2)?;
         let count = arg_i32(i, a, 3)?;
         if from < 0 || count < 0 || from as usize + count as usize > s.len() {
@@ -1256,7 +1267,12 @@ fn register_strings(interp: &mut Interpreter) {
     });
     interp.register_native(key("LastIndexOf/2"), |i, a| {
         let s = units(i, a, 0)?;
-        let n = units(i, a, 1)?;
+        let n = needle(i, a, 1)?;
+        // LastIndexOf(Rune, int): searches backwards from a start index.
+        if !is_comparison(i, 1) {
+            let start = arg_i32(i, a, 2)?;
+            return last_index_of_string(&s, &n, start, start.saturating_add(1), false);
+        }
         let ignore = ignores_case(arg_i32(i, a, 2)?);
         let mut last = -1;
         let mut from = 0;
@@ -1298,14 +1314,17 @@ fn register_strings(interp: &mut Interpreter) {
     });
     // LastIndexOf(string, int, StringComparison).
     interp.register_native(key("LastIndexOf/3"), |i, a| {
-        let (s, n) = (units(i, a, 0)?, units(i, a, 1)?);
+        let (s, n) = (units(i, a, 0)?, needle(i, a, 1)?);
         let start = arg_i32(i, a, 2)?;
+        if !is_comparison(i, 2) {
+            return last_index_of_string(&s, &n, start, arg_i32(i, a, 3)?, false);
+        }
         let ignore = ignores_case(arg_i32(i, a, 3)?);
         last_index_of_string(&s, &n, start, start.saturating_add(1), ignore)
     });
     // LastIndexOf(string, int, int, StringComparison).
     interp.register_native(key("LastIndexOf/4"), |i, a| {
-        let (s, n) = (units(i, a, 0)?, units(i, a, 1)?);
+        let (s, n) = (units(i, a, 0)?, needle(i, a, 1)?);
         let ignore = ignores_case(arg_i32(i, a, 4)?);
         last_index_of_string(&s, &n, arg_i32(i, a, 2)?, arg_i32(i, a, 3)?, ignore)
     });
@@ -1343,7 +1362,7 @@ fn register_strings(interp: &mut Interpreter) {
         Ok(Some(Value::I32(s.contains(&c) as i32)))
     });
     interp.register_native(key("Contains/2"), |i, a| {
-        let (s, n) = (units(i, a, 0)?, units(i, a, 1)?);
+        let (s, n) = (units(i, a, 0)?, needle(i, a, 1)?);
         Ok(Some(Value::I32((find_units(&s, &n, 0, ignores_case(arg_i32(i, a, 2)?)) >= 0) as i32)))
     });
     interp.register_native(key("StartsWith(char)"), |i, a| {
@@ -1356,7 +1375,7 @@ fn register_strings(interp: &mut Interpreter) {
     });
     for name in ["StartsWith/2", "StartsWith/3"] {
         interp.register_native(key(name), |i, a| {
-            let (s, p) = (units(i, a, 0)?, units(i, a, 1)?);
+            let (s, p) = (units(i, a, 0)?, needle(i, a, 1)?);
             let ignore = match arg(i, a, 2)? {
                 Value::I32(c) if a.len() == 3 => ignores_case(c),
                 other => other.is_truthy(),
@@ -1366,7 +1385,7 @@ fn register_strings(interp: &mut Interpreter) {
     }
     for name in ["EndsWith/2", "EndsWith/3"] {
         interp.register_native(key(name), |i, a| {
-            let (s, p) = (units(i, a, 0)?, units(i, a, 1)?);
+            let (s, p) = (units(i, a, 0)?, needle(i, a, 1)?);
             let ignore = match arg(i, a, 2)? {
                 Value::I32(c) if a.len() == 3 => ignores_case(c),
                 other => other.is_truthy(),
@@ -1418,6 +1437,8 @@ fn register_strings(interp: &mut Interpreter) {
         let s = arg_string(i, a, 0)?.to_uppercase();
         Ok(Some(string_value(i, &s)))
     });
+    #[cfg(feature = "net11")]
+    net11_text::register_ordinal_and_rune(interp);
     interp.register_native(key("ToLowerInvariant()"), |i, a| {
         let s = arg_string(i, a, 0)?.to_lowercase();
         Ok(Some(string_value(i, &s)))
@@ -4293,6 +4314,20 @@ fn register_framework_gaps(interp: &mut Interpreter) {
         Ok(Some(Value::Obj(this)))
     }
     interp.register_native("System.Text.StringBuilder::Append/1", |i, a| append_any(i, a, false));
+    // Unsigned values share the signed slots; without their own keys a
+    // `ulong` above `long.MaxValue` was appended as a negative number.
+    interp.register_native("System.Text.StringBuilder::Append(uint)", |i, a| {
+        let this = arg_handle(i, a, 0)?;
+        let text = (arg_i32(i, a, 1)? as u32).to_string();
+        crate::strings::builder_append(i, this, &text);
+        Ok(Some(Value::Obj(this)))
+    });
+    interp.register_native("System.Text.StringBuilder::Append(ulong)", |i, a| {
+        let this = arg_handle(i, a, 0)?;
+        let text = (arg_i64(i, a, 1)? as u64).to_string();
+        crate::strings::builder_append(i, this, &text);
+        Ok(Some(Value::Obj(this)))
+    });
     interp.register_native("System.Text.StringBuilder::AppendLine/1", |i, a| append_any(i, a, true));
     interp.register_native("System.Text.StringBuilder::Append/2", |i, a| {
         // Append(IFormatProvider, ref handler)
@@ -4562,4 +4597,192 @@ fn copy_same_storage(i: &mut Interpreter, src: Handle, si: usize, dst: Handle, d
         put!(Bool, I8, U8, I16, U16, Char, I32, U32, I64, U64, F32, F64, Refs, Values)
     })?;
     done
+}
+
+// ── .NET 11: ordinal casing, `char` with a comparison, `Rune` overloads ─────
+
+/// What a string search looks for: a string, a `char`, or a `Rune` (a struct
+/// whose one field is the scalar value), as UTF-16.
+fn needle(i: &mut Interpreter, a: &[Value], index: usize) -> ExecResult<Vec<u16>> {
+    match arg(i, a, index)? {
+        Value::I32(c) => Ok(vec![c as u16]),
+        Value::Struct(r) => Ok(rune_units(rune_scalar(&Value::Struct(r)))),
+        _ => units(i, a, index),
+    }
+}
+
+/// The scalar value of a `System.Text.Rune` (RustBCL.Core's struct).
+fn rune_scalar(v: &Value) -> u32 {
+    match v {
+        Value::Struct(r) => r.fields.first().and_then(Value::as_i32).unwrap_or(0xFFFD) as u32,
+        Value::I32(c) => *c as u32,
+        _ => 0xFFFD,
+    }
+}
+
+fn rune_units(scalar: u32) -> Vec<u16> {
+    let mut buffer = [0u16; 2];
+    match char::from_u32(scalar) {
+        Some(c) => c.encode_utf16(&mut buffer).to_vec(),
+        None => vec![0xFFFD],
+    }
+}
+
+/// Whether declared parameter `index` is a `StringComparison` — the only way
+/// to tell `IndexOf(Rune, StringComparison)` from `IndexOf(Rune, int)`.
+fn is_comparison(i: &Interpreter, index: usize) -> bool {
+    param_type_name(i, index).as_deref() == Some("System.StringComparison")
+}
+
+/// The .NET 11 bindings below, behind the `net11` feature (off on a board).
+#[cfg(feature = "net11")]
+mod net11_text {
+    use super::*;
+
+    /// The simple uppercase mapping `OrdinalIgnoreCase` uses: one UTF-16 unit
+    /// for one, and no mapping from outside ASCII into it — `ı` and `ſ` stay
+    /// themselves, because `OrdinalIgnoreCase` must never equate them with `I`
+    /// and `S`. A character whose full mapping expands (`ß` → `SS`) keeps
+    /// itself, except the Greek letters with ypogegrammeni, whose simple mapping
+    /// is the titlecase form.
+    pub(crate) fn upper_ordinal(unit: u16) -> u16 {
+        if unit < 128 {
+            return (unit as u8).to_ascii_uppercase() as u16;
+        }
+        match unit {
+            0x0131 | 0x017F => return unit,
+            0x1F80..=0x1F87 | 0x1F90..=0x1F97 | 0x1FA0..=0x1FA7 => return unit + 8,
+            0x1FB3 | 0x1FC3 | 0x1FF3 => return unit + 9,
+            _ => {}
+        }
+        match char::from_u32(unit as u32) {
+            Some(c) => {
+                let mut upper = c.to_uppercase();
+                match (upper.next(), upper.next()) {
+                    (Some(u), None) if (u as u32) < 0x10000 && (u as u32 >= 128) => u as u16,
+                    _ => unit,
+                }
+            }
+            None => unit,
+        }
+    }
+
+    /// The lowercase counterpart: `İ` stays itself, for the same reason.
+    pub(crate) fn lower_ordinal(unit: u16) -> u16 {
+        if unit == 0x0130 || unit == 0x212A {
+            return unit;
+        }
+        let lower = fold(unit);
+        if unit >= 128 && lower < 128 {
+            unit
+        } else {
+            lower
+        }
+    }
+
+    fn map_units(i: &mut Interpreter, a: &[Value], map: fn(u16) -> u16) -> ExecResult<Option<Value>> {
+        let original = arg(i, a, 0)?;
+        let source = units(i, a, 0)?;
+        let mapped: Vec<u16> = source.iter().map(|u| map(*u)).collect();
+        // Unchanged text returns the same instance, as .NET does.
+        if mapped == source {
+            return Ok(Some(original));
+        }
+        Ok(Some(string_from_units(i, mapped)))
+    }
+
+    pub(super) fn register_ordinal_and_rune(interp: &mut Interpreter) {
+        const S: &str = "System.String";
+        let key = |m: &str| k(format!("{S}::{m}"));
+        interp.register_native(key("ToUpperOrdinal()"), |i, a| map_units(i, a, upper_ordinal));
+        interp.register_native(key("ToLowerOrdinal()"), |i, a| map_units(i, a, lower_ordinal));
+        interp.register_native("System.Text.Rune::UpperOrdinal(char)", |i, a| {
+            Ok(Some(Value::I32(upper_ordinal(arg_i32(i, a, 0)? as u16) as i32)))
+        });
+        interp.register_native("System.Text.Rune::LowerOrdinal(char)", |i, a| {
+            Ok(Some(Value::I32(lower_ordinal(arg_i32(i, a, 0)? as u16) as i32)))
+        });
+        interp.register_native("System.Char::ToUpperOrdinal(char)", |i, a| {
+            Ok(Some(Value::I32(upper_ordinal(arg_i32(i, a, 0)? as u16) as i32)))
+        });
+        interp.register_native("System.Char::ToLowerOrdinal(char)", |i, a| {
+            Ok(Some(Value::I32(lower_ordinal(arg_i32(i, a, 0)? as u16) as i32)))
+        });
+        // `c.Equals(other, StringComparison)`.
+        interp.register_native("System.Char::Equals/2", |i, a| {
+            let (x, y) = (arg_i32(i, a, 0)? as u16, arg_i32(i, a, 1)? as u16);
+            let equal = if ignores_case(arg_i32(i, a, 2)?) { upper_ordinal(x) == upper_ordinal(y) } else { x == y };
+            Ok(Some(Value::I32(equal as i32)))
+        });
+
+        // The one-argument `Rune` overloads: `(string)` and `(char)` have exact keys.
+        interp.register_native(key("Contains/1"), |i, a| {
+            let (s, n) = (units(i, a, 0)?, needle(i, a, 1)?);
+            Ok(Some(Value::I32((find_units(&s, &n, 0, false) >= 0) as i32)))
+        });
+        interp.register_native(key("IndexOf/1"), |i, a| {
+            let (s, n) = (units(i, a, 0)?, needle(i, a, 1)?);
+            Ok(Some(Value::I32(find_units(&s, &n, 0, false))))
+        });
+        interp.register_native(key("LastIndexOf/1"), |i, a| {
+            let (s, n) = (units(i, a, 0)?, needle(i, a, 1)?);
+            let start = s.len() as i32 - 1;
+            last_index_of_string(&s, &n, start, start + 1, false)
+        });
+        interp.register_native(key("StartsWith/1"), |i, a| {
+            let (s, p) = (units(i, a, 0)?, needle(i, a, 1)?);
+            Ok(Some(Value::I32(s.starts_with(&p) as i32)))
+        });
+        interp.register_native(key("EndsWith/1"), |i, a| {
+            let (s, p) = (units(i, a, 0)?, needle(i, a, 1)?);
+            Ok(Some(Value::I32(s.ends_with(&p) as i32)))
+        });
+        // Replace(Rune, Rune): `(char, char)` and `(string, string)` have exact keys.
+        interp.register_native(key("Replace/2"), |i, a| {
+            let original = arg(i, a, 0)?;
+            let (s, from, to) = (units(i, a, 0)?, needle(i, a, 1)?, needle(i, a, 2)?);
+            let mut out = Vec::with_capacity(s.len());
+            let mut at = 0;
+            let mut changed = false;
+            while at < s.len() {
+                if s[at..].starts_with(&from) {
+                    out.extend_from_slice(&to);
+                    at += from.len();
+                    changed = true;
+                } else {
+                    out.push(s[at]);
+                    at += 1;
+                }
+            }
+            Ok(Some(if changed { string_from_units(i, out) } else { original }))
+        });
+        for (name, front, back) in [("Trim/1", true, true), ("TrimStart/1", true, false), ("TrimEnd/1", false, true)] {
+            let f: rustclr_core::NativeFn = match (front, back) {
+                (true, true) => |i, a| trim_rune(i, a, true, true),
+                (true, false) => |i, a| trim_rune(i, a, true, false),
+                _ => |i, a| trim_rune(i, a, false, true),
+            };
+            interp.register_native(key(name), f);
+        }
+
+        interp.register_native("System.Runtime.CompilerServices.RuntimeFeature::get_IsMultithreadingSupported()", |_, _| {
+            Ok(Some(Value::I32(cfg!(feature = "threads") as i32)))
+        });
+    }
+
+    fn trim_rune(i: &mut Interpreter, a: &[Value], front: bool, back: bool) -> ExecResult<Option<Value>> {
+        let original = arg(i, a, 0)?;
+        let (s, r) = (units(i, a, 0)?, needle(i, a, 1)?);
+        let (mut start, mut end) = (0, s.len());
+        while front && end - start >= r.len() && s[start..end].starts_with(&r) {
+            start += r.len();
+        }
+        while back && end - start >= r.len() && s[start..end].ends_with(&r) {
+            end -= r.len();
+        }
+        if (start, end) == (0, s.len()) {
+            return Ok(Some(original));
+        }
+        Ok(Some(string_from_units(i, s[start..end].to_vec())))
+    }
 }

@@ -118,6 +118,12 @@ pub fn display(interp: &mut Interpreter, v: &Value) -> String {
             }
         }
         Value::Struct(_) if crate::decimal::is_decimal(interp, v) => crate::culture::plain(crate::decimal::decode(v).plain()),
+        // `(1, true)` prints as `(1, True)`: each element through its own
+        // type, so a `bool` or `char` in an int slot shows as itself, and an
+        // eight-element tuple's `Rest` continues the list.
+        Value::Struct(s) if interp.loader.registry.ty(s.type_id).full_name().starts_with("System.ValueTuple`") => {
+            format!("({})", tuple_elements(interp, s.type_id, &s.fields))
+        }
         // A struct's own `ToString` — every `record struct` has one — runs
         // with `this` pointing at a copy in a one-slot cell, as `newobj` does
         // for a struct constructor.
@@ -139,6 +145,35 @@ pub fn display(interp: &mut Interpreter, v: &Value) -> String {
         }
         Value::Obj(h) => display_handle(interp, *h),
     }
+}
+
+fn tuple_elements(interp: &mut Interpreter, type_id: rustclr_core::TypeId, fields: &[Value]) -> String {
+    let types = interp.loader.registry.ty(type_id).generic_args.clone();
+    let mut parts = Vec::with_capacity(fields.len());
+    for (n, field) in fields.iter().enumerate() {
+        let ty = types.get(n).copied();
+        // The eighth slot of `ValueTuple`8` is the rest of the tuple.
+        if n == 7 {
+            if let Value::Struct(rest) = field {
+                if interp.loader.registry.ty(rest.type_id).full_name().starts_with("System.ValueTuple`") {
+                    let rest = rest.clone();
+                    parts.push(tuple_elements(interp, rest.type_id, &rest.fields));
+                    continue;
+                }
+            }
+        }
+        let text = match (ty, field) {
+            (Some(t), Value::I32(_) | Value::I64(_) | Value::F(_))
+                if interp.loader.registry.ty(t).kind.is_value_like() =>
+            {
+                let boxed = interp.box_value(t, field.clone());
+                display_handle(interp, boxed)
+            }
+            _ => display(interp, field),
+        };
+        parts.push(text);
+    }
+    parts.join(", ")
 }
 
 fn display_handle(interp: &mut Interpreter, h: Handle) -> String {

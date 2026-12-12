@@ -124,6 +124,10 @@ mod encoding;
 mod equality;
 mod exceptions;
 mod linq_keys;
+#[cfg(feature = "net11")]
+mod net11;
+#[cfg(feature = "net11")]
+mod generic_math;
 pub mod format;
 pub mod extras;
 pub mod graphics;
@@ -193,6 +197,12 @@ pub fn install(interp: &mut Interpreter) {
     exceptions::register(interp);
     // After extras: its `Math.Round/2` and friends dispatch decimal and double.
     decimal::register(interp);
+    // What .NET 11 added, and generic math through the framework's
+    // interfaces: the `net11` feature, which a board's firmware leaves off.
+    #[cfg(feature = "net11")]
+    net11::register(interp);
+    #[cfg(feature = "net11")]
+    generic_math::register(interp);
     intrinsics::register(interp);
     #[cfg(feature = "std")]
     net::register(interp);

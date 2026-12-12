@@ -9,7 +9,12 @@ repository.workspace = true
 rust-version.workspace = true
 
 [features]
-default = ["std", "managed", "cultures"]
+default = ["std", "managed", "cultures", "net11"]
+# What .NET 11 added (runtime async, `FullJoin`, `Random.NextInteger<T>`,
+# `DivisionRounding`, ordinal casing, the `Rune` overloads) and generic math on
+# primitives through `INumber<T>`. About 80 KB of code, so off for a board: the
+# Meadow F7's full binding table did not fit its flash with it.
+net11 = []
 # The parts of RustBCL written in C# (`managed/`), compiled by the build script
 # and loaded only when a program names one of their types. Off for a board.
 managed = []

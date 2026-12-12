@@ -102,6 +102,8 @@ pub fn register(interp: &mut Interpreter) {
     register_async_iterators(interp);
     register_completion_source(interp);
     register_parallel(interp);
+    #[cfg(feature = "net11")]
+    runtime_async::register_runtime_async(interp);
 }
 
 /// `Parallel` and `Task.WaitAll` — **sequential**, and the name is the only
@@ -633,6 +635,20 @@ fn resume_all(interp: &mut Interpreter, task: Handle, waiting: Vec<Value>) -> Ex
 
 /// Runs one waiting-list entry for a task that has just become final.
 fn run_entry(interp: &mut Interpreter, task: Handle, entry: Handle) -> ExecResult<()> {
+    // A runtime-async method parked on this task: resume it with what the
+    // task produced. A fault is rethrown inside the method, as `await` does.
+    if interp.is_suspended_frame(entry) {
+        let outcome = result_of(interp, task);
+        let resumed = interp.resume_suspended(entry, outcome);
+        // The method catches the program's own exceptions into its task; what
+        // comes out here is the runtime failing, and on a pool thread nothing
+        // else would ever report it — `Main` would just wait forever.
+        #[cfg(feature = "threads")]
+        if let Err(e) = &resumed {
+            interp.report_fatal(e);
+        }
+        return resumed;
+    }
     let parts = interp.heap.with::<rustclr_core::ClrArray, _>(entry, |a| {
         (0..a.len()).filter_map(|n| a.storage.get(n)).collect::<Vec<Value>>()
     });
@@ -2184,4 +2200,155 @@ fn register_completion_source(interp: &mut Interpreter) {
 /// Completes `task` as cancelled. For `cancellation`, which owns the tokens.
 pub(crate) fn cancel_task(interp: &mut Interpreter, task: Handle, source: Handle) -> ExecResult<bool> {
     cancel(interp, task, source)
+}
+
+// -- runtime async (.NET 11) -------------------------------------------------
+
+/// .NET 11's runtime async: the hooks `interp::runtime_async` calls and the
+/// `AsyncHelpers` natives. Behind the `net11` feature, which boards leave off
+/// to fit their flash; there a runtime-async method fails naming
+/// `AsyncHelpers.Await` rather than running.
+#[cfg(feature = "net11")]
+mod runtime_async {
+    use super::*;
+
+    /// The task side of runtime async; the frame side is in
+    /// `rustclr-core/src/interp/runtime_async.rs`, which explains the model.
+    ///
+    /// A runtime-async method has no builder, so these are what a builder did:
+    /// make the task, complete or fault it, and put a waiter on another task's
+    /// list. What waits is a parked frame rather than a state machine, and
+    /// `run_entry` knows the difference.
+    pub(super) fn register_runtime_async(interp: &mut Interpreter) {
+        interp.set_async_runtime(rustclr_core::AsyncRuntime {
+            pending: async_pending,
+            complete: async_complete,
+            fault: async_fault,
+            await_on: async_await_on,
+        });
+
+        const HELPERS: &str = "System.Runtime.CompilerServices.AsyncHelpers";
+
+        // `AsyncHelpers.Await(Task)`, `Await<T>(Task<T>)` and the `ValueTask` and
+        // `ConfigureAwait` shapes — all of which are a task handle here. A finished
+        // task answers now; a running one parks the calling method.
+        interp.register_native(key(HELPERS, "Await/1"), |i, a| {
+            let wants_result = !returns_void(i);
+            let task = match arg(i, a, 0)?.as_handle() {
+                Some(h) if !h.is_null() => h,
+                // `default(ValueTask)` is a completed task.
+                _ => return Ok(wants_result.then_some(Value::Null)),
+            };
+            if status_of(i, task) != PENDING {
+                let value = result_of(i, task)?;
+                return Ok(wants_result.then_some(value));
+            }
+            Err(ExecutionError::Suspend { waiter: Value::Obj(task), wants_result })
+        });
+
+        // `await` on an awaiter whose `IsCompleted` said no: the compiler calls
+        // `GetResult` itself once the method resumes, so nothing is pushed.
+        for name in ["AwaitAwaiter/1", "UnsafeAwaitAwaiter/1"] {
+            interp.register_native(key(HELPERS, name), |i, a| {
+                let awaiter = arg(i, a, 0)?;
+                match awaiter.as_handle().filter(|h| !h.is_null()) {
+                    Some(h) if is_task(i, h) => {
+                        if status_of(i, h) != PENDING {
+                            return Ok(None);
+                        }
+                        Err(ExecutionError::Suspend { waiter: Value::Obj(h), wants_result: false })
+                    }
+                    // A program's own awaiter would have to be handed an `Action`
+                    // that resumes the frame, and RustCLR has no delegate whose
+                    // target is a native. Refused rather than run wrongly.
+                    _ => {
+                        let name = match &awaiter {
+                            Value::Struct(s) => i.loader.registry.ty(s.type_id).full_name(),
+                            Value::Obj(h) => i.type_of(*h).map(|t| i.loader.registry.ty(t).full_name()).unwrap_or_default(),
+                            _ => String::from("?"),
+                        };
+                        Err(ExecutionError::Unsupported(format!(
+                            "runtime async: awaiting a custom awaiter ({name}) that is not a task"
+                        )))
+                    }
+                }
+            });
+        }
+
+        // `static async Task Main` compiles (on .NET 11) to a `<Main>` that calls
+        // this with the task `Main` returned: wait for it, and rethrow its
+        // exception unwrapped, as `GetAwaiter().GetResult()` does.
+        interp.register_native(key(HELPERS, "HandleAsyncEntryPoint/1"), |i, a| {
+            let task = as_task(i, a, 0)?;
+            let value = result_of(i, task)?;
+            Ok((!returns_void(i)).then_some(value))
+        });
+    }
+
+    fn async_returns_value(interp: &Interpreter, method: MethodId) -> bool {
+        interp.loader.registry.method(method).runtime_async_returns_value()
+    }
+
+    fn async_pending(interp: &mut Interpreter, method: MethodId) -> ExecResult<Handle> {
+        let generic = async_returns_value(interp, method);
+        Ok(new_task(interp, generic))
+    }
+
+    fn async_complete(interp: &mut Interpreter, method: MethodId, task: Handle, value: Option<Value>) -> ExecResult<Value> {
+        let value = value.unwrap_or(Value::Null);
+        if task.is_null() {
+            // Finished without suspending: nobody can be waiting yet, so the task
+            // is made final directly.
+            let generic = async_returns_value(interp, method);
+            let fresh = new_task(interp, generic);
+            set_field(interp, fresh, RESULT, value);
+            set_field(interp, fresh, STATUS, Value::I32(COMPLETED));
+            return Ok(Value::Obj(fresh));
+        }
+        complete(interp, task, value)?;
+        Ok(Value::Obj(task))
+    }
+
+    fn async_fault(interp: &mut Interpreter, method: MethodId, task: Handle, exception: Handle) -> ExecResult<Value> {
+        let task = if task.is_null() {
+            let generic = async_returns_value(interp, method);
+            new_task(interp, generic)
+        } else {
+            task
+        };
+        let roots = [Value::Obj(task)];
+        interp.with_roots(&roots, |i| fault(i, task, Value::Obj(exception)))?;
+        Ok(Value::Obj(task))
+    }
+
+    fn async_await_on(interp: &mut Interpreter, waiter: Value, cell: Handle) -> ExecResult<()> {
+        let Some(task) = waiter.as_handle().filter(|h| !h.is_null()) else {
+            return Err(ExecutionError::null_reference());
+        };
+        if add_continuation(interp, task, Value::Obj(cell)) {
+            // Finished between the check and the queueing.
+            resume_frame_lost_race(interp, task, cell)?;
+        }
+        Ok(())
+    }
+
+    /// As `resume_lost_race`, for a parked frame: queued, never nested.
+    #[cfg(feature = "threads")]
+    fn resume_frame_lost_race(interp: &mut Interpreter, task: Handle, cell: Handle) -> ExecResult<()> {
+        queue_rooted(interp, core::time::Duration::ZERO, &[task, cell], move |worker| {
+            let outcome = result_of(worker, task);
+            if let Err(e) = worker.resume_suspended(cell, outcome) {
+                worker.report_fatal(&e);
+            }
+        });
+        Ok(())
+    }
+
+    #[cfg(not(feature = "threads"))]
+    fn resume_frame_lost_race(interp: &mut Interpreter, task: Handle, cell: Handle) -> ExecResult<()> {
+        interp.with_roots(&[Value::Obj(task), Value::Obj(cell)], |i| {
+            let outcome = result_of(i, task);
+            i.resume_suspended(cell, outcome)
+        })
+    }
 }

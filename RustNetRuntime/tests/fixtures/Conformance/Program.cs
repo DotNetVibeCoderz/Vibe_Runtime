@@ -2554,7 +2554,71 @@ static partial class Program
             System.Text.Encoding.UTF8.CodePage, 65001);
 
         BusinessLibrary();
+        StaticAbstractsAndGenericMath();
         Console.WriteLine("checks=" + checks + " failures=" + failures);
+    }
+
+    // ── Static abstract interface members and generic math (C# 11) ─────────
+    // `constrained. T call I::M` — the constrained type supplies a static
+    // member. Before this, every such call failed: a program's own interface
+    // with "no implementation", a framework one (`INumber<T>`) with "could
+    // not resolve token".
+
+    static string ShapeOf<T>(int size) where T : IConformanceShape<T> => T.Name + T.Corners() + ":" + T.Create(size).Size;
+    static T SumOf<T>(T[] values) where T : System.Numerics.INumber<T>
+    {
+        T total = T.Zero;
+        foreach (T v in values) total += v;
+        return total;
+    }
+    static T HalfOf<T>(T value) where T : System.Numerics.INumber<T> => value / T.CreateChecked(2);
+    static T Saturated<T>(int value) where T : System.Numerics.INumberBase<T> => T.CreateSaturating(value);
+    static bool LessThan<T>(T a, T b) where T : System.Numerics.IComparisonOperators<T, T, bool> => a < b;
+
+    static void StaticAbstractsAndGenericMath()
+    {
+        CheckStr("a static abstract member through a struct", ShapeOf<ConformanceSquare>(3), "square4:3");
+        CheckStr("a static virtual member's default body", ShapeOf<ConformanceCircle>(5), "circle0:5");
+        CheckEq("INumber<int>: T.Zero and +", SumOf(new[] { 1, 2, 3, 4 }), 10);
+        Check("INumber<double>: T.Zero and +", SumOf(new[] { 1.5, 2.25 }) == 3.75);
+        Check("INumber<byte> wraps as byte arithmetic does", SumOf(new byte[] { 200, 100 }) == 44);
+        CheckEq("CreateChecked and / on int", HalfOf(9), 4);
+        Check("CreateChecked and / on double", HalfOf(9.0) == 4.5);
+        CheckEq("CreateSaturating clamps", Saturated<byte>(300), 255);
+        Check("a comparison operator through IComparisonOperators", LessThan(1L, 2L) && !LessThan(2.0, 1.0));
+        Check("CreateChecked throws on overflow", Throws<OverflowException>(() => CheckedByte(300) == 0));
+
+        // A tuple prints its elements, not its type's name.
+        CheckStr("a tuple's ToString", (1, 2).ToString(), "(1, 2)");
+        CheckStr("an eight-plus tuple continues through Rest", (1, 2, 3, 4, 5, 6, 7, 8, 9).ToString(), "(1, 2, 3, 4, 5, 6, 7, 8, 9)");
+
+        // Seeded Random.NextInt64 is .NET's own algorithm, not a scaled sample.
+        var random = new Random(42);
+        CheckStr("seeded NextInt64 matches .NET",
+            random.NextInt64(4) + " " + random.NextInt64(1000000007L) + " " + random.NextInt64(-5, 3) + " " + random.NextInt64(),
+            "0 281956524 -4 2373372678808034346");
+
+        CheckStr("StringBuilder.Append(ulong) above long.MaxValue",
+            new System.Text.StringBuilder().Append(ulong.MaxValue).Append(' ').Append(uint.MaxValue).ToString(),
+            "18446744073709551615 4294967295");
+
+        // System.Text.Rune, which RustCLR did not have at all.
+        var smile = new System.Text.Rune(0x1F600);
+        CheckEq("a supplementary rune is two UTF-16 units", smile.Utf16SequenceLength, 2);
+        CheckEq("and four UTF-8 bytes", smile.Utf8SequenceLength, 4);
+        CheckEq("a rune's ToString is its UTF-16", smile.ToString().Length, 2);
+        Check("a lone surrogate is not a valid rune", !System.Text.Rune.IsValid(0xD800));
+        CheckEq("Rune.GetRuneAt reads a surrogate pair", System.Text.Rune.GetRuneAt("a" + smile, 1).Value, 0x1F600);
+    }
+
+    static int CheckedByte(int value) => Checked<byte>(value);
+    static int Checked<T>(int value) where T : System.Numerics.INumberBase<T>, System.Numerics.IMinMaxValue<T>
+        => int.CreateChecked(T.CreateChecked(value));
+
+    static bool Throws<TException>(Func<bool> body) where TException : Exception
+    {
+        try { body(); return false; }
+        catch (TException) { return true; }
     }
 
     // ── Fixtures for runtime diagnostics ────────────────────────────────────
@@ -3090,4 +3154,29 @@ static partial class Program
 public abstract class PublicBase { public abstract int Tag(); }
 public sealed class PublicA : PublicBase { public override int Tag() => 7; }
 public sealed class PublicB : PublicBase { public override int Tag() => 8; }
+}
+
+// A program's own static abstract interface, for StaticAbstractsAndGenericMath.
+interface IConformanceShape<TSelf> where TSelf : IConformanceShape<TSelf>
+{
+    static abstract string Name { get; }
+    static abstract TSelf Create(int size);
+    static virtual int Corners() => 0;
+    int Size { get; }
+}
+
+readonly struct ConformanceSquare : IConformanceShape<ConformanceSquare>
+{
+    public ConformanceSquare(int size) { Size = size; }
+    public int Size { get; }
+    public static string Name => "square";
+    public static ConformanceSquare Create(int size) => new ConformanceSquare(size);
+    static int IConformanceShape<ConformanceSquare>.Corners() => 4;
+}
+
+sealed class ConformanceCircle : IConformanceShape<ConformanceCircle>
+{
+    public int Size { get; init; }
+    public static string Name => "circle";
+    public static ConformanceCircle Create(int size) => new ConformanceCircle { Size = size };
 }

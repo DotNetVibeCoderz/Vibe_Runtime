@@ -238,6 +238,11 @@ struct Candidate {
 fn candidate_within(loader: &Loader, method: MethodId, fuel: u32) -> Option<Candidate> {
     let info = loader.registry.method(method);
     let MethodKind::Il(body) = &info.kind else { return None };
+    // Splicing a runtime-async body would hand the caller its raw result
+    // where the caller expects a task.
+    if info.is_runtime_async() {
+        return None;
+    }
 
     // Static only: an instance call would need `this` threaded through as well,
     // and the backends decline instance methods anyway.

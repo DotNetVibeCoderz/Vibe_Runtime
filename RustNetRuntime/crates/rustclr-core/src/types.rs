@@ -284,6 +284,19 @@ impl MethodInfo {
     pub fn returns_void(&self) -> bool {
         *self.signature.return_type.unwrap_modifiers() == TypeSig::Void
     }
+
+    /// A runtime-async method (.NET 11, `MethodImplOptions.Async`): declared
+    /// to return a `Task`, its IL returns the task's result instead, so no
+    /// shortcut that would hand that raw result to a caller may run it.
+    pub fn is_runtime_async(&self) -> bool {
+        self.impl_flags & rustclr_metadata::method_impl_attributes::ASYNC != 0
+    }
+
+    /// Whether a runtime-async method's IL `ret` carries a value: `Task<T>`
+    /// and `ValueTask<T>` do, `Task` and `ValueTask` do not.
+    pub fn runtime_async_returns_value(&self) -> bool {
+        matches!(self.signature.return_type.unwrap_modifiers(), TypeSig::GenericInst { .. })
+    }
 }
 
 /// State of a type's static constructor.

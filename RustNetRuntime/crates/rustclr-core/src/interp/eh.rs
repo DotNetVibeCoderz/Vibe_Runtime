@@ -71,7 +71,7 @@ impl Interpreter {
         &mut self,
         error: ExecutionError,
         base_depth: usize,
-    ) -> ExecResult<()> {
+    ) -> ExecResult<Option<Value>> {
         let depth = self.dispatching.len();
         let outcome = self.dispatch_exception_inner(error, base_depth);
         self.dispatching.truncate(depth);
@@ -82,7 +82,7 @@ impl Interpreter {
         &mut self,
         mut error: ExecutionError,
         base_depth: usize,
-    ) -> ExecResult<()> {
+    ) -> ExecResult<Option<Value>> {
         let exception_object = self.materialise_exception(&mut error);
         self.dispatching.push(exception_object);
         let exception_type = self.type_of(exception_object);
@@ -141,7 +141,7 @@ impl Interpreter {
                 let first = self.frame().pending_finallies.remove(0);
                 self.frame().stack.clear();
                 self.branch_to(first)?;
-                return Ok(());
+                return Ok(None);
             }
 
             if let Some(handler) = catch_target {
@@ -151,10 +151,23 @@ impl Interpreter {
                 frame.stack.clear();
                 frame.stack.push(Value::Obj(exception_object));
                 self.branch_to(handler)?;
-                return Ok(());
+                return Ok(None);
             }
 
-            self.frames.pop();
+            let popped = self.frames.pop();
+            // A runtime-async method catches nothing more, so the exception
+            // becomes its task's — and its caller sees a returned task, not a
+            // throw. `exception_object` is in `dispatching`, so it is rooted.
+            if let Some(f) = popped.filter(|f| f.code.runtime_async && !f.is_filter) {
+                let value = self.fault_async(f.method, f.async_task, exception_object)?;
+                if self.frames.len() > base_depth && self.frames.len() > self.frame_floor {
+                    if let Some(caller) = self.frames.last_mut() {
+                        caller.stack.push(value);
+                    }
+                    return Ok(None);
+                }
+                return Ok(Some(value));
+            }
         }
 
         Err(error)
@@ -206,6 +219,7 @@ impl Interpreter {
             pending_newobj: None,
             pending_newobj_is_cell: false,
             is_filter: true,
+            async_task: Handle::NULL,
         };
         self.next_frame_id = self.next_frame_id.wrapping_add(1).max(1);
         frame.stack.push(Value::Obj(exception));

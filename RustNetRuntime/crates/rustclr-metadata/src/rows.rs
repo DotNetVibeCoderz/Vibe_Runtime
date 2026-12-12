@@ -71,6 +71,9 @@ pub mod method_impl_attributes {
     pub const SYNCHRONIZED: u16 = 0x0020;
     pub const NO_INLINING: u16 = 0x0008;
     pub const AGGRESSIVE_INLINING: u16 = 0x0100;
+    /// `cil managed async` — a runtime-async method (.NET 11): its IL returns
+    /// the task's *result*, and `await` is a call to `AsyncHelpers.Await`.
+    pub const ASYNC: u16 = 0x2000;
 }
 
 /// Field attribute flags (ECMA-335 II.23.1.5).

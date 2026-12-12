@@ -103,6 +103,13 @@ pub struct LoadedAssembly {
     /// whether any IL actually reaches one: an attribute constructor is
     /// referenced but never executed, and reporting it would be noise.
     pub unresolved_members: HashMap<u32, String>,
+    /// Name and parameter count of each unresolved method reference. A
+    /// framework interface RustBCL does not define — `INumberBase<T>` — is
+    /// still callable through `constrained. T call`, when `T` answers it.
+    pub unresolved_method_shapes: HashMap<u32, (String, usize)>,
+    /// A `MethodSpec` over an unresolved method reference: the reference's
+    /// row and the method type arguments, for `T.CreateChecked<TOther>(x)`.
+    pub unresolved_method_specs: HashMap<u32, (u32, Vec<TypeSig>)>,
     /// Custom attributes, keyed by the token they decorate.
     ///
     /// Kept as the constructor plus the raw blob rather than decoded up front:
@@ -572,6 +579,8 @@ impl Loader {
             method_spec_by_row: RowMap::new(),
             method_spec_open: RowMap::new(),
             unresolved_members: HashMap::new(),
+            unresolved_method_shapes: HashMap::new(),
+            unresolved_method_specs: HashMap::new(),
             method_impls: HashMap::new(),
             attributes: HashMap::new(),
             type_specs: RowMap::new(),
@@ -1756,6 +1765,8 @@ impl Loader {
             method_spec_by_row: RowMap::new(),
             method_spec_open: RowMap::new(),
             unresolved_members: HashMap::new(),
+            unresolved_method_shapes: HashMap::new(),
+            unresolved_method_specs: HashMap::new(),
             method_impls: HashMap::new(),
             attributes: HashMap::new(),
             type_specs: RowMap::new(),
@@ -2250,6 +2261,11 @@ impl Loader {
                 assembly
                     .unresolved_members
                     .insert(row, format!("{scope}::{}", mr.name));
+                if mr.signature.first().copied() != Some(0x06) {
+                    if let Ok(sig) = SignatureParser::new(mr.signature).parse_method() {
+                        assembly.unresolved_method_shapes.insert(row, (mr.name.to_string(), sig.params.len()));
+                    }
+                }
                 continue;
             };
 
@@ -2348,7 +2364,16 @@ impl Loader {
                 }
                 _ => None,
             };
-            let Some(method) = target else { continue };
+            let Some(method) = target else {
+                if spec.method.table() == Some(TableId::MemberRef)
+                    && assembly.unresolved_method_shapes.contains_key(&spec.method.row())
+                {
+                    if let Ok(arguments) = SignatureParser::new(spec.instantiation).parse_method_spec() {
+                        assembly.unresolved_method_specs.insert(row, (spec.method.row(), arguments));
+                    }
+                }
+                continue;
+            };
 
             // Give the instantiation its own entry, named after the concrete
             // type arguments. Generics are still erased for execution — the
@@ -2955,6 +2980,10 @@ impl Loader {
             ("System.Collections.Generic", "KeyValuePair"),
             // HTML and URL escaping, which every SVG or HTML generator needs.
             ("System.Net", "WebUtility"),
+            // .NET 11 runtime async: `await` is `AsyncHelpers.Await(task)`, and
+            // every `async Main` ends in `HandleAsyncEntryPoint`, runtime async
+            // or not. See `interp/runtime_async.rs`.
+            ("System.Runtime.CompilerServices", "AsyncHelpers"),
         ] {
             self.add_native_type(ns, name, TypeKind::Class, Some(object), synth());
         }

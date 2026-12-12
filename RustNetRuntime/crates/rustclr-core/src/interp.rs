@@ -75,6 +75,10 @@ pub struct CompiledMethod {
     /// The method returns `void`, read by every `ret` (the signature
     /// comparison it replaces was 1-2 % of a call).
     pub returns_void: bool,
+    /// A runtime-async method: `ret` completes its task, an exception escaping
+    /// it faults the task, and `AsyncHelpers.Await` may park it. See
+    /// `interp/runtime_async.rs`.
+    pub runtime_async: bool,
 }
 
 impl CompiledMethod {
@@ -135,6 +139,9 @@ pub struct Frame {
     /// know it is ending a filter rather than falling through one during
     /// ordinary flow.
     pub(crate) is_filter: bool,
+    /// The task a runtime-async frame completes, once it has suspended and so
+    /// had to hand its caller one; null until then (and for every other frame).
+    pub(crate) async_task: Handle,
 }
 
 /// Sentinel `finally_resume` meaning "resume unwinding" rather than "branch".
@@ -378,6 +385,10 @@ pub struct Interpreter {
     pub(crate) struct_cells: Vec<Handle>,
     /// Optional native code generator. `None` means everything is interpreted.
     pub native_tier: Option<Box<dyn NativeTier>>,
+    /// How runtime-async methods make and complete tasks. Installed by the
+    /// base class library, which owns the task's layout; `None` means a
+    /// runtime-async method cannot run, and says so.
+    pub async_runtime: Option<runtime_async::AsyncRuntime>,
     /// Frame depth below which a `ret` is returning out of the current
     /// invocation rather than into a managed caller. Zero at the top level;
     /// raised while a native method calls back into managed code.
@@ -635,6 +646,7 @@ impl Interpreter {
             vec_pool: Vec::new(),
             struct_cells: Vec::new(),
             native_tier: None,
+            async_runtime: None,
             frame_floor: 0,
             code_cache: Vec::new(),
             trivial_ctors: crate::rowmap::RowMap::new(),
@@ -1189,6 +1201,11 @@ impl Interpreter {
             if let Some(pending) = frame.pending_newobj {
                 out.push(pending);
             }
+            // A runtime-async frame that has suspended once is the only thing
+            // that still knows which task it completes.
+            if !frame.async_task.is_null() {
+                out.push(frame.async_task);
+            }
             if let Some(error) = &frame.in_flight {
                 if let ExecutionError::Exception { object, .. } = error.as_ref() {
                     out.push(*object);
@@ -1282,6 +1299,7 @@ impl Interpreter {
         // registered has to be reachable from the worker or the two would run
         // different code.
         worker.natives = self.natives.clone();
+        worker.async_runtime = self.async_runtime;
         worker.intrinsics = self.intrinsics.clone();
         worker.intrinsics_enabled = self.intrinsics_enabled;
         worker.fused_enabled = self.fused_enabled;
@@ -1718,8 +1736,12 @@ impl Interpreter {
         };
         let single_precision = self.single_precision(assembly, info, body, &instructions);
         let fused = fused::fuse(&instructions);
-        let returns_void = info.returns_void();
+        let runtime_async = info.is_runtime_async();
+        // A runtime-async `Task` method's IL `ret` carries nothing, whatever
+        // its signature says; a `Task<T>` method's carries the `T`.
+        let returns_void = if runtime_async { !info.runtime_async_returns_value() } else { info.returns_void() };
         let compiled = Arc::new(CompiledMethod {
+            runtime_async,
             returns_void,
             single_precision,
             fused,
@@ -1945,7 +1967,11 @@ impl Interpreter {
             return Ok(Entered::Native(value?));
         }
 
-        if let Some(f) = self.intrinsic_for(method) {
+        // A runtime-async method returns its *result* from IL; only a frame
+        // knows to turn that into a task, so no shortcut below may run one.
+        let runtime_async = self.loader.registry.method(method).is_runtime_async();
+
+        if let Some(f) = self.intrinsic_for(method).filter(|_| !runtime_async) {
             let mark = self.native_roots.len();
             self.native_roots.extend(args.iter().cloned());
             self.native_depth += 1;
@@ -1970,7 +1996,7 @@ impl Interpreter {
         // Offer the call to the code generator before building a frame. A
         // compiled method needs no interpreter state at all, so this is where
         // the saving is: no frame, no locals vector, no decode loop.
-        if self.native_tier.is_some() {
+        if self.native_tier.is_some() && !runtime_async {
             // The tier and the roots it may ask for are borrowed from the same
             // interpreter, so the pieces it needs are moved out for the call
             // and put back after. Splitting the borrow any other way would
@@ -1996,6 +2022,9 @@ impl Interpreter {
                 for frame in frames {
                     for v in frame.args.iter().chain(&frame.locals).chain(&frame.stack) {
                         v.trace_handles(&mut out);
+                    }
+                    if !frame.async_task.is_null() {
+                        out.push(frame.async_task);
                     }
                 }
                 loader.static_roots(&mut out);
@@ -2036,7 +2065,7 @@ impl Interpreter {
         // call falls through to a real frame, so exceptions and stack traces
         // are what they were. Not while a debugger is attached (it must be
         // able to step into the accessor).
-        if self.debugger.is_none() {
+        if self.debugger.is_none() && !runtime_async {
             if let Some(result) = self.try_trivial(method, &code, assembly, &args) {
                 if self.profiler.is_some() {
                     if let Some(profiler) = self.profiler.as_mut() {
@@ -2081,6 +2110,7 @@ impl Interpreter {
             pending_newobj: None,
             pending_newobj_is_cell: false,
             is_filter: false,
+            async_task: Handle::NULL,
         });
         self.stats.max_frame_depth = self.stats.max_frame_depth.max(self.frames.len());
         // Zero generic struct locals as the construction this call names, so
@@ -2578,7 +2608,21 @@ impl Interpreter {
                     }
                 }
                 Err(e) if e.is_managed_exception() => {
-                    self.dispatch_exception(e, base_depth)?;
+                    // An exception escaping a runtime-async frame becomes its
+                    // faulted task, which is a *return*: when that frame was
+                    // this invocation's own, the task is the result.
+                    if let Some(v) = self.dispatch_exception(e, base_depth)? {
+                        if self.frames.len() == base_depth {
+                            result = Some(v);
+                        }
+                    }
+                }
+                Err(ExecutionError::Suspend { waiter, wants_result }) => {
+                    if let Some(v) = self.suspend_top(waiter, wants_result)? {
+                        if self.frames.len() == base_depth {
+                            result = Some(v);
+                        }
+                    }
                 }
                 Err(e) => return Err(e),
             }
@@ -2749,6 +2793,14 @@ impl Interpreter {
     fn do_return(&mut self, value: Option<Value>) -> ExecResult<StepOutcome> {
         let finished = self.frames.pop();
         let below_floor = self.frames.len() <= self.frame_floor;
+        // A runtime-async method's caller gets a task, not the IL's result.
+        let value = match &finished {
+            Some(f) if f.code.runtime_async && !f.is_filter => {
+                let (method, task) = (f.method, f.async_task);
+                Some(self.finish_async(method, task, value)?)
+            }
+            _ => value,
+        };
         // A `.ctor` returns void, but `newobj` must leave the new instance on
         // the caller's stack.
         let value = value.or_else(|| match &finished {
@@ -2798,6 +2850,7 @@ impl Interpreter {
 // keep this file navigable; they extend `Interpreter` in place.
 mod arith;
 mod eh;
+pub mod runtime_async;
 mod exec;
 mod fused;
 

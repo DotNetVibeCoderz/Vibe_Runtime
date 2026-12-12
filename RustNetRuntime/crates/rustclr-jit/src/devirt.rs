@@ -153,7 +153,8 @@ fn constant_result(loader: &Loader, method: MethodId) -> Option<i64> {
     let rustclr_core::MethodKind::Il(body) = &info.kind else {
         return None;
     };
-    if !body.exception_clauses.is_empty() {
+    // `async Task<int> F() => 42` returns 42 in IL and a task to its caller.
+    if !body.exception_clauses.is_empty() || info.is_runtime_async() {
         return None;
     }
     let instructions = rustclr_core::opcode::decode_all(&body.il).ok()?;

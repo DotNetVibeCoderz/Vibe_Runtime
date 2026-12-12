@@ -99,6 +99,15 @@ pub enum ExecutionError {
     /// travel up through every frame the way an exception does, without any
     /// of them being able to catch it.
     Cancelled,
+    /// Not a failure: `AsyncHelpers.Await` found what it awaits still running,
+    /// so the runtime-async method calling it is to be parked until it is not.
+    ///
+    /// It travels as an error because a native has no other way to tell the
+    /// interpreter "stop this frame here". The interpreter catches it where it
+    /// runs frames ([`crate::Interpreter`]'s `run_until`); nothing else sees it.
+    /// `wants_result` says whether the await expression has a value to push
+    /// when the method resumes.
+    Suspend { waiter: crate::Value, wants_result: bool },
     /// A feature this runtime does not implement yet.
     Unsupported(String),
     /// Failure while reading an assembly.
@@ -181,6 +190,7 @@ impl fmt::Display for ExecutionError {
                 write!(f, "instruction budget of {n} exceeded")
             }
             Self::Cancelled => write!(f, "stopped at an external request"),
+            Self::Suspend { .. } => write!(f, "an async method suspended where suspension is not possible"),
             Self::Unsupported(m) => write!(f, "unsupported: {m}"),
             Self::Metadata(e) => write!(f, "metadata error: {e}"),
             Self::Decode(e) => write!(f, "{e}"),

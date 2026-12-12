@@ -184,6 +184,172 @@ fn join(i: &mut Interpreter, a: &[Value], whole_groups: bool) -> ExecResult<Opti
     Ok(Some(new_list(i, out)))
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum JoinKind {
+    Inner,
+    Left,
+    Right,
+    Full,
+}
+
+/// `Join`, `LeftJoin`, `RightJoin` and `FullJoin`, each with a result
+/// selector or — the .NET 11 overloads — yielding `(outer, inner)` tuples:
+/// (outer, inner, outerKey, innerKey[, result][, comparer]).
+///
+/// The order is dotnet/runtime's (`FullJoin.cs`, `LeftJoin.cs`,
+/// `RightJoin.cs`): rows follow the probing side — outer, or inner for a right
+/// join — each with its matches in the order they appeared, and a full join
+/// then adds the unmatched inner elements group by group, groups in the order
+/// their key first appeared. A null key matches nothing; only a full join
+/// keeps the inner elements that have one, as unmatched rows.
+fn join_rows(i: &mut Interpreter, a: &[Value], kind: JoinKind) -> ExecResult<Option<Value>> {
+    for (n, name) in ["outer", "inner", "outerKeySelector", "innerKeySelector"].into_iter().enumerate() {
+        if arg(i, a, n)?.is_null() {
+            return Err(argument_null(name));
+        }
+    }
+    // A result selector is a `Func<TOuter, TInner, TResult>`: three type
+    // arguments, where a comparer has one.
+    let (mut result, mut comparer) = (None, Value::Null);
+    for n in 4..a.len() {
+        if declared(i, n) == 3 {
+            let r = arg(i, a, n)?;
+            if r.is_null() {
+                return Err(argument_null("resultSelector"));
+            }
+            result = Some(r);
+        } else {
+            comparer = arg(i, a, n)?;
+        }
+    }
+    let outer_source = arg(i, a, 0)?;
+    let outer = sequence_values(i, &outer_source);
+    let inner_source = arg(i, a, 1)?;
+    let inner = sequence_values(i, &inner_source);
+    let (outer_key, inner_key) = (arg(i, a, 2)?, arg(i, a, 3)?);
+    // `default(TOuter)` and `default(TInner)` for the side without a match:
+    // `0` for an int, not null.
+    let zero = |i: &Interpreter, n: usize| crate::extras::type_arg(i, n).map(|t| i.zero_of(t)).unwrap_or(Value::Null);
+    let (outer_default, inner_default) = (zero(i, 0), zero(i, 1));
+    let tuple_type = if result.is_none() {
+        // The open `ValueTuple`2`, the type a tuple literal has (framework
+        // generics are erased), so a joined pair equals `(2, 2)`.
+        i.loader.registry.find_type_by_name("System.ValueTuple`2")
+    } else {
+        None
+    };
+
+    // A right join builds its table over the outer side and probes with inner.
+    let (probe, build, probe_key, build_key) = if kind == JoinKind::Right {
+        (inner, outer, inner_key, outer_key)
+    } else {
+        (outer, inner, outer_key, inner_key)
+    };
+    let mut keys = Keys::new(Keying::of(i, &comparer)?);
+    let mut groups: Vec<Vec<Value>> = Vec::new();
+    let mut group_of_key: Vec<usize> = Vec::new();
+    let mut null_group: Option<usize> = None;
+    for v in build {
+        let k = call(i, &build_key, &[v.clone()])?;
+        if k.is_null() {
+            if kind == JoinKind::Full {
+                let g = *null_group.get_or_insert_with(|| {
+                    groups.push(Vec::new());
+                    groups.len() - 1
+                });
+                groups[g].push(v);
+            }
+            continue;
+        }
+        let (n, new) = keys.add(i, k)?;
+        if new {
+            groups.push(Vec::new());
+            group_of_key.push(groups.len() - 1);
+        }
+        groups[group_of_key[n]].push(v);
+    }
+
+    let emit = |i: &mut Interpreter, o: Value, n: Value| -> ExecResult<Value> {
+        match &result {
+            Some(f) => call(i, f, &[o, n]),
+            None => Ok(Value::Struct(rustclr_core::StructRef::new(rustclr_core::StructValue {
+                type_id: tuple_type.unwrap_or(i.loader.core().object),
+                fields: vec![o, n],
+            }))),
+        }
+    };
+    let mut matched = vec![false; groups.len()];
+    let mut out = Vec::new();
+    for p in probe {
+        let k = call(i, &probe_key, &[p.clone()])?;
+        let found = if k.is_null() { None } else { keys.find(i, &k)?.map(|n| group_of_key[n]) };
+        match found {
+            Some(g) => {
+                matched[g] = true;
+                for m in groups[g].clone() {
+                    let row = if kind == JoinKind::Right { emit(i, m, p.clone())? } else { emit(i, p.clone(), m)? };
+                    out.push(row);
+                }
+            }
+            None if kind == JoinKind::Inner => {}
+            None if kind == JoinKind::Right => out.push(emit(i, outer_default.clone(), p)?),
+            None => out.push(emit(i, p, inner_default.clone())?),
+        }
+    }
+    if kind == JoinKind::Full {
+        for (g, members) in groups.into_iter().enumerate() {
+            if !matched[g] {
+                for m in members {
+                    out.push(emit(i, outer_default.clone(), m)?);
+                }
+            }
+        }
+    }
+    Ok(Some(new_list(i, out)))
+}
+
+/// .NET 11's `GroupJoin(outer, inner, outerKey, innerKey[, comparer])`: one
+/// `IGrouping<TOuter, TInner>` per outer element, keyed by the element, empty
+/// when nothing matched (`GroupJoin.cs`).
+fn group_join_groupings(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
+    for (n, name) in ["outer", "inner", "outerKeySelector", "innerKeySelector"].into_iter().enumerate() {
+        if arg(i, a, n)?.is_null() {
+            return Err(argument_null(name));
+        }
+    }
+    let outer_source = arg(i, a, 0)?;
+    let outer = sequence_values(i, &outer_source);
+    let inner_source = arg(i, a, 1)?;
+    let inner = sequence_values(i, &inner_source);
+    let (outer_key, inner_key) = (arg(i, a, 2)?, arg(i, a, 3)?);
+    let comparer = if a.len() > 4 { arg(i, a, 4)? } else { Value::Null };
+    let mut keys = Keys::new(Keying::of(i, &comparer)?);
+    let mut groups: Vec<Vec<Value>> = Vec::new();
+    for v in inner {
+        let k = call(i, &inner_key, &[v.clone()])?;
+        if k.is_null() {
+            continue;
+        }
+        let (n, new) = keys.add(i, k)?;
+        if new {
+            groups.push(Vec::new());
+        }
+        groups[n].push(v);
+    }
+    let mut out = Vec::new();
+    for o in outer {
+        let k = call(i, &outer_key, &[o.clone()])?;
+        let found = if k.is_null() { None } else { keys.find(i, &k)? };
+        let members = found.map(|n| groups[n].clone()).unwrap_or_default();
+        out.push(new_grouping(i, o, members));
+    }
+    Ok(Some(new_list(i, out)))
+}
+
+fn argument_null(name: &str) -> ExecutionError {
+    ExecutionError::exception(ClrExceptionKind::ArgumentNull, format!("Value cannot be null. (Parameter '{name}')"))
+}
+
 /// (source, key[, element][, comparer]): which of the two a third argument is.
 fn element_and_comparer(i: &mut Interpreter, a: &[Value]) -> ExecResult<(Option<Value>, Value)> {
     let (mut element, mut comparer) = (None, Value::Null);
@@ -268,12 +434,31 @@ pub fn register(interp: &mut Interpreter) {
     for name in ["GroupBy/2", "GroupBy/3", "GroupBy/4", "GroupBy/5"] {
         interp.register_native(key(name), group_by);
     }
-    for name in ["Join/5", "Join/6"] {
-        interp.register_native(key(name), |i, a| join(i, a, false));
+    // `Join/5` is `(…, resultSelector)` or .NET 11's `(…, comparer)` yielding
+    // tuples; `join_rows` tells them apart by the declared parameter.
+    interp.register_native(key("Join/4"), |i, a| join_rows(i, a, JoinKind::Inner));
+    interp.register_native(key("Join/5"), |i, a| join_rows(i, a, JoinKind::Inner));
+    interp.register_native(key("Join/6"), |i, a| join_rows(i, a, JoinKind::Inner));
+    for name in ["LeftJoin/4", "LeftJoin/5", "LeftJoin/6"] {
+        interp.register_native(key(name), |i, a| join_rows(i, a, JoinKind::Left));
     }
-    for name in ["GroupJoin/5", "GroupJoin/6"] {
-        interp.register_native(key(name), |i, a| join(i, a, true));
+    for name in ["RightJoin/4", "RightJoin/5", "RightJoin/6"] {
+        interp.register_native(key(name), |i, a| join_rows(i, a, JoinKind::Right));
     }
+    for name in ["FullJoin/4", "FullJoin/5", "FullJoin/6"] {
+        interp.register_native(key(name), |i, a| join_rows(i, a, JoinKind::Full));
+    }
+    // `GroupJoin/5` is `(…, resultSelector)` or .NET 11's `(…, comparer)`
+    // yielding groupings: a comparer is declared with one type argument.
+    interp.register_native(key("GroupJoin/4"), group_join_groupings);
+    interp.register_native(key("GroupJoin/5"), |i, a| {
+        if declared(i, 4) == 1 {
+            group_join_groupings(i, a)
+        } else {
+            join(i, a, true)
+        }
+    });
+    interp.register_native(key("GroupJoin/6"), |i, a| join(i, a, true));
     for name in ["ToLookup/2", "ToLookup/3", "ToLookup/4"] {
         interp.register_native(key(name), to_lookup);
     }

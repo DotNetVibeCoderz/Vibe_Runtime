@@ -1012,12 +1012,13 @@ fn register_random(interp: &mut Interpreter) {
                 2 => (0, arg_i64(i, a, 1)?),
                 _ => (arg_i64(i, a, 1)?, arg_i64(i, a, 2)?),
             };
+            if a.len() == 2 && hi < 0 {
+                return Err(random_range("maxValue ('{hi}') must be a non-negative value.".replace("{hi}", &hi.to_string()).as_str()));
+            }
             if lo > hi {
                 return Err(random_range("'minValue' cannot be greater than maxValue."));
             }
-            let span = (hi as i128 - lo as i128) as f64;
-            let v = lo as i128 + (with_prng(i, h, |p| p.large_range_sample()) * span) as i128;
-            Ok(Some(Value::I64(v.clamp(lo as i128, (hi as i128 - 1).max(lo as i128)) as i64)))
+            Ok(Some(Value::I64(with_prng(i, h, |p| if a.len() == 1 { p.next_int64() } else { p.next_int64_range(lo, hi) }))))
         });
     }
     interp.register_native("System.Random::NextBytes(byte[])", |i, a| {
@@ -1034,6 +1035,184 @@ fn register_random(interp: &mut Interpreter) {
     });
 }
 
+#[cfg(feature = "net11")]
+pub(crate) use random_generic::register_random_generic;
+
+#[cfg(feature = "net11")]
+mod random_generic {
+    use super::*;
+
+    /// .NET 11's `Random.NextInteger<T>` and `NextBinaryFloat<T>`, ported from
+    /// dotnet/runtime's `Random.cs`. Which primitive draw each makes depends on
+    /// `T` exactly as there — `Next(int)` for the types up to `int`, `NextInt64`
+    /// for `uint` and `long`, bytes otherwise — because a seeded `Random` must
+    /// give the same numbers as .NET, and a different draw would not.
+    pub(crate) fn register_random_generic(interp: &mut Interpreter) {
+        interp.register_native("System.Random::NextInteger/0", |i, a| {
+            let h = arg_handle(i, a, 0)?;
+            let shape = integer_shape(i)?;
+            let v = with_prng(i, h, |p| p.masked_bytes_below(shape.max_bits, None));
+            Ok(Some(shape.value(v as i128)))
+        });
+        interp.register_native("System.Random::NextInteger/1", |i, a| {
+            let h = arg_handle(i, a, 0)?;
+            let shape = integer_shape(i)?;
+            let max = shape.read(&arg(i, a, 1)?);
+            if max < 0 {
+                return Err(random_range(&format!("maxValue ('{max}') must be a non-negative value. (Parameter 'maxValue')")));
+            }
+            let v = with_prng(i, h, |p| p.integer_in_range(shape, max as u128));
+            Ok(Some(shape.value(v as i128)))
+        });
+        interp.register_native("System.Random::NextInteger/2", |i, a| {
+            let h = arg_handle(i, a, 0)?;
+            let shape = integer_shape(i)?;
+            let (min, max) = (shape.read(&arg(i, a, 1)?), shape.read(&arg(i, a, 2)?));
+            if min > max {
+                return Err(random_range("'minValue' cannot be greater than maxValue. (Parameter 'minValue')"));
+            }
+            // `maxValue - minValue` in `T`: a signed type whose range overflows
+            // draws across all of `T` and keeps what lands inside.
+            let range = shape.wrap(max - min);
+            let v = if range < 0 {
+                with_prng(i, h, |p| loop {
+                    let raw = p.bytes_le(shape.bytes) as i128;
+                    let v = shape.wrap(raw);
+                    if v >= min && v < max {
+                        break v;
+                    }
+                })
+            } else {
+                with_prng(i, h, |p| p.integer_in_range(shape, range as u128)) as i128 + min
+            };
+            Ok(Some(shape.value(v)))
+        });
+        interp.register_native("System.Random::NextBinaryFloat/0", |i, a| {
+            let h = arg_handle(i, a, 0)?;
+            match crate::extras::type_arg(i, 0).and_then(|t| i.loader.registry.ty(t).primitive) {
+                Some(rustclr_core::types::Primitive::Single) => Ok(Some(Value::F(with_prng(i, h, |p| p.sample()) as f32 as f64))),
+                Some(rustclr_core::types::Primitive::Double) => Ok(Some(Value::F(with_prng(i, h, |p| p.sample())))),
+                _ => Err(rustclr_core::ExecutionError::Unsupported(
+                    "Random.NextBinaryFloat<T> is implemented for float and double only".into(),
+                )),
+            }
+        });
+    }
+
+    /// What `NextInteger<T>` needs to know about `T`.
+    #[derive(Clone, Copy)]
+    struct IntegerShape {
+        /// Bit length of `T.MaxValue`.
+        max_bits: u32,
+        signed: bool,
+        bytes: u32,
+        /// Draws through `Next(int)` (`sbyte` … `int`, `char`).
+        via_next: bool,
+        /// Draws through `NextInt64` (`uint`, `long`, `nint`); `ulong` does when
+        /// the range fits in a `long`.
+        via_int64: bool,
+    }
+
+    impl IntegerShape {
+        fn read(&self, v: &Value) -> i128 {
+            let raw = match v {
+                Value::I32(x) => *x as i64,
+                Value::I64(x) => *x,
+                _ => 0,
+            };
+            self.wrap(raw as i128)
+        }
+        /// `v` as a `T` would hold it.
+        fn wrap(&self, v: i128) -> i128 {
+            let bits = self.bytes * 8;
+            let m = v & ((1i128 << bits) - 1);
+            if self.signed && m >> (bits - 1) == 1 {
+                m - (1i128 << bits)
+            } else {
+                m
+            }
+        }
+        fn value(&self, v: i128) -> Value {
+            let v = self.wrap(v);
+            if self.bytes <= 4 {
+                Value::I32(v as i64 as i32)
+            } else {
+                Value::I64(v as i64)
+            }
+        }
+    }
+
+    fn integer_shape(i: &Interpreter) -> rustclr_core::ExecResult<IntegerShape> {
+        use rustclr_core::types::Primitive as P;
+        let p = crate::extras::type_arg(i, 0).and_then(|t| i.loader.registry.ty(t).primitive);
+        let (max_bits, signed, bytes) = match p {
+            Some(P::SByte) => (7, true, 1),
+            Some(P::Byte) => (8, false, 1),
+            Some(P::Int16) => (15, true, 2),
+            Some(P::UInt16) | Some(P::Char) => (16, false, 2),
+            Some(P::Int32) => (31, true, 4),
+            Some(P::UInt32) => (32, false, 4),
+            Some(P::Int64) | Some(P::IntPtr) => (63, true, 8),
+            Some(P::UInt64) | Some(P::UIntPtr) => (64, false, 8),
+            _ => {
+                return Err(rustclr_core::ExecutionError::Unsupported(
+                    "Random.NextInteger<T> is implemented for the primitive integer types only".into(),
+                ))
+            }
+        };
+        Ok(IntegerShape {
+            max_bits,
+            signed,
+            bytes,
+            via_next: bytes < 4 || matches!(p, Some(P::Int32)),
+            via_int64: matches!(p, Some(P::UInt32) | Some(P::Int64) | Some(P::IntPtr)),
+        })
+    }
+
+    impl Prng<'_> {
+        /// `NextBytes`: each byte the low eight bits of one sample.
+        fn bytes_le(&mut self, count: u32) -> u128 {
+            let mut v = 0u128;
+            for n in 0..count {
+                v |= ((self.internal_sample() as u8) as u128) << (8 * n);
+            }
+            v
+        }
+
+        /// `NextBytes` into the fewest bytes holding `bits`, the top byte masked,
+        /// until the value is below `bound` (any value, with none).
+        fn masked_bytes_below(&mut self, bits: u32, bound: Option<u128>) -> u128 {
+            let count = bits.div_ceil(8);
+            let top = bits & 7;
+            let mask: u128 = if top == 0 { 0xFF } else { (1 << top) - 1 };
+            loop {
+                let raw = self.bytes_le(count);
+                let shift = 8 * (count - 1);
+                let top_byte = (raw >> shift) & mask;
+                let v = (raw & !(0xFFu128 << shift)) | (top_byte << shift);
+                if bound.is_none_or(|b| v < b) {
+                    return v;
+                }
+            }
+        }
+
+        /// `NextBinaryIntegerInRange(maxExclusive)`.
+        fn integer_in_range(&mut self, shape: IntegerShape, max: u128) -> u128 {
+            if shape.via_next {
+                return self.next_below(max as i32) as u32 as i32 as i128 as u128;
+            }
+            if shape.via_int64 || max <= i64::MAX as u128 {
+                return self.next_int64_range(0, max as i64) as u128;
+            }
+            if max == 0 {
+                return 0;
+            }
+            let bits = 128 - max.leading_zeros();
+            self.masked_bytes_below(bits, Some(max))
+        }
+    }
+}
+
 fn random_range(message: &str) -> rustclr_core::ExecutionError {
     rustclr_core::ExecutionError::exception(rustclr_core::ClrExceptionKind::ArgumentOutOfRange, message)
 }
@@ -1041,6 +1220,44 @@ fn random_range(message: &str) -> rustclr_core::ExecutionError {
 /// .NET's seeded generator (Knuth's subtractive method, `Net5CompatSeedImpl`).
 struct Prng<'a> {
     state: &'a mut [i32],
+}
+
+impl Prng<'_> {
+    /// `Next(maxValue)` as the seeded implementation computes it.
+    fn next_below(&mut self, max: i32) -> u64 {
+        (self.sample() * max as f64) as i32 as u32 as u64
+    }
+
+    /// `NextUInt64`: 64 bits from three draws of 22, 22 and 20 bits.
+    fn next_uint64(&mut self) -> u64 {
+        self.next_below(1 << 22) | (self.next_below(1 << 22) << 22) | (self.next_below(1 << 20) << 44)
+    }
+
+    /// `NextInt64()`: the top 63 bits, never `long.MaxValue` itself.
+    fn next_int64(&mut self) -> i64 {
+        loop {
+            let result = self.next_uint64() >> 1;
+            if result != i64::MAX as u64 {
+                return result as i64;
+            }
+        }
+    }
+
+    /// `NextInt64(min, max)`: the smallest power-of-two range holding
+    /// `max - min`, drawn from until a value lands inside it.
+    fn next_int64_range(&mut self, min: i64, max: i64) -> i64 {
+        let range = max.wrapping_sub(min) as u64;
+        if range > 1 {
+            let bits = 64 - (range - 1).leading_zeros();
+            loop {
+                let result = self.next_uint64() >> (64 - bits);
+                if result < range {
+                    return (result as i64).wrapping_add(min);
+                }
+            }
+        }
+        min
+    }
 }
 
 const MBIG: i32 = i32::MAX;

@@ -4,6 +4,7 @@
 using System.Collections.Generic;
 using System.Globalization;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 
 namespace System
 {
@@ -422,6 +423,64 @@ namespace System.Runtime.CompilerServices
     public sealed class RequiredMemberAttribute : Attribute
     {
     }
+
+    // What a program may ask of the runtime it is on. RustCLR interprets and
+    // compiles ahead of a call; it never emits code at run time.
+    public static class RuntimeFeature
+    {
+        public const string PortablePdb = nameof(PortablePdb);
+        public const string DefaultImplementationsOfInterfaces = nameof(DefaultImplementationsOfInterfaces);
+
+        public static bool IsDynamicCodeSupported => false;
+        public static bool IsDynamicCodeCompiled => false;
+
+        // .NET 11. False on a board, whose build has no threads.
+        public static extern bool IsMultithreadingSupported
+        {
+            [MethodImpl(MethodImplOptions.InternalCall)]
+            get;
+        }
+    }
+
+    // C# 15 unions (.NET 11). `public union Pet(Cat, Dog);` compiles to a
+    // struct marked [Union] that implements IUnion, with one constructor per
+    // case and a `Value` the patterns test; nothing else is needed from the
+    // runtime, but these must exist under their real names for a program that
+    // asks — `x is IUnion u` or a reflection walk over its attributes.
+    public interface IUnion
+    {
+        object Value { get; }
+    }
+
+    [AttributeUsage(AttributeTargets.Class | AttributeTargets.Struct, AllowMultiple = false, Inherited = false)]
+    public sealed class UnionAttribute : Attribute
+    {
+    }
+
+    // C# 15 `closed` classes: the compiler records the permitted subclasses.
+    [AttributeUsage(AttributeTargets.Class, AllowMultiple = false, Inherited = false)]
+    public sealed class IsClosedTypeAttribute : Attribute
+    {
+        public Type[] DerivedTypes { get; set; }
+    }
+
+    // What a switch expression throws when no arm matches — including a
+    // union whose Value is null (`default(Pet)`).
+    public sealed class SwitchExpressionException : InvalidOperationException
+    {
+        private const string Base = "Non-exhaustive switch expression failed to match its input.";
+
+        public SwitchExpressionException() : base(Base) { }
+        public SwitchExpressionException(Exception innerException) : base(Base, innerException) { }
+        public SwitchExpressionException(object unmatchedValue) : base(Describe(unmatchedValue)) { UnmatchedValue = unmatchedValue; }
+        public SwitchExpressionException(string message) : base(message) { }
+        public SwitchExpressionException(string message, Exception innerException) : base(message, innerException) { }
+
+        public object UnmatchedValue { get; }
+
+        private static string Describe(object value) =>
+            value == null ? Base : Base + Environment.NewLine + "Unmatched value was " + value + ".";
+    }
 }
 
 namespace System.Threading
@@ -487,5 +546,20 @@ namespace System.Runtime.CompilerServices
             public override object GetArgument(int index) => _arguments[index];
             public override string ToString(IFormatProvider formatProvider) => string.Format(formatProvider, Format, _arguments);
         }
+    }
+}
+
+namespace System.Numerics
+{
+    // .NET 11: how IBinaryInteger<T>.Divide, Remainder and DivRem round.
+    // RustBCL computes those natively; this is the enum a program names, so
+    // that `rounding.ToString()` and `Enum.GetValues` answer as on .NET.
+    public enum DivisionRounding
+    {
+        Truncate = 0,
+        Floor = 1,
+        Ceiling = 2,
+        AwayFromZero = 3,
+        Euclidean = 4,
     }
 }
