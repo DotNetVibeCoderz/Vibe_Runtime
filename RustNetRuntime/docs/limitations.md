@@ -1240,7 +1240,7 @@ instead of dying inside the allocator.
 | ESP32-C3 | RISC-V 32 | 400 K | 288 K | full | **executes IL on hardware** |
 | M5Stack Tough | Xtensa LX6 | 520 K | 176 K + 96 K | full | **executes IL on hardware** |
 | ESP32-WROOM-32 | Xtensa LX6 | 520 K | 176 K + 96 K | full | same image; last flashed pre-interpreter |
-| Meadow F7 Micro | Arm Cortex-M7 | 384 K | 288 K | full | builds; last flashed pre-interpreter |
+| Meadow F7 Micro | Arm Cortex-M7 | 384 K + 128 K DTCM (stack) | 376 K | minimal | **executes IL on hardware** ([log](logs/meadow-f7-interpreter.log)) |
 | Sipeed Maix Go K210 | RISC-V 64 | 6 M | 1 M | full | **runs** — `HelloWorld.Main` executes, output identical to `dotnet` |
 | Netduino 3 WiFi | Arm Cortex-M4F | 192 K + 64 K CCM | 192 K | minimal | builds; never flashed — no board |
 | Raspberry Pi Pico | Arm Cortex-M0+ | 256 K | 192 K | minimal | builds; never flashed — no board |
@@ -1729,6 +1729,120 @@ ring that must grow, a ring of structs) and the IL runs. They are skipped by
 the profiler and the debugger, which see the call as a native one, and
 `rustnet run --no-intrinsics` (or `RUSTCLR_INTRINSICS=0`) runs the IL instead.
 Compiled code that calls such a method runs its IL, which agrees by test.
+
+## .NET 11 and C# 15
+
+`tests/fixtures/Net11` is the one fixture that targets `net11.0` — on purpose,
+because nothing below compiles for `net10.0`. It is built with
+`runtime-async=on` and prints the same bytes on `dotnet` and RustCLR, in every
+mode Conformance is run in, GC stress included.
+
+### Runtime async
+
+With `<Features>runtime-async=on</Features>` Roslyn emits an `async` method
+as a *runtime-async* method: `MethodImpl` flag `0x2000`, no state machine,
+IL that returns the task's *result*, and every `await` compiled to
+`AsyncHelpers.Await(task)`. The runtime, not generated code, suspends the
+method. RustCLR does it in `crates/rustclr-core/src/interp/runtime_async.rs`:
+the interpreter frame itself — arguments, locals, evaluation stack, program
+counter — is moved off the frame stack into a heap cell, queued as the awaited
+task's continuation, and pushed back onto whichever thread's stack completes
+that task. The caller receives a pending `Task` built on first suspension;
+a method that never suspends returns a completed one. Exceptions,
+`try`/`finally` and filters across an `await`, `await` in `catch` and
+`finally`, `ValueTask`, generic and recursive async methods, async lambdas
+and local functions all run.
+
+What differs, and why:
+
+| | .NET | RustCLR | why |
+| --- | --- | --- | --- |
+| awaiting a **custom awaiter** (`UnsafeAwaitAwaiter<T>` on a type that is not a task) | runs | refused with an error naming the awaiter type | RustBCL's awaiters *are* their tasks; a user awaiter would need its `OnCompleted` driven by the runtime, which is not written |
+| a runtime-async method in compiled code | the JIT compiles it | always interpreted | only the interpreter can suspend a frame; the code generator declines these methods by name |
+| `Task.Yield()` | posts the rest of the method to the scheduler | an already-completed task, so the method carries on without suspending | RustBCL's `Task.Yield` has always been that, for state-machine `async` too; a program that yields to let other work run sees it run later than on .NET, never wrongly |
+| the stack trace of an exception thrown after a resumption | includes the async callers | ends at the resumed method | the callers are not on the resumed thread's stack, and no async-stack reconstruction is kept |
+
+A `net11.0` program's `<Main>` calls `AsyncHelpers.HandleAsyncEntryPoint`
+even without runtime async; that is bound too.
+
+### C# 15
+
+Unions (`union Pet(Cat, Dog)`: a struct with `[Union]`, `IUnion` and a
+`Value` the patterns test), labeled `break`/`continue`, and collection
+expression arguments (`[with(comparer), ...]`) need nothing from a runtime
+beyond what C# 14 did, and run. `IUnion`, `UnionAttribute`,
+`IsClosedTypeAttribute` and `SwitchExpressionException` are defined in
+`RustBCL.Core` under their real names.
+
+### Library additions that are in
+
+`Enumerable.FullJoin`; the tuple-returning overloads of `Join`, `LeftJoin`
+and `RightJoin`; `GroupJoin` returning `IGrouping`; `Random.NextInteger<T>`
+and `NextBinaryFloat<T>` (ported from dotnet/runtime, so a seeded `Random`
+gives .NET's numbers — fixing this exposed that the existing `NextInt64` did
+not, and now does); integer `Log10`; `DivisionRounding` with
+`IBinaryInteger<T>.Divide`, `Remainder` and `DivRem`; `string` and `char`
+`ToUpperOrdinal`/`ToLowerOrdinal`; `char.Equals(char, StringComparison)`; the
+`char`-with-`StringComparison` and `Rune` overloads of `string`'s searches,
+`Replace` and `Trim`; `RuntimeFeature.IsMultithreadingSupported` (false on a
+board).
+
+`System.Text.Rune` itself was missing from RustCLR and is now a C# struct in
+`RustBCL.Core`. Its category questions (`IsLetter`, `IsDigit`, ...) and
+invariant casing answer through `char` inside the Basic Multilingual Plane
+and throw `NotSupportedException` outside it, because RustBCL has no Unicode
+category table for the supplementary planes; `IsWhiteSpace` and
+`IsControl` are exact everywhere. `string.EnumerateRunes`,
+`StringBuilder`'s `Rune` methods and `string.Split(Rune, ...)` are not bound.
+
+### Static abstract members and generic math
+
+The `DivisionRounding` methods exist only on `IBinaryInteger<T>`, which a
+program reaches through a type parameter, so landing them meant landing
+*static abstract interface members* (C# 11), which had never worked:
+`constrained. T call I::M` now dispatches to `T`'s implementation —
+explicit, by name and shape, or the interface's own `static virtual` body.
+
+The framework's generic-math interfaces (`INumber<T>`, `INumberBase<T>`,
+`IBinaryInteger<T>` and the operator interfaces) are not defined in RustBCL.
+A call through one, with `T` a primitive, goes to
+`crates/rustclr-bcl/src/generic_math.rs`: the operators (checked ones
+included), `Zero`/`One`/`MinValue`/`MaxValue` and the other constants,
+`Abs`, `Sign`, `Max`, `Min`, `Clamp`, the `Is*` predicates, `Log2`, the bit
+counts, `DivRem`, and `CreateChecked`/`CreateSaturating`/`CreateTruncating`.
+With `T` a program's own type, it goes to that type's static method of the
+same name and arity. A member not listed (`Parse`, `TryParse`, `Pow`,
+`Sqrt` through the interface, ...) still fails as "could not resolve token",
+and `decimal`, `Half`, `Int128` and `BigInteger` are not covered.
+
+### Off on a board
+
+All of the bindings above sit behind RustBCL's `net11` cargo feature, which
+is on by default and off on every firmware: together they are about 45 KB of
+code, and only the full binding tier installs them, which no board's RAM
+holds — the largest, the Meadow F7, has 512 KB of SRAM against the 730,000
+bytes the full tier needs. On a board a runtime-async method fails naming `AsyncHelpers.Await`,
+and a call through `INumber<T>` fails as "could not resolve token".
+
+### Not in
+
+Decimal32/64/128, `BFloat16`, Zstandard compression, the new `Process`
+APIs, the cryptography additions, the new hardware intrinsics, `System.Text.Json`
+union support, the `Microsoft.Extensions.*` libraries the shared framework
+now carries, `ReadOnlyMemoryStream`/`WritableMemoryStream`/`StringStream`,
+`EqualityComparer<T>.Create(keySelector)`, `BitArray.PopCount` and the
+`TryParsePartial` methods. None is refused silently: each fails naming the
+member.
+
+### Two older gaps the fixture found, fixed
+
+A tuple printed as its type name (`System.ValueTuple`2`); it now prints
+`(1, 2)`. Framework generics are erased, so an element whose *type* the tuple
+would need to know — a `bool` or `char` in a tuple literal — prints as its
+number (`(1, 99)` for `(true, 'c')`); tuples a native builds with known types
+print correctly. `StringBuilder.Append(ulong)` above `long.MaxValue` printed
+a negative number; it does not now. `List<T>.Capacity` still reports `Count`:
+capacity is not modelled.
 
 ## How to find out for yourself
 

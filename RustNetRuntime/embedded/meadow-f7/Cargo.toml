@@ -11,6 +11,9 @@ publish = false
 [workspace]
 
 [dependencies]
+# Without RustBCL's `net11` feature: those bindings are installed only by the
+# full tier, whose 730,000-byte heap does not fit the F777's 512 KB of SRAM,
+# so on this board they would be flash spent on code that never runs.
 rustclr-demo-common = { path = "../demo-common" }
 # The F7 shares the register layout this HAL drives.
 rustclr-hal-stm32 = { path = "../../crates/rustclr-hal-stm32", default-features = false, features = ["stm32f7"] }

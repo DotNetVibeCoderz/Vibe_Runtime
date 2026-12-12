@@ -19,6 +19,116 @@ PrimeSieve     IDENTICAL   (written by Jack from a prompt)
 SensorGateway  IDENTICAL   (edited by Jack from a prompt)
 ```
 
+## 2026-12-12 — .NET 11: runtime async, C# 15, and the library additions
+
+Measured against the .NET 11 announcement and against dotnet/runtime's
+`release/11.0` sources (a reflection diff of the 10.0 and 11.0 reference
+packs: 4,630 public members new). `tests/fixtures/Net11` is the new fixture —
+`net11.0`, `runtime-async=on`, 96 checks — and is byte-identical on `dotnet`
+and RustCLR in every mode, GC stress included.
+
+- **Runtime async.** A method with `MethodImpl` `0x2000` has no state
+  machine; its `await` is `AsyncHelpers.Await`. RustCLR suspends the
+  *interpreter frame*: `interp/runtime_async.rs` moves it into a GC-traced
+  heap cell (`SuspendedFrame`), registers the cell as the awaited task's
+  continuation, and `tasks.rs`'s `run_entry` pushes it back on whatever thread
+  completes the task. The pending task is created on first suspension, so a
+  method that never waits costs no task until it returns. Exceptions unwind
+  through runtime-async frames into their tasks (`eh.rs`); the code generator,
+  inliner and devirtualiser decline these methods. Custom awaiters are refused
+  by name. `AsyncHelpers.HandleAsyncEntryPoint`, which every `net11.0` async
+  `Main` calls, is bound.
+  - Found on the way: a resumed `Main` that failed on a pool thread reported
+    only "this task never completed"; `run_entry` now reports the real error.
+- **Static abstract interface members never worked** (C# 11). `call` dropped
+  the `constrained.` prefix, so `T.Name()` reached the interface's abstract
+  method. It now dispatches to `T`'s implementation, explicit or by shape, or
+  to a `static virtual` default.
+- **Generic math on primitives.** `INumber<T>` and friends are not in
+  RustBCL, so a reference to `INumberBase<T>::get_Zero` cannot bind. The
+  loader now records each unresolved method reference's name and arity (and
+  `MethodSpec`s over them); `constrained. T call` on one goes to RustBCL's
+  `GenericMath::*` natives for a primitive `T`, or to `T`'s own static method.
+  `generic_math.rs` has the operators, constants, `Create*`, `Abs`, `Sign`,
+  `Min`/`Max`/`Clamp`, the predicates, bit counts and `DivRem`.
+- **LINQ:** `FullJoin`, tuple `Join`/`LeftJoin`/`RightJoin`, `GroupJoin` to
+  `IGrouping`.
+- **Numerics:** `Random.NextInteger<T>`/`NextBinaryFloat<T>`, ported so a seed
+  gives .NET's numbers. **The existing seeded `NextInt64` did not** — it scaled
+  one sample where .NET draws 64 bits and rejects; it is .NET's algorithm now.
+  Integer `Log10`; `DivisionRounding` (an enum in `RustBCL.Core`) with
+  `Divide`/`Remainder`/`DivRem`.
+- **Text:** `System.Text.Rune` did not exist; it is a C# struct in
+  `RustBCL.Core`. `string`/`char` `ToUpperOrdinal`/`ToLowerOrdinal` (simple
+  case mapping, never into ASCII from outside it — `ı`, `ſ`, `İ` stay
+  themselves, as on .NET), `char.Equals(char, StringComparison)`, and the
+  `char`+`StringComparison` and `Rune` overloads of `string`'s searches,
+  `Replace` and `Trim`. Arity-keyed natives that took a `StringComparison`
+  now ask the declared parameter type, since `IndexOf(Rune, int)` has the
+  same arity as `IndexOf(string, StringComparison)`.
+- **C# 15** unions, labeled `break`/`continue` and `with(...)` collection
+  arguments already ran; `IUnion`, `UnionAttribute`, `IsClosedTypeAttribute`,
+  `SwitchExpressionException` and `RuntimeFeature` are now defined.
+- **Older bugs the fixture found:** a tuple printed as `System.ValueTuple`2`;
+  `StringBuilder.Append(ulong)` printed a large value as negative. A native
+  that builds a tuple (`DivRem`, the joins) builds the open `ValueTuple`2` a
+  literal has, so the two compare equal.
+- Not in, each stated in `docs/limitations.md`: Decimal32/64/128, BFloat16,
+  Zstandard, the Process and crypto additions, the stream adapters,
+  `EqualityComparer.Create(keySelector)`, `BitArray.PopCount`,
+  `TryParsePartial`, `Rune` category questions outside the BMP.
+- Verified: Conformance `checks=920 failures=0` identical on .NET and
+  RustCLR, also with `--no-intrinsics`, `--jit-threshold 1`, `--scheduler fifo`,
+  `--no-jit` and `RUSTCLR_GC_STRESS=65536` (new: static abstracts, generic math,
+  tuple `ToString`, seeded `NextInt64`, `Append(ulong)`, `Rune`); Net11 96
+  checks identical in the same modes and eight repeated runs; Concurrency,
+  ModernSyntax, AdvancedFeatures, HelloWorld and UserDirectory identical;
+  `cargo test --workspace` 504 passed; `tests/embedded.sh` all targets.
+- **The .NET 11 bindings are a cargo feature, `net11`**, on by default and
+  off on every board (they build RustBCL with `default-features = false`):
+  `net11.rs`, `generic_math.rs`, the runtime-async hooks and `AsyncHelpers`
+  natives in `tasks.rs`, the ordinal-casing and `Rune` natives in `extras.rs`,
+  and `Random.NextInteger<T>` in `runtime.rs`. Off, a runtime-async method
+  fails naming `AsyncHelpers.Await`, and a generic-math call fails as
+  "could not resolve token". The interpreter-side support (frame suspension,
+  static virtual dispatch) stays in: it is small and has no binding table.
+- **Meadow F7: flash ceiling raised from 1 MB to 1.5 MB, and `net11` on.**
+  The firmware overflowed 1 MB by 131,056 bytes at `5edfcb2`, before this
+  work, and by 212,672 with it. The 1 MB ceiling came from the reference
+  port, which kept the upper megabyte for a flash filesystem that was never
+  written: the reference put storage on the board's 32 MB QSPI NOR, this
+  repository's F7 HAL offers no internal-flash storage, and the firmware does
+  no OTA. `memory.x` now stops at `0x08180000`, the start of sector 10, so
+  sectors 10 and 11 (512 KB) stay free and the image still never shares a
+  sector with them. The image with the .NET 11 bindings is 1,261,236 bytes,
+  311,628 under the ceiling. `demo-common` gained a `net11` feature (off
+  everywhere, see below). `tests/firmware.sh`: all seven firmwares build.
+- **On the Meadow itself (flashed over DFU, 2026-12-12)** the firmware boots,
+  locks 216 MHz from the 25 MHz crystal and enumerates as CDC — and three
+  firmware faults, none of them .NET 11's, came out one after another:
+  1. **`Stm32F4Board::init` was never called** (Meadow *and* `stm32f4`), so
+     the DWT cycle counter never started and `delay_us(50)` in the HAL report
+     spun for ever, taking USB with it. Both firmwares call it now.
+  2. **USB writes gave up after 64 polls** — microseconds, against a host
+     that drains once per 1 ms frame — so the report lost lines (a rule came
+     out half length). Now 400,000 polls.
+  3. **The panic handler stopped USB**, so a panic looked like a hang. It now
+     writes the panic to the console and keeps servicing it.
+  With those, the board reports the real failure: **out of memory** in the
+  interpreter — `memory allocation of 91520 bytes failed` after the minimal
+  tier's 504 bindings, with a 294,912-byte heap against 292,000 needed. The
+  heap is too small for the minimal tier, and the full tier (730,000 bytes,
+  the only one with the `net11` bindings) cannot fit the F777's 512 KB of
+  SRAM at all.
+  **Fixed by moving the stack into DTCM** (`_stack_start`/`_stack_end` in
+  `memory.x`; the stack needs no DMA, and nothing on this firmware DMAs) and
+  growing the heap to 376 KB, with `net11` turned back off for the Meadow
+  since it cannot run those bindings. **HelloWorld now runs on the chip**:
+  261 types registered, 68 IL instructions, output byte-identical to dotnet,
+  CRLF included — [docs/logs/meadow-f7-interpreter.log](docs/logs/meadow-f7-interpreter.log).
+  This is the first capture of the Meadow executing IL; the earlier one
+  predated the interpreter.
+
 ## 2026-12-02 — `float` is single precision; casts to integers saturate
 
 Found while writing Rustzor's ahead-of-time compiler, whose answers have to be the

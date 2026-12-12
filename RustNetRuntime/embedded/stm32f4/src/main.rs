@@ -197,7 +197,11 @@ fn report<W: core::fmt::Write>(out: &mut W, sysclk_hz: u32, console: &str) {
     let clocks = rustclr_hal_stm32::Clocks::NUCLEO_F401RE;
     #[cfg(feature = "netduino3-f427vi")]
     let clocks = rustclr_hal_stm32::Clocks::NETDUINO3_WIFI;
-    let hardware = rustclr_hal_stm32::Stm32F4Board::new(clocks);
+    let mut hardware = rustclr_hal_stm32::Stm32F4Board::new(clocks);
+    // `new` touches no registers; `init` starts the DWT cycle counter every
+    // delay reads. Without it `delay_us` waits on a counter stuck at zero —
+    // on the Meadow the report stopped at the HAL section and USB went dead.
+    hardware.init();
     rustclr_demo_common::run(
         out,
         BOARD,

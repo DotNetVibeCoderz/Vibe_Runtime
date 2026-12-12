@@ -86,11 +86,12 @@ static APP_LIBRARIES: &[&[u8]] = &[
 const BOARD: &str = "Meadow F7 Micro v1.0 (STM32F777, Cortex-M7)";
 
 /// How much of the part's 384 KB of DMA-reachable RAM the allocator gets.
-// 288 KB of the F7's 384 KB of SRAM, which is what the interpreter needs to
-// hold the loader's type registry and RustBCL's binding table at once
-// (260,702 bytes peak, measured). The remaining 96 KB covers `.data`, `.bss`
-// and the stack.
-const HEAP_BYTES: usize = 288 * 1024;
+// 376 KB of SRAM1+SRAM2's 384 KB; the other 8 KB covers `.data` and the rest
+// of `.bss`. The stack is not here: `memory.x` puts it in DTCM. At 288 KB,
+// with the stack sharing this region, the interpreter ran out of memory on
+// the chip (`memory allocation of 91520 bytes failed`) — the minimal BCL tier
+// needs 292,000 bytes, so it had under 3 KB of slack.
+const HEAP_BYTES: usize = 376 * 1024;
 
 
 #[global_allocator]
@@ -265,6 +266,12 @@ fn main() -> ! {
 
     let mut console = usb::UsbConsole::new(SYSCLK_HZ);
     console.force_session_valid();
+    // SAFETY: `console` lives in this frame, which never returns, so the
+    // pointer stays valid for the life of the program. Only the panic handler
+    // reads it — see there.
+    unsafe {
+        PANIC_CONSOLE = core::ptr::addr_of_mut!(console);
+    }
 
     // Wait for a host to enumerate the device. Bounded: a board left on a
     // charger should carry on rather than spin here for ever.
@@ -309,7 +316,11 @@ fn main() -> ! {
             // The F7 is a different family from the F4, but the peripheral
             // blocks this HAL touches — GPIO, USART, the cycle counter — are
             // register-compatible, and the clock figures come from the board.
-            let hardware = rustclr_hal_stm32::Stm32F4Board::new(rustclr_hal_stm32::Clocks::MEADOW_F7);
+            let mut hardware = rustclr_hal_stm32::Stm32F4Board::new(rustclr_hal_stm32::Clocks::MEADOW_F7);
+            // `new` touches no registers; `init` starts the DWT cycle counter every
+            // delay reads. Without it `delay_us` waits on a counter stuck at zero —
+            // on the Meadow the report stopped at the HAL section and USB went dead.
+            hardware.init();
             rustclr_demo_common::run(
                 &mut console,
                 BOARD,
@@ -353,13 +364,33 @@ impl core::fmt::Write for Detail {
     }
 }
 
-/// A panic has nowhere to go on a microcontroller. Light the red LED and stop,
-/// so a failed run is visible rather than silent.
+/// The USB console, for the panic handler. Set once in `main`.
+static mut PANIC_CONSOLE: *mut usb::UsbConsole = core::ptr::null_mut();
+
+/// Light the red LED, write the panic to the USB console, and keep servicing
+/// USB so the host can read it.
+///
+/// It used to light the LED and spin, which also stopped USB: the port went
+/// dead and could not even be reopened, so a panic — an allocation failure
+/// included, which is how a too-small heap shows itself — looked exactly like
+/// a hang somewhere else.
 #[panic_handler]
-fn panic(_info: &core::panic::PanicInfo) -> ! {
+fn panic(info: &core::panic::PanicInfo) -> ! {
     led::set(led::GREEN, false);
     led::set(led::RED, true);
-    loop {
-        core::hint::spin_loop();
+    // SAFETY: the pointer is to `main`'s console, which outlives everything.
+    // `main` may hold a `&mut` to it further up the stack, which this aliases;
+    // nothing up there runs again, so the alias is never observed.
+    let console = unsafe { PANIC_CONSOLE.as_mut() };
+    match console {
+        Some(console) => {
+            let _ = write!(console, "\n\nPANIC: {info}\n");
+            loop {
+                console.service();
+            }
+        }
+        None => loop {
+            core::hint::spin_loop();
+        },
     }
 }

@@ -3,15 +3,19 @@
 Firmware that runs RustCLR's metadata reader and garbage collector on a
 Wilderness Labs **Meadow F7 Micro v1.0** — STM32F777, Cortex-M7 at 216 MHz.
 
-Verified on hardware: [docs/logs/meadow-f7.log](../../docs/logs/meadow-f7.log).
+Verified on hardware: [docs/logs/meadow-f7-interpreter.log](../../docs/logs/meadow-f7-interpreter.log)
+(the interpreter running `HelloWorld`, 2026-12-12) and the earlier
+[docs/logs/meadow-f7.log](../../docs/logs/meadow-f7.log) (metadata and GC only).
 This is the third architecture; the same two crates run on Xtensa LX6 and
 RISC-V from [embedded/esp32-demo](../esp32-demo), and all three print
 **byte-identical** reports.
 
-**It executes IL** — 288 KB of the F7's 384 KB of SRAM goes to the allocator,
-which clears the 261 KB the runtime needs for the full set of RustBCL bindings.
-Note that the capture in `docs/logs/meadow-f7.log` predates the interpreter and
-shows metadata and GC only; this board has not been reflashed since. See
+**It executes IL** — 376 KB of SRAM1+SRAM2 goes to the allocator and the
+stack lives in the 128 KB DTCM (see `memory.x`), which clears the 292,000
+bytes the minimal RustBCL tier needs. The full tier (730,000 bytes) does not
+fit the part's 512 KB of SRAM, so this board runs the minimal one and does not
+carry RustBCL's `net11` bindings. Flash is mapped to 1.5 MB of the 2 MB,
+because the image no longer fits 1 MB. See
 [docs/limitations.md](../../docs/limitations.md).
 
 ---

@@ -19,3 +19,8 @@ rustclr-core = { path = "../../crates/rustclr-core", default-features = false }
 rustclr-bcl = { path = "../../crates/rustclr-bcl", default-features = false, features = [
     "libm-math",
 ] }
+
+[features]
+# RustBCL's .NET 11 bindings and generic math (about 45 KB of code). Off by
+# default: only a firmware whose flash has room turns it on — the Meadow F7.
+net11 = ["rustclr-bcl/net11"]

@@ -30,7 +30,13 @@ const PID: u16 = 0x27DD;
 /// How many times to re-poll while waiting for the host to take a write. A
 /// host that has not opened the port never will, and blocking there would take
 /// the whole service loop with it.
-const WRITE_ATTEMPTS: u32 = 64;
+///
+/// It was 64, which at 216 MHz is a few microseconds — while a full-speed host
+/// drains the IN endpoint once per 1 ms frame. A report longer than one
+/// endpoint's worth lost lines in the middle (a `====` rule came out half
+/// length). 400,000 polls is a few hundred milliseconds: long enough for any
+/// host that is reading, still bounded for one that is not.
+const WRITE_ATTEMPTS: u32 = 400_000;
 
 const RCC_BASE: usize = 0x4002_3800;
 const RCC_AHB1ENR: usize = RCC_BASE + 0x30;
