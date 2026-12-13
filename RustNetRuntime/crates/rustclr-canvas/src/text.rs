@@ -283,7 +283,7 @@ fn shape_word(face: &rustybuzz::Face, word: &str, scale: f32, extra: f32) -> (Ve
         let ltr = digit && !enclosed;
         match runs.last_mut() {
             Some((t, l)) if *l == ltr => t.push(c),
-            _ => runs.push((c.to_string(), ltr)),
+            _ => runs.push((String::from(c), ltr)),
         }
         prev = Some(c);
     }
