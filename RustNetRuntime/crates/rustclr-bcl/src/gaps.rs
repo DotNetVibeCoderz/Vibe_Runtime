@@ -1469,8 +1469,8 @@ fn change_type(i: &mut Interpreter, value: Value, ty: rustclr_core::types::TypeI
     };
     let out = match name.as_str() {
         "System.String" => string_value(i, &text),
-        "System.Int32" | "System.Int16" | "System.SByte" | "System.Byte" | "System.UInt16" | "System.Char" => Value::I32(num(&value).round() as i32),
-        "System.UInt32" | "System.Int64" | "System.UInt64" => Value::I64(num(&value).round() as i64),
+        "System.Int32" | "System.Int16" | "System.SByte" | "System.Byte" | "System.UInt16" | "System.Char" => Value::I32(round_even(num(&value)) as i32),
+        "System.UInt32" | "System.Int64" | "System.UInt64" => Value::I64(round_even(num(&value)) as i64),
         "System.Double" | "System.Single" => Value::F(num(&value)),
         "System.Boolean" => Value::I32(match &value {
             Value::I32(n) => (*n != 0) as i32,
@@ -1648,4 +1648,23 @@ fn read_image(i: &mut Interpreter, source: Value, t: Option<TypeId>) -> ExecResu
         .ok_or_else(|| ExecutionError::Unsupported("Unsafe.ReadUnaligned outside a byte buffer".into()))?;
     let mut at = 0;
     decode(i, t, &bytes, &mut at).ok_or_else(|| ExecutionError::Unsupported("Unsafe.ReadUnaligned: bad image".into()))
+}
+
+/// Round half to even, as Convert.ToInt32(double) does; no `std` needed.
+fn round_even(x: f64) -> f64 {
+    if !x.is_finite() {
+        return x;
+    }
+    let t = x as i64 as f64;
+    let floor = if t > x { t - 1.0 } else { t };
+    let d = x - floor;
+    if d > 0.5 {
+        floor + 1.0
+    } else if d < 0.5 {
+        floor
+    } else if (floor as i64) % 2 == 0 {
+        floor
+    } else {
+        floor + 1.0
+    }
 }
