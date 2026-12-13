@@ -99,6 +99,10 @@ pub enum StopReason {
     Breakpoint,
     /// A step finished.
     Step,
+    /// The debugger asked for a stop while the program ran
+    /// ([`Debugger::pause_requested`]): an editor's pause button, or an
+    /// adapter that has a request to answer.
+    Pause,
 }
 
 /// What the debugger wants to happen next.
@@ -157,6 +161,13 @@ pub trait Debugger: Send {
         frames: &[DebugFrame<'_>],
         control: &mut DebugControl<'_>,
     ) -> DebugCommand;
+
+    /// Asked before every instruction while the program runs: true stops it
+    /// here with [`StopReason::Pause`]. The default never pauses. Keep it
+    /// cheap (an atomic load, or a counter in front of anything costlier).
+    fn pause_requested(&mut self) -> bool {
+        false
+    }
 
     /// Called once when the program ends, normally or with an exception.
     fn finished(&mut self, _outcome: Result<i32, String>) {}

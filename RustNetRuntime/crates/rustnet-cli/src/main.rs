@@ -5,7 +5,7 @@
 mod args;
 mod commands;
 mod dap;
-mod json;
+use rustclr_dap::json;
 mod png;
 mod serve;
 

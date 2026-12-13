@@ -2471,6 +2471,8 @@ impl Interpreter {
             crate::debug::StopReason::Breakpoint
         } else if self.stepping.is_some_and(|s| s.satisfied_at(depth)) {
             crate::debug::StopReason::Step
+        } else if self.debugger.as_mut().is_some_and(|d| d.pause_requested()) {
+            crate::debug::StopReason::Pause
         } else {
             return;
         };

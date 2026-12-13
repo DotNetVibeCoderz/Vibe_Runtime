@@ -19,6 +19,43 @@ PrimeSieve     IDENTICAL   (written by Jack from a prompt)
 SensorGateway  IDENTICAL   (edited by Jack from a prompt)
 ```
 
+## 2026-12-13 — Gaps an embedder met: sockets, cryptography, pause, no-SDK builds
+
+Found by running Buitenzorg OS's managed apps under `rustnet run`: four of them
+(browser, downloads, radio, chat) stopped at their first socket, and its
+WebSocket carried its own SHA-1 for want of `System.Security.Cryptography`.
+
+- **`System.Net.Sockets`** (`managed/RustBCL.Net`, natives `sockets.rs`): one
+  host hook, `Host::socket(SocketOp) -> SocketReply` (rustclr-core
+  `sockets.rs`; `std` = `std::net`, no `std` = the embedder's stack).
+- **`System.Security.Cryptography`** (`managed/RustBCL.Security`, natives
+  `cryptography.rs`) over `rustclr-crypto`, which gained MD5, SHA-1,
+  SHA-384/512, HMAC over any of them, PBKDF2, AES-192/256 + decryption,
+  CBC/ECB, GCM, saved hash state (`digest.rs`, `modes.rs`), big integers
+  (`bignum.rs`, Knuth D), ECDSA P-256 + RSA PKCS#1 v1.5 verify (`p256.rs`).
+  `Host::random_bytes` feeds `RandomNumberGenerator`.
+- **Building without the .NET SDK:** the managed DLLs are committed in
+  `managed/prebuilt/` with a hash of their sources; build.rs uses them when
+  `dotnet` is missing (warning if the sources moved on), and
+  `RUSTBCL_UPDATE_PREBUILT=1` refreshes them.
+- **Debugger pause + a transport-free adapter:** `StopReason::Pause` and
+  `Debugger::pause_requested`; the DAP adapter moved to a new no_std crate
+  `rustclr-dap` (`Source`/`Sink`, a `Framer`), `rustnet debug --dap` reads the
+  editor on its own thread, so pause and `setBreakpoints` work while running.
+  Debug info (`Loader::set_debug_info`, `debug_info`, `source_line`,
+  `breakpoints_for_line`) works without `std`.
+- **`Assembly.Load` without `std`** asks `Host::assembly_bytes`.
+- Smaller: `Span<T>` -> `ReadOnlySpan<T>` (`op_Implicit/1`); `Array.CopyTo`;
+  string `IndexOf(char|string, start[, count])`, `IndexOf(string)`,
+  `Contains`/`StartsWith`/`EndsWith` search the UTF-16 units in place (they
+  copied or converted the whole string per call).
+- Verified: Conformance `checks=939 failures=0` identical on .NET and RustCLR
+  (new `EmbedderGapChecks`: TCP echo, UDP, refused connect, hashes, HMAC,
+  PBKDF2, AES-CBC, AES-GCM span overload, ECDSA, RSA, spans, long-string
+  searches, `Assembly.Load`); a DAP client drove `rustnet debug --dap`: pause
+  while running, stack with source lines, `setBreakpoints` while running, hit.
+  Buitenzorg's `managed --selftest all` (36 apps) passes under `rustnet run`.
+
 ## 2026-12-12 — .NET 11: runtime async, C# 15, and the library additions
 
 Measured against the .NET 11 announcement and against dotnet/runtime's

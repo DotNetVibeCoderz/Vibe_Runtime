@@ -134,6 +134,24 @@ fn units(interp: &mut Interpreter, args: &[Value], index: usize) -> ExecResult<V
     }
 }
 
+/// Runs `f` over a string argument's UTF-16 units in place, without copying
+/// them: a search from a start index used to copy the whole string per call,
+/// which made `while ((p = s.IndexOf(c, p + 1)) >= 0)` quadratic.
+pub(crate) fn with_units<R>(
+    interp: &mut Interpreter,
+    args: &[Value],
+    index: usize,
+    f: impl FnOnce(&[u16]) -> R,
+) -> ExecResult<R> {
+    match arg(interp, args, index)? {
+        Value::Obj(h) if !h.is_null() => interp
+            .heap
+            .with::<ClrString, _>(h, |s| f(&s.units))
+            .ok_or_else(ExecutionError::null_reference),
+        _ => Err(ExecutionError::null_reference()),
+    }
+}
+
 fn string_from_units(interp: &mut Interpreter, units: Vec<u16>) -> Value {
     Value::Obj(interp.alloc_clr_string(ClrString { units }))
 }
@@ -1175,22 +1193,28 @@ fn register_strings(interp: &mut Interpreter) {
     let key = |m: &str| k(format!("{S}::{m}"));
 
     interp.register_native(key("IndexOf(char,int)"), |i, a| {
-        let s = units(i, a, 0)?;
         let c = arg_i32(i, a, 1)? as u16;
         let from = arg_i32(i, a, 2)?.max(0) as usize;
-        Ok(Some(Value::I32(s.iter().skip(from).position(|u| *u == c).map(|p| (p + from) as i32).unwrap_or(-1))))
+        let found = with_units(i, a, 0, |s| {
+            s.get(from..).and_then(|rest| rest.iter().position(|u| *u == c)).map(|p| (p + from) as i32).unwrap_or(-1)
+        })?;
+        Ok(Some(Value::I32(found)))
     });
     interp.register_native(key("IndexOf(string,int)"), |i, a| {
-        let (s, n) = (units(i, a, 0)?, units(i, a, 1)?);
+        let n = units(i, a, 1)?;
         let from = arg_i32(i, a, 2)?.max(0) as usize;
-        Ok(Some(Value::I32(find_units(&s, &n, from, false))))
+        let found = with_units(i, a, 0, |s| find_units(s, &n, from, false))?;
+        Ok(Some(Value::I32(found)))
     });
     interp.register_native(key("IndexOf(string,int,int)"), |i, a| {
-        let (s, n) = (units(i, a, 0)?, units(i, a, 1)?);
+        let n = units(i, a, 1)?;
         let from = arg_i32(i, a, 2)?.max(0) as usize;
         let count = arg_i32(i, a, 3)?.max(0) as usize;
-        let end = (from + count).min(s.len());
-        Ok(Some(Value::I32(find_units(&s[..end], &n, from, false))))
+        let found = with_units(i, a, 0, |s| {
+            let end = from.saturating_add(count).min(s.len());
+            find_units(&s[..end], &n, from, false)
+        })?;
+        Ok(Some(Value::I32(found)))
     });
     // IndexOf(string, StringComparison) and IndexOf(char, StringComparison).
     // .NET 11 adds IndexOf(Rune, int): the same arity, a start index.
@@ -1211,15 +1235,17 @@ fn register_strings(interp: &mut Interpreter) {
     // arity fallback below (which reads the third argument as a StringComparison)
     // never sees it.
     interp.register_native(key("IndexOf(char,int,int)"), |i, a| {
-        let s = units(i, a, 0)?;
         let c = arg_i32(i, a, 1)? as u16;
         let from = arg_i32(i, a, 2)?;
         let count = arg_i32(i, a, 3)?;
-        if from < 0 || count < 0 || from as usize + count as usize > s.len() {
-            return Err(out_of_range("count"));
-        }
-        let (from, end) = (from as usize, from as usize + count as usize);
-        Ok(Some(Value::I32(s[from..end].iter().position(|u| *u == c).map(|p| (p + from) as i32).unwrap_or(-1))))
+        let found = with_units(i, a, 0, |s| {
+            if from < 0 || count < 0 || from as usize + count as usize > s.len() {
+                return None;
+            }
+            let (from, end) = (from as usize, from as usize + count as usize);
+            Some(s[from..end].iter().position(|u| *u == c).map(|p| (p + from) as i32).unwrap_or(-1))
+        })?;
+        found.map(|f| Some(Value::I32(f))).ok_or_else(|| out_of_range("count"))
     });
     // IndexOf(string, int, StringComparison): the start index, then the comparison.
     // `IndexOf(string, int, int)` has its own exact key, so this one only sees the enum form.
@@ -2739,6 +2765,30 @@ fn register_arrays(interp: &mut Interpreter) {
         let piece: Vec<Value> = values[si..si + len].to_vec();
         i.heap.with_mut::<ClrArray, _>(dst, |arr| {
             for (n, v) in piece.iter().enumerate() {
+                arr.storage.set(di + n, v);
+            }
+        });
+        Ok(None)
+    });
+    // `array.CopyTo(destination, index)`: the whole array into `destination`
+    // from `index` (what `ICollection.CopyTo` reaches on an array).
+    interp.register_native("System.Array::CopyTo/2", |i, a| {
+        let (src, dst) = (array_handle(i, a, 0)?, array_handle(i, a, 1)?);
+        let di = arg_i32(i, a, 2)?;
+        if di < 0 {
+            return Err(out_of_range("index"));
+        }
+        let di = di as usize;
+        let values = elements(i, src);
+        let room = i.heap.with::<ClrArray, _>(dst, |arr| arr.storage.len()).unwrap_or(0);
+        if di + values.len() > room {
+            return Err(argument("Destination array was not long enough. Check the destination index, length, and the array's lower bounds."));
+        }
+        if let Some(done) = copy_same_storage(i, src, 0, dst, di, values.len()) {
+            return done.map(|_| None);
+        }
+        i.heap.with_mut::<ClrArray, _>(dst, |arr| {
+            for (n, v) in values.iter().enumerate() {
                 arr.storage.set(di + n, v);
             }
         });

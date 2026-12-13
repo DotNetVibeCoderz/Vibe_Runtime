@@ -19,6 +19,7 @@ rustclr-rndp = { path = "../rustclr-rndp" }
 rustclr-crypto = { path = "../rustclr-crypto" }
 rustclr-core.workspace = true
 rustclr-bcl.workspace = true
+rustclr-dap = { path = "../rustclr-dap" }
 rustclr-gc.workspace = true
 rustclr-metadata.workspace = true
 rustclr-interop.workspace = true

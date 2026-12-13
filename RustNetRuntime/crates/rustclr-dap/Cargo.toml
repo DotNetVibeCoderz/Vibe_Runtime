@@ -1,0 +1,17 @@
+[package]
+name = "rustclr-dap"
+description = "A Debug Adapter Protocol server over RustCLR's debugger hook, independent of its transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["std"]
+std = ["rustclr-core/std", "rustclr-thread/std"]
+
+[dependencies]
+rustclr-core = { path = "../rustclr-core", version = "0.1.0", default-features = false, features = ["threads"] }
+rustclr-thread = { path = "../rustclr-thread", version = "0.1.0", default-features = false }

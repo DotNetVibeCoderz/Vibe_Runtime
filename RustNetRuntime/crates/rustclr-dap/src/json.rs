@@ -11,8 +11,10 @@
 //! parser, and no attempt at speed. A debug adapter exchanges a few hundred
 //! small messages over the life of a session.
 
-use std::collections::BTreeMap;
-use std::fmt::Write as _;
+use alloc::collections::BTreeMap;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::fmt::Write as _;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Json {
@@ -98,7 +100,7 @@ impl Json {
                 // Integral values are written without a fractional part: DAP
                 // line numbers and sequence numbers are integers, and a client
                 // reading `"seq": 3.0` is within its rights to object.
-                if n.fract() == 0.0 && n.abs() < 9e15 {
+                if (-9e15..9e15).contains(n) && *n == (*n as i64) as f64 {
                     let _ = write!(out, "{}", *n as i64);
                 } else {
                     let _ = write!(out, "{n}");
@@ -303,6 +305,7 @@ fn parse_number(b: &[char], at: &mut usize) -> Option<Json> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     #[test]
     fn round_trips_a_dap_shaped_message() {

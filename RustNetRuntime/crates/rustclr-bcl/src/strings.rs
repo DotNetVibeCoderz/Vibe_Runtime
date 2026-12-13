@@ -175,10 +175,12 @@ pub fn register(interp: &mut Interpreter) {
         }
     });
 
+    // Searched in the string's own units: converting a long string to a Rust
+    // string per call made every search O(length) before it began.
     interp.register_native("System.String::IndexOf(string)", |i, a| {
-        let s = arg_string_or_empty(i, a, 0)?;
-        let needle = arg_string_or_empty(i, a, 1)?;
-        Ok(Some(Value::I32(utf16_index_of(&s, &needle))))
+        let needle = needle_units(i, a, 1)?;
+        let found = crate::extras::with_units(i, a, 0, |s| position_of(s, &needle).map(|p| p as i32).unwrap_or(-1))?;
+        Ok(Some(Value::I32(found)))
     });
     // Searched in the string's own UTF-16 units: converting it to a Rust
     // string and the char to a one-character string first was three
@@ -206,19 +208,19 @@ pub fn register(interp: &mut Interpreter) {
     });
 
     interp.register_native("System.String::Contains(string)", |i, a| {
-        let s = arg_string_or_empty(i, a, 0)?;
-        let needle = arg_string_or_empty(i, a, 1)?;
-        Ok(Some(Value::I32(s.contains(&needle) as i32)))
+        let needle = needle_units(i, a, 1)?;
+        let found = crate::extras::with_units(i, a, 0, |s| position_of(s, &needle).is_some())?;
+        Ok(Some(Value::I32(found as i32)))
     });
     interp.register_native("System.String::StartsWith(string)", |i, a| {
-        let s = arg_string_or_empty(i, a, 0)?;
-        let p = arg_string_or_empty(i, a, 1)?;
-        Ok(Some(Value::I32(s.starts_with(&p) as i32)))
+        let p = needle_units(i, a, 1)?;
+        let yes = crate::extras::with_units(i, a, 0, |s| s.starts_with(&p))?;
+        Ok(Some(Value::I32(yes as i32)))
     });
     interp.register_native("System.String::EndsWith(string)", |i, a| {
-        let s = arg_string_or_empty(i, a, 0)?;
-        let p = arg_string_or_empty(i, a, 1)?;
-        Ok(Some(Value::I32(s.ends_with(&p) as i32)))
+        let p = needle_units(i, a, 1)?;
+        let yes = crate::extras::with_units(i, a, 0, |s| s.ends_with(&p))?;
+        Ok(Some(Value::I32(yes as i32)))
     });
 
     interp.register_native("System.String::ToUpper()", |i, a| {
@@ -710,6 +712,36 @@ fn char_from(code: i32) -> String {
 }
 
 /// UTF-16 aware `IndexOf`, since .NET indices are in code units.
+/// A needle argument's units; null throws like .NET (`ArgumentNullException`).
+fn needle_units(i: &mut Interpreter, a: &[Value], at: usize) -> ExecResult<Vec<u16>> {
+    match arg(i, a, at)? {
+        Value::Obj(h) if !h.is_null() => Ok(i.heap.with::<ClrString, _>(h, |s| s.units.clone()).unwrap_or_default()),
+        _ => Err(ExecutionError::exception(
+            rustclr_core::ClrExceptionKind::ArgumentNull,
+            "Value cannot be null. (Parameter 'value')",
+        )),
+    }
+}
+
+/// The first index of `needle` in `hay`, by first-unit scan then compare.
+fn position_of(hay: &[u16], needle: &[u16]) -> Option<usize> {
+    let Some(&first) = needle.first() else { return Some(0) };
+    if needle.len() > hay.len() {
+        return None;
+    }
+    let last = hay.len() - needle.len();
+    let mut at = 0;
+    while at <= last {
+        let p = hay[at..=last].iter().position(|u| *u == first)? + at;
+        if hay[p..p + needle.len()] == *needle {
+            return Some(p);
+        }
+        at = p + 1;
+    }
+    None
+}
+
+#[allow(dead_code)]
 fn utf16_index_of(haystack: &str, needle: &str) -> i32 {
     let h: Vec<u16> = haystack.encode_utf16().collect();
     let n: Vec<u16> = needle.encode_utf16().collect();

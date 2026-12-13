@@ -1,0 +1,599 @@
+//! The adapter: a source map built from the loader's PDBs, the editor's
+//! breakpoints by file, and the request loop that runs while the program is
+//! stopped (moved here from rustnet-cli's `dap.rs`, transport made pluggable).
+
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use rustclr_core::debug::{DebugCommand, DebugControl, DebugFrame, Debugger, StopReason};
+use rustclr_core::{Interpreter, MethodId, MethodKind, Value};
+use rustclr_thread::sync::Mutex;
+
+use crate::json::{parse, Json};
+
+/// Everything the adapter needs that only the loader could have told it.
+///
+/// Built before the program starts, because the hook hands over frames but
+/// not the loader. That also makes `setBreakpoints` answerable at any time.
+#[derive(Default)]
+pub struct SourceMap {
+    /// Per method, the sequence points as (IL offset, source path, line).
+    lines: BTreeMap<MethodId, Vec<(u32, String, u32)>>,
+    /// Per method, local slot to name.
+    names: BTreeMap<MethodId, Vec<(u16, String)>>,
+    /// Lower-cased file name to (line, method, IL offset).
+    by_line: BTreeMap<String, Vec<(u32, MethodId, u32)>>,
+}
+
+impl SourceMap {
+    /// Reads every method's debug information out of the loader.
+    pub fn build(interp: &Interpreter) -> Self {
+        let mut map = SourceMap::default();
+        let methods: Vec<(MethodId, rustclr_core::AssemblyId, u32)> = interp
+            .loader
+            .registry
+            .iter_methods()
+            .filter(|m| matches!(m.kind, MethodKind::Il(_)))
+            .map(|m| (m.id, m.assembly, m.token.row()))
+            .collect();
+
+        for (id, assembly, row) in methods {
+            let Some(pdb) = interp.loader.debug_info(assembly) else { continue };
+            let Some(debug) = pdb.method(row) else { continue };
+
+            let mut points = Vec::new();
+            for point in &debug.sequence_points {
+                let Some(line) = point.start_line else { continue };
+                let Some(document) = pdb.document(point.document) else { continue };
+                points.push((point.il_offset, document.name.clone(), line));
+                // Keyed by file name, so an editor's own path for the file
+                // matches whatever directory the assembly was built in.
+                map.by_line
+                    .entry(file_name(&document.name).to_lowercase())
+                    .or_default()
+                    .push((line, id, point.il_offset));
+            }
+            if !points.is_empty() {
+                map.lines.insert(id, points);
+            }
+            let names: Vec<(u16, String)> =
+                debug.locals.iter().map(|l| (l.index, l.name.clone())).collect();
+            if !names.is_empty() {
+                map.names.insert(id, names);
+            }
+        }
+        map
+    }
+
+    /// How many methods have source lines (0 = no PDB was found).
+    pub fn method_count(&self) -> usize {
+        self.lines.len()
+    }
+
+    /// The source position covering an IL offset: the last point at or before
+    /// it, as (path, line).
+    fn position(&self, method: MethodId, offset: u32) -> Option<(&str, u32)> {
+        let points = self.lines.get(&method)?;
+        let (_, path, line) = points.iter().take_while(|(at, _, _)| *at <= offset).last()?;
+        Some((path.as_str(), *line))
+    }
+
+    /// Every place a breakpoint on this file and line belongs. All of them,
+    /// not the first: a lambda and its enclosing method share lines.
+    fn places(&self, file: &str, line: u32) -> Vec<(MethodId, u32)> {
+        let key = file_name(file).to_lowercase();
+        let mut found: Vec<(MethodId, u32)> = self
+            .by_line
+            .get(&key)
+            .into_iter()
+            .flatten()
+            .filter(|(l, _, _)| *l == line)
+            .map(|(_, method, offset)| (*method, *offset))
+            .collect();
+        found.sort();
+        found.dedup();
+        found
+    }
+
+    fn local_name(&self, method: MethodId, slot: usize) -> Option<&str> {
+        self.names
+            .get(&method)?
+            .iter()
+            .find(|(index, _)| *index as usize == slot)
+            .map(|(_, name)| name.as_str())
+    }
+}
+
+fn file_name(path: &str) -> String {
+    path.rsplit(['/', '\\']).next().unwrap_or(path).to_string()
+}
+
+/// Where framed messages go (stdout, a TCP connection).
+pub trait Sink: Send {
+    /// One whole `Content-Length:`-framed message.
+    fn write(&mut self, framed: &[u8]);
+}
+
+/// Where requests come from.
+pub trait Source: Send {
+    /// The next request, waiting for it. `None` = the editor went away.
+    fn recv(&mut self) -> Option<Json>;
+    /// Whether a request is waiting now. Asked before every instruction while
+    /// a program runs: keep it cheap (rate-limit anything costlier inside).
+    fn waiting(&mut self) -> bool;
+}
+
+/// Splits a byte stream into framed messages, for a transport that reads
+/// whatever arrived (a polled socket).
+#[derive(Default)]
+pub struct Framer {
+    buf: Vec<u8>,
+}
+
+impl Framer {
+    pub fn push(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    /// The next whole message, if one has arrived. A message that will not
+    /// parse is dropped (its bytes consumed) rather than wedging the stream.
+    pub fn next(&mut self) -> Option<Json> {
+        loop {
+            let end = self.buf.windows(4).position(|w| w == b"\r\n\r\n")?;
+            let head = core::str::from_utf8(&self.buf[..end]).unwrap_or("");
+            let length = head
+                .lines()
+                .find_map(|l| l.strip_prefix("Content-Length:"))
+                .and_then(|v| v.trim().parse::<usize>().ok());
+            let Some(length) = length else {
+                self.buf.drain(..end + 4);
+                continue;
+            };
+            if self.buf.len() < end + 4 + length {
+                return None;
+            }
+            let body: Vec<u8> = self.buf.drain(..end + 4 + length).skip(end + 4).collect();
+            if let Some(message) = core::str::from_utf8(&body).ok().and_then(parse) {
+                return Some(message);
+            }
+        }
+    }
+}
+
+/// The one place anything is written to the editor. The adapter and the
+/// debuggee's console share it (and its sequence counter), so output never
+/// lands inside another message.
+pub struct Wire {
+    sink: Box<dyn Sink>,
+    seq: i64,
+}
+
+pub type SharedWire = Arc<Mutex<Wire>>;
+
+impl Wire {
+    pub fn new(sink: Box<dyn Sink>) -> SharedWire {
+        Arc::new(Mutex::new(Self { sink, seq: 1 }))
+    }
+
+    fn send(&mut self, message: Json) {
+        let body = message.write();
+        let mut framed = format!("Content-Length: {}\r\n\r\n", body.len()).into_bytes();
+        framed.extend_from_slice(body.as_bytes());
+        self.sink.write(&framed);
+    }
+
+    fn next_seq(&mut self) -> i64 {
+        let seq = self.seq;
+        self.seq += 1;
+        seq
+    }
+
+    fn respond(&mut self, request: &Json, body: Json) {
+        let seq = self.next_seq();
+        self.send(
+            Json::obj()
+                .set("seq", Json::num(seq as f64))
+                .set("type", Json::str("response"))
+                .set(
+                    "request_seq",
+                    Json::num(request.get("seq").and_then(Json::as_i64).unwrap_or(0) as f64),
+                )
+                .set("success", Json::Bool(true))
+                .set("command", Json::str(request.get("command").and_then(Json::as_str).unwrap_or("")))
+                .set("body", body),
+        );
+    }
+
+    pub fn event(&mut self, name: &str, body: Json) {
+        let seq = self.next_seq();
+        self.send(
+            Json::obj()
+                .set("seq", Json::num(seq as f64))
+                .set("type", Json::str("event"))
+                .set("event", Json::str(name))
+                .set("body", body),
+        );
+    }
+
+    /// The debuggee's console as an `output` event (category stdout/stderr).
+    pub fn output(&mut self, category: &str, text: &str) {
+        self.event("output", Json::obj().set("category", Json::str(category)).set("output", Json::str(text)));
+    }
+}
+
+/// One frame, copied out so it can be answered about after `stopped`
+/// returns its borrow.
+struct FrameSnapshot {
+    method: MethodId,
+    name: String,
+    il_offset: u32,
+    arguments: Vec<(String, String)>,
+    locals: Vec<(String, String)>,
+}
+
+/// The adapter.
+pub struct Adapter {
+    source: Box<dyn Source>,
+    wire: SharedWire,
+    map: SourceMap,
+    /// Breakpoints the editor asked for, by file: a later `setBreakpoints`
+    /// for the same file replaces them wholesale (the protocol sends the
+    /// complete set every time).
+    by_file: BTreeMap<String, Vec<(MethodId, u32)>>,
+    frames: Vec<FrameSnapshot>,
+    stopped_once: bool,
+}
+
+impl Adapter {
+    pub fn new(source: Box<dyn Source>, wire: SharedWire, map: SourceMap) -> Self {
+        Self { source, wire, map, by_file: BTreeMap::new(), frames: Vec::new(), stopped_once: false }
+    }
+
+    fn read_message(&mut self) -> Option<Json> {
+        self.source.recv()
+    }
+
+    fn respond(&mut self, request: &Json, body: Json) {
+        if let Ok(mut wire) = self.wire.lock() {
+            wire.respond(request, body);
+        }
+    }
+
+    fn event(&mut self, name: &str, body: Json) {
+        if let Ok(mut wire) = self.wire.lock() {
+            wire.event(name, body);
+        }
+    }
+
+    /// Handles the requests an editor sends before the program starts.
+    /// Returns false if the editor disconnected instead of launching.
+    pub fn handshake(&mut self) -> bool {
+        loop {
+            let Some(request) = self.read_message() else { return false };
+            let command = request.get("command").and_then(Json::as_str).unwrap_or("").to_string();
+            match command.as_str() {
+                "initialize" => {
+                    // Only what is actually implemented is advertised.
+                    let body = Json::obj()
+                        .set("supportsConfigurationDoneRequest", Json::Bool(true))
+                        .set("supportsPauseRequest", Json::Bool(true))
+                        .set("supportsTerminateRequest", Json::Bool(true));
+                    self.respond(&request, body);
+                    self.event("initialized", Json::obj());
+                }
+                "setBreakpoints" => self.set_breakpoints(&request),
+                "setExceptionBreakpoints" => self.respond(&request, Json::obj()),
+                "launch" | "attach" => self.respond(&request, Json::obj()),
+                "configurationDone" => {
+                    self.respond(&request, Json::obj());
+                    return true;
+                }
+                "disconnect" | "terminate" => {
+                    self.respond(&request, Json::obj());
+                    return false;
+                }
+                _ => self.respond(&request, Json::obj()),
+            }
+        }
+    }
+
+    fn set_breakpoints(&mut self, request: &Json) {
+        let path = request.path("arguments.source.path").and_then(Json::as_str).unwrap_or("").to_string();
+        let wanted: Vec<i64> = request
+            .path("arguments.breakpoints")
+            .and_then(Json::as_array)
+            .map(|items| items.iter().filter_map(|b| b.get("line").and_then(Json::as_i64)).collect())
+            .unwrap_or_default();
+
+        let mut placed = Vec::new();
+        let mut verified = Vec::new();
+        for line in &wanted {
+            let places = self.map.places(&path, *line as u32);
+            // `verified: false` for a line with no code: shown hollow rather
+            // than armed somewhere the user did not point at.
+            verified.push(
+                Json::obj().set("verified", Json::Bool(!places.is_empty())).set("line", Json::num(*line as f64)),
+            );
+            placed.extend(places);
+        }
+        self.by_file.insert(file_name(&path).to_lowercase(), placed);
+        self.respond(request, Json::obj().set("breakpoints", Json::Arr(verified)));
+    }
+
+    fn all_breakpoints(&self) -> Vec<(MethodId, u32)> {
+        self.by_file.values().flatten().copied().collect()
+    }
+
+    fn arm(&self, control: &mut DebugControl<'_>) {
+        control.breakpoints.clear();
+        for (method, offset) in self.all_breakpoints() {
+            control.breakpoints.add(method, offset);
+        }
+    }
+
+    fn threads(&mut self, request: &Json) {
+        let body = Json::obj().set(
+            "threads",
+            Json::Arr(vec![Json::obj().set("id", Json::num(1)).set("name", Json::str("main"))]),
+        );
+        self.respond(request, body);
+    }
+
+    fn stack_trace(&mut self, request: &Json) {
+        let frames: Vec<Json> = self
+            .frames
+            .iter()
+            .enumerate()
+            .map(|(index, frame)| {
+                let mut json = Json::obj()
+                    .set("id", Json::num(index as f64))
+                    .set("name", Json::str(frame.name.clone()))
+                    .set("line", Json::num(0))
+                    .set("column", Json::num(0));
+                if let Some((path, line)) = self.map.position(frame.method, frame.il_offset) {
+                    json = json.set("line", Json::num(line as f64)).set("column", Json::num(1)).set(
+                        "source",
+                        Json::obj().set("name", Json::str(file_name(path))).set("path", Json::str(path)),
+                    );
+                }
+                json
+            })
+            .collect();
+        let total = frames.len();
+        self.respond(
+            request,
+            Json::obj().set("stackFrames", Json::Arr(frames)).set("totalFrames", Json::num(total as f64)),
+        );
+    }
+
+    fn scopes(&mut self, request: &Json) {
+        let frame = request.path("arguments.frameId").and_then(Json::as_i64).unwrap_or(0);
+        // Two scopes per frame, encoded in the reference so `variables` can
+        // tell them apart without holding state.
+        let arguments = frame * 2 + 1;
+        let locals = frame * 2 + 2;
+        self.respond(
+            request,
+            Json::obj().set(
+                "scopes",
+                Json::Arr(vec![
+                    Json::obj()
+                        .set("name", Json::str("Locals"))
+                        .set("variablesReference", Json::num(locals as f64))
+                        .set("expensive", Json::Bool(false)),
+                    Json::obj()
+                        .set("name", Json::str("Arguments"))
+                        .set("variablesReference", Json::num(arguments as f64))
+                        .set("expensive", Json::Bool(false)),
+                ]),
+            ),
+        );
+    }
+
+    fn variables(&mut self, request: &Json) {
+        let reference = request.path("arguments.variablesReference").and_then(Json::as_i64).unwrap_or(0);
+        let frame_index = ((reference - 1) / 2) as usize;
+        let wants_locals = reference % 2 == 0;
+        let variables: Vec<Json> = self
+            .frames
+            .get(frame_index)
+            .map(|frame| if wants_locals { &frame.locals } else { &frame.arguments })
+            .map(|values| {
+                values
+                    .iter()
+                    .map(|(name, value)| {
+                        Json::obj()
+                            .set("name", Json::str(name.clone()))
+                            .set("value", Json::str(value.clone()))
+                            .set("variablesReference", Json::num(0))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.respond(request, Json::obj().set("variables", Json::Arr(variables)));
+    }
+
+    /// Answers what arrived while the program ran. `None` keeps running;
+    /// `Some(None)` = a `pause` (stop and show it); `Some(Some(c))` = do `c`.
+    fn service_while_running(&mut self, control: &mut DebugControl<'_>) -> Option<Option<DebugCommand>> {
+        while self.source.waiting() {
+            let Some(request) = self.read_message() else {
+                return Some(Some(DebugCommand::Detach));
+            };
+            let command = request.get("command").and_then(Json::as_str).unwrap_or("").to_string();
+            match command.as_str() {
+                "pause" => {
+                    self.respond(&request, Json::obj());
+                    return Some(None);
+                }
+                "setBreakpoints" => {
+                    self.set_breakpoints(&request);
+                    self.arm(control);
+                }
+                "threads" => self.threads(&request),
+                "disconnect" | "terminate" => {
+                    self.respond(&request, Json::obj());
+                    return Some(Some(DebugCommand::Detach));
+                }
+                _ => self.respond(&request, Json::obj()),
+            }
+        }
+        None
+    }
+}
+
+impl Debugger for Adapter {
+    fn pause_requested(&mut self) -> bool {
+        self.source.waiting()
+    }
+
+    fn stopped(
+        &mut self,
+        reason: StopReason,
+        frames: &[DebugFrame<'_>],
+        control: &mut DebugControl<'_>,
+    ) -> DebugCommand {
+        // The entry stop lets the adapter arm itself; the editor did not ask
+        // for it and does not see it.
+        if reason == StopReason::Entry && !self.stopped_once {
+            self.stopped_once = true;
+            self.arm(control);
+            return DebugCommand::Run;
+        }
+        if reason == StopReason::Pause {
+            match self.service_while_running(control) {
+                None => return DebugCommand::Run,
+                Some(Some(command)) => return command,
+                Some(None) => {}
+            }
+        }
+
+        self.frames = frames
+            .iter()
+            .map(|frame| FrameSnapshot {
+                method: frame.method,
+                name: frame.method_name.to_string(),
+                il_offset: frame.il_offset,
+                arguments: frame.arguments.iter().enumerate().map(|(i, v)| (format!("arg{i}"), render(v))).collect(),
+                locals: frame
+                    .locals
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| {
+                        let name = self
+                            .map
+                            .local_name(frame.method, i)
+                            .map(String::from)
+                            .unwrap_or_else(|| format!("local{i}"));
+                        (name, render(v))
+                    })
+                    .collect(),
+            })
+            .collect();
+
+        self.event(
+            "stopped",
+            Json::obj()
+                .set(
+                    "reason",
+                    Json::str(match reason {
+                        StopReason::Breakpoint => "breakpoint",
+                        StopReason::Step => "step",
+                        StopReason::Entry => "entry",
+                        StopReason::Pause => "pause",
+                    }),
+                )
+                .set("threadId", Json::num(1))
+                .set("allThreadsStopped", Json::Bool(true)),
+        );
+
+        // Answer questions until told to move: the frames are valid exactly
+        // as long as this call.
+        loop {
+            let Some(request) = self.read_message() else {
+                return DebugCommand::Detach;
+            };
+            let command = request.get("command").and_then(Json::as_str).unwrap_or("").to_string();
+            match command.as_str() {
+                "threads" => self.threads(&request),
+                "stackTrace" => self.stack_trace(&request),
+                "scopes" => self.scopes(&request),
+                "variables" => self.variables(&request),
+                "setBreakpoints" => {
+                    self.set_breakpoints(&request);
+                    self.arm(control);
+                }
+                "continue" => {
+                    self.respond(&request, Json::obj().set("allThreadsContinued", Json::Bool(true)));
+                    return DebugCommand::Run;
+                }
+                "next" => {
+                    self.respond(&request, Json::obj());
+                    return DebugCommand::StepOver;
+                }
+                "stepIn" => {
+                    self.respond(&request, Json::obj());
+                    return DebugCommand::StepInto;
+                }
+                "stepOut" => {
+                    self.respond(&request, Json::obj());
+                    return DebugCommand::StepOut;
+                }
+                "disconnect" | "terminate" => {
+                    self.respond(&request, Json::obj());
+                    return DebugCommand::Detach;
+                }
+                // Answered emptily rather than ignored: an editor waiting on a
+                // response it never gets simply hangs.
+                _ => self.respond(&request, Json::obj()),
+            }
+        }
+    }
+
+    fn finished(&mut self, outcome: Result<i32, String>) {
+        match outcome {
+            Ok(code) => self.event("exited", Json::obj().set("exitCode", Json::num(code as f64))),
+            Err(message) => self.event(
+                "output",
+                Json::obj().set("category", Json::str("stderr")).set("output", Json::str(format!("{message}\n"))),
+            ),
+        }
+        self.event("terminated", Json::obj());
+    }
+}
+
+/// A value as an editor should show it. Handles are not dereferenced: that
+/// would need the heap, which the hook does not hand over.
+fn render(value: &Value) -> String {
+    match value {
+        Value::Null => "null".into(),
+        Value::I32(v) => v.to_string(),
+        Value::I64(v) | Value::NativeInt(v) => v.to_string(),
+        Value::F(v) => format!("{v}"),
+        other => format!("{other:?}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn framer_splits_and_joins() {
+        let mut f = Framer::default();
+        let one = b"Content-Length: 15\r\n\r\n{\"seq\":1,\"a\":";
+        f.push(one);
+        assert!(f.next().is_none());
+        f.push(b"2}Content-Length: 8\r\n\r\n{\"b\":3}");
+        let first = f.next().unwrap();
+        assert_eq!(first.get("a").and_then(Json::as_i64), Some(2));
+        assert!(f.next().is_none());
+        f.push(b" ");
+        assert_eq!(f.next().unwrap().get("b").and_then(Json::as_i64), Some(3));
+    }
+}

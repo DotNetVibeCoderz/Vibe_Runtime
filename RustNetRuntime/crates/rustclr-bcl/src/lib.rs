@@ -135,6 +135,8 @@ pub mod media;
 pub mod net;
 pub mod hal;
 pub mod security;
+pub mod sockets;
+mod cryptography;
 pub mod storage;
 pub mod console;
 pub mod interpolation;
@@ -204,6 +206,11 @@ pub fn install(interp: &mut Interpreter) {
     #[cfg(feature = "net11")]
     generic_math::register(interp);
     intrinsics::register(interp);
+    // System.Net.Sockets: natives over Host::socket, so they are bound on
+    // every tier; a host without a network answers OperationNotSupported.
+    sockets::register(interp);
+    // System.Security.Cryptography over rustclr-crypto (pure Rust, no_std).
+    cryptography::register(interp);
     #[cfg(feature = "std")]
     net::register(interp);
     // On a board there are no sockets, but there may well be a radio, and
@@ -229,6 +236,16 @@ pub static IMMUTABLE: &[u8] = include_bytes!(env!("RUSTBCL_IMMUTABLE_DLL"));
 /// `RustBCL.IO.dll`: the `System.IO` streams, in C#. See `managed/RustBCL.IO`.
 #[cfg(managed_io)]
 pub static IO: &[u8] = include_bytes!(env!("RUSTBCL_IO_DLL"));
+
+/// `RustBCL.Net.dll`: `System.Net` and `System.Net.Sockets`, in C#, over
+/// [`rustclr_core::Host::socket`]. See `managed/RustBCL.Net`.
+#[cfg(managed_net)]
+pub static NET: &[u8] = include_bytes!(env!("RUSTBCL_NET_DLL"));
+
+/// `RustBCL.Security.dll`: `System.Security.Cryptography`, in C#, over
+/// rustclr-crypto. See `managed/RustBCL.Security`.
+#[cfg(managed_security)]
+pub static SECURITY: &[u8] = include_bytes!(env!("RUSTBCL_SECURITY_DLL"));
 
 /// `RustBCL.Core.dll`: `DateOnly`, `TimeOnly`, `Version` and the typed half of
 /// custom attributes, in C#. See `managed/RustBCL.Core`.
@@ -261,6 +278,14 @@ pub fn offer_managed(interp: &mut Interpreter) {
     if let Err(e) = interp.loader.offer_framework_assembly(IO) {
         panic!("RustBCL.IO cannot be offered: {e}");
     }
+    #[cfg(managed_net)]
+    if let Err(e) = interp.loader.offer_framework_assembly(NET) {
+        panic!("RustBCL.Net cannot be offered: {e}");
+    }
+    #[cfg(managed_security)]
+    if let Err(e) = interp.loader.offer_framework_assembly(SECURITY) {
+        panic!("RustBCL.Security cannot be offered: {e}");
+    }
     #[cfg(managed_core)]
     if let Err(e) = interp.loader.offer_framework_assembly(CORE) {
         panic!("RustBCL.Core cannot be offered: {e}");
@@ -269,7 +294,7 @@ pub fn offer_managed(interp: &mut Interpreter) {
     if let Err(e) = interp.loader.offer_framework_assembly(OBJECT_MODEL) {
         panic!("RustBCL.ObjectModel cannot be offered: {e}");
     }
-    #[cfg(not(any(managed_bcl, managed_immutable, managed_io, managed_objectmodel, managed_core)))]
+    #[cfg(not(any(managed_bcl, managed_immutable, managed_io, managed_objectmodel, managed_core, managed_net, managed_security)))]
     let _ = interp;
 }
 

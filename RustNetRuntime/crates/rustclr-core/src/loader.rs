@@ -229,8 +229,7 @@ pub struct Loader {
     /// Behind an `Arc` because a `Loader` is *cloned* per thread — that is what
     /// lets every thread read the type registry without a lock — and copying a
     /// whole PDB per thread would undo the point of it being optional.
-    #[cfg(feature = "std")]
-    debug_info: HashMap<AssemblyId, std::sync::Arc<rustclr_metadata::pdb::Pdb>>,
+    debug_info: HashMap<AssemblyId, Arc<rustclr_metadata::pdb::Pdb>>,
     primitives: HashMap<Primitive, TypeId>,
     core: CoreTypes,
     /// Synthetic assembly holding the natively implemented framework types.
@@ -340,7 +339,6 @@ impl Loader {
     /// Creates a loader with the framework contract pre-registered.
     pub fn new() -> Self {
         let mut loader = Loader {
-            #[cfg(feature = "std")]
             debug_info: HashMap::new(),
             registry: TypeRegistry::new(),
             assemblies: Vec::new(),
@@ -3944,26 +3942,29 @@ impl Loader {
         let Some(path) = self.assembly(assembly).path.clone() else { return false };
         let pdb_path = path.with_extension("pdb");
         let Ok(bytes) = std::fs::read(&pdb_path) else { return false };
-        match rustclr_metadata::pdb::Pdb::parse(&bytes) {
+        self.set_debug_info(assembly, &bytes)
+    }
+
+    /// Takes a portable PDB's bytes for an assembly -- how a host without a
+    /// file system beside the assembly (or with its own) supplies one. A PDB
+    /// that will not parse is reported as absent rather than fatal: it is an
+    /// aid, and a stale or truncated one should not stop a program running.
+    pub fn set_debug_info(&mut self, assembly: AssemblyId, bytes: &[u8]) -> bool {
+        match rustclr_metadata::pdb::Pdb::parse(bytes) {
             Ok(pdb) => {
-                self.debug_info.insert(assembly, std::sync::Arc::new(pdb));
+                self.debug_info.insert(assembly, Arc::new(pdb));
                 true
             }
-            // A PDB that will not parse is reported as absent rather than
-            // fatal: it is an aid, and a stale or truncated one should not stop
-            // a program running.
             Err(_) => false,
         }
     }
 
     /// The debug information for an assembly, if any was loaded.
-    #[cfg(feature = "std")]
     pub fn debug_info(&self, assembly: AssemblyId) -> Option<&rustclr_metadata::pdb::Pdb> {
         self.debug_info.get(&assembly).map(|p| p.as_ref())
     }
 
     /// The source line an IL offset of a method belongs to.
-    #[cfg(feature = "std")]
     pub fn source_line(&self, method: MethodId, il_offset: u32) -> Option<(String, u32)> {
         let info = self.registry.method(method);
         let pdb = self.debug_info.get(&info.assembly)?;
@@ -3973,7 +3974,6 @@ impl Loader {
     }
 
     /// The name of a local, if the PDB records one.
-    #[cfg(feature = "std")]
     pub fn local_name(&self, method: MethodId, index: u16) -> Option<&str> {
         let info = self.registry.method(method);
         self.debug_info.get(&info.assembly)?.method(info.token.row())?.local_name(index)
@@ -3991,7 +3991,6 @@ impl Loader {
     /// editor asking about a blank line or a comment should be told the
     /// breakpoint could not be placed rather than have it moved somewhere
     /// nearby without saying so.
-    #[cfg(feature = "std")]
     pub fn breakpoints_for_line(&self, file: &str, line: u32) -> Vec<(MethodId, u32)> {
         let mut found = Vec::new();
         for (assembly, pdb) in &self.debug_info {

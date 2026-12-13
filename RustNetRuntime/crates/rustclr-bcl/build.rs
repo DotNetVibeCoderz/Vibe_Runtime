@@ -1,6 +1,6 @@
 //! Builds the parts of RustBCL written in C# and embeds them.
 //!
-//! Five projects live under `managed/`:
+//! Seven projects live under `managed/`:
 //!
 //! * `RustBCL.Concurrent` — `System.Collections.Concurrent`,
 //!   `System.Threading.Channels`, `SemaphoreSlim` and `ThreadLocal<T>`;
@@ -9,6 +9,9 @@
 //! * `RustBCL.Immutable` — `System.Collections.Immutable`;
 //! * `RustBCL.ObjectModel` — `Collection<T>`, `ObservableCollection<T>` and
 //!   the interfaces a view model announces its changes through;
+//! * `RustBCL.Net` — `System.Net.Sockets`, `IPAddress` and `Dns` over the
+//!   host's socket hook;
+//! * `RustBCL.Security` — `System.Security.Cryptography` over rustclr-crypto;
 //! * `RustBCL.IO` — `System.IO` streams: `Stream`, `MemoryStream`,
 //!   `BinaryReader`/`BinaryWriter`, `TextReader`/`TextWriter` and the string
 //!   and stream readers and writers.
@@ -17,11 +20,15 @@
 //! path set in an environment variable for `include_bytes!`, with a cfg saying
 //! it is there.
 //!
-//! Without an SDK the build still succeeds: it warns, and the runtime runs
-//! without those types — a program that names one reports it as unresolved,
-//! which is what it did before they existed. `RUSTBCL_MANAGED_DIR` points at a
-//! directory holding the prebuilt DLLs instead, for a machine (a CI
-//! cross-build, say) that has no SDK.
+//! Without an SDK the committed copies in `managed/prebuilt/` are embedded
+//! instead, so an embedder (Buitenzorg's clrhost, a CI cross-build) does not
+//! need .NET to build RustCLR. Each copy carries a `.sources` file holding a
+//! hash of the C# it was built from; when the sources have moved on the build
+//! warns that the copy is stale (and still uses it). With an SDK present the
+//! project is compiled as before, and `RUSTBCL_UPDATE_PREBUILT=1` writes the
+//! fresh DLL and hash back into `managed/prebuilt/` — run that after editing
+//! the C#, and commit the result. `RUSTBCL_MANAGED_DIR` still points at a
+//! directory of DLLs to use in preference to both.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -58,6 +65,18 @@ const PROJECTS: &[(&str, &str, &str, &str)] = &[
         "managed_io",
         "System.IO streams (MemoryStream, BinaryReader/Writer, StreamReader/Writer)",
     ),
+    (
+        "RustBCL.Net",
+        "RUSTBCL_NET_DLL",
+        "managed_net",
+        "System.Net.Sockets (Socket, TcpClient, TcpListener, NetworkStream, UdpClient) and Dns",
+    ),
+    (
+        "RustBCL.Security",
+        "RUSTBCL_SECURITY_DLL",
+        "managed_security",
+        "System.Security.Cryptography (hashes, HMAC, AES, AES-GCM, PBKDF2, RandomNumberGenerator)",
+    ),
 ];
 
 fn main() {
@@ -65,6 +84,7 @@ fn main() {
         println!("cargo::rustc-check-cfg=cfg({cfg})");
     }
     println!("cargo:rerun-if-env-changed=RUSTBCL_MANAGED_DIR");
+    println!("cargo:rerun-if-env-changed=RUSTBCL_UPDATE_PREBUILT");
     if std::env::var_os("CARGO_FEATURE_MANAGED").is_none() {
         return;
     }
@@ -82,17 +102,77 @@ fn main() {
             }
         }
 
-        match prebuilt(name).or_else(|| build(&project, name)) {
+        let hash = sources_hash(&project);
+        let built = prebuilt(name).or_else(|| build(&project, name).inspect(|dll| update_committed(&manifest, name, dll, hash)));
+        match built.or_else(|| committed(&manifest, name, hash)) {
             Some(dll) => {
                 println!("cargo:rustc-env={env}={}", dll.display());
                 println!("cargo:rustc-cfg={cfg}");
             }
             None => println!(
-                "cargo:warning={name} was not built (no .NET SDK on PATH and no RUSTBCL_MANAGED_DIR): \
-                 {lost} will be unavailable"
+                "cargo:warning={name} was not built (no .NET SDK on PATH, no RUSTBCL_MANAGED_DIR and no \
+                 managed/prebuilt copy): {lost} will be unavailable"
             ),
         }
     }
+}
+
+/// FNV-1a over the project's `.cs`/`.csproj` files, by sorted name, with
+/// line endings normalised (a Windows checkout must hash like a Linux one).
+fn sources_hash(project: &Path) -> u64 {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(project)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| matches!(p.extension().and_then(|e| e.to_str()), Some("cs" | "csproj")))
+        .collect();
+    files.sort();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |b: u8| {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    for f in files {
+        for b in f.file_name().unwrap_or_default().to_string_lossy().bytes() {
+            eat(b);
+        }
+        eat(0);
+        for b in std::fs::read(&f).unwrap_or_default() {
+            if b != b'\r' {
+                eat(b);
+            }
+        }
+        eat(0);
+    }
+    h
+}
+
+/// The copy committed in `managed/prebuilt/`.
+fn committed(manifest: &Path, name: &str, hash: u64) -> Option<PathBuf> {
+    let dir = manifest.join("managed").join("prebuilt");
+    let dll = dir.join(format!("{name}.dll"));
+    if !dll.is_file() {
+        return None;
+    }
+    let recorded = std::fs::read_to_string(dir.join(format!("{name}.sources"))).unwrap_or_default();
+    if recorded.trim() != format!("{hash:016x}") {
+        println!(
+            "cargo:warning={name}: no .NET SDK, using managed/prebuilt/{name}.dll, which is older than its \
+             C# sources (rebuild with an SDK and RUSTBCL_UPDATE_PREBUILT=1)"
+        );
+    }
+    Some(dll)
+}
+
+fn update_committed(manifest: &Path, name: &str, dll: &Path, hash: u64) {
+    if std::env::var_os("RUSTBCL_UPDATE_PREBUILT").is_none() {
+        return;
+    }
+    let dir = manifest.join("managed").join("prebuilt");
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::copy(dll, dir.join(format!("{name}.dll")));
+    let _ = std::fs::write(dir.join(format!("{name}.sources")), format!("{hash:016x}\n"));
 }
 
 fn prebuilt(name: &str) -> Option<PathBuf> {

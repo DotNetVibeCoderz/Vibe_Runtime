@@ -98,6 +98,7 @@ pub mod monitor;
 pub mod pool;
 pub mod profile;
 pub mod rowmap;
+pub mod sockets;
 pub mod statics;
 pub mod naming;
 pub mod objects;

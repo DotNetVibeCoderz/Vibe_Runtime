@@ -42,6 +42,14 @@ name = "rustclr-crypto"
 version = "0.1.3"
 
 [[package]]
+name = "rustclr-dap"
+version = "0.1.3"
+dependencies = [
+ "rustclr-core",
+ "rustclr-thread",
+]
+
+[[package]]
 name = "rustclr-db"
 version = "0.1.3"
 
@@ -198,6 +206,7 @@ dependencies = [
  "rustclr-bcl",
  "rustclr-core",
  "rustclr-crypto",
+ "rustclr-dap",
  "rustclr-device",
  "rustclr-flashfs",
  "rustclr-gc",

@@ -25,6 +25,7 @@ static partial class Program
         ImmutableChecks();
         RuntimeGapChecks();
         BclGapChecks();
+        EmbedderGapChecks();
         Check("GC.KeepAlive in a loop keeps nothing alive afterwards", VoidCallsKeepNothing(200) < 100_000);
     }
 

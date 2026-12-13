@@ -86,6 +86,23 @@ pub fn register(interp: &mut Interpreter) {
             }
         });
 
+        // `Span<T>` -> `ReadOnlySpan<T>` (and `Memory<T>` -> `ReadOnlyMemory<T>`,
+        // `ArraySegment<T>` -> either). The parameter is a generic instance the
+        // loader renders as a raw token, so this is the arity key; the typed
+        // array key above is tried first and keeps the array form. A window
+        // is read-only by how it is typed, not by what it holds, so the same
+        // window serves.
+        interp.register_native(key(name, "op_Implicit/1"), |i, a| {
+            let value = arg(i, a, 0)?;
+            let Some(handle) = value.as_handle().filter(|h| !h.is_null()) else {
+                return Ok(Some(value));
+            };
+            match array_length(i, handle) {
+                Ok(length) => Ok(Some(Value::Obj(new_window(i, handle, 0, length)?))),
+                Err(_) => Ok(Some(Value::Obj(handle))),
+            }
+        });
+
         interp.register_native(key(name, "get_Length()"), |i, a| {
             let (_, _, length) = window_of(i, a, 0)?;
             Ok(Some(Value::I32(length)))

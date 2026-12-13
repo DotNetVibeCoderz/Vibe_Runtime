@@ -36,6 +36,7 @@ members = [
     "crates/rustclr-interop",
     "crates/rustclr-core",
     "crates/rustclr-bcl",
+    "crates/rustclr-dap",
     "crates/rustclr-jit",
     "crates/rustnet-cli",
 ]

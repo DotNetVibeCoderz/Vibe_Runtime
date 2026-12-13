@@ -1039,8 +1039,10 @@ plainly rather than leaving to be discovered. Probing is the only mechanism
 available without implementing load contexts and reading the dependency
 manifest.
 
-Without `std` there is no filesystem to search and `Assembly.Load` refuses,
-saying so.
+Without `std` the host is asked for the bytes instead
+(`Host::assembly_bytes`, after the already-loaded assemblies): an embedder with
+its own file system (Buitenzorg's clrhost maps a name onto `/disk`) serves it,
+and one without answers `None`, which throws `FileNotFoundException`.
 
 **Constructing a generic type at run time** is still absent, and that is
 blocked by generic erasure rather than by reflection.
@@ -1333,10 +1335,10 @@ What remains is stated rather than hidden:
 | | |
 | --- | --- |
 | No PDB, no lines | without one, breakpoints are `Method:offset` and locals are numbered — the command says so rather than offering a syntax that never matches |
-| No pause button | the hook is synchronous, so while the program runs no DAP request is serviced; an editor's pause does nothing until the next breakpoint |
+| Pause stops at the next instruction of the debugged thread | a reader thread counts the editor's requests and the interpreter asks `Debugger::pause_requested` before each instruction; a `pause` becomes a stop, other requests (`setBreakpoints`, `threads`) are answered without one. A thread blocked in a native call (a socket read, `Thread.Sleep`) pauses when the call returns |
 | One thread is debugged | the thread that runs `Main`. A thread the program starts gets its own interpreter and no debugger, so a breakpoint inside it never fires — its console is still redirected, so its output reaches the editor |
 | Objects are not expanded | a variable that holds a reference shows the handle; expanding it means reading the heap, which the adapter does not have while stopped |
-| No editor extension | the adapter is a stdio DAP server; something has to contribute the debug type and launch it |
+| No editor extension | the adapter (`rustclr-dap`, transport-free: `Source`/`Sink`) is a stdio DAP server under `rustnet debug --dap`; an embedder can serve it over any stream (Buitenzorg: TCP). Something has to contribute the debug type and launch it |
 | No `evaluate` | there is no expression evaluator, so an editor's watch window and debug console cannot compute anything |
 | Debugging is interpreted-only | `rustnet debug` does not enable the JIT: compiled code has no IL offset to stop at, and a program that ran half compiled would hit breakpoints in only half its methods |
 
@@ -1393,6 +1395,22 @@ the newest record wins; deletes append a tombstone.
 | Region 0 only | Application files live in external-memory region 0. A board with no external memory throws rather than writing to RAM that disappears at the next reset |
 
 ### Cryptography
+
+**`System.Security.Cryptography` (managed/RustBCL.Security)** has MD5, SHA-1,
+SHA-256/384/512 (`HashData`, `Create`, `ComputeHash`, `TransformBlock`),
+`HMAC*`, `IncrementalHash`, `Rfc2898DeriveBytes` (PBKDF2),
+`RandomNumberGenerator` (the host's `random_bytes`: `ProcessPrng` on Windows,
+`/dev/urandom` elsewhere; none = it throws rather than hand out guessable
+bytes), `Aes` (CBC/ECB, PKCS7/zeros/none, `CryptoStream`, transforms),
+`AesGcm`, `CryptographicOperations`, **`ECDsa` on NIST P-256** (IEEE P1363
+`r||s`, RFC 6979 deterministic nonces, import/export of `ECParameters`) and
+**`RSA` signature verification** (PKCS#1 v1.5, SHA-1/256/384/512). All in
+`rustclr-crypto`, checked against FIPS/RFC vectors (RFC 6979 A.2.5 for P-256;
+an RSA signature made by Python's `cryptography`). **The big-integer
+arithmetic behind ECDSA and RSA is not constant time** -- fine for verifying
+public data and for a host's own keys, wrong for a server signing with a key
+an attacker can time. Not there: RSA private operations (signing, decryption,
+key generation), PSS, P-384/P-521, ECDH, DSA, ChaCha20-Poly1305, X.509.
 
 **The algorithms are written out rather than depended on**, and checked against
 the vectors their specifications publish: FIPS 180-4 for SHA-256 (including the
@@ -1472,8 +1490,14 @@ instead. The codec a device actually needs, MQTT, is `rustclr-mqtt` — a
 separate crate precisely so it builds bare-metal, and it is transport-free:
 packets in, packets out, and the caller moves the bytes.
 
-There are also **no managed bindings for networking yet**, so a C# program
-cannot open a socket. That is the next layer, not a design position.
+**`System.Net.Sockets` exists** (`managed/RustBCL.Net`): `Socket`, `TcpClient`,
+`TcpListener`, `UdpClient`, `NetworkStream`, `Dns`, `IPAddress`/`IPEndPoint`,
+over one host hook, `Host::socket(SocketOp) -> SocketReply`. With `std` it is
+`std::net` (a timeout = a non-blocking poll loop; `Available` and `Poll` peek);
+an embedder without `std` maps it onto its own stack (Buitenzorg: its TCP/UDP
+syscalls). Not there: `SslStream` and X.509 (no TLS), `SocketAsyncEventArgs`,
+raw sockets, multicast, `Select` over many sockets. The async methods are
+`Task.Run` over the blocking ones.
 
 ### Graphics
 

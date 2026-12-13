@@ -128,6 +128,39 @@ impl Sha256 {
         out
     }
 
+    /// The state as bytes, for a caller that must keep a running hash
+    /// somewhere other than this struct (RustBCL keeps it in a managed
+    /// `byte[]`, so a hash object works from any thread). [`Self::load`]
+    /// reverses it.
+    pub fn save(&self) -> alloc::vec::Vec<u8> {
+        let mut out = alloc::vec::Vec::with_capacity(32 + 8 + 1 + self.buffered);
+        for w in self.state {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out.extend_from_slice(&self.bits.to_le_bytes());
+        out.push(self.buffered as u8);
+        out.extend_from_slice(&self.buffer[..self.buffered]);
+        out
+    }
+
+    pub fn load(b: &[u8]) -> Option<Self> {
+        if b.len() < 41 {
+            return None;
+        }
+        let mut h = Self::new();
+        for i in 0..8 {
+            h.state[i] = u32::from_le_bytes(b[4 * i..4 * i + 4].try_into().ok()?);
+        }
+        h.bits = u64::from_le_bytes(b[32..40].try_into().ok()?);
+        let n = b[40] as usize;
+        if n >= BLOCK_LEN || b.len() != 41 + n {
+            return None;
+        }
+        h.buffer[..n].copy_from_slice(&b[41..]);
+        h.buffered = n;
+        Some(h)
+    }
+
     fn compress(&mut self, block: &[u8; BLOCK_LEN]) {
         let mut w = [0u32; 64];
         for i in 0..16 {

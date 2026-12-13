@@ -2016,33 +2016,44 @@ fn register_assembly(interp: &mut Interpreter) {
             Ok(Some(string_value(i, &name)))
         });
     }
-    // `Assembly.Load("Foo")`. The only part of reflection that needs a
-    // filesystem, and so the only part that is absent without `std`: on a chip
-    // an assembly arrives as bytes and there is nowhere to look for a second
-    // one. The loader searches beside the assemblies already loaded first,
-    // then any registered search path.
+    // `Assembly.Load("Foo")` / `LoadFrom(path)`. An assembly already loaded
+    // is answered as is. Otherwise, with `std`, the loader searches beside the
+    // assemblies it has and any registered search path; then (and without
+    // `std`, only) the host is asked for the bytes ([`Host::assembly_bytes`]),
+    // which is how an embedder with its own file system serves it.
     for member in ["Load(string)", "Load/1", "LoadFrom(string)"] {
         interp.register_native(key(assembly_type, member), |i, a| {
             let name = arg_string_or_empty(i, a, 0)?;
+            let simple = {
+                let s = name.split(',').next().unwrap_or("").trim();
+                let s = s.rsplit(['/', '\\']).next().unwrap_or(s);
+                let lower = s.to_ascii_lowercase();
+                if lower.ends_with(".dll") || lower.ends_with(".exe") { &s[..s.len() - 4] } else { s }
+            };
+            if let Some(id) = i.loader.find_assembly(simple) {
+                return Ok(Some(new_assembly(i, "Assembly", id)));
+            }
             #[cfg(feature = "std")]
-            {
-                match i.loader.load_by_name(&name) {
-                    Ok(id) => Ok(Some(new_assembly(i, "Assembly", id))),
-                    Err(e) => Err(ExecutionError::exception(
-                        ClrExceptionKind::InvalidOperation,
-                        format!("Could not load file or assembly '{name}'. {e}"),
-                    )),
-                }
-            }
+            let why = match i.loader.load_by_name(&name) {
+                Ok(id) => return Ok(Some(new_assembly(i, "Assembly", id))),
+                Err(e) => format!("{e}"),
+            };
             #[cfg(not(feature = "std"))]
-            {
-                Err(ExecutionError::exception(
-                    ClrExceptionKind::InvalidOperation,
-                    format!(
-                        "Assembly.Load('{name}') needs a filesystem to search, and this build has none."
-                    ),
-                ))
+            let why = String::from("not found");
+            if let Some(bytes) = i.host.assembly_bytes(&name) {
+                let image = rustclr_core::metadata::Image::from_bytes(bytes).map_err(|e| {
+                    ExecutionError::exception(
+                        ClrExceptionKind::Managed("System.BadImageFormatException".into()),
+                        format!("Could not load file or assembly '{name}': not a .NET assembly ({e})"),
+                    )
+                })?;
+                let id = i.loader.load_image(image)?;
+                return Ok(Some(new_assembly(i, "Assembly", id)));
             }
+            Err(ExecutionError::exception(
+                ClrExceptionKind::Managed("System.IO.FileNotFoundException".into()),
+                format!("Could not load file or assembly '{name}'. {why}"),
+            ))
         });
     }
 

@@ -48,21 +48,22 @@ fn xtime(b: u8) -> u8 {
     (b << 1) ^ (((b >> 7) & 1) * 0x1b)
 }
 
-/// An expanded AES key. 128 or 256 bits; 192 is legal AES and simply not
-/// offered, because nothing here needs it and an unused branch is an untested
-/// one.
+/// An expanded AES key: 128, 192 or 256 bits (192 because
+/// `System.Security.Cryptography.Aes` accepts it, with FIPS 197's vector
+/// below).
 pub struct Aes {
     round_keys: [[u8; 16]; 15],
     rounds: usize,
 }
 
 impl Aes {
-    /// Expands a key. `None` for a length that is not 16 or 32 bytes —
+    /// Expands a key. `None` for a length that is not 16, 24 or 32 bytes —
     /// refusing beats silently padding a short key, which would make a
     /// 5-byte password into a valid-looking 128-bit key.
     pub fn new(key: &[u8]) -> Option<Self> {
         let (nk, rounds) = match key.len() {
             16 => (4usize, 10usize),
+            24 => (6usize, 12usize),
             32 => (8usize, 14usize),
             _ => return None,
         };
@@ -99,8 +100,7 @@ impl Aes {
         Some(Self { round_keys, rounds })
     }
 
-    /// Encrypts one block in place. CTR never needs the inverse cipher, which
-    /// is why there is no `decrypt_block` here to go stale.
+    /// Encrypts one block in place.
     pub fn encrypt_block(&self, block: &mut [u8; 16]) {
         for (b, k) in block.iter_mut().zip(self.round_keys[0].iter()) {
             *b ^= k;
@@ -117,6 +117,72 @@ impl Aes {
             for (b, k) in block.iter_mut().zip(self.round_keys[round].iter()) {
                 *b ^= k;
             }
+        }
+    }
+
+    /// Decrypts one block in place (FIPS 197 §5.3, the inverse cipher). CTR
+    /// and GCM never need it; `System.Security.Cryptography.Aes` in CBC/ECB
+    /// mode does (see `modes.rs`).
+    pub fn decrypt_block(&self, block: &mut [u8; 16]) {
+        for (b, k) in block.iter_mut().zip(self.round_keys[self.rounds].iter()) {
+            *b ^= k;
+        }
+        for round in (0..self.rounds).rev() {
+            inv_shift_rows(block);
+            for b in block.iter_mut() {
+                *b = inv_sbox()[*b as usize];
+            }
+            for (b, k) in block.iter_mut().zip(self.round_keys[round].iter()) {
+                *b ^= k;
+            }
+            if round != 0 {
+                inv_mix_columns(block);
+            }
+        }
+    }
+}
+
+/// The inverse S-box, derived once from [`SBOX`].
+fn inv_sbox() -> &'static [u8; 256] {
+    static INV: [u8; 256] = {
+        let mut t = [0u8; 256];
+        let mut i = 0;
+        while i < 256 {
+            t[SBOX[i] as usize] = i as u8;
+            i += 1;
+        }
+        t
+    };
+    &INV
+}
+
+fn inv_shift_rows(s: &mut [u8; 16]) {
+    let t = *s;
+    for r in 1..4 {
+        for c in 0..4 {
+            s[r + 4 * ((c + r) % 4)] = t[r + 4 * c];
+        }
+    }
+}
+
+/// Multiplication in GF(2^8) with the AES polynomial.
+fn gmul(mut a: u8, mut b: u8) -> u8 {
+    let mut p = 0u8;
+    while b != 0 {
+        if b & 1 != 0 {
+            p ^= a;
+        }
+        a = xtime(a);
+        b >>= 1;
+    }
+    p
+}
+
+fn inv_mix_columns(s: &mut [u8; 16]) {
+    for c in 0..4 {
+        let a = [s[4 * c], s[4 * c + 1], s[4 * c + 2], s[4 * c + 3]];
+        for r in 0..4 {
+            s[4 * c + r] = gmul(a[r], 14) ^ gmul(a[(r + 1) % 4], 11) ^ gmul(a[(r + 2) % 4], 13) ^ gmul(a[(r + 3) % 4], 9);
         }
     }
 }
@@ -259,6 +325,6 @@ mod tests {
         let before = data;
         assert!(!aes_ctr(&[0u8; 5], &[0u8; 16], &mut data));
         assert_eq!(data, before, "refused, and the data is untouched");
-        assert!(Aes::new(&[0u8; 24]).is_none(), "192-bit keys are not offered");
+        assert!(Aes::new(&[0u8; 20]).is_none(), "a 160-bit key is not AES");
     }
 }

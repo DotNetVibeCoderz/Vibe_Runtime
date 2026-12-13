@@ -159,6 +159,47 @@ pub trait Host: Send {
         }
     }
 
+    /// The bytes of an assembly `Assembly.Load` / `LoadFrom` asked for, by
+    /// what the program passed (a simple name, a display name or a path),
+    /// after the already-loaded assemblies were searched. `None` = not found.
+    ///
+    /// `std` hosts are searched by the loader's own paths first and only
+    /// come here if that failed; a host without `std` (Buitenzorg's clrhost)
+    /// maps the name onto its own file system here.
+    fn assembly_bytes(&mut self, name: &str) -> Option<Vec<u8>> {
+        #[cfg(feature = "std")]
+        return std::fs::read(name).ok();
+        #[cfg(not(feature = "std"))]
+        {
+            let _ = name;
+            None
+        }
+    }
+
+    /// One `System.Net.Sockets` operation ([`crate::sockets`]). `std` hosts
+    /// get real `std::net` sockets; without `std` every operation answers
+    /// `OperationNotSupported`, which surfaces as a `SocketException`.
+    fn socket(&mut self, op: crate::sockets::SocketOp<'_>) -> crate::sockets::SocketReply {
+        #[cfg(feature = "std")]
+        return crate::sockets::std_socket(op);
+        #[cfg(not(feature = "std"))]
+        crate::sockets::unsupported(op)
+    }
+
+    /// Fills `buf` from a cryptographically secure source, for
+    /// `RandomNumberGenerator`. Returns false when the host has none (a
+    /// board without a generator): the caller then throws rather than hand
+    /// out predictable bytes.
+    fn random_bytes(&mut self, buf: &mut [u8]) -> bool {
+        #[cfg(feature = "std")]
+        return crate::sockets::os_random(buf);
+        #[cfg(not(feature = "std"))]
+        {
+            let _ = buf;
+            false
+        }
+    }
+
     /// Everything written to stdout so far, for hosts that buffer it.
     ///
     /// Streaming hosts return `None`; there is nothing to replay once bytes

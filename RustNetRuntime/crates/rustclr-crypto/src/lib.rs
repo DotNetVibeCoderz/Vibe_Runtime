@@ -43,10 +43,15 @@ extern crate alloc;
 
 pub mod aes;
 pub mod crc32;
+pub mod bignum;
+pub mod digest;
+pub mod p256;
 pub mod hmac;
+pub mod modes;
 pub mod sha256;
 
 pub use aes::{Aes, aes_ctr};
 pub use crc32::crc32;
+pub use digest::{hash, hmac, pbkdf2, sha1, Algorithm, Hasher};
 pub use hmac::{constant_time_eq, hmac_sha256};
 pub use sha256::{Sha256, sha256};
