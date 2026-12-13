@@ -255,11 +255,59 @@ fn is_rtl(text: &str) -> bool {
     false
 }
 
+fn is_digit(c: char) -> bool {
+    c.is_ascii_digit() || ('\u{0660}'..='\u{0669}').contains(&c) || ('\u{06F0}'..='\u{06F9}').contains(&c)
+}
+
+/// Marks that enclose the digits after them (the end-of-ayah sign, the year
+/// and number signs): the font draws those digits inside, in one cluster.
+fn encloses(c: char) -> bool {
+    ('\u{0600}'..='\u{0605}').contains(&c) || c == '\u{06DD}' || c == '\u{08E2}'
+}
+
 /// One word shaped: glyphs at pen positions from 0 (visual order), and its width.
+/// Numbers keep left-to-right order inside right-to-left text (the bidi rule
+/// for digits), except digits an enclosing mark takes in.
 fn shape_word(face: &rustybuzz::Face, word: &str, scale: f32, extra: f32) -> (Vec<Placed>, f32) {
+    // runs in logical order: (text, left to right)
+    let mut runs: Vec<(String, bool)> = Vec::new();
+    let mut prev: Option<char> = None;
+    let mut enclosed = false;
+    for c in word.chars() {
+        let digit = is_digit(c) || (c == '.' || c == ',' || c == '\u{066B}' || c == '\u{066C}') && prev.map(is_digit).unwrap_or(false);
+        if prev.map(encloses).unwrap_or(false) {
+            enclosed = true;
+        } else if !digit {
+            enclosed = false;
+        }
+        let ltr = digit && !enclosed;
+        match runs.last_mut() {
+            Some((t, l)) if *l == ltr => t.push(c),
+            _ => runs.push((c.to_string(), ltr)),
+        }
+        prev = Some(c);
+    }
+    if runs.len() <= 1 && !runs.first().map(|r| r.1).unwrap_or(false) {
+        return shape_run(face, word, scale, extra, None);
+    }
+    // right to left: the last run is leftmost
+    let mut glyphs = Vec::new();
+    let mut pen = 0.0f32;
+    for (text, ltr) in runs.iter().rev() {
+        let (g, w) = shape_run(face, text, scale, extra, if *ltr { Some(rustybuzz::Direction::LeftToRight) } else { None });
+        glyphs.extend(g.into_iter().map(|p| Placed { glyph: p.glyph, x: p.x + pen, y: p.y }));
+        pen += w;
+    }
+    (glyphs, pen)
+}
+
+fn shape_run(face: &rustybuzz::Face, word: &str, scale: f32, extra: f32, dir: Option<rustybuzz::Direction>) -> (Vec<Placed>, f32) {
     let mut buf = rustybuzz::UnicodeBuffer::new();
     buf.push_str(word);
     buf.guess_segment_properties();
+    if let Some(d) = dir {
+        buf.set_direction(d);
+    }
     let out = rustybuzz::shape(face, &[], buf);
     let mut glyphs = Vec::with_capacity(out.len());
     let mut pen = 0.0f32;
