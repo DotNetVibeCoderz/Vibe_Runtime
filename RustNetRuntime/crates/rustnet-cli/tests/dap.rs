@@ -177,9 +177,10 @@ fn an_editor_can_initialize_set_a_breakpoint_and_read_the_stack() {
 
     session.request("variables", r#"{"variablesReference":1}"#);
     let variables = session.read_until(r#""command":"variables""#).expect("variables answered");
+    // Named as the source names it (the Param table), not `arg0`.
     assert!(
-        variables.contains("arg0"),
-        "the argument was not reported: {variables}"
+        variables.contains(r#""name":"v""#),
+        "the argument was not reported by name: {variables}"
     );
 
     session.request("continue", r#"{"threadId":1}"#);
@@ -243,6 +244,69 @@ fn stepping_moves_one_line_at_a_time() {
         stack.contains("Program.cs"),
         "the frames lost their source after a step: {stack}"
     );
+}
+
+const HELLO_SOURCE: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/HelloWorld/Program.cs");
+
+/// The line a stop is reported at, read from a stackTrace answer.
+fn top_line(stack: &str) -> u32 {
+    let at = stack.find(r#""line":"#).expect("a line in the stack");
+    stack[at + 7..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap()
+}
+
+#[test]
+fn a_breakpoint_on_mains_first_statement_stops_and_next_goes_to_the_next_line() {
+    // The first instruction of the program is where the runtime stops for
+    // the adapter to arm itself; a breakpoint on it used to be passed by.
+    // And `next` is a step to the next *line*, not to the next IL instruction
+    // (`Console.WriteLine(Add(2, 40))` is several).
+    let Some(mut session) = Session::start_on(HELLO) else { return };
+    session.request("initialize", r#"{"adapterID":"rustnet"}"#);
+    session.read_until(r#""event":"initialized""#).expect("initialized");
+    let first = std::fs::read_to_string(HELLO_SOURCE)
+        .unwrap()
+        .lines()
+        .position(|l| l.contains("Hello from RustCLR"))
+        .unwrap() as u32
+        + 1;
+    session.request(
+        "setBreakpoints",
+        &format!(
+            r#"{{"source":{{"path":"{}"}},"breakpoints":[{{"line":{first}}}]}}"#,
+            HELLO_SOURCE.replace('\\', "\\\\")
+        ),
+    );
+    session.read_until(r#""command":"setBreakpoints""#).expect("answered");
+    session.request("configurationDone", "{}");
+    let stopped = session.read_until(r#""event":"stopped""#).expect("stopped on the first statement");
+    assert!(stopped.contains(r#""reason":"breakpoint""#), "{stopped}");
+    session.request("stackTrace", r#"{"threadId":1}"#);
+    let stack = session.read_until(r#""command":"stackTrace""#).unwrap();
+    assert_eq!(top_line(&stack), first, "{stack}");
+
+    for expected in [first + 1, first + 2] {
+        session.request("next", r#"{"threadId":1}"#);
+        session.read_until(r#""event":"stopped""#).expect("stopped after next");
+        session.request("stackTrace", r#"{"threadId":1}"#);
+        let stack = session.read_until(r#""command":"stackTrace""#).unwrap();
+        assert_eq!(top_line(&stack), expected, "next must go to the next line: {stack}");
+        assert!(stack.contains("Main"), "next stepped into a call: {stack}");
+    }
+
+    // stepIn from `Console.WriteLine(Factorial(5))` lands on Factorial's first line,
+    // stepOut returns to Main.
+    session.request("stepIn", r#"{"threadId":1}"#);
+    session.read_until(r#""event":"stopped""#).expect("stopped after stepIn");
+    session.request("stackTrace", r#"{"threadId":1}"#);
+    let stack = session.read_until(r#""command":"stackTrace""#).unwrap();
+    assert!(stack.contains("Factorial"), "stepIn did not enter Factorial: {stack}");
+    session.request("stepOut", r#"{"threadId":1}"#);
+    session.read_until(r#""event":"stopped""#).expect("stopped after stepOut");
+    session.request("stackTrace", r#"{"threadId":1}"#);
+    let stack = session.read_until(r#""command":"stackTrace""#).unwrap();
+    let name = stack.find(r#""name":"#).map(|i| &stack[i..i + 60]).unwrap_or("");
+    assert!(name.contains("Main"), "stepOut did not return to Main: {stack}");
 }
 
 #[test]

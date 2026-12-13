@@ -1317,6 +1317,7 @@ fn is_supported_array(sig: &rustclr_core::metadata::TypeSig) -> bool {
 /// than moved to a nearby line that does.
 pub fn debug(
     path: &str,
+    args: Vec<String>,
     breakpoints: &[(String, u32)],
     step: bool,
     dap: bool,
@@ -1330,9 +1331,9 @@ pub fn debug(
     let mut interp = match &wire {
         Some(wire) => Interpreter::with_host(Box::new(crate::dap::DapHost::new(
             wire.clone(),
-            Vec::new(),
+            args.clone(),
         ))),
-        None => Interpreter::with_host(Box::new(rustclr_core::SystemHost::new())),
+        None => Interpreter::with_host(Box::new(rustclr_core::SystemHost::with_args(args.clone()))),
     };
     if let Some(wire) = &wire {
         // Every thread the program starts, not just this one. A `Task.Run` or a
@@ -1340,7 +1341,7 @@ pub fn debug(
         // framed message and the editor would drop the connection.
         let wire = wire.clone();
         interp.host_factory = Some(std::sync::Arc::new(move || {
-            Box::new(crate::dap::DapHost::new(wire.clone(), Vec::new()))
+            Box::new(crate::dap::DapHost::new(wire.clone(), args.clone()))
         }));
     }
     rustclr_bcl::install(&mut interp);

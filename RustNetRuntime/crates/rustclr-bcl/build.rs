@@ -1,6 +1,6 @@
 //! Builds the parts of RustBCL written in C# and embeds them.
 //!
-//! Seven projects live under `managed/`:
+//! Nine projects live under `managed/`:
 //!
 //! * `RustBCL.Concurrent` — `System.Collections.Concurrent`,
 //!   `System.Threading.Channels`, `SemaphoreSlim` and `ThreadLocal<T>`;
@@ -12,6 +12,10 @@
 //! * `RustBCL.Net` — `System.Net.Sockets`, `IPAddress` and `Dns` over the
 //!   host's socket hook;
 //! * `RustBCL.Security` — `System.Security.Cryptography` over rustclr-crypto;
+//! * `RustBCL.Drawing` — `System.Drawing` (Primitives and Common) over the
+//!   rustclr-canvas engine (feature `drawing`);
+//! * `RustBCL.Skia` — the SkiaSharp API (namespace `SkiaSharp`) over the same
+//!   engine (feature `drawing`);
 //! * `RustBCL.IO` — `System.IO` streams: `Stream`, `MemoryStream`,
 //!   `BinaryReader`/`BinaryWriter`, `TextReader`/`TextWriter` and the string
 //!   and stream readers and writers.
@@ -77,7 +81,22 @@ const PROJECTS: &[(&str, &str, &str, &str)] = &[
         "managed_security",
         "System.Security.Cryptography (hashes, HMAC, AES, AES-GCM, PBKDF2, RandomNumberGenerator)",
     ),
+    (
+        "RustBCL.Drawing",
+        "RUSTBCL_DRAWING_DLL",
+        "managed_drawing",
+        "System.Drawing (Color, Rectangle, Bitmap, Graphics, Pen, Brush, Font, GraphicsPath, Matrix)",
+    ),
+    (
+        "RustBCL.Skia",
+        "RUSTBCL_SKIA_DLL",
+        "managed_skia",
+        "SkiaSharp (SKCanvas, SKPaint, SKPath, SKBitmap, SKSurface, SKShader, SKFont)",
+    ),
 ];
+
+/// Projects that need the `drawing` feature (and its native engine).
+const NEEDS_DRAWING: &[&str] = &["RustBCL.Drawing", "RustBCL.Skia"];
 
 fn main() {
     for (_, _, cfg, _) in PROJECTS {
@@ -90,7 +109,11 @@ fn main() {
     }
 
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    let drawing = std::env::var_os("CARGO_FEATURE_DRAWING").is_some();
     for (name, env, cfg, lost) in PROJECTS {
+        if NEEDS_DRAWING.contains(name) && !drawing {
+            continue;
+        }
         let project = manifest.join("managed").join(name);
         // The directory too: a file *added* to it is not one of the files
         // listed last time, and would otherwise not be compiled in.

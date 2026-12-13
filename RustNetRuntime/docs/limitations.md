@@ -1072,6 +1072,34 @@ to `Activator.CreateInstance<T>()`; pass the type explicitly instead.
 
 ---
 
+## `System.Drawing` and `SkiaSharp` are RustBCL's own
+
+A program compiled against the NuGet packages `System.Drawing.Common` or
+`SkiaSharp` runs unchanged: the loader claims those assembly names
+(`System.Drawing.Common`, `System.Drawing.Primitives`, `System.Drawing`,
+`SkiaSharp`) and supplies `RustBCL.Drawing` / `RustBCL.Skia` instead, so the
+package DLLs beside the program -- and GDI+ or `libSkiaSharp` -- are never
+loaded. Both draw through **`rustclr-canvas`**: tiny-skia (Skia's raster
+pipeline, ported to Rust) for paths, strokes, gradients, blending, masks and
+clipping, `ttf-parser` for fonts, zune-png/zune-jpeg plus our own BMP/GIF
+codec. It builds with and without `std` (the `drawing` feature, on by default).
+
+Checked: the `Graphics2D` fixture (52 checks) prints the same on .NET and on
+RustCLR, and its pictures were compared with GDI+ and real SkiaSharp: text
+metrics match SkiaSharp to the 1/64 pixel (`MeasureText` 32.90625, spacing
+18.398438), GDI+ line height within a pixel.
+
+| | |
+| --- | --- |
+| No raw pixel memory | `Bitmap.LockBits`, `new Bitmap(w, h, stride, format, scan0)`, `GetHbitmap`/`FromHbitmap`/`FromHicon`, `Graphics.FromHwnd/FromHdc`, `CopyFromScreen` throw `PlatformNotSupportedException` with a message naming the alternative. SkiaSharp's `GetPixels()` pointer is not real either; `Pixels`/`GetPixel`/`SetPixel`/`Bytes` work |
+| Pixels are a managed `int[]` | premultiplied RGBA, R in the low byte (`Pixels`/`Px` fields, which an embedder may read to present a frame) |
+| Fonts | whatever `Host::font_file(family, bold, italic)` finds: with `std`, the OS font folders; an embedder maps families to its own files. A family that is not found falls back to a sans face, never to nothing; bold and italic without a face of their own are synthesised |
+| Skia path effects | dashes are drawn; corner, discrete, 1D/2D path and trim effects are accepted and ignored |
+| `SKPath.Op` | boolean path operations return `null` (no path ops in the engine) |
+| Perlin noise | `CreatePerlinNoise*` returns a flat 50 % grey shader |
+| Not there | `GRContext` (no GPU), `SKRuntimeEffect`, `SKDocument` (PDF/XPS), `SKCodec` frame-by-frame access, `SKTypeface` from a stream of a collection; multi-frame `Image.SaveAdd`; metafiles (`Metafile` loads nothing) |
+| Speed | the engine is native, but every call is an interpreted call: draw with few large primitives, not per-pixel loops in C# |
+
 ## Unimplemented IL instructions
 
 These are decoded and then reported as unsupported, rather than being silently
@@ -1336,6 +1364,7 @@ What remains is stated rather than hidden:
 | --- | --- |
 | No PDB, no lines | without one, breakpoints are `Method:offset` and locals are numbered — the command says so rather than offering a syntax that never matches |
 | Pause stops at the next instruction of the debugged thread | a reader thread counts the editor's requests and the interpreter asks `Debugger::pause_requested` before each instruction; a `pause` becomes a stop, other requests (`setBreakpoints`, `threads`) are answered without one. A thread blocked in a native call (a socket read, `Thread.Sleep`) pauses when the call returns |
+| Steps are by source line | `next`/`stepIn`/`stepOut` continue instruction by instruction until the start of a statement on another line (or the frame is left); inside a method without a PDB (the BCL) a step steps out again. A breakpoint on a method's first instruction -- the first statement of `Main` -- stops there |
 | One thread is debugged | the thread that runs `Main`. A thread the program starts gets its own interpreter and no debugger, so a breakpoint inside it never fires — its console is still redirected, so its output reaches the editor |
 | Objects are not expanded | a variable that holds a reference shows the handle; expanding it means reading the heap, which the adapter does not have while stopped |
 | No editor extension | the adapter (`rustclr-dap`, transport-free: `Source`/`Sink`) is a stdio DAP server under `rustnet debug --dap`; an embedder can serve it over any stream (Buitenzorg: TCP). Something has to contribute the debug type and launch it |

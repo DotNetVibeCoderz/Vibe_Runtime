@@ -74,7 +74,10 @@ use rustclr_metadata::{Image, TableId};
 /// Raised to 720,000 (measured 700,847) for `Uri`, host timers, the member
 /// descriptions of reflection, the keyed LINQ operators with a comparer and
 /// `DateTime.Kind`, with room for the next few; still no firmware in between.
-pub const FULL_BCL_BYTES: usize = 730_000;
+/// Raised to 820,000 (measured 812,148 on a host build) for the sockets,
+/// cryptography and drawing natives; a board build has no `drawing` feature,
+/// so its real cost stays below this and the choice only gets more cautious.
+pub const FULL_BCL_BYTES: usize = 820_000;
 
 /// Peak allocation with only the bindings a console program needs.
 ///

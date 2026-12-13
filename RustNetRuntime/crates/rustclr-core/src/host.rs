@@ -176,6 +176,23 @@ pub trait Host: Send {
         }
     }
 
+    /// The bytes of a TrueType/OpenType font for `family` in the given style,
+    /// for `System.Drawing` and SkiaSharp text. Generic names ("sans-serif",
+    /// "serif", "monospace", "Microsoft Sans Serif", ...) are the host's to
+    /// map. `None` when the host has no such font: the caller then asks for
+    /// the regular style, then "sans-serif", and fakes bold/italic.
+    ///
+    /// `std` hosts search the operating system's font folders.
+    fn font_file(&mut self, family: &str, bold: bool, italic: bool) -> Option<Vec<u8>> {
+        #[cfg(feature = "std")]
+        return system_font(family, bold, italic);
+        #[cfg(not(feature = "std"))]
+        {
+            let _ = (family, bold, italic);
+            None
+        }
+    }
+
     /// One `System.Net.Sockets` operation ([`crate::sockets`]). `std` hosts
     /// get real `std::net` sockets; without `std` every operation answers
     /// `OperationNotSupported`, which surfaces as a `SocketException`.
@@ -380,4 +397,81 @@ impl Host for CaptureHost {
     fn captured_error(&self) -> Option<&str> {
         Some(&self.err)
     }
+}
+
+/// Finds a font in the operating system's font folders: Windows file names
+/// (`arialbd.ttf`), `Family-Bold.ttf` style names, and the usual Linux and
+/// macOS families behind the generic names.
+#[cfg(feature = "std")]
+pub fn system_font(family: &str, bold: bool, italic: bool) -> Option<Vec<u8>> {
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(w) = std::env::var("WINDIR") {
+        dirs.push(std::path::Path::new(&w).join("Fonts"));
+    }
+    if let Ok(l) = std::env::var("LOCALAPPDATA") {
+        dirs.push(std::path::Path::new(&l).join("Microsoft").join("Windows").join("Fonts"));
+    }
+    for d in [
+        "/usr/share/fonts/truetype/dejavu",
+        "/usr/share/fonts/truetype/liberation",
+        "/usr/share/fonts/truetype/liberation2",
+        "/usr/share/fonts/TTF",
+        "/usr/share/fonts/dejavu",
+        "/usr/share/fonts/truetype",
+        "/System/Library/Fonts/Supplemental",
+        "/System/Library/Fonts",
+        "/Library/Fonts",
+    ] {
+        dirs.push(std::path::PathBuf::from(d));
+    }
+    let lower = family.trim().to_ascii_lowercase();
+    // Generic names and common Windows families -> candidate families.
+    let families: Vec<&str> = match lower.as_str() {
+        "" | "sans-serif" | "sans serif" | "microsoft sans serif" | "segoe ui" | "tahoma" | "verdana" | "helvetica" | "generic sans serif" => {
+            vec!["Segoe UI", "Arial", "DejaVuSans", "LiberationSans", "Helvetica"]
+        }
+        "serif" | "times" | "times new roman" | "generic serif" => vec!["Times New Roman", "DejaVuSerif", "LiberationSerif", "Times"],
+        "monospace" | "courier" | "courier new" | "consolas" | "generic monospace" => vec!["Consolas", "Courier New", "DejaVuSansMono", "LiberationMono", "Menlo"],
+        _ => vec![family.trim()],
+    };
+    for fam in families {
+        let compact: String = fam.chars().filter(|c| !c.is_whitespace()).collect();
+        let lc = compact.to_ascii_lowercase();
+        // Windows short names for the families that have them.
+        let win: Option<[&str; 4]> = match lc.as_str() {
+            "arial" => Some(["arial", "arialbd", "ariali", "arialbi"]),
+            "segoeui" => Some(["segoeui", "segoeuib", "segoeuii", "segoeuiz"]),
+            "timesnewroman" => Some(["times", "timesbd", "timesi", "timesbi"]),
+            "couriernew" => Some(["cour", "courbd", "couri", "courbi"]),
+            "consolas" => Some(["consola", "consolab", "consolai", "consolaz"]),
+            "verdana" => Some(["verdana", "verdanab", "verdanai", "verdanaz"]),
+            "tahoma" => Some(["tahoma", "tahomabd", "tahoma", "tahomabd"]),
+            _ => None,
+        };
+        let idx = (bold as usize) | ((italic as usize) << 1);
+        let style = ["Regular", "Bold", "Italic", "BoldItalic"][idx];
+        let alt_style = ["", "Bold", "Oblique", "BoldOblique"][idx];
+        let mut names: Vec<String> = Vec::new();
+        if let Some(w) = win {
+            names.push(format!("{}.ttf", w[idx]));
+        }
+        names.push(format!("{compact}-{style}.ttf"));
+        if !alt_style.is_empty() {
+            names.push(format!("{compact}-{alt_style}.ttf"));
+        }
+        if idx == 0 {
+            names.push(format!("{compact}.ttf"));
+            names.push(format!("{lc}.ttf"));
+            names.push(format!("{compact}.ttc"));
+        }
+        for d in &dirs {
+            for n in &names {
+                let p = d.join(n);
+                if let Ok(bytes) = std::fs::read(&p) {
+                    return Some(bytes);
+                }
+            }
+        }
+    }
+    None
 }

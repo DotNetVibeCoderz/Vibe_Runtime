@@ -105,8 +105,8 @@ fn run() -> ExitCode {
         Command::Profile { assembly, args, top, period_us, json, ops, jit, board } => {
             commands::profile(&assembly, args, top, period_us, json, ops, jit, board.as_deref())
         }
-        Command::Debug { assembly, breakpoints, step, dap } => {
-            commands::debug(&assembly, &breakpoints, step, dap)
+        Command::Debug { assembly, args, breakpoints, step, dap } => {
+            commands::debug(&assembly, args, &breakpoints, step, dap)
         }
         Command::Build { project, configuration, run } => {
             commands::build(&project, &configuration, run)

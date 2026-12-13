@@ -63,7 +63,7 @@ pub enum Command {
         board: Option<String>,
     },
     /// Run under the debugger hooks, tracing every stop.
-    Debug { assembly: String, breakpoints: Vec<(String, u32)>, step: bool, dap: bool },
+    Debug { assembly: String, args: Vec<String>, breakpoints: Vec<(String, u32)>, step: bool, dap: bool },
     /// Disassemble methods to IL.
     Disasm {
         assembly: String,
@@ -308,6 +308,7 @@ pub fn parse(argv: &[String]) -> Result<Command, ParseError> {
         "debug" => {
             let mut breakpoints = Vec::new();
             let mut assembly = None;
+            let mut program_args = Vec::new();
             let step = argv.iter().any(|a| a == "--step");
             let dap = argv.iter().any(|a| a == "--dap");
             let mut rest = argv[1..].iter().peekable();
@@ -332,6 +333,11 @@ pub fn parse(argv: &[String]) -> Result<Command, ParseError> {
                         breakpoints.push((name.to_string(), offset));
                     }
                     "--step" | "--dap" => {}
+                    // the program's own arguments, as `run` takes them
+                    "--" => {
+                        program_args.extend(rest.map(|a| a.to_string()));
+                        break;
+                    }
                     other if !other.starts_with('-') && assembly.is_none() => {
                         assembly = Some(other.to_string());
                     }
@@ -340,7 +346,7 @@ pub fn parse(argv: &[String]) -> Result<Command, ParseError> {
             }
             let assembly =
                 assembly.ok_or_else(|| ParseError("debug needs an assembly path".into()))?;
-            Ok(Command::Debug { assembly, breakpoints, step, dap })
+            Ok(Command::Debug { assembly, args: program_args, breakpoints, step, dap })
         }
 
         "info" => {
@@ -434,7 +440,7 @@ COMMANDS
         what was allocated, by type. Everything is interpreted unless --jit is
         given, because the profiler cannot see inside compiled code.
 
-    debug <assembly> [--break File.cs:LINE | --break Method:OFFSET] [--step] [--dap]
+    debug <assembly> [--break File.cs:LINE | --break Method:OFFSET] [--step] [--dap] [-- args...]
         Run under the debugger hooks. --dap speaks the Debug Adapter Protocol
         over stdin and stdout, so VSCode and Rider can attach.
 

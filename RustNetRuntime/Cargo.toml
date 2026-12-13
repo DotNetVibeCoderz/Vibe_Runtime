@@ -23,6 +23,7 @@ members = [
     "crates/rustclr-net",
     "crates/rustclr-espat",
     "crates/rustclr-gfx",
+    "crates/rustclr-canvas",
     "crates/rustclr-hal-stm32",
     "crates/rustclr-hal-rp2040",
     "crates/rustclr-hal-esp32c3",

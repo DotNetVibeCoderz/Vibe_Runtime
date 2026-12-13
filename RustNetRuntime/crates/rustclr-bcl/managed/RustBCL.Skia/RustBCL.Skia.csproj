@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Part of RustBCL, written in C# rather than Rust.
+
+    The SkiaSharp API (namespace SkiaSharp: SKCanvas, SKPaint, SKPath,
+    SKBitmap, SKImage, SKSurface, SKShader, SKTypeface, SKFont, ...) under
+    its real names. A program compiled against the SkiaSharp NuGet package
+    binds here by full name; the loader claims the assembly name "SkiaSharp",
+    so the package's DLL (and its native libSkiaSharp) is not loaded.
+    Rendering is rustclr-canvas: tiny-skia, a port of Skia's raster pipeline
+    to Rust, reached through SkiaSharp.CanvasPal natives (src/drawing.rs).
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>RustBCL.Skia</AssemblyName>
+    <RootNamespace>SkiaSharp</RootNamespace>
+    <LangVersion>latest</LangVersion>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <AssemblyVersion>0.1.0</AssemblyVersion>
+    <Version>0.1.0</Version>
+    <Authors>Gravicode Studios</Authors>
+    <NoWarn>$(NoWarn);CS0436;CS1591;CS0660;CS0661;CA1416</NoWarn>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <Deterministic>true</Deterministic>
+    <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+</Project>

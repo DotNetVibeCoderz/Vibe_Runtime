@@ -1,0 +1,954 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+
+namespace SkiaSharp
+{
+    public class SKBitmap : SKObject
+    {
+        internal int[] Px = new int[0];
+        SKImageInfo info;
+        bool immutable;
+
+        public SKBitmap() { }
+        public SKBitmap(int width, int height, bool isOpaque = false) : this(new SKImageInfo(width, height, SKImageInfo.PlatformColorType, isOpaque ? SKAlphaType.Opaque : SKAlphaType.Premul)) { }
+        public SKBitmap(int width, int height, SKColorType colorType, SKAlphaType alphaType) : this(new SKImageInfo(width, height, colorType, alphaType)) { }
+        public SKBitmap(SKImageInfo info) { if (!TryAllocPixels(info)) throw new Exception("Unable to allocate pixels for the bitmap."); }
+        public SKBitmap(SKImageInfo info, int rowBytes) : this(info) { }
+        public SKBitmap(SKImageInfo info, SKBitmapAllocFlags flags) : this(info) { }
+
+        internal static SKBitmap Wrap(int[] px, int w, int h)
+        {
+            SKBitmap b = new SKBitmap();
+            b.info = new SKImageInfo(w, h);
+            b.Px = px;
+            return b;
+        }
+
+        public bool ReadyToDraw => Px.Length > 0;
+        public SKImageInfo Info => info;
+        public int Width => info.Width;
+        public int Height => info.Height;
+        public SKColorType ColorType => info.ColorType;
+        public SKAlphaType AlphaType => info.AlphaType;
+        public int BytesPerPixel => info.BytesPerPixel;
+        public int RowBytes => info.RowBytes;
+        public int ByteCount => info.BytesSize;
+        public bool IsEmpty => info.IsEmpty;
+        public bool IsNull => Px.Length == 0;
+        public bool DrawsNothing => IsEmpty || IsNull;
+        public bool IsImmutable => immutable;
+        internal bool Opaque => info.AlphaType == SKAlphaType.Opaque;
+
+        public bool TryAllocPixels(SKImageInfo info)
+        {
+            if (info.Width < 0 || info.Height < 0 || (long)info.Width * info.Height > 64L * 1024 * 1024) return false;
+            this.info = info;
+            Px = new int[info.Width * info.Height];
+            if (Opaque) CanvasPal.Clear(Px, info.Width, info.Height, unchecked((int)0xFF000000));
+            return true;
+        }
+        public bool TryAllocPixels(SKImageInfo info, int rowBytes) => TryAllocPixels(info);
+        public bool TryAllocPixels(SKImageInfo info, SKBitmapAllocFlags flags) => TryAllocPixels(info);
+        public void Reset() { info = SKImageInfo.Empty; Px = new int[0]; }
+        public void SetImmutable() => immutable = true;
+        public void NotifyPixelsChanged() { }
+
+        public void Erase(SKColor color)
+        {
+            uint c = (uint)color;
+            if (Opaque) c |= 0xFF000000;
+            CanvasPal.Clear(Px, Width, Height, unchecked((int)c));
+        }
+        public void Erase(SKColor color, SKRectI rect)
+        {
+            using (SKCanvas cv = new SKCanvas(this))
+            {
+                cv.ClipRect(rect);
+                cv.Clear(color);
+            }
+        }
+
+        public SKColor GetPixel(int x, int y)
+        {
+            if (x < 0 || y < 0 || x >= Width || y >= Height) return SKColor.Empty;
+            return new SKColor(CanvasPal.Unpremul(Px[y * Width + x]));
+        }
+
+        public void SetPixel(int x, int y, SKColor color)
+        {
+            if (x < 0 || y < 0 || x >= Width || y >= Height) return;
+            uint c = (uint)color;
+            if (Opaque) c |= 0xFF000000;
+            Px[y * Width + x] = CanvasPal.Premul(c);
+        }
+
+        /// <summary>Unpremultiplied colours, row by row.</summary>
+        public SKColor[] Pixels
+        {
+            get
+            {
+                int[] argb = new int[Px.Length];
+                CanvasPal.ToArgb(Px, argb, Px.Length);
+                SKColor[] r = new SKColor[argb.Length];
+                for (int i = 0; i < r.Length; i++) r[i] = new SKColor((uint)argb[i]);
+                return r;
+            }
+            set
+            {
+                if (value == null) throw new ArgumentNullException(nameof(value));
+                int[] argb = new int[Math.Min(value.Length, Px.Length)];
+                for (int i = 0; i < argb.Length; i++) argb[i] = unchecked((int)(uint)value[i]);
+                CanvasPal.FromArgb(argb, Px, argb.Length);
+            }
+        }
+
+        /// <summary>The pixel bytes in the bitmap's colour type (Bgra8888 or
+        /// Rgba8888, premultiplied unless the alpha type says otherwise).</summary>
+        public byte[] Bytes
+        {
+            get
+            {
+                int n = Px.Length;
+                byte[] b = new byte[n * 4];
+                bool unpremul = info.AlphaType == SKAlphaType.Unpremul;
+                int[] src = Px;
+                if (unpremul) { src = new int[n]; CanvasPal.ToArgb(Px, src, n); }
+                for (int i = 0; i < n; i++)
+                {
+                    uint p = (uint)src[i];
+                    byte r, g, bl, a;
+                    if (unpremul) { a = (byte)(p >> 24); r = (byte)(p >> 16); g = (byte)(p >> 8); bl = (byte)p; }
+                    else { r = (byte)p; g = (byte)(p >> 8); bl = (byte)(p >> 16); a = (byte)(p >> 24); }
+                    if (info.ColorType == SKColorType.Rgba8888) { b[i * 4] = r; b[i * 4 + 1] = g; b[i * 4 + 2] = bl; }
+                    else { b[i * 4] = bl; b[i * 4 + 1] = g; b[i * 4 + 2] = r; }
+                    b[i * 4 + 3] = a;
+                }
+                return b;
+            }
+        }
+
+        public bool CanCopyTo(SKColorType colorType) => colorType == SKColorType.Bgra8888 || colorType == SKColorType.Rgba8888;
+        public SKBitmap Copy() => Copy(ColorType);
+        public SKBitmap Copy(SKColorType colorType)
+        {
+            SKBitmap b = new SKBitmap(info.WithColorType(colorType));
+            Array.Copy(Px, b.Px, Px.Length);
+            return b;
+        }
+        public bool CopyTo(SKBitmap destination) => CopyTo(destination, ColorType);
+        public bool CopyTo(SKBitmap destination, SKColorType colorType)
+        {
+            if (destination == null) throw new ArgumentNullException(nameof(destination));
+            destination.TryAllocPixels(info.WithColorType(colorType));
+            Array.Copy(Px, destination.Px, Px.Length);
+            return true;
+        }
+        public bool ExtractSubset(SKBitmap destination, SKRectI subset)
+        {
+            if (destination == null) throw new ArgumentNullException(nameof(destination));
+            SKRectI r = SKRectI.Intersect(subset, SKRectI.Create(Width, Height));
+            if (r.IsEmpty) return false;
+            destination.TryAllocPixels(info.WithSize(r.Width, r.Height));
+            CanvasPal.CopyRect(Px, Width, Height, destination.Px, r.Width, r.Height, r.Left, r.Top, r.Width, r.Height, 0, 0);
+            return true;
+        }
+        public bool ExtractAlpha(SKBitmap destination) => ExtractAlpha(destination, out _);
+        public bool ExtractAlpha(SKBitmap destination, out SKPointI offset)
+        {
+            offset = SKPointI.Empty;
+            if (destination == null) throw new ArgumentNullException(nameof(destination));
+            destination.TryAllocPixels(new SKImageInfo(Width, Height, SKColorType.Alpha8));
+            for (int i = 0; i < Px.Length; i++) destination.Px[i] = (int)((uint)Px[i] & 0xFF000000) | 0;
+            return true;
+        }
+        public bool ExtractAlpha(SKBitmap destination, SKPaint paint) => ExtractAlpha(destination);
+        public bool ExtractAlpha(SKBitmap destination, SKPaint paint, out SKPointI offset) => ExtractAlpha(destination, out offset);
+
+        public static SKImageInfo DecodeBounds(Stream stream) => DecodeBounds(SKData.Create(stream).Bytes);
+        public static SKImageInfo DecodeBounds(SKData data) => DecodeBounds(data?.Bytes);
+        public static SKImageInfo DecodeBounds(string filename) => File.Exists(filename) ? DecodeBounds(File.ReadAllBytes(filename)) : SKImageInfo.Empty;
+        public static SKImageInfo DecodeBounds(byte[] buffer)
+        {
+            if (buffer == null) return SKImageInfo.Empty;
+            long i = CanvasPal.ImageInfo(buffer);
+            return i == 0 ? SKImageInfo.Empty : new SKImageInfo((int)(i & 0xFFFFF), (int)((i >> 20) & 0xFFFFF));
+        }
+
+        public static SKBitmap Decode(Stream stream) => stream == null ? throw new ArgumentNullException(nameof(stream)) : Decode(SKData.Create(stream).Bytes);
+        public static SKBitmap Decode(Stream stream, SKImageInfo bitmapInfo) => Decode(stream)?.Resize(bitmapInfo, SKFilterQuality.Medium);
+        public static SKBitmap Decode(SKData data) => data == null ? throw new ArgumentNullException(nameof(data)) : Decode(data.Bytes);
+        public static SKBitmap Decode(SKData data, SKImageInfo bitmapInfo) => Decode(data)?.Resize(bitmapInfo, SKFilterQuality.Medium);
+        public static SKBitmap Decode(string filename) => File.Exists(filename) ? Decode(File.ReadAllBytes(filename)) : null;
+        public static SKBitmap Decode(string filename, SKImageInfo bitmapInfo) => Decode(filename)?.Resize(bitmapInfo, SKFilterQuality.Medium);
+        public static SKBitmap Decode(byte[] buffer, SKImageInfo bitmapInfo) => Decode(buffer)?.Resize(bitmapInfo, SKFilterQuality.Medium);
+        public static SKBitmap Decode(byte[] buffer)
+        {
+            if (buffer == null) throw new ArgumentNullException(nameof(buffer));
+            long i = CanvasPal.ImageInfo(buffer);
+            if (i == 0) return null;
+            int w = (int)(i & 0xFFFFF), h = (int)((i >> 20) & 0xFFFFF);
+            SKBitmap b = new SKBitmap(new SKImageInfo(w, h));
+            CanvasPal.ImageDecode(buffer, 0, b.Px);
+            return b;
+        }
+
+        public SKBitmap Resize(SKImageInfo info, SKFilterQuality quality) => Scaled(info.Width, info.Height, quality == SKFilterQuality.None ? 0 : quality == SKFilterQuality.High ? 2 : 1);
+        public SKBitmap Resize(SKSizeI size, SKFilterQuality quality) => Scaled(size.Width, size.Height, quality == SKFilterQuality.None ? 0 : quality == SKFilterQuality.High ? 2 : 1);
+        public SKBitmap Resize(SKImageInfo info, SKSamplingOptions sampling) => Scaled(info.Width, info.Height, sampling.Quality);
+        public SKBitmap Resize(SKSizeI size, SKSamplingOptions sampling) => Scaled(size.Width, size.Height, sampling.Quality);
+        SKBitmap Scaled(int w, int h, int quality)
+        {
+            if (w <= 0 || h <= 0) return null;
+            SKBitmap b = new SKBitmap(info.WithSize(w, h));
+            CanvasPal.DrawImage(b.Px, w, h, Px, Width, Height, new float[] { 0, 0, Width, Height, 0, 0, w, h }, null, 1, quality, 1, null);
+            return b;
+        }
+        public bool ScalePixels(SKBitmap destination, SKFilterQuality quality)
+        {
+            if (destination == null) throw new ArgumentNullException(nameof(destination));
+            CanvasPal.DrawImage(destination.Px, destination.Width, destination.Height, Px, Width, Height, new float[] { 0, 0, Width, Height, 0, 0, destination.Width, destination.Height }, null, 1, quality == SKFilterQuality.None ? 0 : 1, 1, null);
+            return true;
+        }
+        public bool ScalePixels(SKBitmap destination, SKSamplingOptions sampling) => ScalePixels(destination, sampling.Quality == 0 ? SKFilterQuality.None : SKFilterQuality.Medium);
+
+        public static SKBitmap FromImage(SKImage image)
+        {
+            if (image == null) throw new ArgumentNullException(nameof(image));
+            SKBitmap b = new SKBitmap(image.Info);
+            Array.Copy(image.Px, b.Px, b.Px.Length);
+            return b;
+        }
+
+        internal static int Format(SKEncodedImageFormat f) => f == SKEncodedImageFormat.Bmp ? 1 : f == SKEncodedImageFormat.Jpeg ? 3 : 2;
+
+        public SKData Encode(SKEncodedImageFormat format, int quality) => SKData.Wrap(CanvasPal.ImageEncode(Px, Width, Height, Format(format), quality));
+        public bool Encode(Stream dst, SKEncodedImageFormat format, int quality)
+        {
+            if (dst == null) throw new ArgumentNullException(nameof(dst));
+            byte[] b = CanvasPal.ImageEncode(Px, Width, Height, Format(format), quality);
+            dst.Write(b, 0, b.Length);
+            return b.Length > 0;
+        }
+
+        public SKShader ToShader() => SKShader.CreateBitmap(this);
+        public SKShader ToShader(SKShaderTileMode tmx, SKShaderTileMode tmy) => SKShader.CreateBitmap(this, tmx, tmy);
+        public SKShader ToShader(SKShaderTileMode tmx, SKShaderTileMode tmy, SKMatrix localMatrix) => SKShader.CreateBitmap(this, tmx, tmy, localMatrix);
+        public SKShader ToShader(SKShaderTileMode tmx, SKShaderTileMode tmy, SKSamplingOptions sampling) => SKShader.Image(Px, Width, Height, tmx, tmy, sampling.Quality, SKMatrix.Identity);
+        public SKShader ToShader(SKShaderTileMode tmx, SKShaderTileMode tmy, SKFilterQuality quality) => SKShader.Image(Px, Width, Height, tmx, tmy, quality == SKFilterQuality.None ? 0 : 1, SKMatrix.Identity);
+        public SKShader ToShader(SKShaderTileMode tmx, SKShaderTileMode tmy, SKSamplingOptions sampling, SKMatrix localMatrix) => SKShader.Image(Px, Width, Height, tmx, tmy, sampling.Quality, localMatrix);
+        public SKShader ToShader(SKShaderTileMode tmx, SKShaderTileMode tmy, SKFilterQuality quality, SKMatrix localMatrix) => SKShader.Image(Px, Width, Height, tmx, tmy, quality == SKFilterQuality.None ? 0 : 1, localMatrix);
+    }
+
+    public sealed class SKImage : SKObject
+    {
+        internal int[] Px;
+        readonly SKImageInfo info;
+        readonly byte[] encoded;
+        static uint ids;
+
+        SKImage(int[] px, SKImageInfo info, byte[] encoded) { Px = px; this.info = info; this.encoded = encoded; UniqueId = ++ids; }
+
+        public int Width => info.Width;
+        public int Height => info.Height;
+        public uint UniqueId { get; }
+        public SKAlphaType AlphaType => info.AlphaType;
+        public SKColorType ColorType => info.ColorType;
+        public bool IsAlphaOnly => info.ColorType == SKColorType.Alpha8;
+        public SKData EncodedData => encoded == null ? null : SKData.CreateCopy(encoded);
+        public SKImageInfo Info => info;
+        public bool IsTextureBacked => false;
+        public bool IsLazyGenerated => false;
+
+        public static SKImage Create(SKImageInfo info) => new SKImage(new int[info.Width * info.Height], info, null);
+        public static SKImage FromBitmap(SKBitmap bitmap)
+        {
+            if (bitmap == null) throw new ArgumentNullException(nameof(bitmap));
+            return new SKImage((int[])bitmap.Px.Clone(), bitmap.Info, null);
+        }
+        internal static SKImage FromPixels(int[] px, int w, int h) => new SKImage(px, new SKImageInfo(w, h), null);
+
+        public static SKImage FromEncodedData(byte[] data)
+        {
+            SKBitmap b = data == null ? null : SKBitmap.Decode(data);
+            return b == null ? null : new SKImage(b.Px, b.Info, (byte[])data.Clone());
+        }
+        public static SKImage FromEncodedData(SKData data) => data == null ? null : FromEncodedData(data.Bytes);
+        public static SKImage FromEncodedData(SKData data, SKRectI subset) => FromEncodedData(data)?.Subset(subset);
+        public static SKImage FromEncodedData(Stream data) => data == null ? null : FromEncodedData(SKData.Create(data).Bytes);
+        public static SKImage FromEncodedData(string filename) => File.Exists(filename) ? FromEncodedData(File.ReadAllBytes(filename)) : null;
+
+        public static SKImage FromPixelCopy(SKImageInfo info, byte[] pixels) => FromPixelCopy(info, pixels, info.RowBytes);
+        public static SKImage FromPixelCopy(SKImageInfo info, byte[] pixels, int rowBytes)
+        {
+            if (pixels == null) throw new ArgumentNullException(nameof(pixels));
+            int n = info.Width * info.Height;
+            int[] argb = new int[n];
+            bool rgba = info.ColorType == SKColorType.Rgba8888;
+            for (int y = 0; y < info.Height; y++)
+                for (int x = 0; x < info.Width; x++)
+                {
+                    int o = y * rowBytes + x * 4;
+                    if (o + 3 >= pixels.Length) break;
+                    byte c0 = pixels[o], c1 = pixels[o + 1], c2 = pixels[o + 2], a = pixels[o + 3];
+                    byte r = rgba ? c0 : c2, b = rgba ? c2 : c0;
+                    argb[y * info.Width + x] = a << 24 | r << 16 | c1 << 8 | b;
+                }
+            int[] px = new int[n];
+            if (info.AlphaType == SKAlphaType.Unpremul) CanvasPal.FromArgb(argb, px, n);
+            else
+                for (int i = 0; i < n; i++)
+                {
+                    uint p = (uint)argb[i];
+                    px[i] = (int)((p & 0xFF000000) | (p & 0xFF) << 16 | (p & 0xFF00) | (p >> 16) & 0xFF);
+                }
+            return new SKImage(px, info, null);
+        }
+        public static SKImage FromPixelCopy(SKImageInfo info, Stream pixels) => FromPixelCopy(info, SKData.Create(pixels).Bytes);
+        public static SKImage FromPixelCopy(SKImageInfo info, Stream pixels, int rowBytes) => FromPixelCopy(info, SKData.Create(pixels).Bytes, rowBytes);
+        public static SKImage FromPixels(SKImageInfo info, SKData data) => FromPixelCopy(info, data.Bytes);
+        public static SKImage FromPixels(SKImageInfo info, SKData data, int rowBytes) => FromPixelCopy(info, data.Bytes, rowBytes);
+
+        public SKData Encode() => encoded != null ? SKData.CreateCopy(encoded) : Encode(SKEncodedImageFormat.Png, 100);
+        public SKData Encode(SKEncodedImageFormat format, int quality) => SKData.Wrap(CanvasPal.ImageEncode(Px, Width, Height, SKBitmap.Format(format), quality));
+
+        public SKImage Subset(SKRectI subset)
+        {
+            SKRectI r = SKRectI.Intersect(subset, SKRectI.Create(Width, Height));
+            if (r.IsEmpty) return null;
+            int[] px = new int[r.Width * r.Height];
+            CanvasPal.CopyRect(Px, Width, Height, px, r.Width, r.Height, r.Left, r.Top, r.Width, r.Height, 0, 0);
+            return new SKImage(px, info.WithSize(r.Width, r.Height), null);
+        }
+        public SKImage ToRasterImage() => this;
+        public SKImage ToRasterImage(bool ensurePixelData) => this;
+
+        public SKShader ToShader() => SKShader.CreateImage(this);
+        public SKShader ToShader(SKShaderTileMode tileX, SKShaderTileMode tileY) => SKShader.CreateImage(this, tileX, tileY);
+        public SKShader ToShader(SKShaderTileMode tileX, SKShaderTileMode tileY, SKMatrix localMatrix) => SKShader.CreateImage(this, tileX, tileY, localMatrix);
+        public SKShader ToShader(SKShaderTileMode tileX, SKShaderTileMode tileY, SKSamplingOptions sampling) => SKShader.CreateImage(this, tileX, tileY, sampling);
+        public SKShader ToShader(SKShaderTileMode tileX, SKShaderTileMode tileY, SKFilterQuality quality) => SKShader.CreateImage(this, tileX, tileY, quality);
+        public SKShader ToShader(SKShaderTileMode tileX, SKShaderTileMode tileY, SKSamplingOptions sampling, SKMatrix localMatrix) => SKShader.CreateImage(this, tileX, tileY, sampling, localMatrix);
+        public SKShader ToShader(SKShaderTileMode tileX, SKShaderTileMode tileY, SKFilterQuality quality, SKMatrix localMatrix) => SKShader.CreateImage(this, tileX, tileY, quality, localMatrix);
+        public SKShader ToRawShader() => ToShader();
+        public SKShader ToRawShader(SKShaderTileMode tileX, SKShaderTileMode tileY) => ToShader(tileX, tileY);
+        public SKShader ToRawShader(SKShaderTileMode tileX, SKShaderTileMode tileY, SKMatrix localMatrix) => ToShader(tileX, tileY, localMatrix);
+
+        public SKImage ApplyImageFilter(SKImageFilter filter, SKRectI subset, SKRectI clipBounds, out SKRectI outSubset, out SKPointI outOffset)
+        {
+            int[] px = (int[])Px.Clone();
+            filter?.Apply(px, Width, Height, 1f);
+            outSubset = SKRectI.Create(Width, Height);
+            outOffset = SKPointI.Empty;
+            return new SKImage(px, info, null);
+        }
+    }
+
+    public class SKSurface : SKObject
+    {
+        readonly SKBitmap bitmap;
+        readonly SKCanvas canvas;
+
+        SKSurface(SKBitmap b) { bitmap = b; canvas = new SKCanvas(b) { Owner = this }; }
+
+        public SKCanvas Canvas => canvas;
+        public SKSurfaceProperties SurfaceProperties { get; } = new SKSurfaceProperties(SKPixelGeometry.Unknown);
+        internal SKBitmap Bitmap => bitmap;
+
+        public static SKSurface Create(SKImageInfo info)
+        {
+            if (info.Width <= 0 || info.Height <= 0) return null;
+            SKBitmap b = new SKBitmap();
+            return b.TryAllocPixels(info) ? new SKSurface(b) : null;
+        }
+        public static SKSurface Create(SKImageInfo info, int rowBytes) => Create(info);
+        public static SKSurface Create(SKImageInfo info, SKSurfaceProperties props) => Create(info);
+        public static SKSurface Create(SKImageInfo info, int rowBytes, SKSurfaceProperties props) => Create(info);
+        public static SKSurface CreateNull(int width, int height) => Create(new SKImageInfo(width, height));
+        /// <summary>A surface over an existing bitmap's pixels (RustBCL addition, also how SKCanvas(SKBitmap) works).</summary>
+        internal static SKSurface Over(SKBitmap b) => new SKSurface(b);
+
+        public SKImage Snapshot() => SKImage.FromBitmap(bitmap);
+        public SKImage Snapshot(SKRectI bounds) => Snapshot().Subset(bounds);
+        public void Draw(SKCanvas canvas, float x, float y, SKPaint paint)
+        {
+            if (canvas == null) throw new ArgumentNullException(nameof(canvas));
+            canvas.DrawBitmap(bitmap, x, y, paint);
+        }
+        public void Flush() { }
+        public void Flush(bool submit, bool synchronous = false) { }
+    }
+
+    public sealed class SKSurfaceProperties : SKObject
+    {
+        public SKSurfaceProperties(SKPixelGeometry pixelGeometry) { PixelGeometry = pixelGeometry; }
+        public SKSurfaceProperties(uint flags, SKPixelGeometry pixelGeometry) { PixelGeometry = pixelGeometry; Flags = (SKSurfacePropsFlags)flags; }
+        public SKSurfaceProperties(SKSurfacePropsFlags flags, SKPixelGeometry pixelGeometry) { PixelGeometry = pixelGeometry; Flags = flags; }
+        public SKSurfacePropsFlags Flags { get; }
+        public SKPixelGeometry PixelGeometry { get; }
+        public bool IsUseDeviceIndependentFonts => (Flags & SKSurfacePropsFlags.UseDeviceIndependentFonts) != 0;
+    }
+
+    public class SKCanvas : SKObject
+    {
+        sealed class State
+        {
+            internal SKMatrix Matrix;
+            internal byte[] Mask;
+            internal SKRect ClipBounds;
+            internal int[] Layer;          // SaveLayer: the layer this state started
+            internal int[] LayerParent;
+            internal SKPaint LayerPaint;
+        }
+
+        readonly SKBitmap target;
+        int[] px;
+        SKMatrix matrix = SKMatrix.Identity;
+        byte[] mask;
+        SKRect clipBounds;
+        readonly Stack<State> saved = new Stack<State>();
+        internal SKSurface Owner;
+
+        public SKCanvas(SKBitmap bitmap)
+        {
+            target = bitmap ?? throw new ArgumentNullException(nameof(bitmap));
+            px = bitmap.Px;
+            clipBounds = SKRect.Create(bitmap.Width, bitmap.Height);
+        }
+
+        int W => target.Width;
+        int H => target.Height;
+
+        public SKSurface Surface => Owner;
+        public SKMatrix TotalMatrix => matrix;
+        public int SaveCount => saved.Count + 1;
+        public SKRect LocalClipBounds
+        {
+            get
+            {
+                if (!matrix.TryInvert(out SKMatrix inv)) return SKRect.Empty;
+                return inv.MapRect(clipBounds);
+            }
+        }
+        public SKRectI DeviceClipBounds => SKRectI.Ceiling(clipBounds);
+        public bool IsClipEmpty => clipBounds.Width <= 0 || clipBounds.Height <= 0;
+        public bool IsClipRect => true;
+        public bool GetLocalClipBounds(out SKRect bounds) { bounds = LocalClipBounds; return !IsClipEmpty; }
+        public bool GetDeviceClipBounds(out SKRectI bounds) { bounds = DeviceClipBounds; return !IsClipEmpty; }
+        public bool QuickReject(SKRect rect) => !matrix.MapRect(rect).IntersectsWith(clipBounds);
+        public bool QuickReject(SKPath path) => path == null || QuickReject(path.Bounds);
+        public void Discard() { }
+        public void Flush() { }
+
+        public int Save()
+        {
+            saved.Push(new State { Matrix = matrix, Mask = mask, ClipBounds = clipBounds });
+            return saved.Count;
+        }
+
+        public int SaveLayer(SKRect limit, SKPaint paint) => SaveLayer(paint);
+        public int SaveLayer() => SaveLayer(null);
+        public int SaveLayer(SKPaint paint)
+        {
+            int[] layer = new int[W * H];
+            saved.Push(new State { Matrix = matrix, Mask = mask, ClipBounds = clipBounds, Layer = layer, LayerParent = px, LayerPaint = paint });
+            px = layer;
+            return saved.Count;
+        }
+
+        public void Restore()
+        {
+            if (saved.Count == 0) return;
+            State s = saved.Pop();
+            if (s.Layer != null)
+            {
+                // Composite the layer onto its parent with the layer paint's alpha, blend and filters.
+                int[] layer = px;
+                px = s.LayerParent;
+                SKPaint p = s.LayerPaint;
+                if (p?.ImageFilter != null) p.ImageFilter.Apply(layer, W, H, Scale());
+                if (p?.ColorFilter != null) CanvasPal.ColorMatrix(layer, layer.Length, SKColorFilter.ToEngine(p.ColorFilter.Matrix));
+                float opacity = p == null ? 1f : p.Color.Alpha / 255f;
+                int blend = p == null ? 3 : (int)p.BlendMode;
+                CanvasPal.DrawImage(px, W, H, layer, W, H, new float[] { 0, 0, W, H, 0, 0, W, H }, null, opacity, 0, blend, s.Mask);
+            }
+            matrix = s.Matrix; mask = s.Mask; clipBounds = s.ClipBounds;
+        }
+
+        public void RestoreToCount(int count)
+        {
+            while (saved.Count >= Math.Max(1, count) && saved.Count > 0) Restore();
+        }
+
+        public void Translate(float dx, float dy) => matrix = matrix.PreConcat(SKMatrix.CreateTranslation(dx, dy));
+        public void Translate(SKPoint point) => Translate(point.X, point.Y);
+        public void Scale(float s) => Scale(s, s);
+        public void Scale(float sx, float sy) => matrix = matrix.PreConcat(SKMatrix.CreateScale(sx, sy));
+        public void Scale(SKPoint size) => Scale(size.X, size.Y);
+        public void Scale(float sx, float sy, float px, float py) => matrix = matrix.PreConcat(SKMatrix.CreateScale(sx, sy, px, py));
+        public void RotateDegrees(float degrees) => matrix = matrix.PreConcat(SKMatrix.CreateRotationDegrees(degrees));
+        public void RotateRadians(float radians) => matrix = matrix.PreConcat(SKMatrix.CreateRotation(radians));
+        public void RotateDegrees(float degrees, float px, float py) => matrix = matrix.PreConcat(SKMatrix.CreateRotationDegrees(degrees, px, py));
+        public void RotateRadians(float radians, float px, float py) => matrix = matrix.PreConcat(SKMatrix.CreateRotation(radians, px, py));
+        public void Skew(float sx, float sy) => matrix = matrix.PreConcat(SKMatrix.CreateSkew(sx, sy));
+        public void Skew(SKPoint skew) => Skew(skew.X, skew.Y);
+        public void Concat(ref SKMatrix m) => matrix = matrix.PreConcat(m);
+        public void ResetMatrix() => matrix = SKMatrix.Identity;
+        public void SetMatrix(SKMatrix matrix) => this.matrix = matrix;
+        public void SetMatrix(ref SKMatrix matrix) => this.matrix = matrix;
+
+        float Scale() => (float)Math.Sqrt(Math.Abs(matrix.ScaleX * matrix.ScaleY - matrix.SkewX * matrix.SkewY));
+
+        void Clip(float[] path, bool evenOdd, SKClipOperation op, bool aa)
+        {
+            float[] xf = matrix.ToXf();
+            int combine = op == SKClipOperation.Difference ? 4 : 1;
+            mask = CanvasPal.Mask(W, H, mask, path, evenOdd, xf, aa, combine);
+            if (op == SKClipOperation.Intersect)
+            {
+                float[] b = CanvasPal.PathBounds(CanvasPal.PathTransform(path, xf));
+                clipBounds = SKRect.Intersect(clipBounds, SKRect.Create(b[0], b[1], b[2], b[3]));
+            }
+        }
+
+        public void ClipRect(SKRect rect, SKClipOperation operation = SKClipOperation.Intersect, bool antialias = false) =>
+            Clip(new float[] { 7, rect.Left, rect.Top, rect.Width, rect.Height }, false, operation, antialias);
+        public void ClipRoundRect(SKRoundRect rect, SKClipOperation operation = SKClipOperation.Intersect, bool antialias = false)
+        {
+            if (rect == null) throw new ArgumentNullException(nameof(rect));
+            Clip(rect.Commands, false, operation, antialias);
+        }
+        public void ClipPath(SKPath path, SKClipOperation operation = SKClipOperation.Intersect, bool antialias = false)
+        {
+            if (path == null) throw new ArgumentNullException(nameof(path));
+            Clip(path.Commands, path.EvenOdd, operation, antialias);
+        }
+        public void ClipRegion(SKRegion region, SKClipOperation operation = SKClipOperation.Intersect)
+        {
+            if (region == null) throw new ArgumentNullException(nameof(region));
+            SKMatrix keep = matrix;
+            matrix = SKMatrix.Identity;
+            Clip(region.Path.Commands, false, operation, false);
+            matrix = keep;
+        }
+
+        // ---- the drawing core ------------------------------------------------
+
+        void Shape(float[] path, bool evenOdd, SKPaint paint, bool forceFill = false)
+        {
+            if (paint == null) throw new ArgumentNullException(nameof(paint));
+            float[] xf = matrix.ToXf();
+            bool layered = paint.MaskFilter != null && paint.MaskFilter.Sigma > 0 || paint.ImageFilter != null;
+            int[] dst = px;
+            byte[] m = mask;
+            if (layered) { dst = new int[W * H]; m = null; }
+            paint.Build(out float[] pf, out int[] colors, out int[] image);
+            SKPaintStyle style = forceFill ? SKPaintStyle.Fill : paint.Style;
+            if (style == SKPaintStyle.Fill || style == SKPaintStyle.StrokeAndFill)
+                CanvasPal.Fill(dst, W, H, path, evenOdd, xf, pf, colors, image, m);
+            if (style == SKPaintStyle.Stroke || style == SKPaintStyle.StrokeAndFill)
+                CanvasPal.Stroke(dst, W, H, path, xf, pf, colors, image, paint.StrokeRecord(), m);
+            if (layered) Composite(dst, paint);
+        }
+
+        void Composite(int[] layer, SKPaint paint)
+        {
+            if (paint.MaskFilter != null && paint.MaskFilter.Sigma > 0)
+            {
+                float s = paint.MaskFilter.Sigma * (paint.MaskFilter.RespectCtm ? Scale() : 1f);
+                int[] sharp = paint.MaskFilter.Style == SKBlurStyle.Solid || paint.MaskFilter.Style == SKBlurStyle.Outer ? (int[])layer.Clone() : null;
+                CanvasPal.Blur(layer, W, H, s, s);
+                if (paint.MaskFilter.Style == SKBlurStyle.Solid)
+                    CanvasPal.DrawImage(layer, W, H, sharp, W, H, new float[] { 0, 0, W, H, 0, 0, W, H }, null, 1, 0, 3, null);
+                else if (paint.MaskFilter.Style == SKBlurStyle.Outer)
+                    CanvasPal.DrawImage(layer, W, H, sharp, W, H, new float[] { 0, 0, W, H, 0, 0, W, H }, null, 1, 0, 8, null);
+                else if (paint.MaskFilter.Style == SKBlurStyle.Inner)
+                {
+                    // keep the blur only inside the original shape: approximated as the normal blur
+                }
+            }
+            paint.ImageFilter?.Apply(layer, W, H, Scale());
+            CanvasPal.DrawImage(px, W, H, layer, W, H, new float[] { 0, 0, W, H, 0, 0, W, H }, null, 1, 0, 3, mask);
+        }
+
+        public void Clear() => Clear(SKColors.Transparent);
+        public void Clear(SKColorF color) => Clear((SKColor)color);
+        public void Clear(SKColor color)
+        {
+            uint c = (uint)color;
+            if (target.Opaque && px == target.Px) c |= 0xFF000000;
+            if (mask == null) { CanvasPal.Clear(px, W, H, unchecked((int)c)); return; }
+            CanvasPal.Fill(px, W, H, new float[] { 7, 0, 0, W, H }, false, null, new float[] { 0, 0, 1, 0, 1, 1 }, new int[] { unchecked((int)c) }, null, mask);
+        }
+
+        public void DrawColor(SKColor color, SKBlendMode mode = SKBlendMode.Src) =>
+            CanvasPal.Fill(px, W, H, new float[] { 7, 0, 0, W, H }, false, null, new float[] { 0, 0, (int)mode, 0, 1, 1 }, new int[] { unchecked((int)(uint)color) }, null, mask);
+        public void DrawColor(SKColorF color, SKBlendMode mode = SKBlendMode.Src) => DrawColor((SKColor)color, mode);
+
+        public void DrawPaint(SKPaint paint)
+        {
+            if (!matrix.TryInvert(out SKMatrix inv)) return;
+            SKRect r = inv.MapRect(SKRect.Create(W, H));
+            Shape(new float[] { 7, r.Left, r.Top, r.Width, r.Height }, false, paint, true);
+        }
+
+        public void DrawLine(SKPoint p0, SKPoint p1, SKPaint paint) => DrawLine(p0.X, p0.Y, p1.X, p1.Y, paint);
+        public void DrawLine(float x0, float y0, float x1, float y1, SKPaint paint)
+        {
+            if (paint == null) throw new ArgumentNullException(nameof(paint));
+            SKPaintStyle keep = paint.Style;
+            paint.Style = SKPaintStyle.Stroke;
+            try { Shape(new float[] { 0, x0, y0, 1, x1, y1 }, false, paint); }
+            finally { paint.Style = keep; }
+        }
+
+        public void DrawRect(float x, float y, float w, float h, SKPaint paint) => Shape(new float[] { 7, x, y, w, h }, false, paint);
+        public void DrawRect(SKRect rect, SKPaint paint) => DrawRect(rect.Left, rect.Top, rect.Width, rect.Height, paint);
+        public void DrawRoundRect(SKRoundRect rect, SKPaint paint)
+        {
+            if (rect == null) throw new ArgumentNullException(nameof(rect));
+            Shape(rect.Commands, false, paint);
+        }
+        public void DrawRoundRect(float x, float y, float w, float h, float rx, float ry, SKPaint paint) => Shape(new float[] { 8, x, y, w, h, rx, ry }, false, paint);
+        public void DrawRoundRect(SKRect rect, float rx, float ry, SKPaint paint) => DrawRoundRect(rect.Left, rect.Top, rect.Width, rect.Height, rx, ry, paint);
+        public void DrawRoundRect(SKRect rect, SKSize r, SKPaint paint) => DrawRoundRect(rect, r.Width, r.Height, paint);
+        public void DrawRoundRectDifference(SKRoundRect outer, SKRoundRect inner, SKPaint paint)
+        {
+            float[] o = outer.Commands, i = inner.Commands;
+            float[] both = new float[o.Length + i.Length];
+            Array.Copy(o, both, o.Length);
+            Array.Copy(i, 0, both, o.Length, i.Length);
+            Shape(both, true, paint, true);
+        }
+        public void DrawOval(float cx, float cy, float rx, float ry, SKPaint paint) => Shape(new float[] { 5, cx - rx, cy - ry, 2 * rx, 2 * ry }, false, paint);
+        public void DrawOval(SKPoint c, SKSize r, SKPaint paint) => DrawOval(c.X, c.Y, r.Width, r.Height, paint);
+        public void DrawOval(SKRect rect, SKPaint paint) => Shape(new float[] { 5, rect.Left, rect.Top, rect.Width, rect.Height }, false, paint);
+        public void DrawCircle(float cx, float cy, float radius, SKPaint paint) => Shape(new float[] { 9, cx, cy, radius }, false, paint);
+        public void DrawCircle(SKPoint c, float radius, SKPaint paint) => DrawCircle(c.X, c.Y, radius, paint);
+        public void DrawArc(SKRect oval, float startAngle, float sweepAngle, bool useCenter, SKPaint paint)
+        {
+            float[] p = useCenter
+                ? new float[] { 12, oval.Left, oval.Top, oval.Width, oval.Height, startAngle, sweepAngle }
+                : new float[] { 6, oval.Left, oval.Top, oval.Width, oval.Height, startAngle, sweepAngle, 0 };
+            Shape(p, false, paint);
+        }
+        public void DrawPath(SKPath path, SKPaint paint)
+        {
+            if (path == null) throw new ArgumentNullException(nameof(path));
+            Shape(path.Commands, path.EvenOdd, paint);
+        }
+        public void DrawRegion(SKRegion region, SKPaint paint)
+        {
+            if (region == null) throw new ArgumentNullException(nameof(region));
+            DrawPath(region.Path, paint);
+        }
+
+        public void DrawPoints(SKPointMode mode, SKPoint[] points, SKPaint paint)
+        {
+            if (points == null) throw new ArgumentNullException(nameof(points));
+            if (paint == null) throw new ArgumentNullException(nameof(paint));
+            if (mode == SKPointMode.Points)
+            {
+                float r = Math.Max(paint.StrokeWidth, 1f) / 2f;
+                foreach (SKPoint p in points)
+                    if (paint.StrokeCap == SKStrokeCap.Round) Shape(new float[] { 9, p.X, p.Y, r }, false, paint, true);
+                    else Shape(new float[] { 7, p.X - r, p.Y - r, 2 * r, 2 * r }, false, paint, true);
+                return;
+            }
+            PathBuffer b = new PathBuffer();
+            if (mode == SKPointMode.Lines)
+                for (int i = 0; i + 1 < points.Length; i += 2) { b.MoveTo(points[i].X, points[i].Y); b.LineTo(points[i + 1].X, points[i + 1].Y); }
+            else
+                for (int i = 0; i < points.Length; i++) { if (i == 0) b.MoveTo(points[i].X, points[i].Y); else b.LineTo(points[i].X, points[i].Y); }
+            SKPaintStyle keep = paint.Style;
+            paint.Style = SKPaintStyle.Stroke;
+            try { Shape(b.ToArray(), false, paint); }
+            finally { paint.Style = keep; }
+        }
+        public void DrawPoint(SKPoint p, SKPaint paint) => DrawPoints(SKPointMode.Points, new[] { p }, paint);
+        public void DrawPoint(float x, float y, SKPaint paint) => DrawPoint(new SKPoint(x, y), paint);
+        public void DrawPoint(SKPoint p, SKColor color) => DrawPoint(p, new SKPaint { Color = color });
+        public void DrawPoint(float x, float y, SKColor color) => DrawPoint(new SKPoint(x, y), color);
+
+        // ---- images ------------------------------------------------------
+
+        void Pixels(int[] src, int sw, int sh, SKRect s, SKRect d, SKPaint paint, int quality)
+        {
+            float[] xf = matrix.ToXf();
+            float opacity = paint == null ? 1f : paint.Color.Alpha / 255f;
+            int blend = paint == null ? 3 : (int)paint.BlendMode;
+            if (paint?.ColorFilter != null)
+            {
+                src = (int[])src.Clone();
+                CanvasPal.ColorMatrix(src, src.Length, SKColorFilter.ToEngine(paint.ColorFilter.Matrix));
+            }
+            if (quality < 0) quality = paint == null || paint.FilterQuality == SKFilterQuality.None ? 0 : paint.FilterQuality == SKFilterQuality.High ? 2 : 1;
+            bool layered = paint != null && (paint.MaskFilter != null && paint.MaskFilter.Sigma > 0 || paint.ImageFilter != null);
+            float[] rects = { s.Left, s.Top, s.Width, s.Height, d.Left, d.Top, d.Width, d.Height };
+            if (!layered) { CanvasPal.DrawImage(px, W, H, src, sw, sh, rects, xf, opacity, quality, blend, mask); return; }
+            int[] layer = new int[W * H];
+            CanvasPal.DrawImage(layer, W, H, src, sw, sh, rects, xf, opacity, quality, 3, null);
+            Composite(layer, paint);
+        }
+
+        public void DrawImage(SKImage image, SKPoint p, SKPaint paint = null) => DrawImage(image, p.X, p.Y, paint);
+        public void DrawImage(SKImage image, SKPoint p, SKSamplingOptions sampling, SKPaint paint = null) => DrawImage(image, p.X, p.Y, sampling, paint);
+        public void DrawImage(SKImage image, float x, float y, SKPaint paint = null)
+        {
+            if (image == null) throw new ArgumentNullException(nameof(image));
+            Pixels(image.Px, image.Width, image.Height, SKRect.Create(image.Width, image.Height), SKRect.Create(x, y, image.Width, image.Height), paint, -1);
+        }
+        public void DrawImage(SKImage image, float x, float y, SKSamplingOptions sampling, SKPaint paint = null)
+        {
+            if (image == null) throw new ArgumentNullException(nameof(image));
+            Pixels(image.Px, image.Width, image.Height, SKRect.Create(image.Width, image.Height), SKRect.Create(x, y, image.Width, image.Height), paint, sampling.Quality);
+        }
+        public void DrawImage(SKImage image, SKRect dest, SKPaint paint = null)
+        {
+            if (image == null) throw new ArgumentNullException(nameof(image));
+            Pixels(image.Px, image.Width, image.Height, SKRect.Create(image.Width, image.Height), dest, paint, -1);
+        }
+        public void DrawImage(SKImage image, SKRect dest, SKSamplingOptions sampling, SKPaint paint = null)
+        {
+            if (image == null) throw new ArgumentNullException(nameof(image));
+            Pixels(image.Px, image.Width, image.Height, SKRect.Create(image.Width, image.Height), dest, paint, sampling.Quality);
+        }
+        public void DrawImage(SKImage image, SKRect source, SKRect dest, SKPaint paint = null)
+        {
+            if (image == null) throw new ArgumentNullException(nameof(image));
+            Pixels(image.Px, image.Width, image.Height, source, dest, paint, -1);
+        }
+        public void DrawImage(SKImage image, SKRect source, SKRect dest, SKSamplingOptions sampling, SKPaint paint = null)
+        {
+            if (image == null) throw new ArgumentNullException(nameof(image));
+            Pixels(image.Px, image.Width, image.Height, source, dest, paint, sampling.Quality);
+        }
+
+        public void DrawBitmap(SKBitmap bitmap, SKPoint p, SKPaint paint = null) => DrawBitmap(bitmap, p.X, p.Y, paint);
+        public void DrawBitmap(SKBitmap bitmap, float x, float y, SKPaint paint = null)
+        {
+            if (bitmap == null) throw new ArgumentNullException(nameof(bitmap));
+            Pixels(bitmap.Px, bitmap.Width, bitmap.Height, SKRect.Create(bitmap.Width, bitmap.Height), SKRect.Create(x, y, bitmap.Width, bitmap.Height), paint, -1);
+        }
+        public void DrawBitmap(SKBitmap bitmap, SKRect dest, SKPaint paint = null)
+        {
+            if (bitmap == null) throw new ArgumentNullException(nameof(bitmap));
+            Pixels(bitmap.Px, bitmap.Width, bitmap.Height, SKRect.Create(bitmap.Width, bitmap.Height), dest, paint, -1);
+        }
+        public void DrawBitmap(SKBitmap bitmap, SKRect source, SKRect dest, SKPaint paint = null)
+        {
+            if (bitmap == null) throw new ArgumentNullException(nameof(bitmap));
+            Pixels(bitmap.Px, bitmap.Width, bitmap.Height, source, dest, paint, -1);
+        }
+        public void DrawSurface(SKSurface surface, SKPoint p, SKPaint paint = null) => DrawSurface(surface, p.X, p.Y, paint);
+        public void DrawSurface(SKSurface surface, float x, float y, SKPaint paint = null)
+        {
+            if (surface == null) throw new ArgumentNullException(nameof(surface));
+            DrawBitmap(surface.Bitmap, x, y, paint);
+        }
+
+        // ---- text ------------------------------------------------------------
+
+        void Text(string text, float x, float y, SKTextAlign align, SKFont font, SKPaint paint)
+        {
+            if (paint == null) throw new ArgumentNullException(nameof(paint));
+            if (font == null) throw new ArgumentNullException(nameof(font));
+            if (string.IsNullOrEmpty(text)) return;
+            float[] place = { x, y, 0, 0, (int)align, 0, 1, 0, 0, 0 };
+            float[] path = CanvasPal.TextPath(font.Id, text, font.Size, place);
+            if (path.Length == 0) return;
+            if (font.SkewX != 0 || font.ScaleX != 1)
+            {
+                // scale/skew about the origin, as Skia applies them to the glyphs
+                SKMatrix m = new SKMatrix(font.ScaleX, font.SkewX, x - font.ScaleX * x - font.SkewX * y, 0, 1, 0, 0, 0, 1);
+                path = CanvasPal.PathTransform(path, m.ToXf());
+            }
+            bool keepAa = paint.IsAntialias;
+            paint.IsAntialias = keepAa || font.Edging != SKFontEdging.Alias;
+            try { Shape(path, false, paint); }
+            finally { paint.IsAntialias = keepAa; }
+        }
+
+        public void DrawText(string text, SKPoint p, SKPaint paint) => DrawText(text, p.X, p.Y, paint);
+        public void DrawText(string text, float x, float y, SKPaint paint)
+        {
+            if (paint == null) throw new ArgumentNullException(nameof(paint));
+            Text(text, x, y, paint.TextAlign, paint.ToFont(), paint);
+        }
+        public void DrawText(string text, SKPoint p, SKFont font, SKPaint paint) => Text(text, p.X, p.Y, SKTextAlign.Left, font, paint);
+        public void DrawText(string text, SKPoint p, SKTextAlign textAlign, SKFont font, SKPaint paint) => Text(text, p.X, p.Y, textAlign, font, paint);
+        public void DrawText(string text, float x, float y, SKFont font, SKPaint paint) => Text(text, x, y, SKTextAlign.Left, font, paint);
+        public void DrawText(string text, float x, float y, SKTextAlign textAlign, SKFont font, SKPaint paint) => Text(text, x, y, textAlign, font, paint);
+
+        /// <summary>Text along a path: each glyph placed at its arc length,
+        /// rotated to the path's direction there.</summary>
+        void TextOnPath(string text, SKPath path, float hOffset, float vOffset, SKTextAlign align, SKFont font, SKPaint paint)
+        {
+            if (path == null) throw new ArgumentNullException(nameof(path));
+            if (string.IsNullOrEmpty(text)) return;
+            float[] flat = CanvasPal.PathFlatten(path.Commands, 0.25f);
+            List<SKPoint> pts = new List<SKPoint>();
+            for (int i = 0; i + 2 < flat.Length + 1 && i < flat.Length;)
+            {
+                int v = (int)flat[i++];
+                if (v == 0 || v == 1) { pts.Add(new SKPoint(flat[i], flat[i + 1])); i += 2; }
+                else if (v == 4) continue;
+                else break;
+            }
+            if (pts.Count < 2) return;
+            float[] adv = font.GetGlyphWidths(text);
+            float total = 0;
+            foreach (float a in adv) total += a;
+            float length = 0;
+            for (int i = 1; i < pts.Count; i++) length += SKPoint.Distance(pts[i - 1], pts[i]);
+            float d = hOffset + (align == SKTextAlign.Center ? (length - total) / 2 : align == SKTextAlign.Right ? length - total : 0);
+            SKMatrix keep = matrix;
+            for (int k = 0; k < text.Length && k < adv.Length; k++)
+            {
+                float mid = d + adv[k] / 2;
+                if (mid >= 0 && mid <= length && At(pts, mid, out SKPoint at, out float angle))
+                {
+                    matrix = keep.PreConcat(SKMatrix.CreateTranslation(at.X, at.Y)).PreConcat(SKMatrix.CreateRotation(angle));
+                    Text(text[k].ToString(), -adv[k] / 2, vOffset, SKTextAlign.Left, font, paint);
+                }
+                d += adv[k];
+            }
+            matrix = keep;
+        }
+
+        static bool At(List<SKPoint> pts, float dist, out SKPoint at, out float angle)
+        {
+            for (int i = 1; i < pts.Count; i++)
+            {
+                float l = SKPoint.Distance(pts[i - 1], pts[i]);
+                if (dist <= l || i == pts.Count - 1)
+                {
+                    float t = l == 0 ? 0 : Math.Min(1, dist / l);
+                    at = new SKPoint(pts[i - 1].X + (pts[i].X - pts[i - 1].X) * t, pts[i - 1].Y + (pts[i].Y - pts[i - 1].Y) * t);
+                    angle = (float)Math.Atan2(pts[i].Y - pts[i - 1].Y, pts[i].X - pts[i - 1].X);
+                    return true;
+                }
+                dist -= l;
+            }
+            at = SKPoint.Empty; angle = 0;
+            return false;
+        }
+
+        public void DrawTextOnPath(string text, SKPath path, SKPoint offset, SKPaint paint) => TextOnPath(text, path, offset.X, offset.Y, paint.TextAlign, paint.ToFont(), paint);
+        public void DrawTextOnPath(string text, SKPath path, float hOffset, float vOffset, SKPaint paint) => TextOnPath(text, path, hOffset, vOffset, paint.TextAlign, paint.ToFont(), paint);
+        public void DrawTextOnPath(string text, SKPath path, SKPoint offset, bool warpGlyphs, SKPaint paint) => TextOnPath(text, path, offset.X, offset.Y, paint.TextAlign, paint.ToFont(), paint);
+        public void DrawTextOnPath(string text, SKPath path, SKPoint offset, SKFont font, SKPaint paint) => TextOnPath(text, path, offset.X, offset.Y, SKTextAlign.Left, font, paint);
+        public void DrawTextOnPath(string text, SKPath path, SKPoint offset, SKTextAlign textAlign, SKFont font, SKPaint paint) => TextOnPath(text, path, offset.X, offset.Y, textAlign, font, paint);
+        public void DrawTextOnPath(string text, SKPath path, float hOffset, float vOffset, SKFont font, SKPaint paint) => TextOnPath(text, path, hOffset, vOffset, SKTextAlign.Left, font, paint);
+        public void DrawTextOnPath(string text, SKPath path, float hOffset, float vOffset, SKTextAlign textAlign, SKFont font, SKPaint paint) => TextOnPath(text, path, hOffset, vOffset, textAlign, font, paint);
+        public void DrawTextOnPath(string text, SKPath path, SKPoint offset, bool warpGlyphs, SKFont font, SKPaint paint) => TextOnPath(text, path, offset.X, offset.Y, SKTextAlign.Left, font, paint);
+        public void DrawTextOnPath(string text, SKPath path, SKPoint offset, bool warpGlyphs, SKTextAlign textAlign, SKFont font, SKPaint paint) => TextOnPath(text, path, offset.X, offset.Y, textAlign, font, paint);
+
+        /// <summary>Triangles with per-vertex colours are filled flat with the
+        /// average of their three colours (no Gouraud interpolation).</summary>
+        public void DrawVertices(SKVertexMode vmode, SKPoint[] vertices, SKColor[] colors, SKPaint paint) => DrawVertices(vmode, vertices, null, colors, null, paint);
+        public void DrawVertices(SKVertexMode vmode, SKPoint[] vertices, SKPoint[] texs, SKColor[] colors, SKPaint paint) => DrawVertices(vmode, vertices, texs, colors, null, paint);
+        public void DrawVertices(SKVertexMode vmode, SKPoint[] vertices, SKPoint[] texs, SKColor[] colors, SKBlendMode mode, ushort[] indices, SKPaint paint) => DrawVertices(vmode, vertices, texs, colors, indices, paint);
+        public void DrawVertices(SKVertexMode vmode, SKPoint[] vertices, SKPoint[] texs, SKColor[] colors, ushort[] indices, SKPaint paint)
+        {
+            if (vertices == null) throw new ArgumentNullException(nameof(vertices));
+            if (paint == null) throw new ArgumentNullException(nameof(paint));
+            int n = indices?.Length ?? vertices.Length;
+            Func<int, int> at = k => indices != null ? indices[k] : k;
+            SKPaint p = paint.Clone();
+            p.Style = SKPaintStyle.Fill;
+            for (int t = 0; t + 2 < n || (vmode != SKVertexMode.Triangles && t + 2 < n); t += vmode == SKVertexMode.Triangles ? 3 : 1)
+            {
+                int a, b, c;
+                if (vmode == SKVertexMode.Triangles) { a = at(t); b = at(t + 1); c = at(t + 2); }
+                else if (vmode == SKVertexMode.TriangleStrip) { a = at(t); b = at(t + 1); c = at(t + 2); }
+                else { a = at(0); b = at(t + 1); c = at(t + 2); }
+                if (colors != null && colors.Length > Math.Max(a, Math.Max(b, c)) && p.Shader == null)
+                {
+                    SKColor ca = colors[a], cb = colors[b], cc = colors[c];
+                    p.Color = new SKColor((byte)((ca.Red + cb.Red + cc.Red) / 3), (byte)((ca.Green + cb.Green + cc.Green) / 3), (byte)((ca.Blue + cb.Blue + cc.Blue) / 3), (byte)((ca.Alpha + cb.Alpha + cc.Alpha) / 3));
+                }
+                Shape(new float[] { 0, vertices[a].X, vertices[a].Y, 1, vertices[b].X, vertices[b].Y, 1, vertices[c].X, vertices[c].Y, 4 }, false, p, true);
+            }
+        }
+
+        public void DrawAnnotation(SKRect rect, string key, SKData value) { }
+        public void DrawUrlAnnotation(SKRect rect, SKData value) { }
+        public SKData DrawUrlAnnotation(SKRect rect, string value) => SKData.Empty;
+        public void DrawNamedDestinationAnnotation(SKPoint point, SKData value) { }
+        public SKData DrawNamedDestinationAnnotation(SKPoint point, string value) => SKData.Empty;
+        public void DrawLinkDestinationAnnotation(SKRect rect, SKData value) { }
+        public SKData DrawLinkDestinationAnnotation(SKRect rect, string value) => SKData.Empty;
+    }
+
+    public class SKAutoCanvasRestore : IDisposable
+    {
+        readonly SKCanvas canvas;
+        readonly int count;
+        public SKAutoCanvasRestore(SKCanvas canvas) : this(canvas, true) { }
+        public SKAutoCanvasRestore(SKCanvas canvas, bool doSave)
+        {
+            this.canvas = canvas;
+            count = canvas?.SaveCount ?? 0;
+            if (doSave) canvas?.Save();
+        }
+        public void Restore() => canvas?.RestoreToCount(count);
+        public void Dispose() => Restore();
+    }
+
+    /// <summary>A region kept as a path (rectangles and paths combined by
+    /// set operation where the result stays a single path: union, and
+    /// intersection/difference of rectangles).</summary>
+    public class SKRegion : SKObject
+    {
+        internal SKPath Path = new SKPath();
+        public SKRegion() { }
+        public SKRegion(SKRegion region) { Path = new SKPath(region.Path); }
+        public SKRegion(SKRectI rect) { SetRect(rect); }
+        public SKRegion(SKPath path) { SetPath(path); }
+        public bool IsEmpty => Path.IsEmpty;
+        public bool IsRect => Path.IsRect;
+        public bool IsComplex => !Path.IsRect && !Path.IsEmpty;
+        public SKRectI Bounds => SKRectI.Round(Path.Bounds);
+        public SKPath GetBoundaryPath() => new SKPath(Path);
+        public bool Contains(SKPath path) => path != null && Contains(SKRectI.Round(path.Bounds));
+        public bool Contains(SKRectI rect) => Path.Contains(rect.Left, rect.Top) && Path.Contains(rect.Right - 1, rect.Bottom - 1);
+        public bool Contains(SKRegion src) => src != null && Contains(src.Bounds);
+        public bool Contains(SKPointI xy) => Path.Contains(xy.X, xy.Y);
+        public bool Contains(int x, int y) => Path.Contains(x, y);
+        public bool QuickContains(SKRectI rect) => Contains(rect);
+        public bool QuickReject(SKRectI rect) => !Bounds.IntersectsWith(rect);
+        public bool QuickReject(SKRegion region) => region == null || QuickReject(region.Bounds);
+        public bool Intersects(SKPath path) => path != null && Bounds.IntersectsWith(SKRectI.Round(path.Bounds));
+        public bool Intersects(SKRegion region) => region != null && Bounds.IntersectsWith(region.Bounds);
+        public bool Intersects(SKRectI rect) => Bounds.IntersectsWith(rect);
+        public void SetEmpty() => Path.Reset();
+        public bool SetRegion(SKRegion region) { Path = new SKPath(region.Path); return !IsEmpty; }
+        public bool SetRect(SKRectI rect) { Path.Reset(); Path.AddRect(rect); return !IsEmpty; }
+        public bool SetRects(SKRectI[] rects) { Path.Reset(); foreach (SKRectI r in rects) Path.AddRect(r); return !IsEmpty; }
+        public bool SetPath(SKPath path, SKRegion clip) => SetPath(path);
+        public bool SetPath(SKPath path) { Path = new SKPath(path); return !IsEmpty; }
+        public void Translate(int x, int y) => Path.Offset(x, y);
+        public bool Op(SKRectI rect, SKRegionOperation op) => Op(new SKRegion(rect), op);
+        public bool Op(int left, int top, int right, int bottom, SKRegionOperation op) => Op(new SKRectI(left, top, right, bottom), op);
+        public bool Op(SKPath path, SKRegionOperation op) => Op(new SKRegion(path), op);
+        public bool Op(SKRegion region, SKRegionOperation op)
+        {
+            if (region == null) throw new ArgumentNullException(nameof(region));
+            switch (op)
+            {
+                case SKRegionOperation.Replace: Path = new SKPath(region.Path); break;
+                case SKRegionOperation.Union: Path.AddPath(region.Path); break;
+                case SKRegionOperation.Intersect:
+                    {
+                        SKRectI r = SKRectI.Intersect(Bounds, region.Bounds);
+                        Path.Reset();
+                        if (!r.IsEmpty) Path.AddRect(r);
+                        break;
+                    }
+                default: break;
+            }
+            return !IsEmpty;
+        }
+    }
+}

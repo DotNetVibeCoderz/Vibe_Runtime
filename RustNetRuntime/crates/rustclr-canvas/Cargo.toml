@@ -1,0 +1,30 @@
+[package]
+name = "rustclr-canvas"
+description = "2D raster engine behind RustBCL's System.Drawing and SkiaSharp: tiny-skia paths, paints and masks, TrueType text, image codecs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+# tiny-skia is Skia's CPU raster pipeline ported to Rust (paths, anti-aliased
+# scan conversion, strokes and dashes, gradients, patterns, blend modes, clip
+# masks). ttf-parser reads TrueType/OpenType outlines. All of them build
+# `no_std + alloc`, which is what lets a bare-metal host (Buitenzorg OS's
+# clrhost) draw with the same engine as a desktop `rustnet`.
+[dependencies]
+tiny-skia = { version = "0.11", default-features = false }
+ttf-parser = { version = "0.25", default-features = false }
+zune-png = { version = "0.4", default-features = false }
+zune-jpeg = { version = "0.4", default-features = false }
+zune-core = { version = "0.4", default-features = false }
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+jpeg-encoder = { version = "0.6", default-features = false }
+libm = "0.2"
+
+[features]
+default = ["std"]
+std = ["tiny-skia/std", "ttf-parser/std"]
+# Without std: the float functions come from libm.
+no-std = ["tiny-skia/no-std-float", "ttf-parser/no-std-float"]

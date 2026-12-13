@@ -221,6 +221,9 @@ pub struct Loader {
     /// [`Self::load_references_beside`].
     #[cfg(feature = "std")]
     package_assemblies: alloc::collections::BTreeSet<String>,
+    /// Assembly names the runtime supplies itself in place of a package
+    /// (System.Drawing.Common, SkiaSharp): never loaded from beside a program.
+    supplied_assemblies: alloc::collections::BTreeSet<String>,
     #[cfg(feature = "std")]
     search_paths: Vec<PathBuf>,
     /// Portable PDBs, per assembly. Only ever loaded when asked for: a program
@@ -345,6 +348,7 @@ impl Loader {
             by_name: HashMap::new(),
             #[cfg(feature = "std")]
             package_assemblies: alloc::collections::BTreeSet::new(),
+            supplied_assemblies: alloc::collections::BTreeSet::new(),
             #[cfg(feature = "std")]
             search_paths: Vec::new(),
             primitives: HashMap::new(),
@@ -1698,7 +1702,7 @@ impl Loader {
 
         for name in names {
             let framework = is_framework_assembly(&name) && !self.package_assemblies.contains(&name);
-            if framework || self.by_name.contains_key(&name) {
+            if framework || self.by_name.contains_key(&name) || self.supplied_assemblies.contains(&name) {
                 continue;
             }
             let candidate = directory.join(format!("{name}.dll"));
@@ -3620,6 +3624,19 @@ impl Loader {
     /// shadowed. Two definitions of one name would bind a program's reference
     /// to one and the offer's own code to the other — the same type, twice,
     /// with `catch` and casts disagreeing about which is which.
+    /// Claims an assembly name for the runtime: a reference to it binds to
+    /// offered/native types and a file of that name beside the program is
+    /// not loaded (its types would conflict with the runtime's own).
+    pub fn supply_assembly_name(&mut self, name: &str) {
+        self.supplied_assemblies.insert(name.into());
+    }
+
+    /// Whether [`Self::supply_assembly_name`] claimed `name` (an embedder's
+    /// own reference loader should skip it too).
+    pub fn supplies_assembly(&self, name: &str) -> bool {
+        self.supplied_assemblies.contains(name)
+    }
+
     pub fn offer_framework_assembly(&mut self, bytes: &'static [u8]) -> ExecResult<()> {
         let image = Image::from_bytes(bytes.to_vec()).map_err(ExecutionError::Metadata)?;
         let md = image.metadata();

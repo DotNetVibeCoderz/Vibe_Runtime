@@ -28,21 +28,31 @@ pub struct SourceMap {
     names: BTreeMap<MethodId, Vec<(u16, String)>>,
     /// Lower-cased file name to (line, method, IL offset).
     by_line: BTreeMap<String, Vec<(u32, MethodId, u32)>>,
+    /// Per method, argument slot to name (`this` first for instance methods).
+    params: BTreeMap<MethodId, Vec<String>>,
 }
 
 impl SourceMap {
     /// Reads every method's debug information out of the loader.
     pub fn build(interp: &Interpreter) -> Self {
         let mut map = SourceMap::default();
-        let methods: Vec<(MethodId, rustclr_core::AssemblyId, u32)> = interp
+        let methods: Vec<(MethodId, rustclr_core::AssemblyId, u32, Vec<String>)> = interp
             .loader
             .registry
             .iter_methods()
             .filter(|m| matches!(m.kind, MethodKind::Il(_)))
-            .map(|m| (m.id, m.assembly, m.token.row()))
+            .map(|m| {
+                // Argument slots as the frame holds them: `this` first.
+                let mut names = Vec::new();
+                if !m.is_static() {
+                    names.push(String::from("this"));
+                }
+                names.extend(m.param_names.iter().cloned());
+                (m.id, m.assembly, m.token.row(), names)
+            })
             .collect();
 
-        for (id, assembly, row) in methods {
+        for (id, assembly, row, params) in methods {
             let Some(pdb) = interp.loader.debug_info(assembly) else { continue };
             let Some(debug) = pdb.method(row) else { continue };
 
@@ -60,6 +70,7 @@ impl SourceMap {
             }
             if !points.is_empty() {
                 map.lines.insert(id, points);
+                map.params.insert(id, params);
             }
             let names: Vec<(u16, String)> =
                 debug.locals.iter().map(|l| (l.index, l.name.clone())).collect();
@@ -95,9 +106,27 @@ impl SourceMap {
             .filter(|(l, _, _)| *l == line)
             .map(|(_, method, offset)| (*method, *offset))
             .collect();
+        // One place per method: the line's first statement (`float x = 1, y = 2;`
+        // has two sequence points on one line, and arming both made a step
+        // from the first stop at the second -- an editor binds the first).
         found.sort();
-        found.dedup();
+        found.dedup_by_key(|(method, _)| *method);
         found
+    }
+
+    /// Whether a method has source lines at all (one without is stepped out
+    /// of: there is nothing to show inside it).
+    fn has_source(&self, method: MethodId) -> bool {
+        self.lines.contains_key(&method)
+    }
+
+    /// Whether an IL offset starts a sequence point (a statement).
+    fn starts_statement(&self, method: MethodId, offset: u32) -> bool {
+        self.lines.get(&method).is_some_and(|p| p.iter().any(|(at, _, _)| *at == offset))
+    }
+
+    fn param_name(&self, method: MethodId, slot: usize) -> Option<&str> {
+        self.params.get(&method)?.get(slot).map(String::as_str).filter(|n| !n.is_empty())
     }
 
     fn local_name(&self, method: MethodId, slot: usize) -> Option<&str> {
@@ -247,11 +276,15 @@ pub struct Adapter {
     by_file: BTreeMap<String, Vec<(MethodId, u32)>>,
     frames: Vec<FrameSnapshot>,
     stopped_once: bool,
+    /// A source-level step in progress: the command repeated at instruction
+    /// level, and where it started (method, line, depth). The runtime steps
+    /// by instruction; an editor's step is to the next *line*.
+    step: Option<(DebugCommand, MethodId, Option<u32>, usize)>,
 }
 
 impl Adapter {
     pub fn new(source: Box<dyn Source>, wire: SharedWire, map: SourceMap) -> Self {
-        Self { source, wire, map, by_file: BTreeMap::new(), frames: Vec::new(), stopped_once: false }
+        Self { source, wire, map, by_file: BTreeMap::new(), frames: Vec::new(), stopped_once: false, step: None }
     }
 
     fn read_message(&mut self) -> Option<Json> {
@@ -327,6 +360,22 @@ impl Adapter {
 
     fn all_breakpoints(&self) -> Vec<(MethodId, u32)> {
         self.by_file.values().flatten().copied().collect()
+    }
+
+    /// Records where a source-level step starts; a step out continues as a
+    /// step over once it is in the caller, to finish the caller's statement.
+    fn begin_step(&mut self, command: DebugCommand, frames: &[DebugFrame<'_>]) -> DebugCommand {
+        self.step = frames.first().map(|top| {
+            let line = self.map.position(top.method, top.il_offset).map(|(_, l)| l);
+            match command {
+                DebugCommand::StepOut => {
+                    let caller = frames.get(1);
+                    (DebugCommand::StepOver, caller.map_or(top.method, |c| c.method), caller.and_then(|c| self.map.position(c.method, c.il_offset).map(|(_, l)| l)), frames.len().saturating_sub(1))
+                }
+                _ => (command, top.method, line, frames.len()),
+            }
+        });
+        command
     }
 
     fn arm(&self, control: &mut DebugControl<'_>) {
@@ -460,10 +509,37 @@ impl Debugger for Adapter {
     ) -> DebugCommand {
         // The entry stop lets the adapter arm itself; the editor did not ask
         // for it and does not see it.
+        let mut reason = reason;
         if reason == StopReason::Entry && !self.stopped_once {
             self.stopped_once = true;
             self.arm(control);
-            return DebugCommand::Run;
+            // A breakpoint on the very first instruction (the first statement
+            // of Main) is due now: the runtime checks breakpoints only before
+            // the *next* instruction.
+            match frames.first() {
+                Some(top) if control.breakpoints.contains(top.method, top.il_offset) => reason = StopReason::Breakpoint,
+                _ => return DebugCommand::Run,
+            }
+        }
+        // A step continues, instruction by instruction, until it reaches the
+        // start of a statement on another line (or the step's frame is left).
+        if reason == StopReason::Step {
+            if let (Some((command, method, line, depth)), Some(top)) = (self.step, frames.first()) {
+                let here = self.map.position(top.method, top.il_offset).map(|(_, l)| l);
+                let now = frames.len();
+                if !self.map.has_source(top.method) {
+                    // inside something without a PDB (the BCL): come back out
+                    return if command == DebugCommand::StepOut || now <= depth { DebugCommand::StepOver } else { DebugCommand::StepOut };
+                }
+                let same_line = top.method == method && now == depth && here == line;
+                let mid_statement = !self.map.starts_statement(top.method, top.il_offset) && now >= depth;
+                if same_line || mid_statement || here.is_none() {
+                    return command;
+                }
+            }
+        }
+        if reason != StopReason::Step {
+            self.step = None;
         }
         if reason == StopReason::Pause {
             match self.service_while_running(control) {
@@ -479,7 +555,15 @@ impl Debugger for Adapter {
                 method: frame.method,
                 name: frame.method_name.to_string(),
                 il_offset: frame.il_offset,
-                arguments: frame.arguments.iter().enumerate().map(|(i, v)| (format!("arg{i}"), render(v))).collect(),
+                arguments: frame
+                    .arguments
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| {
+                        let name = self.map.param_name(frame.method, i).map(String::from).unwrap_or_else(|| format!("arg{i}"));
+                        (name, render(v))
+                    })
+                    .collect(),
                 locals: frame
                     .locals
                     .iter()
@@ -534,15 +618,15 @@ impl Debugger for Adapter {
                 }
                 "next" => {
                     self.respond(&request, Json::obj());
-                    return DebugCommand::StepOver;
+                    return self.begin_step(DebugCommand::StepOver, frames);
                 }
                 "stepIn" => {
                     self.respond(&request, Json::obj());
-                    return DebugCommand::StepInto;
+                    return self.begin_step(DebugCommand::StepInto, frames);
                 }
                 "stepOut" => {
                     self.respond(&request, Json::obj());
-                    return DebugCommand::StepOut;
+                    return self.begin_step(DebugCommand::StepOut, frames);
                 }
                 "disconnect" | "terminate" => {
                     self.respond(&request, Json::obj());

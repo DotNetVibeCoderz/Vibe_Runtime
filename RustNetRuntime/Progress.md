@@ -19,6 +19,41 @@ PrimeSieve     IDENTICAL   (written by Jack from a prompt)
 SensorGateway  IDENTICAL   (edited by Jack from a prompt)
 ```
 
+## 2026-12-13 — System.Drawing and SkiaSharp; line-level stepping
+
+Found by Buitenzorg OS wanting apps that draw with the two libraries .NET
+programs actually use.
+
+- **`rustclr-canvas`** (new crate): a 2D engine over tiny-skia 0.11 -- paths
+  as a float command stream (move/line/quad/cubic/close + oval, GDI arc, rect,
+  round rect, circle, SVG arc, tangent arc, pie), fills and strokes with
+  solid/linear/radial/sweep/image/hatch paints, 29 blend modes, dashes, caps,
+  joins, 8-bit masks combined in GDI `CombineMode` order, text layout with
+  wrapping, kerning, alignment and text-to-path (ttf-parser), image decode
+  (BMP 8/24/32, PNG, JPEG, GIF frames) and encode (BMP, PNG, JPEG), blur and
+  color matrices. `std` and `no-std` (libm) builds.
+- **`RustBCL.Drawing` + `RustBCL.Skia`** (managed, `drawing` feature, default
+  on): `System.Drawing` (Graphics, Bitmap, Pen, every brush kind, GraphicsPath,
+  Region, Matrix, Font/FontFamily/StringFormat, ImageAttributes, Icon, the
+  generated enums and known colors) and `SkiaSharp` (SKCanvas with
+  save/layer/clip/transforms, SKPaint with shaders, mask/color/image filters,
+  SKPath incl. SVG path data, SKBitmap/SKImage/SKSurface, SKFont/SKTypeface,
+  text on a path, vertices, SKRegion). The loader **claims the package
+  assembly names** (`Loader::supply_assembly_name`), so a program built
+  against the NuGet packages runs on ours. Host hook `Host::font_file`.
+- **Debugger**: a breakpoint on the program's first instruction now stops (it
+  was passed while the adapter armed itself); `next`/`stepIn`/`stepOut` step by
+  *source line* instead of by IL instruction; arguments carry their names from
+  the `Param` table (and `this`); `rustnet debug ... --dap -- args` passes
+  program arguments. New DAP test
+  `a_breakpoint_on_mains_first_statement_stops_and_next_goes_to_the_next_line`.
+
+```
+Graphics2D     checks=52 failed=0 on .NET and on RustCLR (cargo test graphics2d)
+rustclr-canvas 6 tests;  no-std builds for riscv64imac, aarch64
+dap            6 passed
+```
+
 ## 2026-12-13 — Gaps an embedder met: sockets, cryptography, pause, no-SDK builds
 
 Found by running Buitenzorg OS's managed apps under `rustnet run`: four of them

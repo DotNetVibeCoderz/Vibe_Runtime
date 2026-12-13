@@ -137,6 +137,8 @@ pub mod hal;
 pub mod security;
 pub mod sockets;
 mod cryptography;
+#[cfg(feature = "drawing")]
+mod drawing;
 pub mod storage;
 pub mod console;
 pub mod interpolation;
@@ -211,6 +213,9 @@ pub fn install(interp: &mut Interpreter) {
     sockets::register(interp);
     // System.Security.Cryptography over rustclr-crypto (pure Rust, no_std).
     cryptography::register(interp);
+    // System.Drawing and SkiaSharp over rustclr-canvas.
+    #[cfg(feature = "drawing")]
+    drawing::register(interp);
     #[cfg(feature = "std")]
     net::register(interp);
     // On a board there are no sockets, but there may well be a radio, and
@@ -246,6 +251,16 @@ pub static NET: &[u8] = include_bytes!(env!("RUSTBCL_NET_DLL"));
 /// rustclr-crypto. See `managed/RustBCL.Security`.
 #[cfg(managed_security)]
 pub static SECURITY: &[u8] = include_bytes!(env!("RUSTBCL_SECURITY_DLL"));
+
+/// `RustBCL.Drawing.dll`: `System.Drawing` over rustclr-canvas. See
+/// `managed/RustBCL.Drawing`.
+#[cfg(managed_drawing)]
+pub static DRAWING: &[u8] = include_bytes!(env!("RUSTBCL_DRAWING_DLL"));
+
+/// `RustBCL.Skia.dll`: the SkiaSharp API over rustclr-canvas. See
+/// `managed/RustBCL.Skia`.
+#[cfg(managed_skia)]
+pub static SKIA: &[u8] = include_bytes!(env!("RUSTBCL_SKIA_DLL"));
 
 /// `RustBCL.Core.dll`: `DateOnly`, `TimeOnly`, `Version` and the typed half of
 /// custom attributes, in C#. See `managed/RustBCL.Core`.
@@ -286,6 +301,25 @@ pub fn offer_managed(interp: &mut Interpreter) {
     if let Err(e) = interp.loader.offer_framework_assembly(SECURITY) {
         panic!("RustBCL.Security cannot be offered: {e}");
     }
+    // These two stand in for NuGet packages, whose files sit beside a program
+    // that references them: the names are claimed so the loader does not load
+    // the real System.Drawing.Common.dll (GDI+) or SkiaSharp.dll (libSkiaSharp).
+    #[cfg(managed_drawing)]
+    {
+        if let Err(e) = interp.loader.offer_framework_assembly(DRAWING) {
+            panic!("RustBCL.Drawing cannot be offered: {e}");
+        }
+        for name in ["System.Drawing.Common", "System.Drawing.Primitives", "System.Drawing"] {
+            interp.loader.supply_assembly_name(name);
+        }
+    }
+    #[cfg(managed_skia)]
+    {
+        if let Err(e) = interp.loader.offer_framework_assembly(SKIA) {
+            panic!("RustBCL.Skia cannot be offered: {e}");
+        }
+        interp.loader.supply_assembly_name("SkiaSharp");
+    }
     #[cfg(managed_core)]
     if let Err(e) = interp.loader.offer_framework_assembly(CORE) {
         panic!("RustBCL.Core cannot be offered: {e}");
@@ -294,7 +328,7 @@ pub fn offer_managed(interp: &mut Interpreter) {
     if let Err(e) = interp.loader.offer_framework_assembly(OBJECT_MODEL) {
         panic!("RustBCL.ObjectModel cannot be offered: {e}");
     }
-    #[cfg(not(any(managed_bcl, managed_immutable, managed_io, managed_objectmodel, managed_core, managed_net, managed_security)))]
+    #[cfg(not(any(managed_bcl, managed_immutable, managed_io, managed_objectmodel, managed_core, managed_net, managed_security, managed_drawing, managed_skia)))]
     let _ = interp;
 }
 

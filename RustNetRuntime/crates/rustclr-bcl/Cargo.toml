@@ -9,7 +9,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [features]
-default = ["std", "managed", "cultures", "net11"]
+default = ["std", "managed", "cultures", "net11", "drawing"]
 # What .NET 11 added (runtime async, `FullJoin`, `Random.NextInteger<T>`,
 # `DivisionRounding`, ordinal casing, the `Rune` overloads) and generic math on
 # primitives through `INumber<T>`. About 80 KB of code, so off for a board: the
@@ -21,12 +21,16 @@ managed = []
 # The formats and names of some fifty cultures; without it there is the
 # invariant one. Needs either `std` or a single thread.
 cultures = []
-std = ["dep:rustclr-net", "rustclr-core/std", "rustclr-gc/std", "rustclr-hal/std", "threads", "rustclr-thread/std"]
+std = ["dep:rustclr-net", "rustclr-core/std", "rustclr-gc/std", "rustclr-hal/std", "threads", "rustclr-thread/std", "rustclr-canvas?/std"]
+# System.Drawing.Common and SkiaSharp (both C#, in `managed/`) over the
+# rustclr-canvas raster engine (tiny-skia + ttf-parser + image codecs).
+# Needs `managed` for the C# half; about 600 KB of code, so off for a board.
+drawing = ["dep:rustclr-canvas"]
 # Real managed threads (`Thread`, `Task.Run`, `Parallel`, `Monitor`). Implied by
 # `std`; without it the embedder installs `rustclr_thread::Hooks`.
 threads = ["rustclr-core/threads", "rustclr-gc/threads", "dep:rustclr-thread"]
 # Float maths from libm instead of std. Enable together with no-default-features.
-libm-math = ["dep:libm"]
+libm-math = ["dep:libm", "rustclr-canvas?/no-std"]
 
 [dependencies]
 # Paths rather than `workspace = true`: a workspace dependency forces default
@@ -41,6 +45,8 @@ rustclr-flashfs = { path = "../rustclr-flashfs", version = "0.1.0" }
 # The algorithms behind `RustNet.Security`.
 rustclr-crypto = { path = "../rustclr-crypto", version = "0.1.0", default-features = false }
 rustclr-gfx = { path = "../rustclr-gfx", version = "0.1.0", default-features = false }
+# The 2D engine behind System.Drawing and SkiaSharp (feature `drawing`).
+rustclr-canvas = { path = "../rustclr-canvas", version = "0.1.0", default-features = false, optional = true }
 # The MQTT client behind `RustNet.Net`. `std`-only, like its sockets.
 rustclr-net = { path = "../rustclr-net", version = "0.1.0", optional = true }
 

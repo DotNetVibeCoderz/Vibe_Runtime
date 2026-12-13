@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    System.Drawing.Common and SkiaSharp checks. On .NET (Windows) they run
+    against GDI+ and the real libSkiaSharp; on RustCLR against RustBCL.Drawing
+    and RustBCL.Skia (rustclr-canvas). Same checks, same expected answers:
+    crates/rustclr-bcl/tests/graphics2d.rs requires "failed=0".
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <NoWarn>CA1416</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="System.Drawing.Common" Version="10.0.*" />
+    <PackageReference Include="SkiaSharp" Version="3.119.*" />
+  </ItemGroup>
+</Project>
