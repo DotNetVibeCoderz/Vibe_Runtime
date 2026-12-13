@@ -163,6 +163,7 @@ pub mod cancellation;
 pub mod paths;
 pub mod files;
 pub mod support;
+mod gaps;
 
 use rustclr_core::Interpreter;
 
@@ -208,6 +209,8 @@ pub fn install(interp: &mut Interpreter) {
     #[cfg(feature = "net11")]
     generic_math::register(interp);
     intrinsics::register(interp);
+    // Members a UI toolkit (Avalonia) needed; last among the general sets.
+    gaps::register(interp);
     // System.Net.Sockets: natives over Host::socket, so they are bound on
     // every tier; a host without a network answers OperationNotSupported.
     sockets::register(interp);
@@ -261,6 +264,12 @@ pub static DRAWING: &[u8] = include_bytes!(env!("RUSTBCL_DRAWING_DLL"));
 /// `managed/RustBCL.Skia`.
 #[cfg(managed_skia)]
 pub static SKIA: &[u8] = include_bytes!(env!("RUSTBCL_SKIA_DLL"));
+
+/// `RustBCL.Framework.dll`: System.Numerics, weak references,
+/// synchronization contexts, timers and the remaining collections a UI
+/// toolkit needs, in C#. See `managed/RustBCL.Framework`.
+#[cfg(managed_framework)]
+pub static FRAMEWORK: &[u8] = include_bytes!(env!("RUSTBCL_FRAMEWORK_DLL"));
 
 /// `RustBCL.Core.dll`: `DateOnly`, `TimeOnly`, `Version` and the typed half of
 /// custom attributes, in C#. See `managed/RustBCL.Core`.
@@ -318,7 +327,15 @@ pub fn offer_managed(interp: &mut Interpreter) {
         if let Err(e) = interp.loader.offer_framework_assembly(SKIA) {
             panic!("RustBCL.Skia cannot be offered: {e}");
         }
-        interp.loader.supply_assembly_name("SkiaSharp");
+        // HarfBuzzSharp (text shaping, used by Avalonia.Skia) lives in the same
+        // assembly as SkiaSharp.
+        for name in ["SkiaSharp", "HarfBuzzSharp"] {
+            interp.loader.supply_assembly_name(name);
+        }
+    }
+    #[cfg(managed_framework)]
+    if let Err(e) = interp.loader.offer_framework_assembly(FRAMEWORK) {
+        panic!("RustBCL.Framework cannot be offered: {e}");
     }
     #[cfg(managed_core)]
     if let Err(e) = interp.loader.offer_framework_assembly(CORE) {
@@ -328,7 +345,7 @@ pub fn offer_managed(interp: &mut Interpreter) {
     if let Err(e) = interp.loader.offer_framework_assembly(OBJECT_MODEL) {
         panic!("RustBCL.ObjectModel cannot be offered: {e}");
     }
-    #[cfg(not(any(managed_bcl, managed_immutable, managed_io, managed_objectmodel, managed_core, managed_net, managed_security, managed_drawing, managed_skia)))]
+    #[cfg(not(any(managed_bcl, managed_immutable, managed_io, managed_objectmodel, managed_core, managed_net, managed_security, managed_drawing, managed_skia, managed_framework)))]
     let _ = interp;
 }
 

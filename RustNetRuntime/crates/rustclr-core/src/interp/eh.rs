@@ -146,6 +146,7 @@ impl Interpreter {
 
             if let Some(handler) = catch_target {
                 let frame = self.frame();
+                frame.handling.push(Box::new(error.clone()));
                 frame.in_flight = Some(Box::new(error));
                 // A catch handler starts with just the exception on the stack.
                 frame.stack.clear();
@@ -212,6 +213,7 @@ impl Interpreter {
             pending_finallies: Vec::new(),
             finally_resume: None,
             in_flight: None,
+            handling: Vec::new(),
             constrained: None,
             // A filter runs in the frame it is filtering for, so it answers
             // `!N` from the same construction that frame does.
@@ -289,6 +291,21 @@ impl Interpreter {
         // `leave` empties the evaluation stack (III.3.55).
         self.frame().stack.clear();
         self.frame().in_flight = None;
+        // Leaving a catch handler ends its exception's handling.
+        let exited = self
+            .frame_ref()
+            .code
+            .exception_clauses
+            .iter()
+            .filter(|c| {
+                matches!(c.kind, HandlerKind::Catch(_) | HandlerKind::Filter(_))
+                    && c.handler_contains(offset)
+                    && !c.handler_contains(target)
+            })
+            .count();
+        for _ in 0..exited {
+            self.frame().handling.pop();
+        }
 
         if !any {
             self.branch_to(target)?;
@@ -335,6 +352,9 @@ impl Interpreter {
                 self.frame().stack.clear();
                 // A finally that ran on the way to a catch hands control there.
                 let carrying = self.frame().in_flight.clone();
+                if let Some(e) = &carrying {
+                    self.frame().handling.push(e.clone());
+                }
                 if let Some(e) = carrying {
                     if let ExecutionError::Exception { object, .. } = e.as_ref() {
                         let obj = *object;

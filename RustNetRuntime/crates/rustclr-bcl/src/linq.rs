@@ -539,7 +539,7 @@ fn register_ordering(interp: &mut Interpreter) {
 /// each level are kept separately and applied in order when the result is
 /// finally read. Sorting eagerly at each step and re-sorting on `ThenBy` would
 /// discard the primary ordering — a wrong answer that looks plausible.
-fn order_by(
+pub(crate) fn order_by(
     interp: &mut Interpreter,
     args: &[Value],
     descending: bool,

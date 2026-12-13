@@ -77,7 +77,10 @@ use rustclr_metadata::{Image, TableId};
 /// Raised to 820,000 (measured 812,148 on a host build) for the sockets,
 /// cryptography and drawing natives; a board build has no `drawing` feature,
 /// so its real cost stays below this and the choice only gets more cautious.
-pub const FULL_BCL_BYTES: usize = 820_000;
+/// Raised to 880,000 (measured 855,338 on a host build) for the BCL gaps an
+/// unmodified Avalonia needs (HashCode, delegates, spans, Marshal.Copy,
+/// IConvertible, thread data slots, ...); no firmware's heap lies in between.
+pub const FULL_BCL_BYTES: usize = 880_000;
 
 /// Peak allocation with only the bindings a console program needs.
 ///

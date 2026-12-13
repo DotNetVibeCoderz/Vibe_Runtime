@@ -1084,21 +1084,40 @@ pipeline, ported to Rust) for paths, strokes, gradients, blending, masks and
 clipping, `ttf-parser` for fonts, zune-png/zune-jpeg plus our own BMP/GIF
 codec. It builds with and without `std` (the `drawing` feature, on by default).
 
-Checked: the `Graphics2D` fixture (52 checks) prints the same on .NET and on
+Checked: the `Graphics2D` fixture (53 checks) prints the same on .NET and on
 RustCLR, and its pictures were compared with GDI+ and real SkiaSharp: text
 metrics match SkiaSharp to the 1/64 pixel (`MeasureText` 32.90625, spacing
 18.398438), GDI+ line height within a pixel.
 
 | | |
 | --- | --- |
-| No raw pixel memory | `Bitmap.LockBits`, `new Bitmap(w, h, stride, format, scan0)`, `GetHbitmap`/`FromHbitmap`/`FromHicon`, `Graphics.FromHwnd/FromHdc`, `CopyFromScreen` throw `PlatformNotSupportedException` with a message naming the alternative. SkiaSharp's `GetPixels()` pointer is not real either; `Pixels`/`GetPixel`/`SetPixel`/`Bytes` work |
+| No raw pixel memory | `Bitmap.LockBits`, `new Bitmap(w, h, stride, format, scan0)`, `GetHbitmap`/`FromHbitmap`/`FromHicon`, `Graphics.FromHwnd/FromHdc`, `CopyFromScreen` throw `PlatformNotSupportedException` with a message naming the alternative. SkiaSharp's `GetPixels()` hands out a copy in a `Marshal` buffer that is copied back on `NotifyPixelsChanged`, and `SKSurface.Create(info, IntPtr, rowBytes)` draws into its own bitmap and copies out on `Flush`, `Dispose` or the memory owner's `NotifyPixelsChanged` -- the order SkiaSharp clients (Avalonia) follow; `Pixels`/`GetPixel`/`SetPixel`/`Bytes` work |
 | Pixels are a managed `int[]` | premultiplied RGBA, R in the low byte (`Pixels`/`Px` fields, which an embedder may read to present a frame) |
 | Fonts | whatever `Host::font_file(family, bold, italic)` finds: with `std`, the OS font folders; an embedder maps families to its own files. A family that is not found falls back to a sans face, never to nothing; bold and italic without a face of their own are synthesised |
 | Skia path effects | dashes are drawn; corner, discrete, 1D/2D path and trim effects are accepted and ignored |
 | `SKPath.Op` | boolean path operations return `null` (no path ops in the engine) |
 | Perlin noise | `CreatePerlinNoise*` returns a flat 50 % grey shader |
-| Not there | `GRContext` (no GPU), `SKRuntimeEffect`, `SKDocument` (PDF/XPS), `SKCodec` frame-by-frame access, `SKTypeface` from a stream of a collection; multi-frame `Image.SaveAdd`; metafiles (`Metafile` loads nothing) |
+| Regions | `SKRegion` is a path: unions are exact, intersections and the rect iterator use bounds |
+| Not there | `GRContext` (no GPU: the factories return null), `SKRuntimeEffect`, `SKDocument` (PDF/XPS), `SKCodec` frame-by-frame access, `SKTypeface` from a stream of a collection; multi-frame `Image.SaveAdd`; metafiles (`Metafile` loads nothing) |
 | Speed | the engine is native, but every call is an interpreted call: draw with few large primitives, not per-pixel loops in C# |
+
+### `HarfBuzzSharp`, and Avalonia on top
+
+The loader also claims `HarfBuzzSharp`, which `RustBCL.Skia` implements:
+`Face` (over a table callback: the `SKTypeface` behind it), `Font` (scale =
+units per em, advances, extents, OpenType metrics), `Buffer` (UTF-16/8/32,
+clusters, direction, reverse) and `Shape`: cmap glyphs, `hmtx` advances and
+`kern` pair kerning, default-ignorable code points as zero-width spaces. That
+is right for Latin, Greek, Cyrillic and the like; GSUB/GPOS (ligatures,
+Arabic joining, Indic reordering, mark positioning) are not applied.
+
+With these, an unmodified **Avalonia 11** (Avalonia.Base, .Controls,
+.Themes.Fluent, .Headless, .Skia from NuGet) lays out, styles, shapes text,
+renders and takes input on RustCLR: a headless window with
+`UseHeadlessDrawing = false` gives frames identical to .NET's. The runtime
+fixes it needed are pinned by `AvaloniaChecks.cs` in the Conformance fixture.
+Popups (ComboBox drop-downs, menus, tooltips) are separate headless windows;
+presenting them is the embedder's job.
 
 ## Unimplemented IL instructions
 

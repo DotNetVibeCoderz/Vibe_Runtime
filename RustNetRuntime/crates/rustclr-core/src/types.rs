@@ -645,14 +645,39 @@ impl TypeRegistry {
             return self.is_assignable_to(derived, open)
                 || self.base_chain(derived).any(|t| self.builtin_implements(t, base));
         }
+        // A program's own generic interface: the interface lists hold the
+        // erased definition (`IRes`1`), while a cast names the construction
+        // (`IRes<IFoo>`). The erased entry stands for its constructions, as it
+        // does for dispatch. (Avalonia: `brush is ICompositionRenderResource<IBrush>`.)
+        let base_definition = self.ty(base).generic_definition.filter(|d| self.ty(*d).kind == TypeKind::Interface);
         let mut current = Some(derived);
         while let Some(id) = current {
             let ty = self.ty(id);
-            if id == base || ty.interfaces.contains(&base) {
+            // A construction (`FuncTemplate<Panel>`) may have been made before
+            // its definition's interface list was complete: read both.
+            let from_definition = ty.generic_definition.filter(|d| *d != id).map(|d| &self.ty(d).interfaces);
+            let interfaces: Vec<TypeId> = match from_definition {
+                Some(more) => ty.interfaces.iter().chain(more.iter()).copied().collect(),
+                None => ty.interfaces.clone(),
+            };
+            if id == base || interfaces.contains(&base) {
                 return true;
             }
+            if let Some(d) = base_definition {
+                // The erased definition, or another construction with the
+                // same arguments (each TypeSpec row may construct its own).
+                let wanted = &self.ty(base).generic_args;
+                let mut constructions = interfaces.iter().filter(|i| self.ty(**i).generic_definition == Some(d)).peekable();
+                if constructions.peek().is_some() {
+                    if constructions.any(|i| &self.ty(*i).generic_args == wanted) {
+                        return true;
+                    }
+                } else if interfaces.contains(&d) {
+                    return true;
+                }
+            }
             // Interfaces of interfaces.
-            if ty.interfaces.iter().any(|i| self.is_assignable_to(*i, base)) {
+            if interfaces.iter().any(|i| *i != id && self.is_assignable_to(*i, base)) {
                 return true;
             }
             current = ty.base;

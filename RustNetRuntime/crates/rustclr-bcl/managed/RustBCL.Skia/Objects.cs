@@ -36,6 +36,8 @@ namespace SkiaSharp
             return new SKData(b);
         }
         public static SKData Create(int size) => new SKData(new byte[size]);
+        public static SKData Create(SKStream stream) => stream == null ? null : new SKData(stream.ReadAll());
+        public static SKData Create(SKStream stream, int length) { if (stream == null) return null; byte[] b = new byte[length]; stream.Read(b, length); return new SKData(b); }
         public static SKData Create(long size) => new SKData(new byte[size]);
         public static SKData Create(ulong size) => new SKData(new byte[size]);
         public static SKData Create(string filename) => File.Exists(filename) ? new SKData(File.ReadAllBytes(filename)) : null;
@@ -123,11 +125,11 @@ namespace SkiaSharp
         public SKFontStyleSlant FontSlant => style.Slant;
         public bool IsBold => style.Weight >= 600;
         public bool IsItalic => style.Slant != SKFontStyleSlant.Upright;
-        public bool IsFixedPitch => family.IndexOf("mono", StringComparison.OrdinalIgnoreCase) >= 0 || family.IndexOf("courier", StringComparison.OrdinalIgnoreCase) >= 0 || family.IndexOf("consol", StringComparison.OrdinalIgnoreCase) >= 0;
-        public int UnitsPerEm => 2048;
-        public int GlyphCount => 65535;
+        public bool IsFixedPitch => CanvasPal.Units(Id)[12] != 0 || family.IndexOf("mono", StringComparison.OrdinalIgnoreCase) >= 0 || family.IndexOf("courier", StringComparison.OrdinalIgnoreCase) >= 0 || family.IndexOf("consol", StringComparison.OrdinalIgnoreCase) >= 0;
+        public int UnitsPerEm => CanvasPal.Units(Id)[0];
+        public int GlyphCount => CanvasPal.Units(Id)[4];
         public string PostScriptName => FamilyName.Replace(" ", "");
-        public int TableCount => 0;
+        public int TableCount => GetTableTags().Length;
         public bool HasGetKerningPairAdjustments => true;
 
         public static SKTypeface FromFamilyName(string familyName) => new SKTypeface(familyName, SKFontStyle.Normal, int.MinValue);
@@ -141,6 +143,7 @@ namespace SkiaSharp
             return FromBytes(File.ReadAllBytes(path), Path.GetFileNameWithoutExtension(path));
         }
         public static SKTypeface FromStream(Stream stream, int index = 0) => stream == null ? null : FromBytes(SKData.Create(stream).Bytes, "stream-font");
+        public static SKTypeface FromStream(SKStreamAsset stream, int index = 0) => stream == null ? null : FromBytes(stream.ReadAll(), "stream-font");
         public static SKTypeface FromData(SKData data, int index = 0) => data == null ? null : FromBytes(data.Bytes, "data-font");
 
         static int counter;
@@ -152,17 +155,50 @@ namespace SkiaSharp
             return new SKTypeface(key, SKFontStyle.Normal, id);
         }
 
-        public uint[] GetTableTags() => new uint[0];
-        public bool TryGetTableTags(out uint[] tags) { tags = new uint[0]; return false; }
-        public int GetTableSize(uint tag) => 0;
-        public byte[] GetTableData(uint tag) => new byte[0];
-        public bool TryGetTableData(uint tag, out byte[] tableData) { tableData = null; return false; }
+        /// <summary>The typeface whose tables were asked for last (HarfBuzzSharp's
+        /// Face finds its font through the table callback this way).</summary>
+        [ThreadStatic] internal static SKTypeface LastTableOwner;
+
+        public uint[] GetTableTags()
+        {
+            int[] t = CanvasPal.FontTableTags(Id);
+            uint[] r = new uint[t.Length];
+            for (int i = 0; i < t.Length; i++) r[i] = (uint)t[i];
+            return r;
+        }
+        public bool TryGetTableTags(out uint[] tags) { tags = GetTableTags(); return tags.Length > 0; }
+        public int GetTableSize(uint tag)
+        {
+            LastTableOwner = this;
+            return CanvasPal.FontTable(Id, (int)tag)?.Length ?? 0;
+        }
+        public byte[] GetTableData(uint tag) => CanvasPal.FontTable(Id, (int)tag) ?? new byte[0];
+        public bool TryGetTableData(uint tag, out byte[] tableData)
+        {
+            LastTableOwner = this;
+            tableData = CanvasPal.FontTable(Id, (int)tag);
+            return tableData != null;
+        }
+        public bool TryGetTableData(uint tag, int offset, int length, IntPtr tableData)
+        {
+            LastTableOwner = this;
+            byte[] t = CanvasPal.FontTable(Id, (int)tag);
+            if (t == null || offset < 0 || length < 0 || offset + length > t.Length) return false;
+            return CanvasPal.BytesToPtr(t, offset, length, tableData);
+        }
+        public SKStreamAsset OpenStream() => OpenStream(out _);
+        public SKStreamAsset OpenStream(out int ttcIndex)
+        {
+            ttcIndex = 0;
+            byte[] b = CanvasPal.FontBytes(Id);
+            return b == null ? null : new SKMemoryStream(b);
+        }
         public int CountGlyphs(string str) => str?.Length ?? 0;
         public int CountGlyphs(byte[] str, SKTextEncoding encoding) => str?.Length ?? 0;
-        public ushort GetGlyph(int codepoint) => (ushort)codepoint;
-        public ushort[] GetGlyphs(string text) => SKFont.Codes(text);
-        public bool ContainsGlyph(int codepoint) => true;
-        public bool ContainsGlyphs(string text) => true;
+        public ushort GetGlyph(int codepoint) => (ushort)CanvasPal.GlyphIndex(Id, codepoint);
+        public ushort[] GetGlyphs(string text) => SKFont.GlyphsOf(Id, text);
+        public bool ContainsGlyph(int codepoint) => GetGlyph(codepoint) != 0;
+        public bool ContainsGlyphs(string text) { foreach (ushort g in GetGlyphs(text)) if (g == 0) return false; return true; }
         public SKFont ToFont() => new SKFont(this);
         public SKFont ToFont(float size, float scaleX = 1, float skewX = 0) => new SKFont(this, size, scaleX, skewX);
     }
@@ -182,6 +218,17 @@ namespace SkiaSharp
         public SKTypeface MatchCharacter(char character) => SKTypeface.Default;
         public SKTypeface MatchCharacter(int character) => SKTypeface.Default;
         public SKTypeface MatchCharacter(string familyName, int character) => SKTypeface.FromFamilyName(familyName);
+        /// <summary>A typeface that has a glyph for the character: the family asked
+        /// for, then the default; null when neither has one.</summary>
+        public SKTypeface MatchCharacter(string familyName, SKFontStyle style, string[] bcp47, int character)
+        {
+            SKTypeface t = SKTypeface.FromFamilyName(familyName ?? "sans-serif", style ?? SKFontStyle.Normal);
+            if (t.ContainsGlyph(character)) return t;
+            SKTypeface d = SKTypeface.Default;
+            return d.ContainsGlyph(character) ? d : null;
+        }
+        public SKFontStyleSet GetFontStyles(string familyName) => new SKFontStyleSet(familyName);
+        public SKFontStyleSet GetFontStyles(int index) => new SKFontStyleSet(GetFamilyName(index));
         public SKTypeface CreateTypeface(string path, int index = 0) => SKTypeface.FromFile(path, index);
         public SKTypeface CreateTypeface(Stream stream, int index = 0) => SKTypeface.FromStream(stream, index);
         public SKTypeface CreateTypeface(SKData data, int index = 0) => SKTypeface.FromData(data, index);
@@ -246,10 +293,56 @@ namespace SkiaSharp
             return r;
         }
 
-        public ushort GetGlyph(int codepoint) => (ushort)codepoint;
-        public ushort[] GetGlyphs(string text) => Codes(text);
-        public bool ContainsGlyph(int codepoint) => true;
-        public bool ContainsGlyphs(string text) => true;
+        /// <summary>Glyph ids of a string's code points (surrogate pairs joined).</summary>
+        internal static ushort[] GlyphsOf(int font, string text)
+        {
+            if (string.IsNullOrEmpty(text)) return new ushort[0];
+            var r = new System.Collections.Generic.List<ushort>(text.Length);
+            for (int i = 0; i < text.Length; i++)
+            {
+                int cp = text[i];
+                if (char.IsHighSurrogate(text[i]) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1])) { cp = char.ConvertToUtf32(text[i], text[i + 1]); i++; }
+                r.Add((ushort)CanvasPal.GlyphIndex(font, cp));
+            }
+            return r.ToArray();
+        }
+
+        public ushort GetGlyph(int codepoint) => (ushort)CanvasPal.GlyphIndex(Id, codepoint);
+        public ushort[] GetGlyphs(string text) => GlyphsOf(Id, text);
+        public bool ContainsGlyph(int codepoint) => GetGlyph(codepoint) != 0;
+        public bool ContainsGlyphs(string text) { foreach (ushort g in GetGlyphs(text)) if (g == 0) return false; return true; }
+
+        /// <summary>Advance widths (pixels) and bounds of glyph ids at this size.</summary>
+        public void GetGlyphWidths(ReadOnlySpan<ushort> glyphs, Span<float> widths, Span<SKRect> bounds, SKPaint paint = null)
+        {
+            int[] ids = new int[glyphs.Length];
+            for (int i = 0; i < ids.Length; i++) ids[i] = glyphs[i];
+            int[] adv = CanvasPal.GlyphAdvances(Id, ids);
+            float scale = Size / Math.Max(1, CanvasPal.Units(Id)[0]);
+            for (int i = 0; i < ids.Length; i++)
+            {
+                if (i < widths.Length) widths[i] = adv[i] * scale * ScaleX;
+                if (i < bounds.Length)
+                {
+                    int[] b = CanvasPal.GlyphBounds(Id, ids[i]);
+                    bounds[i] = b == null ? SKRect.Empty : new SKRect(b[0] * scale, -b[3] * scale, b[2] * scale, -b[1] * scale);
+                }
+            }
+        }
+        public float[] GetGlyphWidths(ushort[] glyphs, SKPaint paint = null)
+        {
+            float[] w = new float[glyphs?.Length ?? 0];
+            if (w.Length > 0) GetGlyphWidths(glyphs, w, Span<SKRect>.Empty, paint);
+            return w;
+        }
+        public float[] GetGlyphWidths(ReadOnlySpan<ushort> glyphs, SKPaint paint = null)
+        {
+            float[] w = new float[glyphs.Length];
+            GetGlyphWidths(glyphs, w, Span<SKRect>.Empty, paint);
+            return w;
+        }
+        public float GetGlyphWidth(ushort glyph, SKPaint paint = null) => GetGlyphWidths(new[] { glyph }, paint)[0];
+        public float MeasureText(ReadOnlySpan<ushort> glyphs, SKPaint paint = null) { float t = 0; foreach (float w in GetGlyphWidths(glyphs, paint)) t += w; return t; }
         public int CountGlyphs(string text) => text?.Length ?? 0;
 
         internal float Width(string text) => string.IsNullOrEmpty(text) ? 0 : CanvasPal.MeasureText(Id, text, Size, 0)[0] * ScaleX;
@@ -307,7 +400,24 @@ namespace SkiaSharp
             return r;
         }
 
-        public SKPath GetGlyphPath(ushort glyph) => GetTextPath(((char)glyph).ToString(), default);
+        public SKPath GetGlyphPath(ushort glyph)
+        {
+            SKPath p = new SKPath();
+            p.AppendCommands(CanvasPal.GlyphsPath(Id, new int[] { glyph }, new float[] { 0, 0 }, Size));
+            return p;
+        }
+        internal float[] GlyphsPath(ushort[] glyphs, SKPoint[] positions, float x, float y)
+        {
+            int[] ids = new int[glyphs.Length];
+            float[] pos = new float[glyphs.Length * 2];
+            for (int i = 0; i < ids.Length; i++)
+            {
+                ids[i] = glyphs[i];
+                SKPoint p = positions != null && i < positions.Length ? positions[i] : default;
+                pos[i * 2] = x + p.X; pos[i * 2 + 1] = y + p.Y;
+            }
+            return CanvasPal.GlyphsPath(Id, ids, pos, Size);
+        }
         public SKPath GetTextPath(string text, SKPoint origin = default)
         {
             SKPath p = new SKPath();

@@ -571,7 +571,7 @@ fn span_over_reference(
 }
 
 /// What a span is looking at.
-enum Source {
+pub(crate) enum Source {
     /// A typed array; `start` counts elements.
     Array(Handle),
     /// Raw `stackalloc` bytes; `start` counts bytes and `width` gives the
@@ -581,7 +581,7 @@ enum Source {
     Text(Vec<u16>),
 }
 
-fn element(interp: &mut Interpreter, array: Handle, index: i32) -> Value {
+pub(crate) fn element(interp: &mut Interpreter, array: Handle, index: i32) -> Value {
     interp
         .heap
         .with::<ClrArray, _>(array, |a| a.storage.get(index as usize))
@@ -591,7 +591,7 @@ fn element(interp: &mut Interpreter, array: Handle, index: i32) -> Value {
 
 /// The elements a span shows. `stackalloc` memory knows only bytes, so wider
 /// elements are refused: the same four could be an `int` or a `float`.
-fn contents(interp: &mut Interpreter, source: Source, start: i32, length: i32) -> ExecResult<Vec<Value>> {
+pub(crate) fn contents(interp: &mut Interpreter, source: Source, start: i32, length: i32) -> ExecResult<Vec<Value>> {
     match source {
         Source::Array(array) | Source::Raw { buffer: array, width: 1 } => {
             Ok((0..length).map(|n| element(interp, array, start + n)).collect())
@@ -606,7 +606,7 @@ fn contents(interp: &mut Interpreter, source: Source, start: i32, length: i32) -
 }
 
 /// Reads argument `index` as a span: source, start and length.
-fn window_of(
+pub(crate) fn window_of(
     interp: &mut Interpreter,
     args: &[Value],
     index: usize,
@@ -639,7 +639,7 @@ fn window_of(
     Ok((source, start, length))
 }
 
-fn array_length(interp: &mut Interpreter, handle: Handle) -> ExecResult<i32> {
+pub(crate) fn array_length(interp: &mut Interpreter, handle: Handle) -> ExecResult<i32> {
     interp
         .heap
         .with::<ClrArray, _>(handle, |a| a.len() as i32)

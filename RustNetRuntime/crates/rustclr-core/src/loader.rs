@@ -103,6 +103,9 @@ pub struct LoadedAssembly {
     /// whether any IL actually reaches one: an attribute constructor is
     /// referenced but never executed, and reporting it would be noise.
     pub unresolved_members: HashMap<u32, String>,
+    /// Embedded manifest resources, as (name, bytes): what
+    /// `Assembly.GetManifestResourceStream` serves.
+    pub resources: Vec<(String, Vec<u8>)>,
     /// Name and parameter count of each unresolved method reference. A
     /// framework interface RustBCL does not define — `INumberBase<T>` — is
     /// still callable through `constrained. T call`, when `T` answers it.
@@ -124,6 +127,13 @@ pub struct LoadedAssembly {
     /// dispatch cannot find it by matching name and shape. The `MethodImpl`
     /// table is the only thing that records the link.
     pub method_impls: HashMap<(TypeId, MethodId), MethodId>,
+    /// The interface type arguments of an explicit implementation whose
+    /// declaration names a closed construction: `(type, interface method)` to
+    /// the arguments. With generics erased, `IValidator<ILogical>.Validate`
+    /// on a base class and `IValidator<Visual>.Validate` on a derived one name
+    /// the same interface method; these tell them apart at a call site that
+    /// knows its own arguments.
+    pub method_impl_args: HashMap<(TypeId, MethodId), Vec<TypeId>>,
     /// Signature blobs of `TypeSpec` rows, kept for generic instantiation.
     pub type_specs: RowMap<TypeSig>,
     /// `TypeDef` row to the `TypeSpec` rows of its constructed interfaces.
@@ -490,11 +500,31 @@ impl Loader {
                     .unwrap_or_else(|| default.clone());
             }
         }
-        self.statics
+        let v = self
+            .statics
             .lock()
             .get(field.index())
             .cloned()
-            .unwrap_or(Value::Null)
+            .unwrap_or(Value::Null);
+        if !matches!(v, Value::Null) {
+            return v;
+        }
+        // A struct-typed static nothing has assigned (`static readonly
+        // SKColor Empty = default;` compiles to no store at all) is its zero
+        // struct, not null: a field read through it would otherwise throw.
+        // Its type may not have been loaded when the slot was made, so the
+        // zero is built here, on first read, and kept.
+        if matches!(
+            self.registry.field(field).signature.unwrap_modifiers(),
+            TypeSig::ValueType(_) | TypeSig::GenericInst { .. }
+        ) {
+            let zero = self.zero_of_field(field, 0);
+            if !matches!(zero, Value::Null) {
+                self.set_static(field, zero.clone());
+                return zero;
+            }
+        }
+        v
     }
 
     /// Where a static field lives, for a compiled tier that reads and writes
@@ -581,9 +611,11 @@ impl Loader {
             method_spec_by_row: RowMap::new(),
             method_spec_open: RowMap::new(),
             unresolved_members: HashMap::new(),
+            resources: Vec::new(),
             unresolved_method_shapes: HashMap::new(),
             unresolved_method_specs: HashMap::new(),
             method_impls: HashMap::new(),
+            method_impl_args: HashMap::new(),
             attributes: HashMap::new(),
             type_specs: RowMap::new(),
             interface_specs: HashMap::new(),
@@ -782,6 +814,10 @@ impl Loader {
             "IFormattable",
             "ICloneable",
             "IComparable",
+            // `value is IConvertible c` then `c.ToType(t, culture)`: Avalonia's
+            // value converter. Primitives, strings and enums implement it
+            // (`builtin_implements`); the calls are natives (gaps.rs).
+            "IConvertible",
         ] {
             self.add_native_type("System", name, TypeKind::Interface, None, synth());
         }
@@ -1767,9 +1803,11 @@ impl Loader {
             method_spec_by_row: RowMap::new(),
             method_spec_open: RowMap::new(),
             unresolved_members: HashMap::new(),
+            resources: image.manifest_resources(),
             unresolved_method_shapes: HashMap::new(),
             unresolved_method_specs: HashMap::new(),
             method_impls: HashMap::new(),
+            method_impl_args: HashMap::new(),
             attributes: HashMap::new(),
             type_specs: RowMap::new(),
             interface_specs: HashMap::new(),
@@ -2425,6 +2463,38 @@ impl Loader {
             assembly.method_spec_by_row.insert(row, specialised.unwrap_or(method));
         }
 
+        // --- pass 9b: constructed interfaces ---------------------------------
+        // `class Brush : ICompositionRenderResource<IBrush>`: pass 6 runs
+        // before TypeSpecs resolve, so such an interface was never put on the
+        // type's list and `brush is ICompositionRenderResource<IBrush>` was
+        // false. Each one is added now, with its definition (the erased entry
+        // dispatch and casts compare against).
+        let constructed: Vec<(u32, Vec<u32>)> = assembly.interface_specs.iter().map(|(r, v)| (*r, v.clone())).collect();
+        for (class_row, specs) in constructed {
+            let Some(class) = assembly.type_by_row.get(&class_row).copied() else { continue };
+            for spec in specs {
+                // An open construction (`class FuncTemplate<T> : ITemplate<T>`)
+                // is entered as its definition only: its arguments are the
+                // class's own parameters, which a cast cannot compare.
+                let open = assembly.type_specs.get(&spec).is_some_and(mentions_generic_parameter);
+                let Some(iface) = self.resolve_type_token(&assembly, Token::new(TableId::TypeSpec, spec)) else { continue };
+                let (iface, definition) = if open {
+                    (self.registry.ty(iface).generic_definition.unwrap_or(iface), None)
+                } else {
+                    (iface, self.registry.ty(iface).generic_definition)
+                };
+                let list = &mut self.registry.ty_mut(class).interfaces;
+                if !list.contains(&iface) {
+                    list.push(iface);
+                }
+                if let Some(d) = definition {
+                    if !list.contains(&d) {
+                        list.push(d);
+                    }
+                }
+            }
+        }
+
         // --- pass 10: explicit interface implementations ----------------------
         // Without this, a type that implements an interface explicitly — every
         // `yield return` state machine, among others — appears to implement
@@ -2450,6 +2520,13 @@ impl Loader {
             };
             if let (Some(body), Some(declaration)) = (body, declaration) {
                 assembly.method_impls.insert((class, declaration), body);
+                if mi.declaration.table() == Some(TableId::MemberRef) {
+                    if let Some(args) = assembly.member_ref_type_args.get(&mi.declaration.row()) {
+                        if !args.is_empty() {
+                            assembly.method_impl_args.insert((class, declaration), args.clone());
+                        }
+                    }
+                }
             }
         }
 
@@ -2632,8 +2709,24 @@ impl Loader {
                 // and a type token means something only in the tables that wrote
                 // it. Comparing the raw tokens gave the override a new slot, so
                 // the base's empty method ran instead.
+                // Strict first: a type parameter matches only a type
+                // parameter. `TypedBindingEntry<T>` overrides both
+                // `ConvertAndValidate(TSource)` and
+                // `ConvertAndValidate(BindingValue<TSource>)`; with `!0` as a
+                // wildcard both overrides took the first slot, and binding
+                // values reached the method for plain ones (Avalonia).
+                let strict = if is_newslot {
+                    None
+                } else {
+                    vtable.iter().position(|slot| {
+                        let s = self.registry.method(*slot);
+                        s.name == name && s.assembly == defined_in && signatures_match_strict(&s.signature, &sig)
+                    })
+                };
                 let existing = if is_newslot {
                     None
+                } else if strict.is_some() {
+                    strict
                 } else {
                     vtable.iter().position(|slot| {
                         let s = self.registry.method(*slot);
@@ -2745,7 +2838,7 @@ impl Loader {
                     // the same parameter.
                     if matches!(name, "op_Explicit" | "op_Implicit") {
                         let (a, b) = (info.signature.return_type.unwrap_modifiers(), sig.return_type.unwrap_modifiers());
-                        let same = match self.assembly_opt(info.assembly) {
+                        let same = match if info.assembly == from.id { Some(from) } else { self.assembly_opt(info.assembly) } {
                             Some(defined_in) if exact => self.type_sigs_match_exactly(a, defined_in, b, from),
                             Some(defined_in) => self.type_sigs_match_across(a, defined_in, b, from),
                             None => true,
@@ -2757,7 +2850,13 @@ impl Loader {
                     // A natively-registered framework method has no tables, so
                     // there is nothing to resolve its signature against and the
                     // structural comparison is already the right one.
-                    let matched = match self.assembly_opt(info.assembly) {
+                    // A method of the assembly being loaded: it is not in the
+                    // assembly list yet, but `from` is that assembly. Without
+                    // this the lenient comparison ran, in which a type
+                    // parameter matches anything, and `N(T, int)` bound to
+                    // `N(IList, int)` declared before it (AvaloniaList.Add).
+                    let defined = if info.assembly == from.id { Some(from) } else { self.assembly_opt(info.assembly) };
+                    let matched = match defined {
                         Some(defined_in) if exact => {
                             self.signatures_match_exactly(&info.signature, defined_in, sig, from)
                         }
@@ -3062,6 +3161,8 @@ impl Loader {
             // a native class constructor in RustBCL, on first use.
             ("System.Type", &["EmptyTypes"][..]),
             ("System.Diagnostics.Stopwatch", &["Frequency", "IsHighResolution"][..]),
+            ("System.IntPtr", &["Zero"][..]),
+            ("System.UIntPtr", &["Zero"][..]),
             ("System.Decimal", &["Zero", "One", "MinusOne", "MaxValue", "MinValue"][..]),
             ("System.IO.Path", &["DirectorySeparatorChar", "AltDirectorySeparatorChar", "PathSeparator", "VolumeSeparatorChar"][..]),
         ] {
@@ -3689,6 +3790,27 @@ impl Loader {
         Ok(())
     }
 
+    /// The type named `full`, loading the offered framework assembly that
+    /// defines it if no loaded assembly does yet. A native that hands back an
+    /// instance of a type written in C# (a `MemoryStream`) asks through this.
+    pub fn type_or_offer(&mut self, full: &str) -> ExecResult<Option<TypeId>> {
+        if let Some(t) = self.registry.find_type_by_name(full) {
+            return Ok(Some(t));
+        }
+        let Some(n) = self
+            .framework_offers
+            .iter()
+            .position(|o| o.bytes.is_some() && o.types.iter().any(|t| t == full))
+        else {
+            return Ok(None);
+        };
+        if let Some(bytes) = self.framework_offers[n].bytes.take() {
+            let offered = Image::from_bytes(bytes.to_vec()).map_err(ExecutionError::Metadata)?;
+            self.load_image(offered)?;
+        }
+        Ok(self.registry.find_type_by_name(full))
+    }
+
     /// Names of the offered framework assemblies that have been loaded.
     pub fn loaded_framework_offers(&self) -> usize {
         self.framework_offers.iter().filter(|o| o.bytes.is_none()).count()
@@ -3731,6 +3853,38 @@ impl Loader {
             }
         }
         self.explicit_implementation_of_stub(type_id, declared)
+    }
+
+    /// The explicit implementation of `declared` for the interface
+    /// construction with these type arguments, when the receiver's hierarchy
+    /// implements that interface more than once -- `IValidator<ILogical>` on a
+    /// base class, `IValidator<Visual>` on a derived one. `None` when no
+    /// implementation names exactly these arguments.
+    pub fn explicit_implementation_for(
+        &self,
+        type_id: TypeId,
+        declared: MethodId,
+        args: &[TypeId],
+    ) -> Option<MethodId> {
+        if args.is_empty() {
+            return None;
+        }
+        let mut variants = 0;
+        let mut chosen = None;
+        for base in self.registry.base_chain(type_id) {
+            let definition = self.registry.ty(base).generic_definition;
+            for owner in core::iter::once(base).chain(definition) {
+                for assembly in &self.assemblies {
+                    if let Some(named) = assembly.method_impl_args.get(&(owner, declared)) {
+                        variants += 1;
+                        if chosen.is_none() && named.as_slice() == args {
+                            chosen = assembly.method_impls.get(&(owner, declared)).copied();
+                        }
+                    }
+                }
+            }
+        }
+        if variants > 1 { chosen } else { None }
     }
 
     /// The same search when `declared` is a synthesised stub.
@@ -4525,5 +4679,29 @@ mod deps_json_tests {
     fn what_cannot_be_read_lists_nothing() {
         assert!(package_assemblies_in("{ \"targets\": [").is_empty());
         assert!(package_assemblies_in("").is_empty());
+    }
+}
+
+/// [`signatures_match`] where a type parameter matches only a type parameter
+/// (any index: an override names its own parameters, which may number its
+/// base's differently).
+fn signatures_match_strict(a: &MethodSig, b: &MethodSig) -> bool {
+    a.params.len() == b.params.len()
+        && a.has_this == b.has_this
+        && a.params.iter().zip(&b.params).all(|(x, y)| type_sigs_match_strict(x.unwrap_modifiers(), y.unwrap_modifiers()))
+}
+
+fn type_sigs_match_strict(a: &TypeSig, b: &TypeSig) -> bool {
+    use TypeSig::*;
+    match (a, b) {
+        (Var(_) | MVar(_), Var(_) | MVar(_)) => true,
+        (Var(_) | MVar(_), _) | (_, Var(_) | MVar(_)) => false,
+        (SzArray(x), SzArray(y)) | (ByRef(x), ByRef(y)) | (Ptr(x), Ptr(y)) => {
+            type_sigs_match_strict(x.unwrap_modifiers(), y.unwrap_modifiers())
+        }
+        (GenericInst { definition: d1, args: a1, .. }, GenericInst { definition: d2, args: a2, .. }) => {
+            d1 == d2 && a1.len() == a2.len() && a1.iter().zip(a2).all(|(x, y)| type_sigs_match_strict(x.unwrap_modifiers(), y.unwrap_modifiers()))
+        }
+        _ => a == b,
     }
 }

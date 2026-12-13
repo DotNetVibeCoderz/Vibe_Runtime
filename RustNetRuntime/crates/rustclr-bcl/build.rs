@@ -93,10 +93,16 @@ const PROJECTS: &[(&str, &str, &str, &str)] = &[
         "managed_skia",
         "SkiaSharp (SKCanvas, SKPaint, SKPath, SKBitmap, SKSurface, SKShader, SKFont)",
     ),
+    (
+        "RustBCL.Framework",
+        "RUSTBCL_FRAMEWORK_DLL",
+        "managed_framework",
+        "System.Numerics vectors and matrices, WeakReference, ConditionalWeakTable, SynchronizationContext, Timer, wait handles, LinkedList, SortedList, GCHandle, FileInfo, Hashtable, ArraySegment, LocalDataStoreSlot",
+    ),
 ];
 
 /// Projects that need the `drawing` feature (and its native engine).
-const NEEDS_DRAWING: &[&str] = &["RustBCL.Drawing", "RustBCL.Skia"];
+const NEEDS_DRAWING: &[&str] = &["RustBCL.Drawing", "RustBCL.Skia", "RustBCL.Framework"];
 
 fn main() {
     for (_, _, cfg, _) in PROJECTS {

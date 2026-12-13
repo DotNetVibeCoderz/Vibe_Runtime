@@ -80,8 +80,45 @@ fn register_thread(interp: &mut Interpreter) {
     interp.register_native("System.Threading.Thread::get_IsAlive()", |_i, _a| {
         Ok(Some(Value::I32(0)))
     });
-    interp.register_native("System.Threading.Thread::set_IsBackground(bool)", |_i, _a| Ok(None));
-    interp.register_native("System.Threading.Thread::set_Name(string)", |_i, _a| Ok(None));
+    interp.register_native("System.Threading.Thread::set_IsBackground(bool)", |i, a| {
+        let this = arg_handle(i, a, 0)?;
+        let on = arg(i, a, 1)?.as_i32().unwrap_or(0) != 0;
+        set_thread_slot(i, this, BACKGROUND, Value::I32(on as i32));
+        Ok(None)
+    });
+    interp.register_native("System.Threading.Thread::set_Name(string)", |i, a| {
+        let this = arg_handle(i, a, 0)?;
+        let name = arg(i, a, 1)?;
+        set_thread_slot(i, this, NAME, name);
+        Ok(None)
+    });
+
+    // `Thread.CurrentThread`: one object per thread, the same one every time,
+    // because code compares them (a UI dispatcher checks that it is called
+    // on the thread it was created on). A thread started from a `Thread`
+    // object answers with that object.
+    interp.register_native("System.Threading.Thread::get_CurrentThread()", |i, _a| current_thread(i));
+    interp.register_native("System.Threading.Thread::get_ManagedThreadId()", |i, a| {
+        let this = arg_handle(i, a, 0)?;
+        let id = thread_slot(i, this, MANAGED_ID);
+        if let Value::I32(n) = id {
+            return Ok(Some(Value::I32(n)));
+        }
+        // A thread that never ran has no OS id yet; give it a distinct one.
+        static NEXT: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(100_000);
+        let n = NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        set_thread_slot(i, this, MANAGED_ID, Value::I32(n));
+        Ok(Some(Value::I32(n)))
+    });
+    interp.register_native("System.Threading.Thread::get_Name()", |i, a| {
+        let this = arg_handle(i, a, 0)?;
+        Ok(Some(thread_slot(i, this, NAME)))
+    });
+    interp.register_native("System.Threading.Thread::get_IsBackground()", |i, a| {
+        let this = arg_handle(i, a, 0)?;
+        Ok(Some(Value::I32(matches!(thread_slot(i, this, BACKGROUND), Value::I32(1)) as i32)))
+    });
+    interp.register_native("System.Threading.Thread::get_IsThreadPoolThread()", |_i, _a| Ok(Some(Value::I32(0))));
 
     // `ThreadPool.QueueUserWorkItem` has the same shape and the same caveat.
     interp.register_native("System.Threading.ThreadPool::QueueUserWorkItem/1", |i, a| {
@@ -95,6 +132,49 @@ fn register_thread(interp: &mut Interpreter) {
         invoke_delegate(i, callback, Some(state))?;
         Ok(Some(Value::I32(1)))
     });
+}
+
+/// Slots on a `Thread` object beyond the delegate (0) and the OS id (1).
+const MANAGED_ID: usize = 2;
+const NAME: usize = 3;
+const BACKGROUND: usize = 4;
+const CURRENT_THREAD: &str = "rustclr_bcl::threading::current_thread";
+
+fn thread_slot(i: &mut Interpreter, this: rustclr_gc::Handle, slot: usize) -> Value {
+    i.heap
+        .with::<ClrObject, _>(this, |o| o.fields.get(slot).cloned())
+        .flatten()
+        .unwrap_or(Value::Null)
+}
+
+fn set_thread_slot(i: &mut Interpreter, this: rustclr_gc::Handle, slot: usize, value: Value) {
+    i.heap.with_mut::<ClrObject, _>(this, |o| {
+        while o.fields.len() <= slot {
+            o.fields.push(Value::Null);
+        }
+        o.fields[slot] = value;
+    });
+}
+
+/// This interpreter's `Thread` object. Each OS thread runs its own
+/// interpreter, so the per-interpreter state is per thread.
+fn current_thread(i: &mut Interpreter) -> ExecResult<Option<Value>> {
+    if let Some(h) = i.native_state.get(CURRENT_THREAD).and_then(|b| b.downcast_ref::<rustclr_gc::Handle>()).copied() {
+        return Ok(Some(Value::Obj(h)));
+    }
+    let Some(ty) = i.loader.registry.find_type_by_name("System.Threading.Thread") else {
+        return Ok(Some(Value::Null));
+    };
+    let h = i.alloc_object(ty);
+    set_thread_slot(i, h, MANAGED_ID, Value::I32(crate::runtime::managed_thread_id()));
+    adopt_thread(i, h);
+    Ok(Some(Value::Obj(h)))
+}
+
+/// Makes `h` this interpreter's `Thread.CurrentThread`.
+fn adopt_thread(i: &mut Interpreter, h: rustclr_gc::Handle) {
+    i.heap.pin(h);
+    i.native_state.insert(CURRENT_THREAD, alloc::boxed::Box::new(h));
 }
 
 /// Runs the thread body synchronously; see this module's note on serialisation.
@@ -115,6 +195,8 @@ fn start_thread(interp: &mut Interpreter, args: &[Value]) -> ExecResult<Option<V
     let parameter = if args.len() > 1 { Some(arg(interp, args, 1)?) } else { None };
 
     let id = interp.spawn(interp.new_host(), move |worker| {
+        set_thread_slot(worker, this, MANAGED_ID, Value::I32(crate::runtime::managed_thread_id()));
+        adopt_thread(worker, this);
         invoke_delegate(worker, body, parameter).map(|_| ())
     });
 

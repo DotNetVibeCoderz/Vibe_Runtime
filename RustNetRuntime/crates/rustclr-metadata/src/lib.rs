@@ -160,6 +160,32 @@ impl Image {
         md.module(1).map(|m| m.name.to_string()).unwrap_or_else(|_| "<unknown>".to_string())
     }
 
+    /// The resources embedded in this image (`ManifestResource` rows whose
+    /// `Implementation` is null), as (name, bytes). A resource linked from
+    /// another file or assembly has no bytes here and is left out.
+    pub fn manifest_resources(&self) -> alloc::vec::Vec<(alloc::string::String, alloc::vec::Vec<u8>)> {
+        let md = self.metadata();
+        let pe = self.pe();
+        let base = pe.cli_header.resources.rva;
+        let mut out = alloc::vec::Vec::new();
+        for i in 1..=md.row_count(TableId::ManifestResource) {
+            let Ok(mut r) = md.row(TableId::ManifestResource, i) else { continue };
+            let (Ok(offset), Ok(_flags), Ok(name), Ok(imp)) =
+                (r.u32(), r.u32(), r.string(), r.coded(token::CodedIndex::Implementation))
+            else {
+                continue;
+            };
+            if !imp.is_null() || base == 0 {
+                continue;
+            }
+            let Ok(head) = pe.slice_at_rva(base + offset, 4) else { continue };
+            let len = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
+            let Ok(data) = pe.slice_at_rva(base + offset + 4, len) else { continue };
+            out.push((alloc::string::String::from(name), data.to_vec()));
+        }
+        out
+    }
+
     /// Token of the managed entry point, if this image is an executable.
     pub fn entry_point(&self) -> Option<Token> {
         let pe = self.pe();

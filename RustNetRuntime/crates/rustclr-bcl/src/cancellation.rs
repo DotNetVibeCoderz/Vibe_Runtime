@@ -205,7 +205,7 @@ fn unregister(i: &mut Interpreter, registration: &Value) -> bool {
     })
 }
 
-fn register_callback(i: &mut Interpreter, a: &[Value], with_state: bool) -> ExecResult<Option<Value>> {
+pub(crate) fn register_callback(i: &mut Interpreter, a: &[Value], with_state: bool) -> ExecResult<Option<Value>> {
     let source = source_of(i, a)?;
     let delegate = arg(i, a, 1)?;
     let state = if with_state { arg(i, a, 2)? } else { Value::Null };

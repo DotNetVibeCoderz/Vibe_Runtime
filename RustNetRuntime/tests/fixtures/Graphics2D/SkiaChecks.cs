@@ -19,6 +19,20 @@ static class SkiaChecks
         Check(Math.Abs(pt.X - 10) < 0.01 && Math.Abs(pt.Y - 21) < 0.01, "matrix " + pt);
         Check(SKRect.Create(10, 10, 20, 30).ToString() == "{Left=10,Top=10,Width=20,Height=30}", "rect " + SKRect.Create(10, 10, 20, 30));
 
+        // Clear inside a clip replaces only the clipped pixels (Avalonia's
+        // dirty-rect redraws rely on it; a fast path once cleared the whole row).
+        {
+            var clipBmp = new SKBitmap(new SKImageInfo(40, 20, SKColorType.Bgra8888, SKAlphaType.Premul));
+            using var cc = new SKCanvas(clipBmp);
+            cc.Clear(SKColors.Green);
+            cc.Save();
+            cc.ClipRect(new SKRect(2, 2, 30, 18));
+            cc.Clear(SKColors.Transparent);
+            cc.Restore();
+            Check(clipBmp.GetPixel(29, 10).Alpha == 0 && clipBmp.GetPixel(30, 10) == SKColors.Green && clipBmp.GetPixel(1, 10) == SKColors.Green,
+                "clear inside a clip " + clipBmp.GetPixel(29, 10) + " " + clipBmp.GetPixel(30, 10) + " " + clipBmp.GetPixel(1, 10));
+        }
+
         var info = new SKImageInfo(200, 150);
         using var surface = SKSurface.Create(info);
         var c = surface.Canvas;

@@ -372,3 +372,109 @@ pub fn advances(store: &FontStore, id: usize, text: &str, size: f32) -> Vec<f32>
     }
     out
 }
+
+// ---- glyph-level access (HarfBuzzSharp / SKTextBlob over glyph ids) ----------------
+
+fn with_face<R>(store: &FontStore, id: usize, f: impl FnOnce(&ttf_parser::Face) -> R) -> Option<R> {
+    let e = store.entries.get(id)?;
+    let face = ttf_parser::Face::parse(&e.data, 0).ok()?;
+    Some(f(&face))
+}
+
+/// Font-wide numbers in font units: upem, hhea ascender, descender, line gap,
+/// glyph count, underline position, thickness, strikeout position, thickness,
+/// cap height, x height, OS/2 weight class, fixed pitch (0/1).
+pub fn font_units(store: &FontStore, id: usize) -> Option<[i32; 13]> {
+    with_face(store, id, |f| {
+        let ul = f.underline_metrics();
+        let st = f.strikeout_metrics();
+        [
+            f.units_per_em() as i32,
+            f.ascender() as i32,
+            f.descender() as i32,
+            f.line_gap() as i32,
+            f.number_of_glyphs() as i32,
+            ul.map(|m| m.position as i32).unwrap_or(0),
+            ul.map(|m| m.thickness as i32).unwrap_or(0),
+            st.map(|m| m.position as i32).unwrap_or(0),
+            st.map(|m| m.thickness as i32).unwrap_or(0),
+            f.capital_height().map(|v| v as i32).unwrap_or(0),
+            f.x_height().map(|v| v as i32).unwrap_or(0),
+            f.weight().to_number() as i32,
+            f.is_monospaced() as i32,
+        ]
+    })
+}
+
+/// The glyph for a Unicode scalar value; 0 when the font has none.
+pub fn glyph_index(store: &FontStore, id: usize, codepoint: u32) -> u16 {
+    with_face(store, id, |f| char::from_u32(codepoint).and_then(|c| f.glyph_index(c)).map(|g| g.0).unwrap_or(0)).unwrap_or(0)
+}
+
+/// Horizontal advance of a glyph in font units.
+pub fn glyph_advance(store: &FontStore, id: usize, glyph: u16) -> i32 {
+    with_face(store, id, |f| f.glyph_hor_advance(ttf_parser::GlyphId(glyph)).unwrap_or(0) as i32).unwrap_or(0)
+}
+
+/// Bounding box of a glyph in font units (x min, y min, x max, y max).
+pub fn glyph_bounds(store: &FontStore, id: usize, glyph: u16) -> Option<[i32; 4]> {
+    with_face(store, id, |f| {
+        f.glyph_bounding_box(ttf_parser::GlyphId(glyph))
+            .map(|r| [r.x_min as i32, r.y_min as i32, r.x_max as i32, r.y_max as i32])
+    })
+    .flatten()
+}
+
+/// Pair kerning from the `kern` table, in font units.
+pub fn kerning(store: &FontStore, id: usize, left: u16, right: u16) -> i32 {
+    with_face(store, id, |f| {
+        f.tables()
+            .kern
+            .and_then(|k| k.subtables.into_iter().find(|s| s.horizontal && !s.variable))
+            .and_then(|s| s.glyphs_kerning(ttf_parser::GlyphId(left), ttf_parser::GlyphId(right)))
+            .unwrap_or(0) as i32
+    })
+    .unwrap_or(0)
+}
+
+/// The raw bytes of an OpenType table (tag as a big-endian u32), if present.
+pub fn table(store: &FontStore, id: usize, tag: u32) -> Option<Vec<u8>> {
+    let e = store.entries.get(id)?;
+    let face = ttf_parser::RawFace::parse(&e.data, 0).ok()?;
+    face.table(ttf_parser::Tag(tag)).map(|t| t.to_vec())
+}
+
+/// Tags of the tables the font has.
+pub fn table_tags(store: &FontStore, id: usize) -> Vec<u32> {
+    let Some(e) = store.entries.get(id) else { return Vec::new() };
+    let Ok(face) = ttf_parser::RawFace::parse(&e.data, 0) else { return Vec::new() };
+    face.table_records.into_iter().map(|r| r.tag.0).collect()
+}
+
+/// The whole font file.
+pub fn font_bytes(store: &FontStore, id: usize) -> Option<Vec<u8>> {
+    store.entries.get(id).map(|e| e.data.to_vec())
+}
+
+/// Glyphs at explicit pen positions (pixels, y = baseline) as one path, plus
+/// the stroke width that fakes bold (0 = none).
+pub fn glyphs_path(store: &mut FontStore, id: usize, glyphs: &[u16], positions: &[f32], size: f32) -> (Option<Path>, f32) {
+    let upem = store
+        .entry(id)
+        .and_then(|e| ttf_parser::Face::parse(&e.data, 0).ok().map(|f| f.units_per_em() as f32))
+        .unwrap_or(1000.0);
+    let scale = size / upem;
+    let mut pb = PathBuilder::new();
+    let mut any = false;
+    for (n, g) in glyphs.iter().enumerate() {
+        let (x, y) = (positions.get(n * 2).copied().unwrap_or(0.0), positions.get(n * 2 + 1).copied().unwrap_or(0.0));
+        if let Some(outline) = glyph_outline(store, id, *g) {
+            if let Some(t) = outline.transform(Transform::from_row(scale, 0.0, 0.0, -scale, x, y)) {
+                pb.push_path(&t);
+                any = true;
+            }
+        }
+    }
+    let bold = store.entry(id).map(|e| e.fake_bold).unwrap_or(false);
+    (if any { pb.finish() } else { None }, if bold { size * 0.04 } else { 0.0 })
+}

@@ -69,6 +69,41 @@ namespace System.Collections.Specialized
             OldStartingIndex = oldIndex;
         }
 
+        public NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction action, object changedItem)
+            : this(action, changedItem, -1) { }
+
+        public NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction action, object newItem, object oldItem)
+            : this(action, newItem, oldItem, -1) { }
+
+        public NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction action, IList changedItems)
+            : this(action, changedItems, -1) { }
+
+        public NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction action, IList changedItems, int startingIndex)
+        {
+            Action = action;
+            if (action == NotifyCollectionChangedAction.Remove) { OldItems = changedItems; OldStartingIndex = startingIndex; }
+            else { NewItems = changedItems; NewStartingIndex = startingIndex; }
+        }
+
+        public NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction action, IList newItems, IList oldItems)
+            : this(action, newItems, oldItems, -1) { }
+
+        public NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction action, IList newItems, IList oldItems, int startingIndex)
+        {
+            Action = action;
+            NewItems = newItems;
+            OldItems = oldItems;
+            NewStartingIndex = OldStartingIndex = startingIndex;
+        }
+
+        public NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction action, IList changedItems, int index, int oldIndex)
+        {
+            Action = action;
+            NewItems = OldItems = changedItems;
+            NewStartingIndex = index;
+            OldStartingIndex = oldIndex;
+        }
+
         public NotifyCollectionChangedAction Action { get; }
         public IList NewItems { get; }
         public IList OldItems { get; }

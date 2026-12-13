@@ -12,6 +12,7 @@ namespace System.Drawing
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern bool Fill(int[] px, int w, int h, float[] path, bool evenOdd, float[] xf, float[] paint, int[] colors, int[] image, byte[] mask);
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern bool Stroke(int[] px, int w, int h, float[] path, float[] xf, float[] paint, int[] colors, int[] image, float[] stroke, byte[] mask);
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern void Clear(int[] px, int w, int h, int argb);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern void ClearMasked(int[] px, int w, int h, int argb, byte[] mask);
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern bool DrawImage(int[] px, int w, int h, int[] src, int sw, int sh, float[] rects, float[] xf, float opacity, int quality, int blend, byte[] mask);
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern byte[] Mask(int w, int h, byte[] existing, float[] path, bool evenOdd, float[] xf, bool aa, int op);
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern void CopyRect(int[] src, int sw, int sh, int[] dst, int dw, int dh, int sx, int sy, int w, int h, int dx, int dy);

@@ -648,10 +648,13 @@ pub(crate) fn comparison_from(
     comparer: Value,
 ) -> ExecResult<Box<dyn FnMut(&mut Interpreter, &Value, &Value) -> ExecResult<core::cmp::Ordering>>>
 {
-    let handle = comparer
-        .as_handle()
-        .filter(|h| !h.is_null())
-        .ok_or_else(|| invalid_operation("Sort was given a null comparer."))?;
+    // A null comparer is the default one: the elements' own ordering.
+    let natural = || -> Box<dyn FnMut(&mut Interpreter, &Value, &Value) -> ExecResult<core::cmp::Ordering>> {
+        Box::new(|i: &mut Interpreter, a: &Value, b: &Value| Ok(ordering_from(compare_values(i, a, b)?)))
+    };
+    let Some(handle) = comparer.as_handle().filter(|h| !h.is_null()) else {
+        return Ok(natural());
+    };
 
     if interp.heap.with::<ClrDelegate, _>(handle, |_| ()).is_some() {
         let delegate = comparer.clone();
@@ -680,11 +683,30 @@ pub(crate) fn comparison_from(
             let info = interp.loader.registry.method(*m);
             info.name == "Compare" && info.signature.params.len() == 2
         })
-        .ok_or_else(|| {
-            invalid_operation("Sort was given a comparer with no Compare(T, T) method.")
-        })?;
+        ;
+    let Some(method) = method else {
+        // `Comparer<T>.Default` is a framework object with no IL `Compare`:
+        // the natural ordering is what it means.
+        let framework = interp.loader.registry.base_chain(ty).into_iter().any(|t| {
+            let n = &interp.loader.registry.ty(t).name;
+            n == "Comparer`1" || n == "StringComparer"
+        });
+        if framework && interp.loader.registry.ty(ty).name != "StringComparer" {
+            return Ok(natural());
+        }
+        return Err(invalid_operation("Sort was given a comparer with no Compare(T, T) method."));
+    };
+    // A struct comparer (`PooledList<T>.Comparer`) arrives boxed; its method
+    // takes `this` as a reference into the box, as for any boxed value type.
+    let receiver = if interp.loader.registry.ty(ty).kind.is_value_like()
+        && interp.heap.with::<rustclr_core::ClrBox, _>(handle, |_| ()).is_some()
+    {
+        Value::Ref(rustclr_core::ByRef::Boxed { object: handle })
+    } else {
+        Value::Obj(handle)
+    };
     Ok(Box::new(move |i: &mut Interpreter, a: &Value, b: &Value| {
-        let result = i.invoke(method, vec![Value::Obj(handle), a.clone(), b.clone()])?;
+        let result = i.invoke(method, vec![receiver.clone(), a.clone(), b.clone()])?;
         Ok(ordering_from(result.and_then(|v| v.as_i32()).unwrap_or(0)))
     }))
 }
@@ -936,7 +958,7 @@ pub(crate) fn new_list(interp: &mut Interpreter, values: Vec<Value>) -> Value {
 const DICT_BUCKETS: usize = 0;
 const DICT_NEXT: usize = 1;
 const DICT_KEYS: usize = 2;
-const DICT_VALUES: usize = 4;
+pub(crate) const DICT_VALUES: usize = 4;
 
 /// Slot of the `IEqualityComparer<T>` both hashed collections keep; null is
 /// the default one. It survives `Clear`.
@@ -1251,7 +1273,7 @@ pub(crate) fn dict_get(interp: &mut Interpreter, this: Handle, k: &Value) -> Exe
 }
 
 /// Finds the entry index for `k`, or `None`.
-fn dict_find(interp: &mut Interpreter, this: Handle, k: &Value) -> ExecResult<Option<usize>> {
+pub(crate) fn dict_find(interp: &mut Interpreter, this: Handle, k: &Value) -> ExecResult<Option<usize>> {
     table_find(interp, this, DICT_BUCKETS, DICT_NEXT, DICT_KEYS, k)
 }
 
@@ -1329,7 +1351,7 @@ fn table_remove(interp: &mut Interpreter, this: Handle, keys_slot: usize, index:
 
 /// Appends a new entry and links it into its bucket. The caller has already
 /// established that the key is absent.
-fn dict_insert(interp: &mut Interpreter, this: Handle, k: Value, v: Value) -> ExecResult<()> {
+pub(crate) fn dict_insert(interp: &mut Interpreter, this: Handle, k: Value, v: Value) -> ExecResult<()> {
     table_insert(interp, this, DICT_BUCKETS, DICT_NEXT, DICT_KEYS, k)?;
     let values = field_handle(interp, this, DICT_VALUES);
     with_values(interp, values, |vs| vs.push(v));

@@ -1537,6 +1537,7 @@ static partial class Program
         ExplicitGenericChecks();
         StringSearchChecks();
         UiToolkitChecks();
+        AvaloniaChecks();
         StructReceiverChecks();
         FloatMathChecks();
         GcEventChecks();

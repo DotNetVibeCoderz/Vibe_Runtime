@@ -452,6 +452,10 @@ namespace SkiaSharp
         public static SKMatrix CreateScaleTranslation(float sx, float sy, float tx, float ty) => new SKMatrix(sx, 0, tx, 0, sy, ty, 0, 0, 1);
 
         /// <summary>first * second: <paramref name="second"/> is applied first.</summary>
+        public static void Concat(ref SKMatrix target, SKMatrix first, SKMatrix second) => target = Concat(first, second);
+        public static void Concat(ref SKMatrix target, ref SKMatrix first, ref SKMatrix second) => target = Concat(first, second);
+        public static void PreConcat(ref SKMatrix target, SKMatrix matrix) => target = Concat(target, matrix);
+        public static void PostConcat(ref SKMatrix target, SKMatrix matrix) => target = Concat(matrix, target);
         public static SKMatrix Concat(SKMatrix first, SKMatrix second) => new SKMatrix(
             first.scaleX * second.scaleX + first.skewX * second.skewY,
             first.scaleX * second.skewX + first.skewX * second.scaleY,

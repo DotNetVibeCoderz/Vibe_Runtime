@@ -382,8 +382,8 @@ namespace System.Drawing
             uint argb = unchecked((uint)color.ToArgb());
             if (target.Opaque) argb |= 0xFF000000;
             if (mask == null) { CanvasPal.Clear(target.Pixels, W, H, unchecked((int)argb)); return; }
-            PaintSpec p = new SolidBrush(Color.FromArgb(unchecked((int)argb))).Paint(false, 1);
-            CanvasPal.Fill(target.Pixels, W, H, new float[] { 7, 0, 0, W, H }, false, null, p.Pf, p.Colors, null, mask);
+            // Inside a clip Clear replaces the pixels (GDI+), weighted by the clip's coverage.
+            CanvasPal.ClearMasked(target.Pixels, W, H, unchecked((int)argb), mask);
         }
 
         public Color GetNearestColor(Color color) => color;

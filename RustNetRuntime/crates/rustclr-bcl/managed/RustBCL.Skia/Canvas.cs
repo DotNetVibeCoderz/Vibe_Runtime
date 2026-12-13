@@ -52,7 +52,6 @@ namespace SkiaSharp
         public bool TryAllocPixels(SKImageInfo info, SKBitmapAllocFlags flags) => TryAllocPixels(info);
         public void Reset() { info = SKImageInfo.Empty; Px = new int[0]; }
         public void SetImmutable() => immutable = true;
-        public void NotifyPixelsChanged() { }
 
         public void Erase(SKColor color)
         {
@@ -174,6 +173,68 @@ namespace SkiaSharp
             long i = CanvasPal.ImageInfo(buffer);
             return i == 0 ? SKImageInfo.Empty : new SKImageInfo((int)(i & 0xFFFFF), (int)((i >> 20) & 0xFFFFF));
         }
+
+        public static SKBitmap Decode(SKCodec codec) => codec?.Decode();
+        public static SKBitmap Decode(SKCodec codec, SKImageInfo bitmapInfo)
+        {
+            SKBitmap b = codec?.Decode();
+            if (b == null) return null;
+            return b.Width == bitmapInfo.Width && b.Height == bitmapInfo.Height ? b : b.Resize(bitmapInfo, SKFilterQuality.Medium);
+        }
+
+        // The pixels as raw memory (GetPixels): a byte buffer in the bitmap's
+        // color type, refreshed from the bitmap on every GetPixels and copied
+        // back by NotifyPixelsChanged -- the order every SkiaSharp client
+        // follows (Avalonia's WriteableBitmap: Lock = GetPixels, unlock =
+        // NotifyPixelsChanged). There is no shared address underneath.
+        IntPtr mirror;
+        int mirrorBytes;
+        // Handed out and not yet given back: the caller may be writing it, so
+        // the memory is the truth until NotifyPixelsChanged. Avalonia reads
+        // Address (= GetPixels) once per row while copying into a bitmap;
+        // refreshing it from Px each time wiped the rows already copied.
+        bool handedOut;
+
+        public IntPtr GetPixels() => GetPixels(out _);
+        public IntPtr GetPixels(out IntPtr length)
+        {
+            int bytes = Math.Max(4, RowBytes * Height);
+            if (mirror == IntPtr.Zero || mirrorBytes != bytes)
+            {
+                if (mirror != IntPtr.Zero) System.Runtime.InteropServices.Marshal.FreeHGlobal(mirror);
+                mirror = System.Runtime.InteropServices.Marshal.AllocHGlobal(bytes);
+                mirrorBytes = bytes;
+                handedOut = false;
+            }
+            if (!handedOut)
+            {
+                CanvasPal.PixelsToPtr(Px, Width, Height, mirror, RowBytes, ColorType == SKColorType.Bgra8888 ? 1 : 0);
+                handedOut = true;
+            }
+            length = (IntPtr)bytes;
+            return mirror;
+        }
+        public void NotifyPixelsChanged()
+        {
+            if (mirror != IntPtr.Zero) SKSurface.FlushOver(mirror);
+            handedOut = false;
+            if (mirror != IntPtr.Zero)
+                CanvasPal.PtrToPixels(mirror, RowBytes, Px, Width, Height, ColorType == SKColorType.Bgra8888 ? 1 : 0);
+        }
+        /// <summary>Copies pixels from the pointer (the bitmap keeps its own).</summary>
+        public bool InstallPixels(SKImageInfo info, IntPtr pixels) => InstallPixels(info, pixels, info.RowBytes, null, null);
+        public bool InstallPixels(SKImageInfo info, IntPtr pixels, int rowBytes) => InstallPixels(info, pixels, rowBytes, null, null);
+        public bool InstallPixels(SKImageInfo info, IntPtr pixels, int rowBytes, SKBitmapReleaseDelegate releaseProc) => InstallPixels(info, pixels, rowBytes, releaseProc, null);
+        public bool InstallPixels(SKImageInfo info, IntPtr pixels, int rowBytes, SKBitmapReleaseDelegate releaseProc, object context)
+        {
+            if (!TryAllocPixels(info)) return false;
+            bool ok = CanvasPal.PtrToPixels(pixels, rowBytes, Px, info.Width, info.Height, info.ColorType == SKColorType.Bgra8888 ? 1 : 0);
+            releaseProc?.Invoke(pixels, context);
+            return ok;
+        }
+        public bool InstallPixels(SKPixmap pixmap) { if (pixmap == null || !TryAllocPixels(pixmap.Info)) return false; Array.Copy(pixmap.Bitmap.Px, Px, Px.Length); return true; }
+        public SKPixmap PeekPixels() => new SKPixmap(this);
+        public bool PeekPixels(SKPixmap pixmap) => pixmap != null;
 
         public static SKBitmap Decode(Stream stream) => stream == null ? throw new ArgumentNullException(nameof(stream)) : Decode(SKData.Create(stream).Bytes);
         public static SKBitmap Decode(Stream stream, SKImageInfo bitmapInfo) => Decode(stream)?.Resize(bitmapInfo, SKFilterQuality.Medium);
@@ -306,6 +367,52 @@ namespace SkiaSharp
         }
         public static SKImage FromPixelCopy(SKImageInfo info, Stream pixels) => FromPixelCopy(info, SKData.Create(pixels).Bytes);
         public static SKImage FromPixelCopy(SKImageInfo info, Stream pixels, int rowBytes) => FromPixelCopy(info, SKData.Create(pixels).Bytes, rowBytes);
+        public static SKImage FromPixels(SKImageInfo info, IntPtr pixels) => FromPixels(info, pixels, info.RowBytes);
+        public static SKImage FromPixels(SKImageInfo info, IntPtr pixels, int rowBytes)
+        {
+            int[] px = new int[info.Width * info.Height];
+            if (!CanvasPal.PtrToPixels(pixels, rowBytes, px, info.Width, info.Height, info.ColorType == SKColorType.Bgra8888 ? 1 : 0)) return null;
+            return new SKImage(px, info, null);
+        }
+        public static SKImage FromPixelCopy(SKImageInfo info, IntPtr pixels) => FromPixels(info, pixels, info.RowBytes);
+        public static SKImage FromPixelCopy(SKImageInfo info, IntPtr pixels, int rowBytes) => FromPixels(info, pixels, rowBytes);
+        public static SKImage FromPixels(SKPixmap pixmap) => pixmap == null ? null : FromBitmap(pixmap.Bitmap);
+        public static SKImage FromPicture(SKPicture picture, SKSizeI dimensions) => FromPicture(picture, dimensions, SKMatrix.Identity, null);
+        public static SKImage FromPicture(SKPicture picture, SKSizeI dimensions, SKMatrix matrix) => FromPicture(picture, dimensions, matrix, null);
+        public static SKImage FromPicture(SKPicture picture, SKSizeI dimensions, SKPaint paint) => FromPicture(picture, dimensions, SKMatrix.Identity, paint);
+        public static SKImage FromPicture(SKPicture picture, SKSizeI dimensions, SKMatrix matrix, SKPaint paint)
+        {
+            if (picture == null) throw new ArgumentNullException(nameof(picture));
+            SKBitmap b = new SKBitmap(new SKImageInfo(dimensions.Width, dimensions.Height));
+            using (SKCanvas c = new SKCanvas(b))
+            {
+                c.SetMatrix(matrix);
+                c.DrawPicture(picture, paint);
+            }
+            return FromBitmap(b);
+        }
+        public bool ScalePixels(SKPixmap dst, SKFilterQuality quality)
+        {
+            if (dst == null) throw new ArgumentNullException(nameof(dst));
+            CanvasPal.DrawImage(dst.Bitmap.Px, dst.Width, dst.Height, Px, Width, Height, new float[] { 0, 0, Width, Height, 0, 0, dst.Width, dst.Height }, null, 1, quality == SKFilterQuality.None ? 0 : 1, 1, null);
+            return true;
+        }
+        public bool ScalePixels(SKPixmap dst, SKSamplingOptions sampling) => ScalePixels(dst, sampling.Quality == 0 ? SKFilterQuality.None : SKFilterQuality.Medium);
+        public bool ReadPixels(SKImageInfo dstInfo, IntPtr dstPixels) => ReadPixels(dstInfo, dstPixels, dstInfo.RowBytes, 0, 0, SKImageCachingHint.Allow);
+        public bool ReadPixels(SKImageInfo dstInfo, IntPtr dstPixels, int dstRowBytes) => ReadPixels(dstInfo, dstPixels, dstRowBytes, 0, 0, SKImageCachingHint.Allow);
+        public bool ReadPixels(SKImageInfo dstInfo, IntPtr dstPixels, int dstRowBytes, int srcX, int srcY) => ReadPixels(dstInfo, dstPixels, dstRowBytes, srcX, srcY, SKImageCachingHint.Allow);
+        public bool ReadPixels(SKImageInfo dstInfo, IntPtr dstPixels, int dstRowBytes, int srcX, int srcY, SKImageCachingHint cachingHint)
+        {
+            int w = Math.Min(dstInfo.Width, Width - srcX), h = Math.Min(dstInfo.Height, Height - srcY);
+            if (w <= 0 || h <= 0) return false;
+            int[] part = Px;
+            if (srcX != 0 || srcY != 0 || w != Width)
+            {
+                part = new int[w * h];
+                CanvasPal.CopyRect(Px, Width, Height, part, w, h, srcX, srcY, w, h, 0, 0);
+            }
+            return CanvasPal.PixelsToPtr(part, w, h, dstPixels, dstRowBytes, dstInfo.ColorType == SKColorType.Bgra8888 ? 1 : 0);
+        }
         public static SKImage FromPixels(SKImageInfo info, SKData data) => FromPixelCopy(info, data.Bytes);
         public static SKImage FromPixels(SKImageInfo info, SKData data, int rowBytes) => FromPixelCopy(info, data.Bytes, rowBytes);
 
@@ -351,6 +458,66 @@ namespace SkiaSharp
 
         SKSurface(SKBitmap b) { bitmap = b; canvas = new SKCanvas(b) { Owner = this }; }
 
+        // A surface over caller memory (SKSurface.Create(info, IntPtr, rowBytes)):
+        // drawn in the bitmap, copied out on Flush and Dispose.
+        IntPtr target;
+        int targetRowBytes;
+        bool targetBgra;
+
+        public static SKSurface Create(SKImageInfo info, IntPtr pixels) => Create(info, pixels, info.RowBytes, null);
+        public static SKSurface Create(SKImageInfo info, IntPtr pixels, int rowBytes) => Create(info, pixels, rowBytes, null);
+        public static SKSurface Create(SKImageInfo info, IntPtr pixels, int rowBytes, SKSurfaceProperties props)
+        {
+            SKSurface s = Create(info);
+            if (s == null) return null;
+            s.target = pixels; s.targetRowBytes = rowBytes; s.targetBgra = info.ColorType == SKColorType.Bgra8888;
+            CanvasPal.PtrToPixels(pixels, rowBytes, s.bitmap.Px, info.Width, info.Height, s.targetBgra ? 1 : 0);
+            lock (overPointers) overPointers.Add(s);
+            return s;
+        }
+        public static SKSurface Create(SKImageInfo info, IntPtr pixels, int rowBytes, SKSurfaceReleaseDelegate releaseProc, object context) => Create(info, pixels, rowBytes, null);
+        public static SKSurface Create(SKImageInfo info, IntPtr pixels, int rowBytes, SKSurfaceReleaseDelegate releaseProc, object context, SKSurfaceProperties props) => Create(info, pixels, rowBytes, props);
+        public static SKSurface Create(SKPixmap pixmap) => pixmap == null ? null : Over(pixmap.Bitmap);
+        public static SKSurface Create(SKPixmap pixmap, SKSurfaceProperties props) => Create(pixmap);
+        // GPU surfaces: there is no GPU context, so none.
+        public static SKSurface Create(GRRecordingContext context, bool budgeted, SKImageInfo info) => context == null ? null : Create(info);
+        public static SKSurface Create(GRRecordingContext context, bool budgeted, SKImageInfo info, SKSurfaceProperties props) => context == null ? null : Create(info);
+        public static SKSurface Create(GRRecordingContext context, bool budgeted, SKImageInfo info, int sampleCount, GRSurfaceOrigin origin, SKSurfaceProperties props, bool shouldCreateWithMips) => null;
+        public static SKSurface Create(GRRecordingContext context, GRBackendRenderTarget renderTarget, GRSurfaceOrigin origin, SKColorType colorType) => null;
+        public static SKSurface Create(GRRecordingContext context, GRBackendRenderTarget renderTarget, GRSurfaceOrigin origin, SKColorType colorType, SKColorSpace colorspace) => null;
+        public static SKSurface Create(GRRecordingContext context, GRBackendRenderTarget renderTarget, GRSurfaceOrigin origin, SKColorType colorType, SKSurfaceProperties props) => null;
+        public static SKSurface Create(GRRecordingContext context, GRBackendRenderTarget renderTarget, GRSurfaceOrigin origin, SKColorType colorType, SKColorSpace colorspace, SKSurfaceProperties props) => null;
+        public static SKSurface Create(GRRecordingContext context, GRBackendTexture texture, GRSurfaceOrigin origin, SKColorType colorType) => null;
+        public static SKSurface Create(GRRecordingContext context, GRBackendTexture texture, GRSurfaceOrigin origin, int sampleCount, SKColorType colorType, SKColorSpace colorspace, SKSurfaceProperties props) => null;
+
+        // Surfaces drawing over caller memory. Skia writes such memory as it
+        // draws; here the bitmap is copied out when the memory's owner says it
+        // is done with it (SKBitmap.NotifyPixelsChanged on that memory) or
+        // the surface is flushed or disposed.
+        static readonly System.Collections.Generic.List<SKSurface> overPointers = new System.Collections.Generic.List<SKSurface>();
+
+        internal static void FlushOver(IntPtr memory)
+        {
+            SKSurface[] all;
+            lock (overPointers) all = overPointers.ToArray();
+            foreach (SKSurface s in all)
+                if (s.target == memory) s.CopyOut();
+        }
+
+        void CopyOut()
+        {
+            if (target != IntPtr.Zero) CanvasPal.PixelsToPtr(bitmap.Px, bitmap.Width, bitmap.Height, target, targetRowBytes, targetBgra ? 1 : 0);
+        }
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) CopyOut();
+            if (target != IntPtr.Zero) lock (overPointers) overPointers.Remove(this);
+            target = IntPtr.Zero;
+            base.Dispose(disposing);
+        }
+        public bool ReadPixels(SKImageInfo dstInfo, IntPtr dstPixels, int dstRowBytes, int srcX, int srcY) => Snapshot().ReadPixels(dstInfo, dstPixels, dstRowBytes, srcX, srcY);
+        public SKPixmap PeekPixels() => new SKPixmap(bitmap);
+
         public SKCanvas Canvas => canvas;
         public SKSurfaceProperties SurfaceProperties { get; } = new SKSurfaceProperties(SKPixelGeometry.Unknown);
         internal SKBitmap Bitmap => bitmap;
@@ -375,9 +542,11 @@ namespace SkiaSharp
             if (canvas == null) throw new ArgumentNullException(nameof(canvas));
             canvas.DrawBitmap(bitmap, x, y, paint);
         }
-        public void Flush() { }
-        public void Flush(bool submit, bool synchronous = false) { }
+        public void Flush() => CopyOut();
+        public void Flush(bool submit, bool synchronous = false) => CopyOut();
     }
+
+    public delegate void SKSurfaceReleaseDelegate(IntPtr address, object context);
 
     public sealed class SKSurfaceProperties : SKObject
     {
@@ -578,10 +747,15 @@ namespace SkiaSharp
             uint c = (uint)color;
             if (target.Opaque && px == target.Px) c |= 0xFF000000;
             if (mask == null) { CanvasPal.Clear(px, W, H, unchecked((int)c)); return; }
-            CanvasPal.Fill(px, W, H, new float[] { 7, 0, 0, W, H }, false, null, new float[] { 0, 0, 1, 0, 1, 1 }, new int[] { unchecked((int)c) }, null, mask);
+            CanvasPal.ClearMasked(px, W, H, unchecked((int)c), mask);
         }
 
-        public void DrawColor(SKColor color, SKBlendMode mode = SKBlendMode.Src) =>
+        public void DrawColor(SKColor color, SKBlendMode mode = SKBlendMode.Src)
+        {
+            if (mode == SKBlendMode.Src && mask != null) { CanvasPal.ClearMasked(px, W, H, unchecked((int)(uint)color), mask); return; }
+            DrawColorFill(color, mode);
+        }
+        void DrawColorFill(SKColor color, SKBlendMode mode) =>
             CanvasPal.Fill(px, W, H, new float[] { 7, 0, 0, W, H }, false, null, new float[] { 0, 0, (int)mode, 0, 1, 1 }, new int[] { unchecked((int)(uint)color) }, null, mask);
         public void DrawColor(SKColorF color, SKBlendMode mode = SKBlendMode.Src) => DrawColor((SKColor)color, mode);
 
@@ -769,6 +943,29 @@ namespace SkiaSharp
             finally { paint.IsAntialias = keepAa; }
         }
 
+        public void DrawText(SKTextBlob text, float x, float y, SKPaint paint)
+        {
+            if (text == null) throw new ArgumentNullException(nameof(text));
+            if (paint == null) throw new ArgumentNullException(nameof(paint));
+            float[] path = text.Path(x, y);
+            if (path.Length == 0) return;
+            bool keepAa = paint.IsAntialias;
+            paint.IsAntialias = true;
+            try { Shape(path, false, paint); }
+            finally { paint.IsAntialias = keepAa; }
+        }
+
+        public void DrawPicture(SKPicture picture, SKPaint paint = null)
+        {
+            if (picture == null) throw new ArgumentNullException(nameof(picture));
+            SKRect c = picture.CullRect;
+            DrawBitmap(picture.Bitmap, SKRect.Create(c.Left, c.Top, picture.Bitmap.Width, picture.Bitmap.Height), paint);
+        }
+        public void DrawPicture(SKPicture picture, float x, float y, SKPaint paint = null) { Save(); Translate(x, y); DrawPicture(picture, paint); Restore(); }
+        public void DrawPicture(SKPicture picture, SKPoint p, SKPaint paint = null) => DrawPicture(picture, p.X, p.Y, paint);
+        public void DrawPicture(SKPicture picture, ref SKMatrix matrix, SKPaint paint = null) { Save(); Concat(ref matrix); DrawPicture(picture, paint); Restore(); }
+        public void DrawPicture(SKPicture picture, SKMatrix matrix, SKPaint paint = null) => DrawPicture(picture, ref matrix, paint);
+
         public void DrawText(string text, SKPoint p, SKPaint paint) => DrawText(text, p.X, p.Y, paint);
         public void DrawText(string text, float x, float y, SKPaint paint)
         {
@@ -929,6 +1126,34 @@ namespace SkiaSharp
         public bool SetPath(SKPath path, SKRegion clip) => SetPath(path);
         public bool SetPath(SKPath path) { Path = new SKPath(path); return !IsEmpty; }
         public void Translate(int x, int y) => Path.Offset(x, y);
+        public RectIterator CreateRectIterator() => new RectIterator(this);
+        public ClipIterator CreateClipIterator(SKRectI clip) => new ClipIterator(this, clip);
+        public SpanIterator CreateSpanIterator(int y, int left, int right) => new SpanIterator(this, y, left, right);
+
+        /// <summary>The region's rectangles. Regions are kept as paths here, so
+        /// this yields the bounds as one rectangle (a superset).</summary>
+        public class RectIterator : SKObject
+        {
+            readonly SKRectI bounds;
+            bool done;
+            internal RectIterator(SKRegion r) { bounds = r.Bounds; done = r.IsEmpty; }
+            public bool Next(out SKRectI rect) { rect = bounds; if (done) return false; done = true; return true; }
+        }
+        public class ClipIterator : SKObject
+        {
+            readonly SKRectI rect;
+            bool done;
+            internal ClipIterator(SKRegion r, SKRectI clip) { rect = SKRectI.Intersect(r.Bounds, clip); done = rect.IsEmpty; }
+            public bool Next(out SKRectI r) { r = rect; if (done) return false; done = true; return true; }
+        }
+        public class SpanIterator : SKObject
+        {
+            readonly int left, right;
+            bool done;
+            internal SpanIterator(SKRegion r, int y, int l, int rt) { SKRectI b = r.Bounds; left = Math.Max(l, b.Left); right = Math.Min(rt, b.Right); done = y < b.Top || y >= b.Bottom || left >= right; }
+            public bool Next(out int l, out int r) { l = left; r = right; if (done) return false; done = true; return true; }
+        }
+
         public bool Op(SKRectI rect, SKRegionOperation op) => Op(new SKRegion(rect), op);
         public bool Op(int left, int top, int right, int bottom, SKRegionOperation op) => Op(new SKRectI(left, top, right, bottom), op);
         public bool Op(SKPath path, SKRegionOperation op) => Op(new SKRegion(path), op);

@@ -359,7 +359,7 @@ fn task_type(interp: &Interpreter, generic: bool) -> Option<TypeId> {
 /// reads a null status as pending, and a null waiting list as empty — the
 /// list is made by the first `await`, which most tasks from `Task.Run` never
 /// see. This used to be two allocations and four separate heap locks.
-fn new_task(interp: &mut Interpreter, generic: bool) -> Handle {
+pub(crate) fn new_task(interp: &mut Interpreter, generic: bool) -> Handle {
     let Some(type_id) = task_type(interp, generic) else { return Handle::NULL };
     let mut object = ClrObject::new(type_id, 6);
     object.fields[STATUS] = Value::I32(PENDING);
@@ -911,6 +911,13 @@ fn register_task(interp: &mut Interpreter) {
         i.with_roots(&[Value::Obj(task)], |i| fault(i, task, exception))?;
         Ok(Some(Value::Obj(task)))
     });
+    // `Task.FromCanceled(token)` / `FromCanceled<T>(token)`: one key, erased.
+    interp.register_native(key(&format!("{TASKS}.Task"), "FromCanceled/1"), |i, a| {
+        let source = a.first().and_then(|t| t.as_handle()).unwrap_or(Handle::NULL);
+        let task = new_task(i, true);
+        i.with_roots(&[Value::Obj(task)], |i| cancel(i, task, source))?;
+        Ok(Some(Value::Obj(task)))
+    });
     // `Task.Delay` hands back a *pending* task and arms a timer, so
     // `var d = Task.Delay(500); Work(); await d;` overlaps the two. Sleeping
     // the caller here instead would make every delay a stop.
@@ -1043,14 +1050,14 @@ fn delay_with(interp: &mut Interpreter, args: &[Value]) -> ExecResult<Option<Val
 }
 
 #[cfg(feature = "threads")]
-fn delay_then(interp: &mut Interpreter, ms: u64, task: Handle) {
+pub(crate) fn delay_then(interp: &mut Interpreter, ms: u64, task: Handle) {
     queue_rooted(interp, core::time::Duration::from_millis(ms), &[task], move |worker| {
         let _ = transition(worker, task, COMPLETED, Value::Null);
     });
 }
 
 #[cfg(not(feature = "threads"))]
-fn delay_then(interp: &mut Interpreter, ms: u64, task: Handle) {
+pub(crate) fn delay_then(interp: &mut Interpreter, ms: u64, task: Handle) {
     if ms > 0 && crate::timers::arm(interp, ms, task, crate::timers::Due::CompleteTask) {
         return;
     }

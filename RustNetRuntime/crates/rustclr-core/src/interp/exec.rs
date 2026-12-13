@@ -337,7 +337,14 @@ impl Interpreter {
             // -- fields --------------------------------------------------------------
             Op::Ldfld => {
                 let token = ins.operand.as_token().ok_or_else(|| self.bad_operand(ins))?;
-                let obj = self.pop()?;
+                let mut obj = self.pop()?;
+                // `ptr[i].X` with `T* ptr = stackalloc T[n]`: the struct's
+                // byte image at the pointer.
+                if let Value::Ptr(p) = obj {
+                    let field = self.resolve_field(token)?;
+                    let owner = self.loader.registry.field(field).declaring_type;
+                    obj = self.load_image(p, owner)?;
+                }
                 let v = self.load_field(&obj, token)?;
                 self.push(v);
             }
@@ -356,6 +363,15 @@ impl Interpreter {
                 // a value type — `p.X` where `p` is a struct local compiles to
                 // `ldloca p; ldflda X`, and there is no object to point at.
                 let address = match &obj {
+                    // `&ptr[i].X`: the field's place in the struct's image.
+                    Value::Ptr(p) => {
+                        let owner = self.loader.registry.field(field).declaring_type;
+                        let offset = self.image_field_offset(owner, field).ok_or_else(|| {
+                            ExecutionError::Unsupported("a field address through a pointer to a struct of unknown layout".into())
+                        })?;
+                        self.push(Value::Ptr(p.offset_by(offset as i64)));
+                        return Ok(StepOutcome::Continue);
+                    }
                     Value::Ref(base) => {
                         let loaded = self.load_indirect(base.clone())?;
                         let container = self.promote_collapsed(loaded.clone(), field);
@@ -460,22 +476,39 @@ impl Interpreter {
             Op::Initobj => {
                 let token = ins.operand.as_token().ok_or_else(|| self.bad_operand(ins))?;
                 let addr = self.pop()?;
-                let r = addr.as_byref().ok_or_else(ExecutionError::null_reference)?;
                 let type_id = self.resolve_type(token)?;
                 let zero = self.zero_of(type_id);
-                self.store_indirect(r, zero)?;
+                if let Value::Ptr(p) = addr {
+                    self.store_image(p, type_id, &zero)?;
+                } else {
+                    let r = addr.as_byref().ok_or_else(ExecutionError::null_reference)?;
+                    self.store_indirect(r, zero)?;
+                }
             }
             Op::Ldobj => {
                 let addr = self.pop()?;
-                let r = addr.as_byref().ok_or_else(ExecutionError::null_reference)?;
-                let v = self.load_indirect(r)?;
-                self.push(v);
+                if let Value::Ptr(p) = addr {
+                    let token = ins.operand.as_token().ok_or_else(|| self.bad_operand(ins))?;
+                    let type_id = self.resolve_type(token)?;
+                    let v = self.load_image(p, type_id)?;
+                    self.push(v);
+                } else {
+                    let r = addr.as_byref().ok_or_else(ExecutionError::null_reference)?;
+                    let v = self.load_indirect(r)?;
+                    self.push(v);
+                }
             }
             Op::Stobj => {
                 let value = self.pop()?;
                 let addr = self.pop()?;
-                let r = addr.as_byref().ok_or_else(ExecutionError::null_reference)?;
-                self.store_indirect(r, value)?;
+                if let Value::Ptr(p) = addr {
+                    let token = ins.operand.as_token().ok_or_else(|| self.bad_operand(ins))?;
+                    let type_id = self.resolve_type(token)?;
+                    self.store_image(p, type_id, &value)?;
+                } else {
+                    let r = addr.as_byref().ok_or_else(ExecutionError::null_reference)?;
+                    self.store_indirect(r, value)?;
+                }
             }
             Op::Cpobj => {
                 let src = self.pop()?;
@@ -639,7 +672,10 @@ impl Interpreter {
                 return Err(self.exception_from_handle(h));
             }
             Op::Rethrow => {
-                let pending = self.frame().in_flight.take();
+                let pending = match self.frame().in_flight.take() {
+                    Some(e) => Some(e),
+                    None => self.frame_ref().handling.last().cloned(),
+                };
                 return Err(match pending {
                     Some(e) => *e,
                     None => ExecutionError::exception(
@@ -1761,7 +1797,13 @@ impl Interpreter {
             t
         } else if virtual_call && has_this {
             match args.first().and_then(|v| v.as_handle()) {
-                Some(h) if !h.is_null() => self.resolve_virtual_target(h, declared)?,
+                Some(h) if !h.is_null() => match self
+                    .interface_variant(h, declared, &call_site_args)
+                    .or_else(|| self.interface_overload_by_argument(h, declared, &args))
+                {
+                    Some(m) => m,
+                    None => self.resolve_virtual_target(h, declared)?,
+                },
                 Some(_) => return Err(ExecutionError::null_reference()),
                 None => declared,
             }
@@ -1801,8 +1843,22 @@ impl Interpreter {
                     // The width comes from the declaring type, which is the only
                     // place it is written down: the pointer does not carry one.
                     Some(Value::Ptr(ptr)) => {
-                        let size = self.size_of(target_type);
-                        args[0] = self.load_pointer_sized(ptr, size)?;
+                        // A struct (`ptr[i].X` over `stackalloc Vector[4]`) is
+                        // its byte image; a primitive is read at its width.
+                        let ty = self.loader.registry.ty(target_type);
+                        let bytes = self
+                            .heap
+                            .with::<ClrArray, _>(ptr.buffer, |a| matches!(a.storage, crate::ArrayStorage::U8(_)))
+                            .unwrap_or(false);
+                        if bytes
+                            && (ty.primitive.is_some() || ty.kind == TypeKind::ValueType || ty.kind == TypeKind::Enum)
+                            && self.image_size(target_type).is_some()
+                        {
+                            args[0] = self.load_image(ptr, target_type)?;
+                        } else {
+                            let size = self.size_of(target_type);
+                            args[0] = self.load_pointer_sized(ptr, size)?;
+                        }
                     }
                     _ => {}
                 }
@@ -1950,6 +2006,126 @@ impl Interpreter {
         let found = self.resolve_virtual_uncached(actual_type, declared)?;
         self.dispatch_cache.insert((declared, actual_type), found);
         Ok(found)
+    }
+
+    /// A generic interface implemented more than once in the receiver's
+    /// hierarchy, for different type arguments: the call site's arguments
+    /// pick the implementation (the dispatch cache is keyed by method and
+    /// type only, so it cannot hold this).
+    fn interface_variant(&mut self, receiver: Handle, declared: MethodId, call_site_args: &[TypeId]) -> Option<MethodId> {
+        if call_site_args.is_empty() {
+            return None;
+        }
+        let declaring = self.loader.registry.method(declared).declaring_type;
+        if self.loader.registry.ty(declaring).kind != TypeKind::Interface {
+            return None;
+        }
+        let actual = self.type_of(receiver)?;
+        let m = self.loader.explicit_implementation_for(actual, declared, call_site_args)?;
+        Some(self.most_derived(actual, m))
+    }
+
+    /// A class that implements one generic interface for two type arguments
+    /// with ordinary overloads -- Avalonia's `BindingEntryBase<TValue,TSource>`
+    /// is `IObserver<TSource>` and `IObserver<BindingValue<TSource>>`, with
+    /// `OnNext(TSource)` and `OnNext(BindingValue<TSource>)`. Generics are
+    /// erased, so name-and-shape dispatch cannot tell them apart; the argument
+    /// can. Only when the receiver has more than one candidate (cached).
+    fn interface_overload_by_argument(&mut self, receiver: Handle, declared: MethodId, args: &[Value]) -> Option<MethodId> {
+        let info = self.loader.registry.method(declared);
+        if !info.signature.has_this || info.signature.params.is_empty() {
+            return None;
+        }
+        let declaring = info.declaring_type;
+        if self.loader.registry.ty(declaring).kind != TypeKind::Interface
+            || self.loader.registry.ty(declaring).generic_param_count == 0
+        {
+            return None;
+        }
+        let actual = self.type_of(receiver)?;
+        let name = info.name.clone();
+        let arity = info.signature.params.len();
+        let candidates = match self.overload_candidates.get(&(declared, actual)) {
+            Some(c) => c.clone(),
+            None => {
+                let mut found: Vec<MethodId> = Vec::new();
+                let chain: Vec<TypeId> = self.loader.registry.base_chain(actual).collect();
+                for t in chain {
+                    let owners = core::iter::once(t).chain(self.loader.registry.ty(t).generic_definition);
+                    for owner in owners.collect::<Vec<_>>() {
+                        for m in self.loader.registry.ty(owner).methods.clone() {
+                            let mi = self.loader.registry.method(m);
+                            if mi.name == name && mi.signature.params.len() == arity && !mi.is_static() && !found.contains(&m) {
+                                found.push(m);
+                            }
+                        }
+                    }
+                }
+                if found.len() < 2 {
+                    found.clear();
+                }
+                self.overload_candidates.insert((declared, actual), found.clone());
+                found
+            }
+        };
+        if candidates.len() < 2 {
+            return None;
+        }
+        let mut best: Option<(i32, MethodId)> = None;
+        let mut tie = false;
+        for m in candidates {
+            let Some(score) = self.overload_score(m, &args[1..]) else { continue };
+            match best {
+                Some((b, _)) if score < b => {}
+                Some((b, _)) if score == b => tie = true,
+                _ => {
+                    best = Some((score, m));
+                    tie = false;
+                }
+            }
+        }
+        if tie {
+            return None;
+        }
+        best.map(|(_, m)| m)
+    }
+
+    /// How well `args` fit `method`'s parameters: None = one cannot fit.
+    fn overload_score(&self, method: MethodId, args: &[Value]) -> Option<i32> {
+        let info = self.loader.registry.method(method);
+        let assembly = self.loader.assembly_opt(info.assembly)?;
+        let mut score = 0;
+        for (p, a) in info.signature.params.iter().zip(args) {
+            let p = p.unwrap_modifiers();
+            let arg_type = match a {
+                Value::Struct(s) => Some(s.type_id),
+                Value::Obj(h) if !h.is_null() => self.type_of(*h),
+                _ => None,
+            };
+            let definition_of = |t: TypeId| self.loader.registry.ty(t).generic_definition.unwrap_or(t);
+            match p {
+                TypeSig::Var(_) | TypeSig::MVar(_) => score += 1,
+                TypeSig::GenericInst { definition, .. } => {
+                    let d = self.loader.resolve_type_token(assembly, *definition)?;
+                    let d = definition_of(d);
+                    match arg_type {
+                        Some(t) if self.loader.registry.base_chain(t).any(|x| definition_of(x) == d) => score += 3,
+                        Some(t) if self.loader.registry.is_assignable_to(t, d) => score += 2,
+                        _ => return None,
+                    }
+                }
+                TypeSig::ValueType(tok) | TypeSig::Class(tok) => {
+                    let want = self.loader.resolve_type_token(assembly, *tok)?;
+                    match arg_type {
+                        Some(t) if t == want || self.loader.registry.is_assignable_to(t, want) => score += 2,
+                        None if matches!(p, TypeSig::Class(_)) && matches!(a, Value::Null | Value::Obj(_)) => score += 1,
+                        _ => return None,
+                    }
+                }
+                _ => score += 1,
+            }
+        }
+        Some(score)
     }
 
     fn resolve_virtual_uncached(
@@ -2957,9 +3133,14 @@ impl Interpreter {
         } else {
             Value::Struct(crate::value::StructRef::new(StructValue {
                 type_id,
+                // A struct field of a struct is itself a zeroed struct, not
+                // a placeholder: `default(RoundedRect).Rect.X` reads through it.
                 fields: fields
                     .iter()
-                    .map(|f| self.default_value_for(&self.loader.registry.field(*f).signature))
+                    .map(|f| match self.loader.registry.field(*f).signature.unwrap_modifiers() {
+                        TypeSig::ValueType(_) | TypeSig::GenericInst { .. } => self.loader.zero_of_field(*f, 1),
+                        sig => self.default_value_for(sig),
+                    })
                     .collect(),
             }))
         }
@@ -2975,6 +3156,9 @@ impl Interpreter {
             return size as usize;
         }
         if ty.kind.is_value_like() {
+            if let Some(size) = self.image_size(type_id) {
+                return size;
+            }
             return self
                 .instance_fields(type_id)
                 .iter()

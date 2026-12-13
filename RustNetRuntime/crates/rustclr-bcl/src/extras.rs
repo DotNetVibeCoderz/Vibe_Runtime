@@ -999,6 +999,8 @@ fn fill_value_statics(interp: &mut Interpreter) {
         ("System.Guid", "Empty", Value::Null),
         ("System.Diagnostics.Stopwatch", "Frequency", Value::I64(crate::runtime::STOPWATCH_FREQUENCY)),
         ("System.Diagnostics.Stopwatch", "IsHighResolution", Value::I32(1)),
+        ("System.IntPtr", "Zero", Value::NativeInt(0)),
+        ("System.UIntPtr", "Zero", Value::NativeInt(0)),
         // `Path.Combine` here always joins with '/', which every host (and
         // Windows) accepts, so that is the separator it reports.
         ("System.IO.Path", "DirectorySeparatorChar", Value::I32('/' as i32)),
@@ -2430,7 +2432,7 @@ fn register_lists(interp: &mut Interpreter) {
 
 // ── arrays ───────────────────────────────────────────────────────────────────
 
-fn array_handle(i: &mut Interpreter, a: &[Value], index: usize) -> ExecResult<Handle> {
+pub(crate) fn array_handle(i: &mut Interpreter, a: &[Value], index: usize) -> ExecResult<Handle> {
     let h = arg_handle(i, a, index)?;
     if h.is_null() {
         return Err(ExecutionError::exception(ClrExceptionKind::ArgumentNull, "Value cannot be null. (Parameter 'array')"));
@@ -2438,14 +2440,14 @@ fn array_handle(i: &mut Interpreter, a: &[Value], index: usize) -> ExecResult<Ha
     Ok(h)
 }
 
-fn is_array(i: &Interpreter, v: &Value) -> bool {
+pub(crate) fn is_array(i: &Interpreter, v: &Value) -> bool {
     v.as_handle().filter(|h| !h.is_null()).is_some_and(|h| i.heap.with::<ClrArray, _>(h, |_| ()).is_some())
 }
 
 /// Sorts `keys[start..start+len]` (stable), moving `items` the same way when given:
 /// `Array.Sort(keys, items)`, `Array.Sort(keys, items, comparer)` and
 /// `Array.Sort(array, index, length)`.
-fn sort_keys_items(
+pub(crate) fn sort_keys_items(
     i: &mut Interpreter,
     keys: Handle,
     items: Option<Handle>,
@@ -2495,7 +2497,7 @@ fn sort_keys_items(
     Ok(None)
 }
 
-fn write_array(i: &mut Interpreter, array: Handle, values: &[Value]) {
+pub(crate) fn write_array(i: &mut Interpreter, array: Handle, values: &[Value]) {
     i.heap.with_mut::<ClrArray, _>(array, |arr| {
         for (n, v) in values.iter().enumerate() {
             arr.storage.set(n, v);
@@ -3075,7 +3077,25 @@ fn register_linq(interp: &mut Interpreter) {
         let source = arg(i, a, 0)?;
         let Some(wanted) = type_arg(i, 0) else { return Ok(Some(new_list(i, Vec::new()))) };
         let mut out = Vec::new();
+        // Elements held unboxed (an `int[]`, a list of structs) carry no type
+        // of their own: they have the array's element type, or a struct's own.
+        let element_type = source
+            .as_handle()
+            .filter(|h| !h.is_null())
+            .and_then(|h| i.heap.with::<ClrArray, _>(h, |arr| arr.element_type))
+            .filter(|t| t.is_valid());
         for v in sequence_values(i, &source) {
+            let unboxed_type = match &v {
+                Value::Obj(_) | Value::Null => None,
+                Value::Struct(s) => Some(s.type_id),
+                _ => element_type,
+            };
+            if let Some(actual) = unboxed_type {
+                if i.loader.registry.is_assignable_to(actual, wanted) {
+                    out.push(v);
+                }
+                continue;
+            }
             if let Value::Obj(h) = v {
                 if h.is_null() {
                     continue;
@@ -3262,7 +3282,7 @@ fn string_units(i: &Interpreter, v: &Value) -> Vec<u16> {
 
 // ── delegates and events ─────────────────────────────────────────────────────
 
-fn delegate_targets(i: &Interpreter, v: &Value) -> Option<(TypeId, Vec<rustclr_core::DelegateTarget>)> {
+pub(crate) fn delegate_targets(i: &Interpreter, v: &Value) -> Option<(TypeId, Vec<rustclr_core::DelegateTarget>)> {
     let h = v.as_handle().filter(|h| !h.is_null())?;
     i.heap.with::<ClrDelegate, _>(h, |d| (d.type_id, d.targets.clone()))
 }
@@ -4094,6 +4114,41 @@ fn register_collection_interfaces(interp: &mut Interpreter) {
         let array = i.alloc_value_array(0);
         with_values(i, array, |v| *v = entries);
         Ok(Some(crate::collections::new_enumerator(i, "List`1+Enumerator", array)))
+    });
+    // `new DictionaryEntry(key, value)`: C# compiles it for a struct, so `this`
+    // is either the object `newobj` made or the address of a local the entry
+    // goes into -- which then gets a fresh entry object.
+    interp.register_native("System.Collections.DictionaryEntry::.ctor(object,object)", |i, a| {
+        let key = arg(i, a, 1)?;
+        let value = arg(i, a, 2)?;
+        let entry = match a.first() {
+            Some(Value::Obj(h)) if !h.is_null() => *h,
+            _ => {
+                let Some(entry_type) = i.loader.registry.find_type_by_name("System.Collections.DictionaryEntry") else {
+                    return Ok(None);
+                };
+                let h = i.alloc_object(entry_type);
+                if let Some(Value::Ref(r)) = a.first() {
+                    i.store_indirect_public(r.clone(), Value::Obj(h))?;
+                }
+                h
+            }
+        };
+        set_field(i, entry, 0, key);
+        set_field(i, entry, 1, value);
+        Ok(None)
+    });
+    interp.register_native("System.Collections.DictionaryEntry::set_Key(object)", |i, a| {
+        let this = receiver(i, a)?;
+        let v = arg(i, a, 1)?;
+        set_field(i, this, 0, v);
+        Ok(None)
+    });
+    interp.register_native("System.Collections.DictionaryEntry::set_Value(object)", |i, a| {
+        let this = receiver(i, a)?;
+        let v = arg(i, a, 1)?;
+        set_field(i, this, 1, v);
+        Ok(None)
     });
     interp.register_native("System.Collections.DictionaryEntry::get_Key()", |i, a| {
         let this = receiver(i, a)?;

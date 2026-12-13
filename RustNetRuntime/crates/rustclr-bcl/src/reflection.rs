@@ -56,7 +56,7 @@ pub fn register(interp: &mut Interpreter) {
 // -- System.Type --------------------------------------------------------------
 
 /// The runtime type a `System.Type` argument describes.
-fn described(interp: &mut Interpreter, args: &[Value], index: usize) -> ExecResult<TypeId> {
+pub(crate) fn described(interp: &mut Interpreter, args: &[Value], index: usize) -> ExecResult<TypeId> {
     let handle = arg(interp, args, index)?
         .as_handle()
         .filter(|h| !h.is_null())
@@ -197,9 +197,11 @@ fn register_type(interp: &mut Interpreter) {
     interp.register_native(key(TYPE, "op_Inequality/2"), |i, a| {
         Ok(Some(Value::I32(!same_type(i, a)? as i32)))
     });
-    interp.register_native(key(TYPE, "Equals(object)"), |i, a| {
-        Ok(Some(Value::I32(same_type(i, a)? as i32)))
-    });
+    for member in ["Equals(object)", "Equals/1"] {
+        interp.register_native(key(TYPE, member), |i, a| {
+            Ok(Some(Value::I32(same_type(i, a)? as i32)))
+        });
+    }
     interp.register_native(key(TYPE, "GetHashCode()"), |i, a| {
         // Types that may compare equal hash alike: see `same_type`.
         let id = described(i, a, 0)?;
@@ -645,7 +647,7 @@ fn same_type(interp: &mut Interpreter, args: &[Value]) -> ExecResult<bool> {
 // -- members ------------------------------------------------------------------
 
 /// Methods a type declares itself, optionally only its constructors.
-fn declared_methods(interp: &Interpreter, type_id: TypeId, constructors: bool) -> Vec<MethodId> {
+pub(crate) fn declared_methods(interp: &Interpreter, type_id: TypeId, constructors: bool) -> Vec<MethodId> {
     interp
         .loader
         .registry
@@ -690,7 +692,7 @@ fn fields_of(interp: &Interpreter, type_id: TypeId, flags: i32) -> Vec<FieldId> 
 }
 
 /// Allocates a member handle: the id of what it describes, plus its type.
-fn new_member(interp: &mut Interpreter, type_name: &str, id: u32, declaring: TypeId) -> Value {
+pub(crate) fn new_member(interp: &mut Interpreter, type_name: &str, id: u32, declaring: TypeId) -> Value {
     let Some(type_id) = interp
         .loader
         .registry
@@ -1509,7 +1511,7 @@ fn register_activator(interp: &mut Interpreter) {
 }
 
 /// Allocates an instance and runs its parameterless constructor.
-fn construct(interp: &mut Interpreter, type_id: TypeId) -> ExecResult<Value> {
+pub(crate) fn construct(interp: &mut Interpreter, type_id: TypeId) -> ExecResult<Value> {
     // A framework construction (`List<Item>` from `PropertyType` or
     // `MakeGenericType`) exists for reflection only; instances of framework
     // generics are always the erased definition, which their natives expect.
@@ -2016,6 +2018,25 @@ fn register_assembly(interp: &mut Interpreter) {
             Ok(Some(string_value(i, &name)))
         });
     }
+    // Embedded resources. Avalonia keeps its compiled XAML and theme
+    // resources this way, Akka its reference.conf.
+    interp.register_native(key(assembly_type, "GetManifestResourceNames()"), |i, a| {
+        let id = assembly_of(i, a)?;
+        let names: Vec<String> = i.loader.assembly(id).resources.iter().map(|(n, _)| n.clone()).collect();
+        let array = string_array(i, &names);
+        Ok(Some(Value::Obj(array)))
+    });
+    for member in ["GetManifestResourceStream(string)", "GetManifestResourceStream/1"] {
+        interp.register_native(key(assembly_type, member), |i, a| {
+            let id = assembly_of(i, a)?;
+            let name = arg_string_or_empty(i, a, 1)?;
+            let bytes = i.loader.assembly(id).resources.iter().find(|(n, _)| *n == name).map(|(_, b)| b.clone());
+            let Some(bytes) = bytes else { return Ok(Some(Value::Null)) };
+            Ok(Some(memory_stream(i, &bytes)?))
+        });
+    }
+    interp.register_native(key(assembly_type, "GetManifestResourceInfo(string)"), |_i, _a| Ok(Some(Value::Null)));
+
     // `Assembly.Load("Foo")` / `LoadFrom(path)`. An assembly already loaded
     // is answered as is. Otherwise, with `std`, the loader searches beside the
     // assemblies it has and any registered search path; then (and without
@@ -2105,6 +2126,26 @@ fn register_assembly(interp: &mut Interpreter) {
         let id = i.loader.registry.ty(described).assembly;
         Ok(Some(new_assembly(i, "Module", id)))
     });
+}
+
+/// A `System.IO.MemoryStream` (RustBCL.IO, C#) over a copy of `bytes`.
+pub(crate) fn memory_stream(i: &mut Interpreter, bytes: &[u8]) -> ExecResult<Value> {
+    let Some(ty) = i.loader.type_or_offer("System.IO.MemoryStream")? else {
+        return Err(ExecutionError::InvalidProgram("System.IO.MemoryStream is not available in this build".into()));
+    };
+    let ctor = i.loader.registry.ty(ty).methods.iter().copied().find(|m| {
+        let info = i.loader.registry.method(*m);
+        info.name == ".ctor"
+            && info.signature.params.len() == 1
+            && matches!(&info.signature.params[0], rustclr_core::metadata::TypeSig::SzArray(e) if matches!(**e, rustclr_core::metadata::TypeSig::U1))
+    });
+    let Some(ctor) = ctor else {
+        return Err(ExecutionError::InvalidProgram("MemoryStream(byte[]) not found".into()));
+    };
+    let array = crate::support::byte_array(i, bytes);
+    let obj = i.alloc_object(ty);
+    i.invoke(ctor, vec![Value::Obj(obj), Value::Obj(array)])?;
+    Ok(Value::Obj(obj))
 }
 
 /// An `Assembly`, `Module` or `AssemblyName` handle over an assembly id.

@@ -216,6 +216,38 @@ fn clear(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
     Ok(None)
 }
 
+// ClearMasked(int[] px, int w, int h, int argb, byte[] mask): Clear (Src)
+// inside a clip. tiny-skia's Source fill takes a memset fast path that does
+// not look at the mask, so a canvas.Clear() inside ClipRect wiped the whole
+// row span beyond the clip (Avalonia's dirty-rect redraws left transparent
+// columns). Each pixel becomes lerp(pixel, colour, coverage).
+fn clear_masked(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
+    let (w, h, c) = (arg_i32(i, a, 1)?.max(0) as usize, arg_i32(i, a, 2)?.max(0) as usize, arg_i32(i, a, 3)? as u32);
+    let mask = bytes_opt(i, a, 4)?.unwrap_or_default();
+    // premultiplied RGBA words (R in the low byte) from 0xAARRGGBB
+    let (ca, cr, cg, cb) = ((c >> 24) & 0xFF, (c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF);
+    let pm = |v: u32| (v * ca + 127) / 255;
+    let src = [pm(cr), pm(cg), pm(cb), ca];
+    with_pixels(i, a, 0, |px| {
+        let n = (w * h).min(px.len()).min(mask.len());
+        for k in 0..n {
+            let m = mask[k] as u32;
+            if m == 0 {
+                continue;
+            }
+            let d = px[k] as u32;
+            let dst = [d & 0xFF, (d >> 8) & 0xFF, (d >> 16) & 0xFF, d >> 24];
+            let mut out = [0u32; 4];
+            for ch in 0..4 {
+                out[ch] = (dst[ch] * (255 - m) + src[ch] * m + 127) / 255;
+            }
+            px[k] = (out[0] | out[1] << 8 | out[2] << 16 | out[3] << 24) as i32;
+        }
+        true
+    })?;
+    Ok(None)
+}
+
 // DrawImage(int[] px, int w, int h, int[] src, int sw, int sh, float[] rects, float[] xf, float opacity, int quality, int blend, byte[] mask)
 fn draw_image(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
     let (w, h) = (arg_i32(i, a, 1)?, arg_i32(i, a, 2)?);
@@ -568,12 +600,201 @@ fn font_data(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
     Ok(Some(Value::I32(id.map(|v| v as i32).unwrap_or(-1))))
 }
 
+// ---- glyph-level natives (HarfBuzzSharp, SKTextBlob, SKTypeface tables) -----------
+
+fn int_array(i: &mut Interpreter, v: &[i32]) -> Value {
+    let t = i.loader.primitive_type(Primitive::Int32);
+    let h = i.alloc_array(t, v.len());
+    i.heap.with_mut::<ClrArray, _>(h, |arr| {
+        if let ArrayStorage::I32(s) = &mut arr.storage {
+            s.copy_from_slice(v);
+        }
+    });
+    Value::Obj(h)
+}
+
+// FontUnits(int font) -> int[13] (see text::font_units), null without a font
+fn font_units(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
+    let id = font_index(arg_i32(i, a, 0)?);
+    match with_fonts(|f| text::font_units(&f.store, id)) {
+        Some(v) => Ok(Some(int_array(i, &v))),
+        None => Ok(Some(Value::Null)),
+    }
+}
+
+// GlyphIndex(int font, int codepoint) -> int
+fn glyph_index(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
+    let id = font_index(arg_i32(i, a, 0)?);
+    let cp = arg_i32(i, a, 1)? as u32;
+    Ok(Some(Value::I32(with_fonts(|f| text::glyph_index(&f.store, id, cp)) as i32)))
+}
+
+// GlyphAdvances(int font, int[] glyphs) -> int[] (font units)
+fn glyph_advances(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
+    let id = font_index(arg_i32(i, a, 0)?);
+    let glyphs = i32s(i, a, 1)?.unwrap_or_default();
+    let v: Vec<i32> = with_fonts(|f| glyphs.iter().map(|g| text::glyph_advance(&f.store, id, *g as u16)).collect());
+    Ok(Some(int_array(i, &v)))
+}
+
+// GlyphBounds(int font, int glyph) -> int[4] or null
+fn glyph_bounds(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
+    let id = font_index(arg_i32(i, a, 0)?);
+    let g = arg_i32(i, a, 1)? as u16;
+    match with_fonts(|f| text::glyph_bounds(&f.store, id, g)) {
+        Some(b) => Ok(Some(int_array(i, &b))),
+        None => Ok(Some(Value::Null)),
+    }
+}
+
+// Kerning(int font, int left, int right) -> int
+fn kerning(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
+    let id = font_index(arg_i32(i, a, 0)?);
+    let (l, r) = (arg_i32(i, a, 1)? as u16, arg_i32(i, a, 2)? as u16);
+    Ok(Some(Value::I32(with_fonts(|f| text::kerning(&f.store, id, l, r)))))
+}
+
+// FontTable(int font, int tag) -> byte[] or null
+fn font_table(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
+    let id = font_index(arg_i32(i, a, 0)?);
+    let tag = arg_i32(i, a, 1)? as u32;
+    match with_fonts(|f| text::table(&f.store, id, tag)) {
+        Some(b) => Ok(Some(bytes_value(i, &b))),
+        None => Ok(Some(Value::Null)),
+    }
+}
+
+// FontTableTags(int font) -> int[]
+fn font_table_tags(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
+    let id = font_index(arg_i32(i, a, 0)?);
+    let tags: Vec<i32> = with_fonts(|f| text::table_tags(&f.store, id)).into_iter().map(|t| t as i32).collect();
+    Ok(Some(int_array(i, &tags)))
+}
+
+// FontBytes(int font) -> byte[] or null
+fn font_bytes(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
+    let id = font_index(arg_i32(i, a, 0)?);
+    match with_fonts(|f| text::font_bytes(&f.store, id)) {
+        Some(b) => Ok(Some(bytes_value(i, &b))),
+        None => Ok(Some(Value::Null)),
+    }
+}
+
+// GlyphsPath(int font, int[] glyphs, float[] positions, float size) -> float[]
+fn glyphs_path(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
+    let id = font_index(arg_i32(i, a, 0)?);
+    let glyphs: Vec<u16> = i32s(i, a, 1)?.unwrap_or_default().into_iter().map(|g| g as u16).collect();
+    let pos = f32s(i, a, 2)?;
+    let size = f32(i, a, 3)?;
+    let path = with_fonts(|f| text::glyphs_path(&mut f.store, id, &glyphs, &pos, size).0);
+    let cmds = path.map(|p| rustclr_canvas::geom::to_commands(&p)).unwrap_or_default();
+    Ok(Some(float_array(i, &cmds)))
+}
+
+/// The byte buffer and offset an `IntPtr` argument points at (a pointer this
+/// runtime made: `Marshal.AllocHGlobal` and friends).
+fn pointer_arg(i: &mut Interpreter, a: &[Value], at: usize) -> ExecResult<Option<(Handle, usize)>> {
+    match arg(i, a, at)? {
+        Value::Ptr(p) if !p.is_null() && p.offset >= 0 => Ok(Some((p.buffer, p.offset as usize))),
+        _ => Ok(None),
+    }
+}
+
+// PixelsToPtr(int[] px, int w, int h, IntPtr dst, int rowBytes, int bgra) -> bool:
+// premultiplied RGBA words -> 32-bit rows at the pointer (R and B swapped for BGRA).
+fn pixels_to_ptr(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
+    let (w, h) = (arg_i32(i, a, 1)?.max(0) as usize, arg_i32(i, a, 2)?.max(0) as usize);
+    let Some((buf, off)) = pointer_arg(i, a, 3)? else { return ok(false) };
+    let row = arg_i32(i, a, 4)?.max(0) as usize;
+    let bgra = arg_i32(i, a, 5)? != 0;
+    let src = i32s(i, a, 0)?.unwrap_or_default();
+    let done = i.heap.with_mut::<ClrArray, _>(buf, |arr| {
+        let ArrayStorage::U8(dst) = &mut arr.storage else { return false };
+        for y in 0..h {
+            let base = off + y * row;
+            if base + w * 4 > dst.len() {
+                return false;
+            }
+            for x in 0..w {
+                let p = src.get(y * w + x).copied().unwrap_or(0) as u32;
+                let (r, g, b, al) = (p & 0xFF, (p >> 8) & 0xFF, (p >> 16) & 0xFF, p >> 24);
+                let o = base + x * 4;
+                if bgra {
+                    dst[o] = b as u8; dst[o + 1] = g as u8; dst[o + 2] = r as u8;
+                } else {
+                    dst[o] = r as u8; dst[o + 1] = g as u8; dst[o + 2] = b as u8;
+                }
+                dst[o + 3] = al as u8;
+            }
+        }
+        true
+    });
+    ok(done.unwrap_or(false))
+}
+
+// PtrToPixels(IntPtr src, int rowBytes, int[] px, int w, int h, int bgra) -> bool
+fn ptr_to_pixels(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
+    let Some((buf, off)) = pointer_arg(i, a, 0)? else { return ok(false) };
+    let row = arg_i32(i, a, 1)?.max(0) as usize;
+    let (w, h) = (arg_i32(i, a, 3)?.max(0) as usize, arg_i32(i, a, 4)?.max(0) as usize);
+    let bgra = arg_i32(i, a, 5)? != 0;
+    let bytes = i.heap.with::<ClrArray, _>(buf, |arr| match &arr.storage {
+        ArrayStorage::U8(v) => Some(v.clone()),
+        _ => None,
+    }).flatten();
+    let Some(bytes) = bytes else { return ok(false) };
+    let r = with_pixels(i, a, 2, |px| {
+        for y in 0..h {
+            for x in 0..w {
+                let o = off + y * row + x * 4;
+                if o + 4 > bytes.len() || y * w + x >= px.len() {
+                    return false;
+                }
+                let (c0, c1, c2, al) = (bytes[o] as u32, bytes[o + 1] as u32, bytes[o + 2] as u32, bytes[o + 3] as u32);
+                let (r, g, b) = if bgra { (c2, c1, c0) } else { (c0, c1, c2) };
+                px[y * w + x] = (al << 24 | b << 16 | g << 8 | r) as i32;
+            }
+        }
+        true
+    })?;
+    ok(r)
+}
+
+// BytesToPtr(byte[] src, int offset, int count, IntPtr dst) -> bool
+fn bytes_to_ptr(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
+    let src = arg_bytes(i, a, 0)?;
+    let (start, count) = (arg_i32(i, a, 1)?.max(0) as usize, arg_i32(i, a, 2)?.max(0) as usize);
+    let Some((buf, off)) = pointer_arg(i, a, 3)? else { return ok(false) };
+    let done = i.heap.with_mut::<ClrArray, _>(buf, |arr| {
+        let ArrayStorage::U8(dst) = &mut arr.storage else { return false };
+        if start + count > src.len() || off + count > dst.len() {
+            return false;
+        }
+        dst[off..off + count].copy_from_slice(&src[start..start + count]);
+        true
+    });
+    ok(done.unwrap_or(false))
+}
+
 const NATIVES: &[(&str, rustclr_core::interp::NativeFn)] = &[
+    ("FontUnits(int)", font_units),
+    ("GlyphIndex(int,int)", glyph_index),
+    ("GlyphAdvances(int,int[])", glyph_advances),
+    ("GlyphBounds(int,int)", glyph_bounds),
+    ("Kerning(int,int,int)", kerning),
+    ("FontTable(int,int)", font_table),
+    ("FontTableTags(int)", font_table_tags),
+    ("FontBytes(int)", font_bytes),
+    ("GlyphsPath(int,int[],float[],float)", glyphs_path),
+    ("PixelsToPtr/6", pixels_to_ptr),
+    ("PtrToPixels/6", ptr_to_pixels),
+    ("BytesToPtr/4", bytes_to_ptr),
     ("Blur(int[],int,int,float,float)", blur),
     ("FontData(byte[],string,int)", font_data),
     ("Fill(int[],int,int,float[],bool,float[],float[],int[],int[],byte[])", fill),
     ("Stroke(int[],int,int,float[],float[],float[],int[],int[],float[],byte[])", stroke),
     ("Clear(int[],int,int,int)", clear),
+    ("ClearMasked(int[],int,int,int,byte[])", clear_masked),
     ("DrawImage(int[],int,int,int[],int,int,float[],float[],float,int,int,byte[])", draw_image),
     ("Mask(int,int,byte[],float[],bool,float[],bool,int)", mask),
     ("CopyRect(int[],int,int,int[],int,int,int,int,int,int,int,int)", copy_rect),

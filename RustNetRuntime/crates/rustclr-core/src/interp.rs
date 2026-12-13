@@ -115,6 +115,10 @@ pub struct Frame {
     finally_resume: Option<u32>,
     /// Exception being propagated while those finally blocks run.
     in_flight: Option<Box<ExecutionError>>,
+    /// Exceptions of the catch handlers this frame is inside, innermost last.
+    /// `throw;` rethrows the last one. Kept apart from `in_flight`, which a
+    /// `leave` out of a try *inside* the handler (a `lock` in a catch) clears.
+    handling: Vec<Box<ExecutionError>>,
     /// `constrained.` prefix token awaiting the next `callvirt`.
     constrained: Option<Token>,
     /// The closed construction this call was made *through*, when the call site
@@ -540,6 +544,9 @@ pub struct Interpreter {
     /// loaded; finding it by name and shape — and, for a natively implemented
     /// receiver, by building binding-key strings — cost more than the call.
     dispatch_cache: HashMap<(MethodId, TypeId), MethodId>,
+    /// Same-name overloads a generic interface call may mean on a receiver
+    /// type (empty = unambiguous); see `interface_overload_by_argument`.
+    overload_candidates: HashMap<(MethodId, TypeId), Vec<MethodId>>,
     frames: Vec<Frame>,
     next_frame_id: u32,
     /// `ldstr` results, keyed by assembly index and `#US` offset.
@@ -652,6 +659,7 @@ impl Interpreter {
             trivial_ctors: crate::rowmap::RowMap::new(),
 
             dispatch_cache: HashMap::new(),
+            overload_candidates: HashMap::new(),
             field_defaults: crate::rowmap::RowMap::new(),
             field_slots: crate::rowmap::RowMap::new(),
             dispatching: Vec::new(),
@@ -910,6 +918,24 @@ impl Interpreter {
             let fields = self.instance_fields(type_id);
             let mut defaults = Vec::with_capacity(fields.len());
             for field in fields.iter() {
+                // A closed generic struct (`ArrayBuilder<OrderedBidiRun> _runs`)
+                // starts as a zero of that construction, not of the open
+                // definition: its methods resolve `!0` from the instance, and
+                // a zero of the definition made every array it allocated an
+                // array of the placeholder, through which stores of struct
+                // elements were lost (Avalonia's bidi reorderer looped).
+                if let Some(t) = self.closed_generic_struct_field(*field) {
+                    // Its fields zeroed deeply, like any struct field's.
+                    let mut inner = self.instance_fields(t);
+                    if inner.is_empty() {
+                        if let Some(d) = self.loader.registry.ty(t).generic_definition {
+                            inner = self.instance_fields(d);
+                        }
+                    }
+                    let values: Vec<Value> = inner.iter().map(|f| self.loader.zero_of_field(*f, 1)).collect();
+                    defaults.push(Value::Struct(crate::value::StructRef::new(crate::value::StructValue { type_id: t, fields: values })));
+                    continue;
+                }
                 // A struct-typed field starts as a zeroed struct, not a
                 // placeholder: it is read through before anything assigns it.
                 defaults.push(self.loader.zero_of_field(*field, 0));
@@ -917,6 +943,31 @@ impl Interpreter {
             self.field_defaults.insert(type_id.index() as u32, defaults);
         }
         &self.field_defaults[&(type_id.index() as u32)]
+    }
+
+    /// The construction a field of a closed generic user value type names,
+    /// e.g. `ArrayBuilder<OrderedBidiRun>`; `None` for anything else.
+    fn closed_generic_struct_field(&mut self, field: FieldId) -> Option<TypeId> {
+        let info = self.loader.registry.field(field);
+        let TypeSig::GenericInst { definition, args, .. } = info.signature.unwrap_modifiers().clone() else {
+            return None;
+        };
+        if args.iter().any(crate::loader::mentions_generic_parameter) {
+            return None;
+        }
+        let assembly = self.loader.registry.ty(info.declaring_type).assembly;
+        let loaded = self.loader.assembly_opt(assembly)?;
+        let open = self.loader.resolve_type_token(loaded, definition)?;
+        let open = self.loader.registry.ty(open).generic_definition.unwrap_or(open);
+        if self.loader.is_framework_type(open) || self.loader.registry.ty(open).kind != TypeKind::ValueType {
+            return None;
+        }
+        let mut resolved = Vec::with_capacity(args.len());
+        for a in &args {
+            let loaded = self.loader.assembly_opt(assembly)?;
+            resolved.push(self.loader.resolve_type_sig(loaded, a)?);
+        }
+        Some(self.loader.construct_generic(open, &resolved))
     }
 
     /// Instance fields of a type, base-first so slots are stable in subclasses.
@@ -2105,6 +2156,7 @@ impl Interpreter {
             pending_finallies: Vec::new(),
             finally_resume: None,
             in_flight: None,
+            handling: Vec::new(),
             constrained: None,
             construction: None,
             pending_newobj: None,
@@ -2855,6 +2907,7 @@ mod eh;
 pub mod runtime_async;
 mod exec;
 mod fused;
+mod rawimage;
 
 /// A service polled from the interpreter's instruction loop.
 ///

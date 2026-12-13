@@ -13,6 +13,7 @@ namespace SkiaSharp
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern bool Fill(int[] px, int w, int h, float[] path, bool evenOdd, float[] xf, float[] paint, int[] colors, int[] image, byte[] mask);
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern bool Stroke(int[] px, int w, int h, float[] path, float[] xf, float[] paint, int[] colors, int[] image, float[] stroke, byte[] mask);
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern void Clear(int[] px, int w, int h, int argb);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern void ClearMasked(int[] px, int w, int h, int argb, byte[] mask);
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern bool DrawImage(int[] px, int w, int h, int[] src, int sw, int sh, float[] rects, float[] xf, float opacity, int quality, int blend, byte[] mask);
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern byte[] Mask(int w, int h, byte[] existing, float[] path, bool evenOdd, float[] xf, bool aa, int op);
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern void CopyRect(int[] src, int sw, int sh, int[] dst, int dw, int dh, int sx, int sy, int w, int h, int dx, int dy);
@@ -39,6 +40,22 @@ namespace SkiaSharp
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern void ColorMatrix(int[] px, int count, float[] m);
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern void Blur(int[] px, int w, int h, float sigmaX, float sigmaY);
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern int FontData(byte[] data, string family, int style);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern int[] FontUnits(int font);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern int GlyphIndex(int font, int codepoint);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern int[] GlyphAdvances(int font, int[] glyphs);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern int[] GlyphBounds(int font, int glyph);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern int Kerning(int font, int left, int right);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern byte[] FontTable(int font, int tag);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern int[] FontTableTags(int font);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern byte[] FontBytes(int font);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern float[] GlyphsPath(int font, int[] glyphs, float[] positions, float size);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern bool PixelsToPtr(int[] px, int w, int h, IntPtr dst, int rowBytes, int bgra);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern bool PtrToPixels(IntPtr src, int rowBytes, int[] px, int w, int h, int bgra);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern bool BytesToPtr(byte[] src, int offset, int count, IntPtr dst);
+
+        static readonly int[] NoUnits = { 2048, 1900, -500, 0, 65535, -200, 100, 600, 100, 1400, 1000, 400, 0 };
+        /// <summary>FontUnits with a stand-in when there is no font at all.</summary>
+        internal static int[] Units(int font) => FontUnits(font) ?? NoUnits;
 
         /// <summary>0xAARRGGBB -> premultiplied word (managed; for single pixels).</summary>
         internal static int Premul(uint argb)

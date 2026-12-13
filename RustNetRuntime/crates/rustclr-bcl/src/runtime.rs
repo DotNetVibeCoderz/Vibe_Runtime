@@ -619,7 +619,7 @@ pub fn exception_message(interp: &Interpreter, handle: Handle) -> String {
 ///
 /// User-declared exception types are plain objects, so the message is stored on
 /// the first field when the runtime's own `ClrException` is not in play.
-fn set_exception_message(
+pub(crate) fn set_exception_message(
     interp: &mut Interpreter,
     args: &[Value],
 ) -> rustclr_core::ExecResult<Option<Value>> {
@@ -1447,7 +1447,7 @@ fn store_random_state(x: u64) {
 
 /// A small, stable, per-thread number.
 #[cfg(feature = "std")]
-fn managed_thread_id() -> i32 {
+pub(crate) fn managed_thread_id() -> i32 {
     use core::sync::atomic::{AtomicI32, Ordering};
     static NEXT: AtomicI32 = AtomicI32::new(1);
     std::thread_local! {
@@ -1458,13 +1458,13 @@ fn managed_thread_id() -> i32 {
 
 /// The embedder's thread id: small and stable for a thread's lifetime.
 #[cfg(all(feature = "threads", not(feature = "std")))]
-fn managed_thread_id() -> i32 {
+pub(crate) fn managed_thread_id() -> i32 {
     rustclr_thread::thread::current().id().as_u64() as i32
 }
 
 /// One thread, one id.
 #[cfg(not(feature = "threads"))]
-fn managed_thread_id() -> i32 {
+pub(crate) fn managed_thread_id() -> i32 {
     1
 }
 
