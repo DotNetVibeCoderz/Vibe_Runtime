@@ -21,5 +21,20 @@ static partial class Program
         CheckStr("Path.GetDirectoryName, ChangeExtension, Combine and Join",
             $"{Slash(Path.GetDirectoryName("a/b/c.txt"))}|{Path.GetDirectoryName("c.txt")}|{Path.ChangeExtension("a/b.json", ".geojson")}|{Path.ChangeExtension("b", "csv")}|{Slash(Path.Combine("data", "maps", "a.json"))}|{Path.Combine("data", "/abs")}|{Path.Join("data", "/abs")}",
             "a/b||a/b.geojson|b.csv|data/maps/a.json|/abs|data/abs");
+        // GetFullPath resolves "." and ".." against the current directory; a
+        // recursive Directory.Delete removes a whole tree (an app's cache).
+        string cwd = Directory.GetCurrentDirectory();
+        string full = Path.GetFullPath("x/../y/./z");
+        CheckStr("Path.GetFullPath and IsPathRooted",
+            $"{Path.IsPathRooted(full)}|{Slash(full) == Slash(Path.Combine(cwd, "y", "z"))}|{Path.IsPathRooted("a/b")}|{Slash(Path.GetFullPath("."))!.TrimEnd('/') == Slash(cwd)!.TrimEnd('/')}",
+            "True|True|False|True");
+        string tree = Path.Combine(Path.GetTempPath(), "rclr-tree-" + System.Environment.ProcessId);
+        Directory.CreateDirectory(Path.Combine(tree, "sub", "deeper"));
+        File.WriteAllText(Path.Combine(tree, "a.txt"), "a");
+        File.WriteAllText(Path.Combine(tree, "sub", "deeper", "b.txt"), "b");
+        bool refused = false;
+        try { Directory.Delete(tree, false); } catch (IOException) { refused = true; }
+        Directory.Delete(tree, true);
+        CheckStr("Directory.Delete(path, recursive)", $"{refused}|{Directory.Exists(tree)}", "True|False");
     }
 }

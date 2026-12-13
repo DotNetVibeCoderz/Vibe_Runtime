@@ -1,8 +1,9 @@
 //! TrueType/OpenType text: a font store, glyph outlines cached in font units,
-//! and a simple line layout (wrapping at spaces, `\n`, tabs, kerning from the
-//! `kern` table, alignment in a box). No shaping beyond that: Latin,
-//! Cyrillic, Greek and the like come out right; scripts that need GSUB
-//! (Arabic joining, Indic reordering) do not.
+//! and a line layout (wrapping at spaces, `\n`, tabs, kerning from the `kern`
+//! table, alignment in a box). A paragraph in a right-to-left script (Arabic,
+//! Hebrew, Syriac, Thaana, N'Ko) is shaped with rustybuzz -- HarfBuzz's
+//! algorithm: joining forms, ligatures, mark positioning from GSUB/GPOS --
+//! word by word, and its words are laid out right to left.
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -141,6 +142,8 @@ impl ttf_parser::OutlineBuilder for Outline {
 pub struct Placed {
     pub glyph: u16,
     pub x: f32,
+    /// Vertical offset in pixels, up positive (marks from GPOS).
+    pub y: f32,
 }
 
 pub struct Line {
@@ -188,6 +191,12 @@ pub fn layout(store: &FontStore, id: usize, text: &str, size: f32, max_width: f3
     let space_w = advance(space);
     for para in text.split('\n') {
         let para = para.strip_suffix('\r').unwrap_or(para);
+        if is_rtl(para) {
+            if let Some(e) = entry {
+                layout_rtl(&e.data, para, scale, size, embolden, max_width, &mut lines);
+                continue;
+            }
+        }
         let mut line: Vec<Placed> = Vec::new();
         let mut x = 0.0f32;
         let mut last_break: Option<(usize, f32)> = None; // glyph index after a space, pen x there
@@ -214,11 +223,11 @@ pub fn layout(store: &FontStore, id: usize, text: &str, size: f32, max_width: f3
                 let width = trim_width(&line, cut_x, space, space_w);
                 lines.push(Line { glyphs: core::mem::take(&mut line), width });
                 let shift = rest.first().map(|p| p.x).unwrap_or(x);
-                line = rest.into_iter().map(|p| Placed { glyph: p.glyph, x: p.x - shift }).collect();
+                line = rest.into_iter().map(|p| Placed { glyph: p.glyph, x: p.x - shift, y: p.y }).collect();
                 x -= shift;
                 last_break = None;
             }
-            line.push(Placed { glyph: g, x });
+            line.push(Placed { glyph: g, x, y: 0.0 });
             x += w;
             if c == ' ' {
                 last_break = Some((line.len(), x));
@@ -229,6 +238,78 @@ pub fn layout(store: &FontStore, id: usize, text: &str, size: f32, max_width: f3
         lines.push(Line { glyphs: line, width });
     }
     Layout { lines, size, metrics }
+}
+
+/// A paragraph that starts (first strong character) in a right-to-left script.
+fn is_rtl(text: &str) -> bool {
+    for c in text.chars() {
+        let u = c as u32;
+        let rtl = (0x0590..=0x08FF).contains(&u) || (0xFB1D..=0xFDFF).contains(&u) || (0xFE70..=0xFEFF).contains(&u);
+        if rtl {
+            return true;
+        }
+        if c.is_alphabetic() {
+            return false;
+        }
+    }
+    false
+}
+
+/// One word shaped: glyphs at pen positions from 0 (visual order), and its width.
+fn shape_word(face: &rustybuzz::Face, word: &str, scale: f32, extra: f32) -> (Vec<Placed>, f32) {
+    let mut buf = rustybuzz::UnicodeBuffer::new();
+    buf.push_str(word);
+    buf.guess_segment_properties();
+    let out = rustybuzz::shape(face, &[], buf);
+    let mut glyphs = Vec::with_capacity(out.len());
+    let mut pen = 0.0f32;
+    for (info, pos) in out.glyph_infos().iter().zip(out.glyph_positions()) {
+        glyphs.push(Placed { glyph: info.glyph_id as u16, x: pen + pos.x_offset as f32 * scale, y: pos.y_offset as f32 * scale });
+        if pos.x_advance != 0 {
+            pen += pos.x_advance as f32 * scale + extra;
+        }
+    }
+    (glyphs, pen)
+}
+
+/// Lays out a right-to-left paragraph: each word shaped on its own (joining
+/// never crosses a space), lines filled in reading order, words placed from
+/// the right edge of the line towards the left.
+fn layout_rtl(data: &[u8], para: &str, scale: f32, size: f32, embolden: bool, max_width: f32, lines: &mut Vec<Line>) {
+    let Some(face) = rustybuzz::Face::from_slice(data, 0) else { return };
+    let extra = if embolden { size * 0.02 } else { 0.0 };
+    let (_, space_w) = shape_word(&face, " ", scale, extra);
+    let words: Vec<(Vec<Placed>, f32)> = para.split(' ').map(|w| if w.is_empty() { (Vec::new(), 0.0) } else { shape_word(&face, w, scale, extra) }).collect();
+    let mut start = 0;
+    while start < words.len() {
+        // As many words as fit (at least one).
+        let mut end = start;
+        let mut width = 0.0f32;
+        while end < words.len() {
+            let w = words[end].1 + if end > start { space_w } else { 0.0 };
+            if max_width > 0.0 && end > start && width + w > max_width {
+                break;
+            }
+            width += w;
+            end += 1;
+        }
+        // Right to left: the first word ends at the line's right edge.
+        let mut right = width;
+        let mut glyphs = Vec::new();
+        for (k, (g, w)) in words[start..end].iter().enumerate() {
+            if k > 0 {
+                right -= space_w;
+            }
+            let left = right - w;
+            glyphs.extend(g.iter().map(|p| Placed { glyph: p.glyph, x: left + p.x, y: p.y }));
+            right = left;
+        }
+        lines.push(Line { glyphs, width });
+        start = end;
+    }
+    if words.is_empty() {
+        lines.push(Line { glyphs: Vec::new(), width: 0.0 });
+    }
 }
 
 /// A line's width without its trailing spaces.
@@ -325,7 +406,7 @@ pub fn layout_path(store: &mut FontStore, id: usize, lay: &Layout, at: &Placemen
         let baseline = top + n as f32 * lh + lay.metrics.ascent * lay.size;
         for p in &line.glyphs {
             if let Some(outline) = glyph_outline(store, id, p.glyph) {
-                let xf = Transform::from_row(scale, 0.0, 0.0, -scale, lx + p.x, baseline);
+                let xf = Transform::from_row(scale, 0.0, 0.0, -scale, lx + p.x, baseline - p.y);
                 if let Some(t) = outline.transform(xf) {
                     pb.push_path(&t);
                     any = true;

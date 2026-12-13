@@ -195,13 +195,22 @@ namespace System.Drawing
         internal static float Pad(StringFormat f, float em) => f != null && f.typographic ? 0 : em / 6f;
 
         /// <summary>The engine's placement record for a layout box.</summary>
+        // Near/Far follow the reading direction: right to left mirrors them (GDI+).
+        internal static int HAlign(StringFormat f)
+        {
+            if (f == null) return 0;
+            int a = (int)f.Alignment;
+            if ((f.FormatFlags & StringFormatFlags.DirectionRightToLeft) != 0 && a != 1) a = 2 - a;
+            return a;
+        }
+
         internal static float[] Place(StringFormat f, RectangleF box, float em, int style)
         {
             bool noWrap = f != null && (f.FormatFlags & StringFormatFlags.NoWrap) != 0;
             return new float[]
             {
                 box.X, box.Y, noWrap ? 0 : box.Width, box.Height,
-                f == null ? 0 : (int)f.Alignment, f == null ? 0 : (int)f.LineAlignment,
+                HAlign(f), f == null ? 0 : (int)f.LineAlignment,
                 0, (style & 4) != 0 ? 1 : 0, (style & 8) != 0 ? 1 : 0, Pad(f, em),
             };
         }
@@ -370,7 +379,9 @@ namespace System.Drawing.Text
     public abstract class FontCollection : IDisposable
     {
         internal FontCollection() { }
-        public FontFamily[] Families => FontFamily.Families;
+        // A private collection lists only what was added to it.
+        internal List<FontFamily> added;
+        public FontFamily[] Families => added != null ? added.ToArray() : FontFamily.Families;
         public void Dispose() { }
     }
 
@@ -381,13 +392,30 @@ namespace System.Drawing.Text
 
     public sealed class PrivateFontCollection : FontCollection
     {
-        readonly List<FontFamily> added = new List<FontFamily>();
-        public PrivateFontCollection() { }
+        public PrivateFontCollection() { added = new List<FontFamily>(); }
         public void AddFontFile(string filename)
         {
             if (!System.IO.File.Exists(filename)) throw new System.IO.FileNotFoundException("File not found.", filename);
-            added.Add(new FontFamily(System.IO.Path.GetFileNameWithoutExtension(filename)));
+            Add(System.IO.File.ReadAllBytes(filename), System.IO.Path.GetFileNameWithoutExtension(filename));
         }
-        public new FontFamily[] Families => added.ToArray();
+
+        public void AddMemoryFont(IntPtr memory, int length)
+        {
+            byte[] data = new byte[length];
+            System.Runtime.InteropServices.Marshal.Copy(memory, data, 0, length);
+            Add(data, "Memory font");
+        }
+
+        // The file's own family name (from its `name` table), registered so a
+        // `new Font(thatName, ...)` finds these bytes.
+        void Add(byte[] data, string fallback)
+        {
+            int probe = CanvasPal.FontData(data, fallback, 0);
+            if (probe < 0) throw new System.IO.FileNotFoundException("Not a font file.", fallback);
+            string family = CanvasPal.FontFamily(probe) ?? fallback;
+            if (!string.Equals(family, fallback, StringComparison.OrdinalIgnoreCase)) CanvasPal.FontData(data, family, 0);
+            foreach (FontFamily f in added) if (string.Equals(f.Name, family, StringComparison.OrdinalIgnoreCase)) return;
+            added.Add(new FontFamily(family));
+        }
     }
 }

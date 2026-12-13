@@ -601,10 +601,10 @@ namespace System.Drawing
             float em = font.Pixels;
             float[] place = StringFormat.Place(format, layoutRectangle, em, (int)font.Style);
             // A point origin with centre/far alignment aligns on the point (GDI+).
-            if (layoutRectangle.Width == 0 && format != null && format.Alignment != StringAlignment.Near)
+            if (layoutRectangle.Width == 0 && StringFormat.HAlign(format) != 0)
             {
                 SizeF sz = MeasureString(s, font, PointF.Empty, format);
-                place[0] -= format.Alignment == StringAlignment.Center ? sz.Width / 2 : sz.Width;
+                place[0] -= StringFormat.HAlign(format) == 1 ? sz.Width / 2 : sz.Width;
             }
             if (layoutRectangle.Height == 0 && format != null && format.LineAlignment != StringAlignment.Near)
             {

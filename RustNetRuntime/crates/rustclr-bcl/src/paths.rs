@@ -98,6 +98,55 @@ pub fn join(parts: &[String]) -> String {
     out
 }
 
+/// A path from its root: "/x", "\\x" or "C:..." (a drive).
+pub fn is_rooted(path: &str) -> bool {
+    let b = path.as_bytes();
+    path.starts_with(is_sep) || b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic()
+}
+
+/// The current directory (the working directory with std; /disk on a device).
+pub fn current_dir() -> String {
+    #[cfg(feature = "std")]
+    return std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_else(|_| "/".to_string());
+    #[cfg(not(feature = "std"))]
+    return "/disk".to_string();
+}
+
+/// `Path.GetFullPath`: `path` made absolute against `base`, "." and ".."
+/// resolved, repeated separators folded. Windows-style paths (a drive or a
+/// backslash) keep backslashes.
+pub fn full_path(path: &str, base: &str) -> String {
+    let joined = if is_rooted(path) { path.to_string() } else { combine(&[base.to_string(), path.to_string()]) };
+    let windows = joined.contains('\\') || joined.as_bytes().get(1) == Some(&b':');
+    let sep = if windows { '\\' } else { '/' };
+    let (prefix, rest) = match joined.as_bytes() {
+        [d, b':', ..] if d.is_ascii_alphabetic() => (joined[..2].to_string(), &joined[2..]),
+        _ => (String::new(), &joined[..]),
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in rest.split(is_sep) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    let mut out = prefix;
+    out.push(sep);
+    for (k, s) in parts.iter().enumerate() {
+        if k > 0 {
+            out.push(sep);
+        }
+        out.push_str(s);
+    }
+    if (path.ends_with(is_sep)) && !parts.is_empty() {
+        out.push(sep);
+    }
+    out
+}
+
 /// Combine refuses a null part, as .NET does; Join treats it as empty.
 fn parts(interp: &mut Interpreter, args: &[Value], n: usize, strict: bool) -> ExecResult<Option<Value>> {
     let mut list = Vec::with_capacity(n);
@@ -146,6 +195,30 @@ pub fn register(interp: &mut Interpreter) {
     interp.register_native("System.IO.Path::Combine(string,string)", |i, a| parts(i, a, 2, true));
     interp.register_native("System.IO.Path::Combine(string,string,string)", |i, a| parts(i, a, 3, true));
     interp.register_native("System.IO.Path::Combine(string,string,string,string)", |i, a| parts(i, a, 4, true));
+    interp.register_native("System.IO.Path::IsPathRooted(string)", |i, a| {
+        let s = opt_string(i, a, 0)?.unwrap_or_default();
+        Ok(Some(Value::I32(is_rooted(&s) as i32)))
+    });
+    interp.register_native("System.IO.Path::IsPathFullyQualified(string)", |i, a| {
+        let s = arg_string(i, a, 0)?;
+        let b = s.as_bytes();
+        let full = s.starts_with("\\\\") || b.len() >= 3 && b[1] == b':' && is_sep(b[2] as char) || cfg!(not(windows)) && s.starts_with('/');
+        Ok(Some(Value::I32(full as i32)))
+    });
+    interp.register_native("System.IO.Path::GetFullPath(string)", |i, a| {
+        let s = arg_string(i, a, 0)?;
+        if s.is_empty() {
+            return Err(rustclr_core::ExecutionError::exception(rustclr_core::ClrExceptionKind::Argument, "The value cannot be an empty string. (Parameter 'path')"));
+        }
+        let full = full_path(&s, &current_dir());
+        Ok(Some(string_value(i, &full)))
+    });
+    interp.register_native("System.IO.Path::GetFullPath(string,string)", |i, a| {
+        let s = arg_string(i, a, 0)?;
+        let base = arg_string(i, a, 1)?;
+        let full = full_path(&s, &base);
+        Ok(Some(string_value(i, &full)))
+    });
     interp.register_native("System.IO.Path::Join(string,string)", |i, a| parts(i, a, 2, false));
     interp.register_native("System.IO.Path::Join(string,string,string)", |i, a| parts(i, a, 3, false));
     interp.register_native("System.IO.Path::Join(string,string,string,string)", |i, a| parts(i, a, 4, false));
@@ -167,6 +240,15 @@ mod tests {
         assert_eq!(directory_name("a/b/c.txt").as_deref(), Some("a/b"));
         assert_eq!(directory_name("c.txt"), None);
         assert_eq!(directory_name("/c.txt"), None);
+    }
+
+    #[test]
+    fn full_paths() {
+        assert_eq!(full_path("a/../b/./c", "/disk"), "/disk/b/c");
+        assert_eq!(full_path("/x//y/..", "/disk"), "/x");
+        assert_eq!(full_path(r"..\data", r"C:\app\bin"), r"C:\app\data");
+        assert_eq!(full_path("/", "/disk"), "/");
+        assert!(is_rooted("/a") && is_rooted(r"C:\a") && !is_rooted("a/b"));
     }
 
     #[test]

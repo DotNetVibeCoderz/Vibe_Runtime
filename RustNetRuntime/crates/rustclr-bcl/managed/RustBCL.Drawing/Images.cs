@@ -11,15 +11,20 @@ namespace System.Drawing
         internal Image() { }
 
         public object Tag { get; set; }
-        public abstract int Width { get; }
-        public abstract int Height { get; }
+        // Not virtual in .NET's API, so code compiled against it may `call`
+        // them directly (`img?.Height` does): the type-specific part is internal.
+        public int Width => ImageWidth;
+        public int Height => ImageHeight;
+        internal abstract int ImageWidth { get; }
+        internal abstract int ImageHeight { get; }
+        internal abstract PixelFormat ImagePixelFormat { get; }
         public Size Size => new Size(Width, Height);
         public SizeF PhysicalDimension => new SizeF(Width, Height);
         public float HorizontalResolution { get; internal set; } = 96f;
         public float VerticalResolution { get; internal set; } = 96f;
         public int Flags => Image.IsAlphaPixelFormat(PixelFormat) ? 2 : 0;
         public ImageFormat RawFormat { get; internal set; } = ImageFormat.MemoryBmp;
-        public abstract PixelFormat PixelFormat { get; }
+        public PixelFormat PixelFormat => ImagePixelFormat;
         public int[] PropertyIdList
         {
             get
@@ -238,9 +243,9 @@ namespace System.Drawing
             }
         }
 
-        public override int Width => width;
-        public override int Height => height;
-        public override PixelFormat PixelFormat => format;
+        internal override int ImageWidth => width;
+        internal override int ImageHeight => height;
+        internal override PixelFormat ImagePixelFormat => format;
         internal override int FrameCount => frames == null ? 1 : frames.Count;
         internal bool Opaque => !IsAlphaPixelFormat(format) && format != PixelFormat.Format8bppIndexed;
 

@@ -116,6 +116,23 @@ fn string_items(i: &mut Interpreter, a: &[Value], at: usize) -> ExecResult<Vec<S
     Ok(out)
 }
 
+/// A directory and everything under it, deepest first.
+fn delete_tree(i: &mut Interpreter, dir: &str) -> ExecResult<()> {
+    let entries = i.host.dir_list(dir).ok_or_else(|| dir_not_found(dir))?;
+    for (name, is_dir) in entries {
+        let p = join(dir, &name);
+        if is_dir {
+            delete_tree(i, &p)?;
+        } else if !i.host.path_delete(&p) {
+            return Err(io(format!("Access to the path '{p}' is denied.")));
+        }
+    }
+    if !i.host.path_delete(dir) {
+        return Err(io(format!("The directory is not empty: '{dir}'.")));
+    }
+    Ok(())
+}
+
 fn list(i: &mut Interpreter, a: &[Value], dirs: bool) -> ExecResult<Option<Value>> {
     let dir = path_arg(i, a, 0)?;
     let entries = i.host.dir_list(&dir).ok_or_else(|| dir_not_found(&dir))?;
@@ -241,6 +258,19 @@ pub fn register(interp: &mut Interpreter) {
             return Err(dir_not_found(&p));
         }
         if !i.host.path_delete(&p) {
+            return Err(io(format!("The directory is not empty: '{p}'.")));
+        }
+        Ok(None)
+    });
+    interp.register_native("System.IO.Directory::Delete(string,bool)", |i, a| {
+        let p = path_arg(i, a, 0)?;
+        let recursive = arg_bool(i, a, 1)?;
+        if i.host.path_kind(&p) != PathKind::Directory {
+            return Err(dir_not_found(&p));
+        }
+        if recursive {
+            delete_tree(i, &p)?;
+        } else if !i.host.path_delete(&p) {
             return Err(io(format!("The directory is not empty: '{p}'.")));
         }
         Ok(None)

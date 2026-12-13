@@ -1108,8 +1108,20 @@ The loader also claims `HarfBuzzSharp`, which `RustBCL.Skia` implements:
 units per em, advances, extents, OpenType metrics), `Buffer` (UTF-16/8/32,
 clusters, direction, reverse) and `Shape`: cmap glyphs, `hmtx` advances and
 `kern` pair kerning, default-ignorable code points as zero-width spaces. That
-is right for Latin, Greek, Cyrillic and the like; GSUB/GPOS (ligatures,
-Arabic joining, Indic reordering, mark positioning) are not applied.
+is right for Latin, Greek, Cyrillic and the like; HarfBuzzSharp's `Shape`
+applies no GSUB/GPOS (ligatures, Arabic joining, Indic reordering, mark
+positioning).
+
+**System.Drawing and SkiaSharp text do shape right-to-left scripts**: a
+paragraph whose first strong character is Arabic, Hebrew, Syriac, Thaana or
+N'Ko is shaped word by word with rustybuzz (HarfBuzz's algorithm in Rust:
+joining forms, ligatures such as lam-alef, GPOS mark placement -- the
+Qur'an's harakat) and laid out right to left; `StringFormatFlags.DirectionRightToLeft`
+mirrors Near/Far as GDI+ does. Left-to-right paragraphs keep the simple
+path (cmap + `kern`). Not done: bidirectional runs inside one paragraph
+(a Latin word in Arabic text is placed as one RTL word), Indic reordering.
+`PrivateFontCollection.AddFontFile/AddMemoryFont` register the file under
+its own family name.
 
 With these, an unmodified **Avalonia 11** (Avalonia.Base, .Controls,
 .Themes.Fluent, .Headless, .Skia from NuGet) lays out, styles, shapes text,

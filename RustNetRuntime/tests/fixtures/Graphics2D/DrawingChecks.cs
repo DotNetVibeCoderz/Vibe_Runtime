@@ -11,6 +11,8 @@ static class DrawingChecks
     static bool Near(Color a, Color b, int tol = 8) => Math.Abs(a.A - b.A) <= tol && Math.Abs(a.R - b.R) <= tol && Math.Abs(a.G - b.G) <= tol && Math.Abs(a.B - b.B) <= tol;
     static string S(Color c) => c.A + "," + c.R + "," + c.G + "," + c.B;
 
+    static Bitmap MakeBitmap(int w, int h) => new Bitmap(w, h);
+
     internal static int Run(string dir)
     {
         // Primitives
@@ -25,6 +27,38 @@ static class DrawingChecks
         Check(Rectangle.Intersect(new Rectangle(0, 0, 10, 10), new Rectangle(5, 5, 10, 10)) == new Rectangle(5, 5, 5, 5), "intersect");
         Check(new Rectangle(1, 2, 3, 4).ToString() == "{X=1,Y=2,Width=3,Height=4}", "rect ToString");
         Check(new Point(3, 4).ToString() == "{X=3,Y=4}" && new Size(5, 6).ToString() == "{Width=5, Height=6}", "pt/size ToString");
+
+        // Image.Width/Height are not virtual in .NET: `x?.Height` compiles to a direct call
+        Check((MakeBitmap(7, 5)?.Height ?? 0) == 5 && (MakeBitmap(7, 5)?.Width ?? 0) == 7, "Image.Height through ?.");
+        // right to left: Near is the right edge
+        using (var rtl = new Bitmap(120, 30))
+        using (var g = Graphics.FromImage(rtl))
+        {
+            g.Clear(Color.White);
+            var f = new StringFormat(StringFormatFlags.DirectionRightToLeft) { Alignment = StringAlignment.Near };
+            using var font = new Font(FontFamily.GenericSansSerif, 14, GraphicsUnit.Pixel);
+            g.DrawString("ab", font, Brushes.Black, new RectangleF(0, 0, 120, 30), f);
+            bool right = false, left = false;
+            for (int y = 0; y < 30; y++)
+                for (int x = 0; x < 120; x++)
+                    if (rtl.GetPixel(x, y).R < 128) { if (x >= 80) right = true; if (x < 40) left = true; }
+            Check(right && !left, "DirectionRightToLeft puts Near at the right edge");
+        }
+        // Arabic shaping: lam + alef join into one ligature, narrower than the two letters apart
+        string arial = OperatingSystem.IsWindows() ? @"C:\Windows\Fonts\arial.ttf" : "";
+        if (arial.Length > 0 && File.Exists(arial))
+        {
+            using var pfc = new System.Drawing.Text.PrivateFontCollection();
+            pfc.AddFontFile(arial);
+            Check(pfc.Families.Length == 1 && pfc.Families[0].Name == "Arial", "PrivateFontCollection lists the file's own family");
+            using var probe = new Bitmap(10, 10);
+            using var pg = Graphics.FromImage(probe);
+            using var af = new Font(pfc.Families[0], 40, GraphicsUnit.Pixel);
+            var nf = StringFormat.GenericTypographic;
+            float lig = pg.MeasureString("\u0644\u0627", af, PointF.Empty, nf).Width;
+            float apart = pg.MeasureString("\u0644", af, PointF.Empty, nf).Width + pg.MeasureString("\u0627", af, PointF.Empty, nf).Width;
+            Check(lig > 0 && lig < apart * 0.9f, "lam-alef ligature (" + lig + " vs " + apart + ")");
+        }
 
         using var bmp = new Bitmap(200, 150);
         Check(bmp.GetPixel(0, 0).ToArgb() == 0, "new bitmap transparent");
