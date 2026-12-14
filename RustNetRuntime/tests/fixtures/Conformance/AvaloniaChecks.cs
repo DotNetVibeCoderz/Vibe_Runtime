@@ -121,5 +121,22 @@ static partial class Program
 
         object conv = 42;
         CheckStr("IConvertible.ToType", conv is IConvertible c ? c.ToType(typeof(double), null)!.ToString()! : "no", "42");
+
+        // unbox.any to a reference type is castclass: the box stays a box
+        // (BindingValue<T>.GetValueOrDefault<object> -- a ComboBox's
+        // IsDropDownOpen came back as an Int32 and the two-way TemplateBinding threw).
+        bool closed = DateTime.Now.Year < 2000;
+        CheckStr("x is TResult with TResult = object keeps the box",
+            new AvBindingValue<bool>(!closed).Get<object>(null)!.GetType().Name + "," + new AvBindingValue<byte>(7).Get<object>(null)!.GetType().Name
+            + "," + new AvBindingValue<char>('x').Get<IComparable>(null)!.GetType().Name,
+            "Boolean,Byte,Char");
+    }
+
+    readonly struct AvBindingValue<T>
+    {
+        readonly T _value;
+        public AvBindingValue(T value) { _value = value; HasValue = true; }
+        public bool HasValue { get; }
+        public TResult? Get<TResult>(TResult? fallback) => HasValue ? (_value is TResult r ? r : default) : fallback;
     }
 }

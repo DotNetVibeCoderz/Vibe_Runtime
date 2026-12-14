@@ -28,7 +28,7 @@ static partial class Program
         CheckStr("Path.GetFullPath and IsPathRooted",
             $"{Path.IsPathRooted(full)}|{Slash(full) == Slash(Path.Combine(cwd, "y", "z"))}|{Path.IsPathRooted("a/b")}|{Slash(Path.GetFullPath("."))!.TrimEnd('/') == Slash(cwd)!.TrimEnd('/')}",
             "True|True|False|True");
-        string tree = Path.Combine(Path.GetTempPath(), "rclr-tree-" + System.Environment.ProcessId);
+        string tree = Path.Combine(Path.GetTempPath(), "rclr-tree-" + System.Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(Path.Combine(tree, "sub", "deeper"));
         File.WriteAllText(Path.Combine(tree, "a.txt"), "a");
         File.WriteAllText(Path.Combine(tree, "sub", "deeper", "b.txt"), "b");

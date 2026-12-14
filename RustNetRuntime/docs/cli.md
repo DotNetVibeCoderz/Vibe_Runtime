@@ -294,6 +294,18 @@ rustnet debug app.dll --step                  # step into, instruction by instru
 rustnet debug app.dll --dap                   # speak DAP over stdin/stdout
 ```
 
+### Where a library throws
+
+Breakpoints only bind in the program's own assembly. To see where code in a
+*library* throws -- an exception that reaches the program with no stack, or
+one a library catches and rethrows -- set `RUSTCLR_TRACE_THROW=1`: every
+managed `throw` is printed with the managed stack at that point, before any
+handler runs (first chance), on `run` and `debug` alike.
+
+```bash
+RUSTCLR_TRACE_THROW=1 rustnet run app.dll -- --selftest 2>&1 | grep -A20 "^\[throw\]"
+```
+
 ### Breakpoints
 
 A breakpoint is either `File.cs:line` or `Method:offset`; which one it is falls

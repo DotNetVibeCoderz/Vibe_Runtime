@@ -2935,6 +2935,15 @@ pub trait DevicePoll: Send {
     fn into_any(self: alloc::boxed::Box<Self>) -> alloc::boxed::Box<dyn core::any::Any>;
 }
 
+/// `RUSTCLR_TRACE_THROW=1`: print every managed `throw` with the stack at that
+/// point (first chance, before any catch) -- for finding where a library
+/// throws when the exception reaches the program without a stack.
+#[cfg(feature = "std")]
+pub(crate) fn trace_throw_from_environment() -> bool {
+    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FLAG.get_or_init(|| matches!(std::env::var("RUSTCLR_TRACE_THROW").as_deref(), Ok("1") | Ok("on")))
+}
+
 /// Intrinsics are on unless `RUSTCLR_INTRINSICS=0`.
 fn site_check_from_environment() -> bool {
     #[cfg(feature = "std")]

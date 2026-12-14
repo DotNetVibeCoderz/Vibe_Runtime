@@ -669,7 +669,16 @@ impl Interpreter {
                 let h = v.as_handle().filter(|h| !h.is_null()).ok_or_else(
                     ExecutionError::null_reference,
                 )?;
-                return Err(self.exception_from_handle(h));
+                let error = self.exception_from_handle(h);
+                #[cfg(feature = "std")]
+                if super::trace_throw_from_environment() {
+                    // RUSTCLR_TRACE_THROW=1: every managed throw (first chance) with its stack
+                    std::eprintln!("[throw] {}", error);
+                    for line in self.stack_trace() {
+                        std::eprintln!("{line}");
+                    }
+                }
+                return Err(error);
             }
             Op::Rethrow => {
                 let pending = match self.frame().in_flight.take() {
@@ -3041,6 +3050,21 @@ impl Interpreter {
                 Err(ExecutionError::null_reference())
             }
             Some(h) => {
+                // `unbox.any` to a reference type (object, an interface,
+                // ValueType, Enum) is `castclass` (III.4.33): the box stays a
+                // box. Generic code meets it as `x is TResult r` with
+                // `TResult = object` -- unwrapping there handed back the raw
+                // value, so a boxed `bool` came out as an `Int32` (Avalonia's
+                // `BindingValue<T>.GetValueOrDefault<object>`).
+                if any && !self.loader.registry.ty(target).kind.is_value_like() {
+                    let actual = self.type_of(h).unwrap_or(TypeId::INVALID);
+                    if self.is_instance(h, actual, target) {
+                        return Ok(Value::Obj(h));
+                    }
+                    let from = self.type_name_of(h);
+                    let to = self.loader.registry.ty(target).full_name();
+                    return Err(ExecutionError::invalid_cast(&from, &to));
+                }
                 if let Some((inner, boxed_type)) =
                     self.heap.with::<ClrBox, _>(h, |b| (b.value.clone(), b.type_id))
                 {
