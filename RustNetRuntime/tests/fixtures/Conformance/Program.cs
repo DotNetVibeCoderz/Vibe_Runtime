@@ -1543,6 +1543,7 @@ static partial class Program
         GcEventChecks();
         SpanParseChecks();
         ObjectModelChecks();
+        AnnotationChecks();
         CheckEq("LINQ callbacks that allocate", LinqUnderCollection(300), 3029);
         var guid = Guid.Parse("{0F8FAD5B-D9CB-469F-A165-70867728950E}");
         CheckStr("Guid formats and parsing",

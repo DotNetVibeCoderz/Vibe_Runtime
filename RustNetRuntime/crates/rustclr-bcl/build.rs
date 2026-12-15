@@ -1,12 +1,15 @@
 //! Builds the parts of RustBCL written in C# and embeds them.
 //!
-//! Nine projects live under `managed/`:
+//! Eleven projects live under `managed/`:
 //!
 //! * `RustBCL.Concurrent` — `System.Collections.Concurrent`,
 //!   `System.Threading.Channels`, `SemaphoreSlim` and `ThreadLocal<T>`;
 //! * `RustBCL.Core` — `DateOnly`, `TimeOnly`, `Version` and
 //!   `GetCustomAttribute<T>`;
 //! * `RustBCL.Immutable` — `System.Collections.Immutable`;
+//! * `RustBCL.Annotations` — `System.ComponentModel.DataAnnotations`: the
+//!   validation attributes, `ValidationContext` and `Validator`, with .NET's
+//!   messages;
 //! * `RustBCL.ObjectModel` — `Collection<T>`, `ObservableCollection<T>` and
 //!   the interfaces a view model announces its changes through;
 //! * `RustBCL.Net` — `System.Net.Sockets`, `IPAddress` and `Dns` over the
@@ -18,7 +21,10 @@
 //!   engine (feature `drawing`);
 //! * `RustBCL.IO` — `System.IO` streams: `Stream`, `MemoryStream`,
 //!   `BinaryReader`/`BinaryWriter`, `TextReader`/`TextWriter` and the string
-//!   and stream readers and writers.
+//!   and stream readers and writers;
+//! * `RustBCL.Framework` — System.Numerics, weak references, synchronization
+//!   contexts, timers, wait handles and the remaining collections a UI
+//!   toolkit needs (feature `drawing`).
 //!
 //! With the `managed` feature on, each is compiled with the .NET SDK and its
 //! path set in an environment variable for `include_bytes!`, with a cfg saying
@@ -56,6 +62,12 @@ const PROJECTS: &[(&str, &str, &str, &str)] = &[
         "RUSTBCL_CORE_DLL",
         "managed_core",
         "DateOnly, TimeOnly, Version and GetCustomAttribute<T>",
+    ),
+    (
+        "RustBCL.Annotations",
+        "RUSTBCL_ANNOTATIONS_DLL",
+        "managed_annotations",
+        "System.ComponentModel.DataAnnotations (validation attributes, ValidationContext, Validator)",
     ),
     (
         "RustBCL.ObjectModel",
@@ -116,8 +128,14 @@ fn main() {
 
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let drawing = std::env::var_os("CARGO_FEATURE_DRAWING").is_some();
+    let sockets = std::env::var_os("CARGO_FEATURE_SOCKETS").is_some();
+    let crypto = std::env::var_os("CARGO_FEATURE_CRYPTO").is_some();
     for (name, env, cfg, lost) in PROJECTS {
-        if NEEDS_DRAWING.contains(name) && !drawing {
+        // The C# half of a family is no use without its natives.
+        if NEEDS_DRAWING.contains(name) && !drawing
+            || *name == "RustBCL.Net" && !sockets
+            || *name == "RustBCL.Security" && !crypto
+        {
             continue;
         }
         let project = manifest.join("managed").join(name);

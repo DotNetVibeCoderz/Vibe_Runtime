@@ -135,7 +135,9 @@ pub mod media;
 pub mod net;
 pub mod hal;
 pub mod security;
+#[cfg(feature = "sockets")]
 pub mod sockets;
+#[cfg(feature = "crypto")]
 mod cryptography;
 #[cfg(feature = "drawing")]
 mod drawing;
@@ -212,9 +214,12 @@ pub fn install(interp: &mut Interpreter) {
     // Members a UI toolkit (Avalonia) needed; last among the general sets.
     gaps::register(interp);
     // System.Net.Sockets: natives over Host::socket, so they are bound on
-    // every tier; a host without a network answers OperationNotSupported.
+    // every tier that has the feature; a host without a network answers
+    // OperationNotSupported.
+    #[cfg(feature = "sockets")]
     sockets::register(interp);
     // System.Security.Cryptography over rustclr-crypto (pure Rust, no_std).
+    #[cfg(feature = "crypto")]
     cryptography::register(interp);
     // System.Drawing and SkiaSharp over rustclr-canvas.
     #[cfg(feature = "drawing")]
@@ -275,6 +280,11 @@ pub static FRAMEWORK: &[u8] = include_bytes!(env!("RUSTBCL_FRAMEWORK_DLL"));
 /// custom attributes, in C#. See `managed/RustBCL.Core`.
 #[cfg(managed_core)]
 pub static CORE: &[u8] = include_bytes!(env!("RUSTBCL_CORE_DLL"));
+
+/// `RustBCL.Annotations.dll`: `System.ComponentModel.DataAnnotations`, in C#.
+/// See `managed/RustBCL.Annotations`.
+#[cfg(managed_annotations)]
+pub static ANNOTATIONS: &[u8] = include_bytes!(env!("RUSTBCL_ANNOTATIONS_DLL"));
 
 /// `RustBCL.ObjectModel.dll`: `ObservableCollection<T>`,
 /// `INotifyPropertyChanged` and their like, in C#. See
@@ -341,11 +351,15 @@ pub fn offer_managed(interp: &mut Interpreter) {
     if let Err(e) = interp.loader.offer_framework_assembly(CORE) {
         panic!("RustBCL.Core cannot be offered: {e}");
     }
+    #[cfg(managed_annotations)]
+    if let Err(e) = interp.loader.offer_framework_assembly(ANNOTATIONS) {
+        panic!("RustBCL.Annotations cannot be offered: {e}");
+    }
     #[cfg(managed_objectmodel)]
     if let Err(e) = interp.loader.offer_framework_assembly(OBJECT_MODEL) {
         panic!("RustBCL.ObjectModel cannot be offered: {e}");
     }
-    #[cfg(not(any(managed_bcl, managed_immutable, managed_io, managed_objectmodel, managed_core, managed_net, managed_security, managed_drawing, managed_skia, managed_framework)))]
+    #[cfg(not(any(managed_bcl, managed_immutable, managed_io, managed_objectmodel, managed_annotations, managed_core, managed_net, managed_security, managed_drawing, managed_skia, managed_framework)))]
     let _ = interp;
 }
 

@@ -1776,6 +1776,20 @@ in `crates/rustclr-bcl/src/cultures.txt`. Another name gets the data of its lang
 thread. `TimeSpan` formats, casing and comparison do not depend on the culture. Boards are
 built without the `cultures` feature and have the invariant culture only.
 
+## Sockets and cryptography are features
+
+`System.Net.Sockets` and `System.Security.Cryptography` are the `sockets` and `crypto`
+features of `rustclr-bcl`, on by default and on in the board firmware. A build with
+`default-features = false` that leaves them out (the browser runtime of Rustzor, where they
+are 18 KB and 65 KB of a download) binds neither: a program that names `Socket` or `SHA256`
+there stops with a missing method, as for any member RustBCL does not have.
+
+## `System.ComponentModel.DataAnnotations` validates
+
+`RustBCL.Annotations` (C#) has the validation attributes, `ValidationContext`,
+`Validator` and the display attributes, with .NET's messages; `TryValidateObject` gives the
+answers .NET gives, `IValidatableObject` included.
+
 ## String comparison is ordinal
 
 `string.Compare`, `CompareTo`, `Comparer<string>.Default` and an `OrderBy` on

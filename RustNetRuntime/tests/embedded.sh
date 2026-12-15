@@ -49,9 +49,11 @@ for target in $TARGETS; do
   fi
   for crate in $CRATES; do
     # RustBCL takes its float maths from libm when there is no std to take it
-    # from; without this `System.Math` would not build.
+    # from; without this `System.Math` would not build. Sockets and
+    # cryptography are off by default there but a board turns them on, so they
+    # have to build without std too.
     extra=""
-    [[ "$crate" == "rustclr-bcl" ]] && extra="--features libm-math"
+    [[ "$crate" == "rustclr-bcl" ]] && extra="--features libm-math,sockets,crypto"
     if cargo build -p "$crate" --no-default-features $extra --target "$target" >/tmp/embedded.$$ 2>&1; then
       printf '%-34s %-20s %s\n' "$target" "$crate" "ok"
     else

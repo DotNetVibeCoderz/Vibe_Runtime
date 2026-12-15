@@ -1226,6 +1226,7 @@ fn returns_void(interp: &Interpreter) -> bool {
 /// outer one's return would complete. That deadlocked RustNet.Concurrency's
 /// fixture one run in six. Now the outer task is settled by a continuation
 /// on the inner one, and the job returns at once.
+#[cfg(feature = "threads")]
 fn unwrap_into(interp: &mut Interpreter, value: Value, outer: Handle) -> ExecResult<()> {
     let inner = match value.as_handle().filter(|h| !h.is_null()) {
         Some(h) if is_task(interp, h) => h,

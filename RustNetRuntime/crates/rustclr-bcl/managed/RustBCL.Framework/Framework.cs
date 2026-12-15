@@ -1247,38 +1247,8 @@ namespace System.ComponentModel
     }
 }
 
-namespace System.ComponentModel.DataAnnotations
-{
-    public sealed class ValidationContext : IServiceProvider
-    {
-        public ValidationContext(object instance) { ObjectInstance = instance; }
-        public ValidationContext(object instance, IDictionary<object, object> items) { ObjectInstance = instance; }
-        public ValidationContext(object instance, IServiceProvider serviceProvider, IDictionary<object, object> items) { ObjectInstance = instance; }
-        public object ObjectInstance { get; }
-        public Type ObjectType => ObjectInstance.GetType();
-        public string MemberName { get; set; }
-        public string DisplayName { get; set; }
-        public object GetService(Type serviceType) => null;
-    }
-
-    public class ValidationResult
-    {
-        public static readonly ValidationResult Success = null;
-        public ValidationResult(string errorMessage) { ErrorMessage = errorMessage; }
-        public ValidationResult(string errorMessage, IEnumerable<string> memberNames) { ErrorMessage = errorMessage; MemberNames = memberNames; }
-        public string ErrorMessage { get; set; }
-        public IEnumerable<string> MemberNames { get; } = new string[0];
-        public override string ToString() => ErrorMessage ?? base.ToString();
-    }
-
-    public static class Validator
-    {
-        // Validation attributes are not evaluated: every property is valid.
-        public static bool TryValidateProperty(object value, ValidationContext validationContext, ICollection<ValidationResult> validationResults) => true;
-        public static bool TryValidateObject(object instance, ValidationContext validationContext, ICollection<ValidationResult> validationResults) => true;
-        public static bool TryValidateObject(object instance, ValidationContext validationContext, ICollection<ValidationResult> validationResults, bool validateAllProperties) => true;
-    }
-}
+// System.ComponentModel.DataAnnotations is RustBCL.Annotations: validation that
+// runs, rather than stubs here that would answer "valid" for everything.
 
 namespace System.Diagnostics
 {

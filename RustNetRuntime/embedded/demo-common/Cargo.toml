@@ -18,6 +18,8 @@ rustclr-device = { path = "../../crates/rustclr-device" }
 rustclr-core = { path = "../../crates/rustclr-core", default-features = false }
 rustclr-bcl = { path = "../../crates/rustclr-bcl", default-features = false, features = [
     "libm-math",
+    "sockets",
+    "crypto",
 ] }
 
 [features]

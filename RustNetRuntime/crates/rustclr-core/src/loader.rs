@@ -3335,6 +3335,7 @@ impl Loader {
         self.logged_methods
     }
 
+    #[cfg(feature = "threads")]
     fn registry_size(&self) -> (usize, usize, usize) {
         (self.registry.type_count(), self.registry.method_count(), self.registry.field_count())
     }

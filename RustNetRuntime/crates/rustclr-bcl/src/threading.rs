@@ -106,7 +106,16 @@ fn register_thread(interp: &mut Interpreter) {
         }
         // A thread that never ran has no OS id yet; give it a distinct one.
         static NEXT: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(100_000);
+        #[cfg(target_has_atomic = "32")]
         let n = NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        // A core without compare-and-swap (Cortex-M0, RV32IMC) runs one thread,
+        // so a load and a store cannot race.
+        #[cfg(not(target_has_atomic = "32"))]
+        let n = {
+            let n = NEXT.load(core::sync::atomic::Ordering::Relaxed);
+            NEXT.store(n + 1, core::sync::atomic::Ordering::Relaxed);
+            n
+        };
         set_thread_slot(i, this, MANAGED_ID, Value::I32(n));
         Ok(Some(Value::I32(n)))
     });

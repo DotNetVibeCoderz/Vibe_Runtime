@@ -9,7 +9,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [features]
-default = ["std", "managed", "cultures", "net11", "drawing"]
+default = ["std", "managed", "cultures", "net11", "drawing", "sockets", "crypto"]
 # What .NET 11 added (runtime async, `FullJoin`, `Random.NextInteger<T>`,
 # `DivisionRounding`, ordinal casing, the `Rune` overloads) and generic math on
 # primitives through `INumber<T>`. About 80 KB of code, so off for a board: the
@@ -26,6 +26,14 @@ std = ["dep:rustclr-net", "rustclr-core/std", "rustclr-gc/std", "rustclr-hal/std
 # rustclr-canvas raster engine (tiny-skia + ttf-parser + image codecs).
 # Needs `managed` for the C# half; about 600 KB of code, so off for a board.
 drawing = ["dep:rustclr-canvas"]
+# System.Net.Sockets natives (Socket, TcpClient, UdpClient, Dns) over the
+# host's socket hook. About 18 KB of code; off where there are no sockets to
+# reach (a browser).
+sockets = []
+# System.Security.Cryptography natives over rustclr-crypto: hashes, HMAC, AES,
+# AES-GCM, PBKDF2, ECDSA P-256. About 65 KB of code; off where the program
+# does not hash or encrypt and every byte of the download counts (a browser).
+crypto = []
 # Real managed threads (`Thread`, `Task.Run`, `Parallel`, `Monitor`). Implied by
 # `std`; without it the embedder installs `rustclr_thread::Hooks`.
 threads = ["rustclr-core/threads", "rustclr-gc/threads", "dep:rustclr-thread"]
