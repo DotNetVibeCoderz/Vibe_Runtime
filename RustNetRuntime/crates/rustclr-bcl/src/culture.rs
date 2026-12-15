@@ -28,7 +28,9 @@ use rustclr_gc::Handle;
 
 #[allow(unused_imports)]
 use crate::prelude::*;
-use alloc::rc::Rc;
+// Arc, not Rc: on a no_std build with real threads (Buitenzorg's clrhost) the
+// records a thread took out of the shared state outlive the lock.
+use alloc::sync::Arc as Rc;
 
 pub(crate) const CULTURE: &str = "System.Globalization.CultureInfo";
 const NUMBERS: &str = "System.Globalization.NumberFormatInfo";
@@ -408,13 +410,56 @@ mod shared {
     }
 }
 
-#[cfg(not(feature = "std"))]
+/// No `std` but real threads (an embedder's, through rustclr-thread): no
+/// thread-locals, so each thread's state is found by its id under a lock, and
+/// the program's current culture is shared, as with `std`.
+#[cfg(all(not(feature = "std"), feature = "threads"))]
+mod shared {
+    use super::State;
+    use crate::prelude::*;
+    use rustclr_thread::sync::Mutex;
+
+    /// (thread id, its state); the oldest entries go past this many threads.
+    const KEEP: usize = 64;
+    static STATE: Mutex<Vec<(u64, State)>> = Mutex::new(Vec::new());
+    static CURRENT: Mutex<Option<(String, String)>> = Mutex::new(None);
+
+    pub(super) fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
+        let me = rustclr_thread::thread::current().id().as_u64();
+        let mut all = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let at = match all.iter().position(|(id, _)| *id == me) {
+            Some(at) => at,
+            None => {
+                if all.len() >= KEEP {
+                    all.remove(0);
+                }
+                all.push((me, State::default()));
+                all.len() - 1
+            }
+        };
+        f(&mut all[at].1)
+    }
+
+    pub(super) fn with_current<R>(f: impl FnOnce(&mut (String, String)) -> R) -> R {
+        let mut c = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+        f(c.get_or_insert_with(Default::default))
+    }
+
+    /// One program per process here.
+    pub(super) fn own(_key: usize) -> bool {
+        false
+    }
+
+    pub(super) fn forget(_key: usize) {}
+}
+
+#[cfg(all(not(feature = "std"), not(feature = "threads")))]
 mod shared {
     use super::State;
     use crate::prelude::*;
     use core::cell::RefCell;
 
-    /// Without `std` and with `cultures` there is one thread: WebAssembly.
+    /// Without `std` and without threads there is one thread (WebAssembly, an MCU).
     struct Single<T>(RefCell<Option<T>>);
     unsafe impl<T> Sync for Single<T> {}
 
