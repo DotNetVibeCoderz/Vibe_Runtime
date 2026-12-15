@@ -44,6 +44,30 @@ static class DrawingChecks
                     if (rtl.GetPixel(x, y).R < 128) { if (x >= 80) right = true; if (x < 40) left = true; }
             Check(right && !left, "DirectionRightToLeft puts Near at the right edge");
         }
+        // MeasureCharacterRanges: one region per range, where the characters are drawn
+        using (var probe = new Bitmap(300, 60))
+        using (var g = Graphics.FromImage(probe))
+        using (var font = new Font(FontFamily.GenericSansSerif, 20, GraphicsUnit.Pixel))
+        {
+            var f = new StringFormat();
+            f.SetMeasurableCharacterRanges(new[] { new CharacterRange(0, 1), new CharacterRange(4, 3), new CharacterRange(0, 7) });
+            Region[] rs = g.MeasureCharacterRanges("abc def", font, new RectangleF(10, 5, 280, 50), f);
+            Check(rs.Length == 3, "three regions for three ranges");
+            RectangleF a = rs[0].GetBounds(g), d = rs[1].GetBounds(g), all = rs[2].GetBounds(g);
+            Check(a.Width > 2 && a.Height > 10 && a.X >= 10 && a.X < 20, "first letter cell " + a);
+            Check(d.X > a.Right && Math.Abs(d.Right - all.Right) < 1.5f, "'def' ends where the line ends " + d + " / " + all);
+            Check(Math.Abs(all.X - a.X) < 0.5f, "the whole range starts at the first letter");
+            // two regions unioned stay two shapes: the gap between them is outside
+            Region both = rs[0].Clone();
+            both.Union(rs[1]);
+            float midY = a.Y + a.Height / 2;
+            Check(both.IsVisible(a.X + a.Width / 2, midY) && both.IsVisible(d.X + d.Width / 2, midY) && !both.IsVisible((a.Right + d.X) / 2, midY),
+                "a union of character regions keeps the gap between them");
+            bool threw = false;
+            try { f.SetMeasurableCharacterRanges(new CharacterRange[33]); } catch (OverflowException) { threw = true; }
+            Check(threw, "more than 32 ranges is an OverflowException");
+            Check(g.MeasureCharacterRanges("abc", font, new RectangleF(0, 0, 100, 30), new StringFormat()).Length == 0, "no ranges set: no regions");
+        }
         // Arabic shaping: lam + alef join into one ligature, narrower than the two letters apart
         string arial = OperatingSystem.IsWindows() ? @"C:\Windows\Fonts\arial.ttf" : "";
         if (arial.Length > 0 && File.Exists(arial))
@@ -58,6 +82,12 @@ static class DrawingChecks
             float lig = pg.MeasureString("\u0644\u0627", af, PointF.Empty, nf).Width;
             float apart = pg.MeasureString("\u0644", af, PointF.Empty, nf).Width + pg.MeasureString("\u0627", af, PointF.Empty, nf).Width;
             Check(lig > 0 && lig < apart * 0.9f, "lam-alef ligature (" + lig + " vs " + apart + ")");
+            // in right-to-left text the first word is drawn on the right
+            var rf = new StringFormat(StringFormatFlags.DirectionRightToLeft);
+            string two = "\u0633\u0644\u0627\u0645 \u0634\u0643\u0631";
+            rf.SetMeasurableCharacterRanges(new[] { new CharacterRange(0, 4), new CharacterRange(5, 3) });
+            Region[] ar = pg.MeasureCharacterRanges(two, af, new RectangleF(0, 0, 400, 60), rf);
+            Check(ar.Length == 2 && ar[0].GetBounds(pg).X > ar[1].GetBounds(pg).X, "Arabic: the first word's cells lie right of the second's");
         }
 
         using var bmp = new Bitmap(200, 150);

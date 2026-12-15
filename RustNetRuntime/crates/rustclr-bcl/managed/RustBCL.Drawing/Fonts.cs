@@ -185,7 +185,14 @@ namespace System.Drawing
         public void SetTabStops(float firstTabOffset, float[] tabStops) { }
         public float[] GetTabStops(out float firstTabOffset) { firstTabOffset = 0; return new float[0]; }
         public void SetDigitSubstitution(int language, StringDigitSubstitute substitute) { DigitSubstitutionLanguage = language; DigitSubstitutionMethod = substitute; }
-        public void SetMeasurableCharacterRanges(CharacterRange[] ranges) { }
+        internal CharacterRange[] Measurable = new CharacterRange[0];
+        // GDI+ takes at most 32 ranges per format.
+        public void SetMeasurableCharacterRanges(CharacterRange[] ranges)
+        {
+            if (ranges == null) throw new ArgumentNullException(nameof(ranges));
+            if (ranges.Length > 32) throw new OverflowException("Overflow error.");
+            Measurable = (CharacterRange[])ranges.Clone();
+        }
 
         public object Clone() => new StringFormat(this);
         public void Dispose() { }
@@ -258,6 +265,18 @@ namespace System.Drawing
             if (region == null) throw new ArgumentNullException(nameof(region));
             // Simple case: the other region is one shape.
             if (region.Ops.Count == 1) { Op o = region.Ops[0]; Add(m, o.Path, o.EvenOdd); return; }
+            // A union of shapes (what MeasureCharacterRanges returns) unioned in:
+            // each shape joins exactly, no bounding box.
+            if (m == CombineMode.Union && region.Ops[0].Mode == CombineMode.Replace && region.Ops[0].Path != null)
+            {
+                bool unions = true;
+                for (int k = 1; k < region.Ops.Count; k++) unions &= region.Ops[k].Mode == CombineMode.Union && region.Ops[k].Path != null;
+                if (unions)
+                {
+                    foreach (Op o in region.Ops) if (o.Path.Length > 0) Add(CombineMode.Union, o.Path, o.EvenOdd);
+                    return;
+                }
+            }
             // General case: flatten through a mask-free approximation (bounds).
             RectangleF b = region.Bounds();
             Add(m, RectPath(b), false);
@@ -341,10 +360,18 @@ namespace System.Drawing
                 RectangleF b = o.Path == null ? new RectangleF(-4194304, -4194304, 8388608, 8388608) : Box(o.Path);
                 if (o.Mode == CombineMode.Replace || first) { acc = b; first = false; }
                 else if (o.Mode == CombineMode.Intersect) acc = RectangleF.Intersect(acc, b);
-                else if (o.Mode == CombineMode.Union || o.Mode == CombineMode.Xor) acc = RectangleF.Union(acc, b);
+                else if (o.Mode == CombineMode.Union || o.Mode == CombineMode.Xor) acc = Join(acc, b);
                 else if (o.Mode == CombineMode.Complement) acc = b;
             }
             return acc;
+        }
+
+        // An empty side adds nothing (RectangleF.Union would stretch to 0,0).
+        static RectangleF Join(RectangleF a, RectangleF b)
+        {
+            if (a.Width <= 0 || a.Height <= 0) return b;
+            if (b.Width <= 0 || b.Height <= 0) return a;
+            return RectangleF.Union(a, b);
         }
 
         static RectangleF Box(float[] p)

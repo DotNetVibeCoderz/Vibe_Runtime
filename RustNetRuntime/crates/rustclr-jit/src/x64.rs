@@ -40,13 +40,14 @@
 //! Windows and System V conventions differ only in which register carries it.
 //! The result is returned in `rax` by both.
 
+#[allow(unused_imports)]
+use crate::prelude::*;
 use crate::codepage::{CodePage, CodePageError};
 use crate::translate::{Backend, BinOp, Cond, UnOp};
 use crate::verify::MethodAnalysis;
 use crate::{analyse, CompileError, CompiledCode, Compiler, Tier};
 use rustclr_core::opcode::{decode_all, Instruction};
 use rustclr_core::{Loader, MethodId, MethodKind, TypeRegistry};
-use std::collections::HashMap;
 
 /// The register holding the argument-array pointer for the life of the body.
 ///
@@ -133,8 +134,8 @@ fn slots_worth_pinning(
     reference_slots: &[Pinnable],
 ) -> Vec<Pinnable> {
     use rustclr_core::opcode::Op::*;
-    let mut args: std::collections::BTreeMap<usize, usize> = Default::default();
-    let mut locs: std::collections::BTreeMap<usize, usize> = Default::default();
+    let mut args: BTreeMap<usize, usize> = Default::default();
+    let mut locs: BTreeMap<usize, usize> = Default::default();
     for ins in instructions {
         let index = |ins: &Instruction| ins.operand.as_var().unwrap_or(0) as usize;
         match ins.op {
@@ -513,7 +514,7 @@ impl Compiler for X64Backend {
                 "a call to a method this backend would not compile".into(),
             ));
         };
-        let call_returns: std::collections::BTreeMap<u32, bool> = targets
+        let call_returns: BTreeMap<u32, bool> = targets
             .sites
             .keys()
             .map(|offset| {

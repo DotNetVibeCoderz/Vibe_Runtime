@@ -41,8 +41,8 @@ pub enum CodePageError {
     Empty,
 }
 
-impl std::fmt::Display for CodePageError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for CodePageError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::AllocationFailed => write!(f, "could not allocate executable memory"),
             Self::ProtectionFailed => {
@@ -53,6 +53,7 @@ impl std::fmt::Display for CodePageError {
     }
 }
 
+#[cfg(feature = "std")]
 impl std::error::Error for CodePageError {}
 
 impl CodePage {
@@ -95,9 +96,75 @@ impl CodePage {
     }
 }
 
+// -- An embedder without std ---------------------------------------------------
+
+/// How an embedder without `std` hands out executable memory (Buitenzorg's
+/// clrhost: its MMAP and MPROTECT system calls). The contract is the same as
+/// mmap's: `allocate` returns `len` writable bytes (null on failure),
+/// `make_executable` turns them read + execute -- never writable and
+/// executable at once -- and syncs the instruction cache where that matters,
+/// `release` returns them.
+#[derive(Clone, Copy)]
+pub struct Hooks {
+    pub allocate: fn(len: usize) -> *mut u8,
+    pub make_executable: fn(ptr: *mut u8, len: usize) -> bool,
+    pub release: fn(ptr: *mut u8, len: usize),
+}
+
+#[cfg(not(feature = "std"))]
+static HOOKS: core::sync::atomic::AtomicPtr<Hooks> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// Installs the embedder's memory hooks (once; before the first compile).
+/// Without them every compile declines and the interpreter runs everything.
+#[cfg(not(feature = "std"))]
+pub fn set_hooks(h: Hooks) {
+    let leaked = alloc_crate::boxed::Box::leak(alloc_crate::boxed::Box::new(h));
+    HOOKS.store(leaked, core::sync::atomic::Ordering::Release);
+}
+
+#[cfg(not(feature = "std"))]
+fn hooks() -> Option<&'static Hooks> {
+    let p = HOOKS.load(core::sync::atomic::Ordering::Acquire);
+    // SAFETY: only ever a leaked, never-freed `Box<Hooks>`.
+    if p.is_null() { None } else { Some(unsafe { &*p }) }
+}
+
+#[cfg(not(feature = "std"))]
+mod sys {
+    use super::*;
+
+    impl CodePage {
+        pub(super) fn allocate(len: usize) -> Result<CodePage, CodePageError> {
+            let h = hooks().ok_or(CodePageError::AllocationFailed)?;
+            let ptr = (h.allocate)(len);
+            if ptr.is_null() {
+                return Err(CodePageError::AllocationFailed);
+            }
+            Ok(CodePage { ptr: ptr as *mut c_void, len, executable: false })
+        }
+
+        pub(super) fn make_executable(&mut self) -> Result<(), CodePageError> {
+            let h = hooks().ok_or(CodePageError::ProtectionFailed)?;
+            if !(h.make_executable)(self.ptr as *mut u8, self.len) {
+                return Err(CodePageError::ProtectionFailed);
+            }
+            self.executable = true;
+            Ok(())
+        }
+    }
+
+    impl Drop for CodePage {
+        fn drop(&mut self) {
+            if let (false, Some(h)) = (self.ptr.is_null(), hooks()) {
+                (h.release)(self.ptr as *mut u8, self.len);
+            }
+        }
+    }
+}
+
 // -- Windows -----------------------------------------------------------------
 
-#[cfg(windows)]
+#[cfg(all(feature = "std", windows))]
 mod sys {
     use super::*;
 
@@ -176,7 +243,7 @@ mod sys {
 
 // -- Unix --------------------------------------------------------------------
 
-#[cfg(unix)]
+#[cfg(all(feature = "std", unix))]
 mod sys {
     use super::*;
 
@@ -252,7 +319,7 @@ mod sys {
 
 // Platforms with neither interface get a backend that never compiles, which the
 // tiering model already handles: interpretation is always available.
-#[cfg(not(any(windows, unix)))]
+#[cfg(all(feature = "std", not(any(windows, unix))))]
 mod sys {
     use super::*;
 

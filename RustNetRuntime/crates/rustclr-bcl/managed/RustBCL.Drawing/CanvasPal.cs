@@ -23,6 +23,7 @@ namespace System.Drawing
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern bool DrawText(int[] px, int w, int h, int font, string text, float size, float[] place, float[] xf, float[] paint, int[] colors, int[] image, float[] stroke, byte[] mask);
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern float[] TextPath(int font, string text, float size, float[] place);
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern float[] Advances(int font, string text, float size);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern float[] CharacterRanges(int font, string text, float size, float[] place, int[] ranges);
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern float[] PathBounds(float[] path);
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern bool PathContains(float[] path, float x, float y, bool evenOdd);
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern float[] PathTransform(float[] path, float[] xf);

@@ -8,6 +8,8 @@
 //! A method the backend declines is recorded once and never reconsidered, so
 //! the cost of declining is a hash lookup rather than a repeated analysis.
 
+#[allow(unused_imports)]
+use crate::prelude::*;
 use crate::x64::{NativeMethod, X64Backend};
 use crate::Compiler;
 use rustclr_core::{
@@ -16,7 +18,6 @@ use rustclr_core::{
 };
 use rustclr_core::gc::{Handle, SharedHeap};
 use rustclr_metadata::TypeSig;
-use std::collections::{HashMap, HashSet};
 
 /// The interpret-then-compile policy.
 pub struct JitTier {
@@ -27,6 +28,9 @@ pub struct JitTier {
     compiled: HashMap<MethodId, NativeMethod>,
     /// Methods the backend cannot take, so they are not analysed again.
     declined: HashSet<MethodId>,
+    /// The same as a bit per method index: what `skips` reads on every call,
+    /// without a map lookup.
+    declined_bits: Vec<u64>,
     /// Whether a method's body loops, decoded once and remembered.
     loops: HashMap<MethodId, bool>,
     /// Methods whose call tables are being resolved, to break a cycle.
@@ -64,6 +68,7 @@ impl JitTier {
             counts: HashMap::new(),
             compiled: HashMap::new(),
             declined: HashSet::new(),
+            declined_bits: Vec::new(),
             loops: HashMap::new(),
             resolving: HashSet::new(),
             resolved: HashSet::new(),
@@ -75,6 +80,15 @@ impl JitTier {
     /// Whether the backend inlines small callees. See [`X64Backend::inline`].
     pub fn set_inline(&mut self, inline: bool) {
         self.backend.inline = inline;
+    }
+
+    fn decline(&mut self, method: MethodId) {
+        self.declined.insert(method);
+        let (word, bit) = (method.index() / 64, method.index() % 64);
+        if self.declined_bits.len() <= word {
+            self.declined_bits.resize(word + 1, 0);
+        }
+        self.declined_bits[word] |= 1 << bit;
     }
 
     pub fn compiled_count(&self) -> usize {
@@ -96,7 +110,7 @@ impl JitTier {
             return false;
         }
         if !self.backend.can_compile(&loader.registry, method) {
-            self.declined.insert(method);
+            self.decline(method);
             return false;
         }
         match self.backend.compile_native(loader, method) {
@@ -107,7 +121,7 @@ impl JitTier {
             Err(_) => {
                 // A method that passes `can_compile` but fails to emit is a
                 // backend gap, not a program error: record it and interpret.
-                self.declined.insert(method);
+                self.decline(method);
                 false
             }
         }
@@ -117,6 +131,10 @@ impl JitTier {
 impl NativeTier for JitTier {
     fn name(&self) -> &'static str {
         "x86-64 baseline (tiered)"
+    }
+
+    fn skips(&self, method: MethodId) -> bool {
+        self.declined_bits.get(method.index() / 64).is_some_and(|w| w & (1 << (method.index() % 64)) != 0)
     }
 
     fn fork(&self) -> Option<Box<dyn NativeTier>> {
@@ -171,7 +189,7 @@ impl NativeTier for JitTier {
             // discarded and the method is interpreted — which is a decision to
             // make once, not on every call.
             self.compiled.remove(&method);
-            self.declined.insert(method);
+            self.decline(method);
             return None;
         }
 

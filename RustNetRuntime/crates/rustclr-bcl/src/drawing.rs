@@ -391,6 +391,46 @@ fn text_path(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
     Ok(Some(float_array(i, &cmds)))
 }
 
+// CharacterRanges(int font, string text, float size, float[] place, int[] ranges) -> float[]
+// `ranges` = (first, length) pairs in UTF-16 units, as .NET counts them. The
+// answer per range: a count n, then n rectangles x, y, w, h (pixels) -- the
+// cells of the glyphs drawn for those characters, placed exactly as DrawText
+// places them.
+fn character_ranges(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
+    let id = arg_i32(i, a, 0)?;
+    let s = arg_string_or_empty(i, a, 1)?;
+    let size = f32(i, a, 2)?;
+    let pl = place(&f32s(i, a, 3)?);
+    let r = i32s(i, a, 4)?.unwrap_or_default();
+    // UTF-16 index -> byte offset (index == len maps to the end)
+    let mut byte_at: Vec<u32> = Vec::with_capacity(s.len() + 1);
+    for (b, c) in s.char_indices() {
+        for _ in 0..c.len_utf16() {
+            byte_at.push(b as u32);
+        }
+    }
+    byte_at.push(s.len() as u32);
+    let at = |u: i32| byte_at[(u.max(0) as usize).min(byte_at.len() - 1)];
+    let ranges: Vec<(u32, u32)> = r.chunks(2).filter(|c| c.len() == 2).map(|c| (at(c[0]), at(c[0].saturating_add(c[1].max(0))))).collect();
+    let wrap = if pl.w > 0.0 && !pl.baseline { (pl.w - 2.0 * pl.pad).max(1.0) } else { 0.0 };
+    let boxes = if id < 0 {
+        ranges.iter().map(|_| Vec::new()).collect()
+    } else {
+        with_fonts(|f| {
+            let lay = text::layout(&f.store, id as usize, &s, size, wrap);
+            text::range_boxes(&lay, &pl, &ranges)
+        })
+    };
+    let mut out = Vec::new();
+    for rects in boxes {
+        out.push(rects.len() as f32);
+        for b in rects {
+            out.extend_from_slice(&b);
+        }
+    }
+    Ok(Some(float_array(i, &out)))
+}
+
 // Advances(int font, string text, float size) -> float[]
 fn advances(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
     let id = font_index(arg_i32(i, a, 0)?);
@@ -802,6 +842,7 @@ const NATIVES: &[(&str, rustclr_core::interp::NativeFn)] = &[
     ("FontFamily(int)", font_family),
     ("FontMetrics(int)", font_metrics),
     ("MeasureText(int,string,float,float)", measure_text),
+    ("CharacterRanges(int,string,float,float[],int[])", character_ranges),
     ("DrawText(int[],int,int,int,string,float,float[],float[],float[],int[],int[],float[],byte[])", draw_text),
     ("TextPath(int,string,float,float[])", text_path),
     ("Advances(int,string,float)", advances),

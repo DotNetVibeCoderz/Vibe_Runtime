@@ -18,8 +18,9 @@
 //! arguments arrive as a pointer to an `i64` array, which is one incoming
 //! parameter and therefore the same shape under every calling convention.
 
+#[allow(unused_imports)]
+use crate::prelude::*;
 use crate::floats::FloatMap;
-use std::collections::{BTreeMap, BTreeSet};
 use crate::verify::MethodAnalysis;
 use crate::CompileError;
 use rustclr_core::opcode::{Instruction, Op, Operand};
@@ -1693,7 +1694,7 @@ fn branch_target(ins: &Instruction) -> Result<u32, CompileError> {
 pub fn resolve_branches(
     code: &mut [u8],
     fixups: &[(usize, u32)],
-    labels: &std::collections::HashMap<u32, usize>,
+    labels: &HashMap<u32, usize>,
     mut patch: impl FnMut(&mut [u8], usize, isize) -> Result<(), CompileError>,
 ) -> Result<(), CompileError> {
     for (at, target) in fixups {

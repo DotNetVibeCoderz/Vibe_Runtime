@@ -24,12 +24,13 @@
 //! evaluation-stack slots. The last three are callee-saved, so they survive
 //! without the walk knowing anything about it.
 
+#[allow(unused_imports)]
+use crate::prelude::*;
 use crate::translate::{translate, Backend, BinOp, Cond, UnOp};
 use crate::verify::MethodAnalysis;
 use crate::{analyse, CompileError, CompiledCode, Compiler, Tier};
 use rustclr_core::opcode::{decode_all, Instruction, Op};
 use rustclr_core::{Loader, MethodId, MethodKind, TypeRegistry};
-use std::collections::HashMap;
 
 const X0: u32 = 0;
 /// Scratch, caller-saved, free for the walk to clobber.

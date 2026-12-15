@@ -8,9 +8,16 @@ authors.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+default = ["std"]
+# Without `std` (an embedder such as Buitenzorg's clrhost) the crate builds on
+# `alloc`, and executable memory comes from hooks the embedder installs
+# (`codepage::set_hooks`).
+std = ["rustclr-core/std", "rustclr-metadata/std"]
+
 [dependencies]
-rustclr-core.workspace = true
-rustclr-metadata.workspace = true
+rustclr-core = { path = "../rustclr-core", version = "0.1.0", default-features = false }
+rustclr-metadata = { path = "../rustclr-metadata", version = "0.1.0", default-features = false }
 
 # The differential test needs a real BCL to run a real fixture through both
 # execution paths. Only a dev dependency: the backend itself needs none.

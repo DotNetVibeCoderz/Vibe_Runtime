@@ -43,10 +43,11 @@
 //! Anything else returns `None`, and the method is compiled as it was — or
 //! declined, exactly as before.
 
+#[allow(unused_imports)]
+use crate::prelude::*;
 use rustclr_core::opcode::{Instruction, Op, Operand};
 use rustclr_core::{FieldId, Loader, MethodId, TypeKind};
 use rustclr_metadata::TypeSig;
-use std::collections::{BTreeSet, HashMap};
 
 /// The result of scalarising: a rewritten stream and the locals it needs.
 pub struct Scalarised {

@@ -1,3 +1,4 @@
+#![cfg_attr(not(feature = "std"), no_std)]
 //! # rustclr-jit
 //!
 //! The compilation seam between IL and native code.
@@ -23,6 +24,30 @@
 //!
 //! AArch64 and RISC-V backends do not exist yet. `can_compile` reports what is
 //! actually handled rather than implying more.
+
+extern crate alloc as alloc_crate;
+
+/// The owned types every module needs, from `std` or from `alloc`. Without
+/// `std` the hash maps and sets are B-trees (every key here is a small `Ord`
+/// id), as in rustclr-core.
+#[allow(unused_imports)]
+pub(crate) mod prelude {
+    pub(crate) use alloc_crate::{
+        borrow::ToOwned,
+        boxed::Box,
+        collections::{BTreeMap, BTreeSet},
+        format,
+        string::{String, ToString},
+        vec,
+        vec::Vec,
+    };
+    #[cfg(not(feature = "std"))]
+    pub(crate) use alloc_crate::collections::{BTreeMap as HashMap, BTreeSet as HashSet};
+    #[cfg(feature = "std")]
+    pub(crate) use std::collections::{HashMap, HashSet};
+}
+#[allow(unused_imports)]
+use crate::prelude::*;
 
 pub mod alloc;
 pub mod devirt;
@@ -97,8 +122,8 @@ pub enum CompileError {
     Unsupported(String),
 }
 
-impl std::fmt::Display for CompileError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for CompileError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::NoBody => write!(f, "method has no IL body"),
             Self::Invalid(e) => write!(f, "IL verification failed: {e}"),
@@ -107,6 +132,7 @@ impl std::fmt::Display for CompileError {
     }
 }
 
+#[cfg(feature = "std")]
 impl std::error::Error for CompileError {}
 
 /// A code generator for the runtime.

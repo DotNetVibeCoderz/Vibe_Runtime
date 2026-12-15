@@ -36,6 +36,8 @@
 //! When the heap is genuinely full, [`alloc_array`] returns zero, compiled code
 //! takes the trap path and the tier raises `OutOfMemoryException`.
 
+#[allow(unused_imports)]
+use crate::prelude::*;
 use rustclr_core::gc::{Handle, SharedHeap};
 use rustclr_core::{ArrayStorage, ClrArray, TypeId};
 

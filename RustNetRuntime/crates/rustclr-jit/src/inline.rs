@@ -42,11 +42,12 @@
 //! value it would have returned is simply left on the stack, which is where the
 //! caller expects it.
 
+#[allow(unused_imports)]
+use crate::prelude::*;
 use crate::translate::is_supported;
 use rustclr_core::opcode::{decode_all, Instruction, Op, Operand};
 use rustclr_core::{Loader, MethodId, MethodKind};
 use rustclr_metadata::TypeSig;
-use std::collections::HashMap;
 
 /// The result of inlining: a rewritten instruction stream and the locals it
 /// needs beyond the caller's own.

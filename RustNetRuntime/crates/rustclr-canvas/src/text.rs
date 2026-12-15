@@ -144,6 +144,11 @@ pub struct Placed {
     pub x: f32,
     /// Vertical offset in pixels, up positive (marks from GPOS).
     pub y: f32,
+    /// Byte offset in the laid-out text of the character (cluster) this
+    /// glyph draws: what `range_boxes` matches character ranges against.
+    pub cluster: u32,
+    /// Advance in pixels (0 for a mark that sits on the glyph before it).
+    pub adv: f32,
 }
 
 pub struct Line {
@@ -189,11 +194,14 @@ pub fn layout(store: &FontStore, id: usize, text: &str, size: f32, max_width: f3
     let glyph_of = |c: char| -> u16 { face.as_ref().and_then(|f| f.glyph_index(c)).map(|g| g.0).unwrap_or(0) };
     let space = glyph_of(' ');
     let space_w = advance(space);
-    for para in text.split('\n') {
-        let para = para.strip_suffix('\r').unwrap_or(para);
-        if is_rtl(para) {
+    let mut para_at = 0u32;
+    for raw in text.split('\n') {
+        let base = para_at;
+        para_at += raw.len() as u32 + 1;
+        let para = raw.strip_suffix('\r').unwrap_or(raw);
+        if is_rtl(para) || (has_rtl(para) && !para.contains('\t')) {
             if let Some(e) = entry {
-                layout_rtl(&e.data, para, scale, size, embolden, max_width, &mut lines);
+                layout_words(&e.data, para, base, scale, size, embolden, max_width, !is_rtl(para), &mut lines);
                 continue;
             }
         }
@@ -201,7 +209,7 @@ pub fn layout(store: &FontStore, id: usize, text: &str, size: f32, max_width: f3
         let mut x = 0.0f32;
         let mut last_break: Option<(usize, f32)> = None; // glyph index after a space, pen x there
         let mut prev: Option<u16> = None;
-        for c in para.chars() {
+        for (at, c) in para.char_indices() {
             if c == '\t' {
                 let tab = space_w * 8.0;
                 x = if tab > 0.0 { (libm::floorf(x / tab) + 1.0) * tab } else { x };
@@ -223,11 +231,11 @@ pub fn layout(store: &FontStore, id: usize, text: &str, size: f32, max_width: f3
                 let width = trim_width(&line, cut_x, space, space_w);
                 lines.push(Line { glyphs: core::mem::take(&mut line), width });
                 let shift = rest.first().map(|p| p.x).unwrap_or(x);
-                line = rest.into_iter().map(|p| Placed { glyph: p.glyph, x: p.x - shift, y: p.y }).collect();
+                line = rest.into_iter().map(|p| Placed { x: p.x - shift, ..p }).collect();
                 x -= shift;
                 last_break = None;
             }
-            line.push(Placed { glyph: g, x, y: 0.0 });
+            line.push(Placed { glyph: g, x, y: 0.0, cluster: base + at as u32, adv: w });
             x += w;
             if c == ' ' {
                 last_break = Some((line.len(), x));
@@ -270,10 +278,10 @@ fn encloses(c: char) -> bool {
 /// for digits), except digits an enclosing mark takes in.
 fn shape_word(face: &rustybuzz::Face, word: &str, scale: f32, extra: f32) -> (Vec<Placed>, f32) {
     // runs in logical order: (text, left to right)
-    let mut runs: Vec<(String, bool)> = Vec::new();
+    let mut runs: Vec<(String, bool, u32)> = Vec::new();
     let mut prev: Option<char> = None;
     let mut enclosed = false;
-    for c in word.chars() {
+    for (at, c) in word.char_indices() {
         let digit = is_digit(c) || (c == '.' || c == ',' || c == '\u{066B}' || c == '\u{066C}') && prev.map(is_digit).unwrap_or(false);
         if prev.map(encloses).unwrap_or(false) {
             enclosed = true;
@@ -282,8 +290,8 @@ fn shape_word(face: &rustybuzz::Face, word: &str, scale: f32, extra: f32) -> (Ve
         }
         let ltr = digit && !enclosed;
         match runs.last_mut() {
-            Some((t, l)) if *l == ltr => t.push(c),
-            _ => runs.push((String::from(c), ltr)),
+            Some((t, l, _)) if *l == ltr => t.push(c),
+            _ => runs.push((String::from(c), ltr, at as u32)),
         }
         prev = Some(c);
     }
@@ -293,9 +301,9 @@ fn shape_word(face: &rustybuzz::Face, word: &str, scale: f32, extra: f32) -> (Ve
     // right to left: the last run is leftmost
     let mut glyphs = Vec::new();
     let mut pen = 0.0f32;
-    for (text, ltr) in runs.iter().rev() {
+    for (text, ltr, start) in runs.iter().rev() {
         let (g, w) = shape_run(face, text, scale, extra, if *ltr { Some(rustybuzz::Direction::LeftToRight) } else { None });
-        glyphs.extend(g.into_iter().map(|p| Placed { glyph: p.glyph, x: p.x + pen, y: p.y }));
+        glyphs.extend(g.into_iter().map(|p| Placed { x: p.x + pen, cluster: p.cluster + start, ..p }));
         pen += w;
     }
     (glyphs, pen)
@@ -312,22 +320,94 @@ fn shape_run(face: &rustybuzz::Face, word: &str, scale: f32, extra: f32, dir: Op
     let mut glyphs = Vec::with_capacity(out.len());
     let mut pen = 0.0f32;
     for (info, pos) in out.glyph_infos().iter().zip(out.glyph_positions()) {
-        glyphs.push(Placed { glyph: info.glyph_id as u16, x: pen + pos.x_offset as f32 * scale, y: pos.y_offset as f32 * scale });
-        if pos.x_advance != 0 {
-            pen += pos.x_advance as f32 * scale + extra;
-        }
+        let adv = if pos.x_advance != 0 { pos.x_advance as f32 * scale + extra } else { 0.0 };
+        glyphs.push(Placed {
+            glyph: info.glyph_id as u16,
+            x: pen + pos.x_offset as f32 * scale,
+            y: pos.y_offset as f32 * scale,
+            cluster: info.cluster,
+            adv,
+        });
+        pen += adv;
     }
     (glyphs, pen)
 }
 
-/// Lays out a right-to-left paragraph: each word shaped on its own (joining
-/// never crosses a space), lines filled in reading order, words placed from
-/// the right edge of the line towards the left.
-fn layout_rtl(data: &[u8], para: &str, scale: f32, size: f32, embolden: bool, max_width: f32, lines: &mut Vec<Line>) {
+/// The strong direction of a word: `Some(true)` left to right (its first
+/// letter is Latin, Greek, Cyrillic, ...), `Some(false)` right to left, `None`
+/// for a word with no letters (digits, punctuation).
+fn word_dir(word: &str) -> Option<bool> {
+    for c in word.chars() {
+        let u = c as u32;
+        if (0x0590..=0x08FF).contains(&u) || (0xFB1D..=0xFDFF).contains(&u) || (0xFE70..=0xFEFF).contains(&u) {
+            return Some(false);
+        }
+        if c.is_alphabetic() {
+            return Some(true);
+        }
+    }
+    None
+}
+
+/// Each word's resolved direction (a cut-down UAX #9 at word level): letters
+/// decide; a word without letters (a number, punctuation) between two words
+/// of the direction opposite to the paragraph's joins them, anything else
+/// follows the paragraph.
+fn resolve_dirs(dirs: &[Option<bool>], para_ltr: bool) -> Vec<bool> {
+    let mut out = Vec::with_capacity(dirs.len());
+    for (i, d) in dirs.iter().enumerate() {
+        out.push(match d {
+            Some(l) => *l,
+            None => {
+                let before = dirs[..i].iter().rev().find_map(|x| *x);
+                let after = dirs[i + 1..].iter().find_map(|x| *x);
+                let other = Some(!para_ltr);
+                if before == other && after == other { !para_ltr } else { para_ltr }
+            }
+        });
+    }
+    out
+}
+
+/// True when a paragraph has any right-to-left letter (then even a
+/// left-to-right paragraph needs shaping: an Arabic word in Indonesian text).
+fn has_rtl(text: &str) -> bool {
+    text.chars().any(|c| {
+        let u = c as u32;
+        (0x0590..=0x08FF).contains(&u) || (0xFB1D..=0xFDFF).contains(&u) || (0xFE70..=0xFEFF).contains(&u)
+    })
+}
+
+/// Lays out a paragraph word by word: each word shaped on its own (joining
+/// never crosses a space), lines filled in reading order. Words run from the
+/// paragraph's starting edge (right for a right-to-left paragraph); a run of
+/// words in the other direction -- a Latin name inside Arabic, an Arabic term
+/// inside Indonesian -- keeps its own order: the run takes its place in the
+/// sequence as one block, read in its own direction.
+fn layout_words(data: &[u8], para: &str, base: u32, scale: f32, size: f32, embolden: bool, max_width: f32, para_ltr: bool, lines: &mut Vec<Line>) {
     let Some(face) = rustybuzz::Face::from_slice(data, 0) else { return };
     let extra = if embolden { size * 0.02 } else { 0.0 };
     let (_, space_w) = shape_word(&face, " ", scale, extra);
-    let words: Vec<(Vec<Placed>, f32)> = para.split(' ').map(|w| if w.is_empty() { (Vec::new(), 0.0) } else { shape_word(&face, w, scale, extra) }).collect();
+    let texts: Vec<&str> = para.split(' ').collect();
+    let mut word_at = Vec::with_capacity(texts.len());
+    let mut at = base;
+    for w in &texts {
+        word_at.push(at);
+        at += w.len() as u32 + 1;
+    }
+    let words: Vec<(Vec<Placed>, f32)> = texts
+        .iter()
+        .zip(&word_at)
+        .map(|(w, &o)| {
+            if w.is_empty() {
+                (Vec::new(), 0.0)
+            } else {
+                let (g, width) = shape_word(&face, w, scale, extra);
+                (g.into_iter().map(|p| Placed { cluster: p.cluster + o, ..p }).collect(), width)
+            }
+        })
+        .collect();
+    let ltr = resolve_dirs(&texts.iter().map(|w| word_dir(w)).collect::<Vec<_>>(), para_ltr);
     let mut start = 0;
     while start < words.len() {
         // As many words as fit (at least one).
@@ -341,16 +421,34 @@ fn layout_rtl(data: &[u8], para: &str, scale: f32, size: f32, embolden: bool, ma
             width += w;
             end += 1;
         }
-        // Right to left: the first word ends at the line's right edge.
-        let mut right = width;
+        // Blocks of words with one direction, in logical order; the first
+        // block sits at the paragraph's starting edge.
         let mut glyphs = Vec::new();
-        for (k, (g, w)) in words[start..end].iter().enumerate() {
-            if k > 0 {
-                right -= space_w;
+        let mut edge = if para_ltr { 0.0 } else { width };
+        let mut k = start;
+        while k < end {
+            let dir = ltr[k];
+            let mut j = k;
+            let mut block = 0.0f32;
+            while j < end && ltr[j] == dir {
+                block += words[j].1 + if j > k { space_w } else { 0.0 };
+                j += 1;
             }
-            let left = right - w;
-            glyphs.extend(g.iter().map(|p| Placed { glyph: p.glyph, x: left + p.x, y: p.y }));
-            right = left;
+            let gap = if k > start { space_w } else { 0.0 };
+            let left = if para_ltr { edge + gap } else { edge - gap - block };
+            // inside the block: left to right for a left-to-right block, else
+            // the first word at the block's right end
+            let mut x = if dir { left } else { left + block };
+            for (n, (g, w)) in words[k..j].iter().enumerate() {
+                if n > 0 {
+                    x += if dir { space_w } else { -space_w };
+                }
+                let at = if dir { x } else { x - w };
+                glyphs.extend(g.iter().map(|p| Placed { x: at + p.x, ..*p }));
+                x += if dir { *w } else { -*w };
+            }
+            edge = if para_ltr { left + block } else { left };
+            k = j;
         }
         lines.push(Line { glyphs, width });
         start = end;
@@ -420,37 +518,11 @@ pub fn layout_path(store: &mut FontStore, id: usize, lay: &Layout, at: &Placemen
         .unwrap_or(1000.0);
     let scale = lay.size / upem;
     let lh = lay.line_height();
-    let block_h = lay.height();
-    let top = if at.baseline {
-        at.y - lay.metrics.ascent * lay.size
-    } else if at.h > 0.0 {
-        match at.line_align {
-            1 => at.y + (at.h - block_h) / 2.0,
-            2 => at.y + at.h - block_h,
-            _ => at.y,
-        }
-    } else {
-        at.y
-    };
+    let top = block_top(lay, at);
     let mut pb = PathBuilder::new();
     let mut any = false;
     for (n, line) in lay.lines.iter().enumerate() {
-        let lx = if at.baseline && at.w <= 0.0 {
-            // Skia: x is the alignment point.
-            match at.align {
-                1 => at.x - line.width / 2.0,
-                2 => at.x - line.width,
-                _ => at.x,
-            }
-        } else if at.w > 0.0 {
-            match at.align {
-                1 => at.x + (at.w - line.width) / 2.0,
-                2 => at.x + at.w - line.width - at.pad,
-                _ => at.x + at.pad,
-            }
-        } else {
-            at.x + at.pad
-        };
+        let lx = line_x(line, at);
         let baseline = top + n as f32 * lh + lay.metrics.ascent * lay.size;
         for p in &line.glyphs {
             if let Some(outline) = glyph_outline(store, id, p.glyph) {
@@ -479,6 +551,78 @@ pub fn layout_path(store: &mut FontStore, id: usize, lay: &Layout, at: &Placemen
     }
     let bold = store.entry(id).map(|e| e.fake_bold).unwrap_or(false);
     (if any { pb.finish() } else { None }, if bold { lay.size * 0.04 } else { 0.0 })
+}
+
+/// Top of the laid-out block in pixels (the box's vertical alignment).
+fn block_top(lay: &Layout, at: &Placement) -> f32 {
+    let block_h = lay.height();
+    if at.baseline {
+        at.y - lay.metrics.ascent * lay.size
+    } else if at.h > 0.0 {
+        match at.line_align {
+            1 => at.y + (at.h - block_h) / 2.0,
+            2 => at.y + at.h - block_h,
+            _ => at.y,
+        }
+    } else {
+        at.y
+    }
+}
+
+/// Left edge of a line in pixels (the box's horizontal alignment).
+fn line_x(line: &Line, at: &Placement) -> f32 {
+    if at.baseline && at.w <= 0.0 {
+        // Skia: x is the alignment point.
+        match at.align {
+            1 => at.x - line.width / 2.0,
+            2 => at.x - line.width,
+            _ => at.x,
+        }
+    } else if at.w > 0.0 {
+        match at.align {
+            1 => at.x + (at.w - line.width) / 2.0,
+            2 => at.x + at.w - line.width - at.pad,
+            _ => at.x + at.pad,
+        }
+    } else {
+        at.x + at.pad
+    }
+}
+
+/// The cells of character ranges in a placed layout, as GDI+'s
+/// `MeasureCharacterRanges` reports them: for each `(start, end)` byte range
+/// of the text, rectangles `[x, y, w, h]` -- one per line the range touches,
+/// covering the advances of the glyphs drawn for it (a mark adds nothing; a
+/// right-to-left word's letters come out where they are drawn, so a range of
+/// two letters can be two rectangles when another run lies between them).
+pub fn range_boxes(lay: &Layout, at: &Placement, ranges: &[(u32, u32)]) -> Vec<Vec<[f32; 4]>> {
+    let lh = lay.line_height();
+    let top = block_top(lay, at);
+    let mut out = Vec::with_capacity(ranges.len());
+    for &(a, b) in ranges {
+        let mut rects: Vec<[f32; 4]> = Vec::new();
+        for (n, line) in lay.lines.iter().enumerate() {
+            let lx = line_x(line, at);
+            let y = top + n as f32 * lh;
+            let mut spans: Vec<(f32, f32)> = line
+                .glyphs
+                .iter()
+                .filter(|p| p.adv > 0.0 && p.cluster >= a && p.cluster < b)
+                .map(|p| (lx + p.x, lx + p.x + p.adv))
+                .collect();
+            spans.sort_by(|p, q| p.0.partial_cmp(&q.0).unwrap_or(core::cmp::Ordering::Equal));
+            let mut merged: Vec<(f32, f32)> = Vec::new();
+            for (l, r) in spans {
+                match merged.last_mut() {
+                    Some(m) if l <= m.1 + 0.01 => m.1 = m.1.max(r),
+                    _ => merged.push((l, r)),
+                }
+            }
+            rects.extend(merged.into_iter().map(|(l, r)| [l, y, r - l, lh]));
+        }
+        out.push(rects);
+    }
+    out
 }
 
 fn push_rect(pb: &mut PathBuilder, x: f32, y: f32, w: f32, h: f32) {
@@ -606,4 +750,132 @@ pub fn glyphs_path(store: &mut FontStore, id: usize, glyphs: &[u16], positions: 
     }
     let bold = store.entry(id).map(|e| e.fake_bold).unwrap_or(false);
     (if any { pb.finish() } else { None }, if bold { size * 0.04 } else { 0.0 })
+}
+
+#[cfg(test)]
+mod bidi_tests {
+    use super::*;
+
+    #[test]
+    fn words_resolve_by_their_letters_and_neighbours() {
+        let d = |s: &str| word_dir(s);
+        assert_eq!(d("\u{0627}\u{0644}\u{0644}\u{0647}"), Some(false));
+        assert_eq!(d("Hello"), Some(true));
+        assert_eq!(d("(2024)"), None);
+        // a number between two Latin words joins them; next to Arabic it
+        // follows the paragraph
+        assert_eq!(resolve_dirs(&[Some(true), None, Some(true)], false), vec![true, true, true]);
+        assert_eq!(resolve_dirs(&[Some(false), None, Some(true)], false), vec![false, false, true]);
+        assert_eq!(resolve_dirs(&[None, Some(true)], false), vec![false, true]);
+        // the mirror case in a left-to-right paragraph
+        assert_eq!(resolve_dirs(&[Some(false), None, Some(false)], true), vec![false, false, false]);
+        assert_eq!(resolve_dirs(&[Some(true), None, Some(false)], true), vec![true, true, false]);
+    }
+
+    /// A font with Latin and Arabic from the machine running the test (none
+    /// is committed): the test is skipped where none of them exists.
+    fn system_font() -> Option<Vec<u8>> {
+        [
+            "C:/Windows/Fonts/arial.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+            "/Library/Fonts/Arial Unicode.ttf",
+        ]
+        .iter()
+        .find_map(|p| std::fs::read(p).ok())
+    }
+
+    #[test]
+    fn latin_inside_arabic_keeps_its_word_order() {
+        let Some(data) = system_font() else { return };
+        let mut store = FontStore::default();
+        let id = store.register("t", false, false, Arc::new(data)).unwrap();
+        let face = ttf_parser::Face::parse(&store.entry(id).unwrap().data, 0).unwrap();
+        let g = |c: char| face.glyph_index(c).map(|g| g.0).unwrap_or(0);
+        let (h, w) = (g('H'), g('W'));
+        // Arabic, then "Hello World", then Arabic: the Latin block sits in
+        // the middle and reads left to right (H left of W)
+        let text = "\u{0633}\u{0644}\u{0627}\u{0645} Hello World \u{0634}\u{0643}\u{0631}\u{0627}";
+        let lay = layout(&store, id, text, 20.0, 0.0);
+        let line = &lay.lines[0];
+        let x_of = |glyph: u16| line.glyphs.iter().find(|p| p.glyph == glyph).map(|p| p.x).unwrap();
+        assert!(x_of(h) < x_of(w), "Hello must stay left of World");
+        let xs: Vec<f32> = line.glyphs.iter().map(|p| p.x).collect();
+        let max_x = xs.iter().cloned().fold(f32::MIN, f32::max);
+        assert!(x_of(w) < max_x, "the Latin block is not at the right edge");
+        assert!(x_of(h) > xs.iter().cloned().fold(f32::MAX, f32::min), "the Latin block is not at the left edge");
+    }
+
+    #[test]
+    fn arabic_inside_latin_is_shaped_and_reversed_as_a_block() {
+        let Some(data) = system_font() else { return };
+        let mut store = FontStore::default();
+        let id = store.register("t", false, false, Arc::new(data)).unwrap();
+        // "kata شكرا جزيلا di sini": Latin paragraph, an Arabic phrase of two
+        // words inside. The phrase is one right-to-left block: its first word
+        // (shukran) right of its second (jazilan); the Latin words around it
+        // keep their places.
+        let shukran = "\u{0634}\u{0643}\u{0631}\u{0627}";
+        let jazilan = "\u{062C}\u{0632}\u{064A}\u{0644}\u{0627}";
+        let text = alloc::format!("kata {} {} di sini", shukran, jazilan);
+        let lay = layout(&store, id, &text, 20.0, 0.0);
+        let line = &lay.lines[0];
+        // locate the words by laying each out alone and matching glyph runs
+        let alone = |w: &str| layout(&store, id, w, 20.0, 0.0).lines[0].glyphs.iter().map(|p| p.glyph).collect::<Vec<u16>>();
+        let find = |run: &[u16]| -> f32 {
+            let gs: Vec<u16> = line.glyphs.iter().map(|p| p.glyph).collect();
+            let at = gs.windows(run.len()).position(|w| w == run).expect("word not found shaped as when alone");
+            line.glyphs[at..at + run.len()].iter().fold(f32::MAX, |m, p| m.min(p.x))
+        };
+        let (s, j) = (find(&alone(shukran)), find(&alone(jazilan)));
+        let (kata, di) = (find(&alone("kata")), find(&alone("di")));
+        assert!(kata < j && j < s && s < di, "kata {} jazilan {} shukran {} di {}", kata, j, s, di);
+    }
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::*;
+
+    fn font() -> Option<FontStore> {
+        let data = [
+            "C:/Windows/Fonts/arial.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+        ]
+        .iter()
+        .find_map(|p| std::fs::read(p).ok())?;
+        let mut store = FontStore::default();
+        store.register("t", false, false, Arc::new(data))?;
+        Some(store)
+    }
+
+    #[test]
+    fn latin_ranges_follow_the_pen() {
+        let Some(store) = font() else { return };
+        let lay = layout(&store, 0, "abc def", 20.0, 0.0);
+        let at = Placement { x: 10.0, y: 5.0, ..Default::default() };
+        let r = range_boxes(&lay, &at, &[(0, 1), (4, 7), (0, 7)]);
+        assert_eq!(r[0].len(), 1);
+        assert!((r[0][0][0] - 10.0).abs() < 0.01 && (r[0][0][1] - 5.0).abs() < 0.01);
+        // "def" starts after "abc " and ends where the whole line ends
+        assert!(r[1][0][0] > r[0][0][0] + r[0][0][2]);
+        assert!((r[1][0][0] + r[1][0][2] - (r[2][0][0] + r[2][0][2])).abs() < 0.01);
+        assert_eq!(r[2].len(), 1, "a contiguous range is one rectangle");
+    }
+
+    #[test]
+    fn arabic_ranges_are_where_the_letters_are_drawn() {
+        let Some(store) = font() else { return };
+        // two Arabic words: the first (logical) word is drawn on the right
+        let text = "\u{0633}\u{0644}\u{0627}\u{0645} \u{0634}\u{0643}\u{0631}";
+        let first = "\u{0633}\u{0644}\u{0627}\u{0645}".len() as u32;
+        let lay = layout(&store, 0, text, 20.0, 0.0);
+        let at = Placement::default();
+        let r = range_boxes(&lay, &at, &[(0, first), (first + 1, text.len() as u32), (0, 2)]);
+        assert!(r[0][0][0] > r[1][0][0], "the first word must be right of the second");
+        // the first letter of the first word sits at its right end
+        let (w0, l0) = (r[0][0], r[2][0]);
+        assert!((l0[0] + l0[2] - (w0[0] + w0[2])).abs() < 0.5 && l0[2] < w0[2]);
+    }
 }

@@ -8,9 +8,10 @@
 //! Running it as a verifier in its own right catches malformed IL before the
 //! interpreter trips over it.
 
+#[allow(unused_imports)]
+use crate::prelude::*;
 use rustclr_core::metadata::{ExceptionClause, HandlerKind};
 use rustclr_core::opcode::{Instruction, Op, OperandKind};
-use std::collections::{BTreeSet, HashMap};
 
 /// Sentinel a delta callback returns when it could not resolve a call target.
 ///
@@ -31,8 +32,8 @@ pub enum VerifyError {
     FallsOffTheEnd,
 }
 
-impl std::fmt::Display for VerifyError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for VerifyError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::BadBranchTarget { at, target } => {
                 write!(f, "IL_{at:04X}: branch to IL_{target:04X}, which is not an instruction")
@@ -52,6 +53,7 @@ impl std::fmt::Display for VerifyError {
     }
 }
 
+#[cfg(feature = "std")]
 impl std::error::Error for VerifyError {}
 
 /// What analysis learned about a method.

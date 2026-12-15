@@ -657,14 +657,42 @@ namespace System.Drawing
         public Region[] MeasureCharacterRanges(string text, Font font, RectangleF layoutRect, StringFormat stringFormat)
         {
             if (font == null) throw new ArgumentNullException(nameof(font));
+            text = text ?? "";
+            CharacterRange[] want = stringFormat == null ? new CharacterRange[0] : stringFormat.Measurable;
+            var result = new Region[want.Length];
+            if (want.Length == 0) return result;
             float em = font.Pixels;
-            float pad = StringFormat.Pad(stringFormat, em);
-            float[] adv = CanvasPal.Advances(font.Id, text ?? "", em);
-            float lh = font.GetHeight();
-            // One region for the whole string when no ranges were set (single-line).
-            float x = layoutRect.X + pad, total = 0;
-            foreach (float a in adv) total += a;
-            return new[] { new Region(new RectangleF(x, layoutRect.Y, total, lh)) };
+            float[] place = StringFormat.Place(stringFormat, layoutRect, em, (int)font.Style);
+            // the same origin adjustment DrawString makes for a point layout
+            if (layoutRect.Width == 0 && StringFormat.HAlign(stringFormat) != 0)
+            {
+                SizeF sz = MeasureString(text, font, PointF.Empty, stringFormat);
+                place[0] -= StringFormat.HAlign(stringFormat) == 1 ? sz.Width / 2 : sz.Width;
+            }
+            if (layoutRect.Height == 0 && stringFormat.LineAlignment != StringAlignment.Near)
+            {
+                SizeF sz = MeasureString(text, font, PointF.Empty, stringFormat);
+                place[1] -= stringFormat.LineAlignment == StringAlignment.Center ? sz.Height / 2 : sz.Height;
+            }
+            int[] pairs = new int[want.Length * 2];
+            for (int k = 0; k < want.Length; k++)
+            {
+                if (want[k].First < 0 || want[k].Length < 0 || want[k].First + want[k].Length > text.Length)
+                    throw new ArgumentException("Parameter is not valid.");
+                pairs[2 * k] = want[k].First;
+                pairs[2 * k + 1] = want[k].Length;
+            }
+            float[] v = CanvasPal.CharacterRanges(font.Id, text, em, place, pairs);
+            int at = 0;
+            for (int k = 0; k < want.Length; k++)
+            {
+                int n = at < v.Length ? (int)v[at++] : 0;
+                Region r = new Region();
+                r.MakeEmpty();
+                for (int j = 0; j < n; j++, at += 4) r.Union(new RectangleF(v[at], v[at + 1], v[at + 2], v[at + 3]));
+                result[k] = r;
+            }
+            return result;
         }
 
         // ---- images ----------------------------------------------------------

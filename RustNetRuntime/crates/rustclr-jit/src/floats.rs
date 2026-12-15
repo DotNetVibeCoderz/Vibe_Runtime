@@ -25,8 +25,9 @@
 //! is why this pass is all that was needed rather than a second register
 //! allocator.
 
-use std::collections::{BTreeMap, BTreeSet};
 
+#[allow(unused_imports)]
+use crate::prelude::*;
 use rustclr_core::opcode::{Instruction, Op};
 use rustclr_metadata::TypeSig;
 

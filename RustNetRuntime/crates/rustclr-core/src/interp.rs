@@ -240,6 +240,14 @@ pub trait NativeTier: Send {
         interpreter_roots: &mut dyn FnMut() -> Vec<Handle>,
     ) -> Option<ExecResult<Option<Value>>>;
 
+    /// True when `method` will certainly be declined (the backend already
+    /// turned it down). Asked before anything is prepared for the call, so it
+    /// must be cheap: most calls of a typical program are to methods no
+    /// backend takes, and this keeps them at interpreter speed.
+    fn skips(&self, _method: MethodId) -> bool {
+        false
+    }
+
     /// A type whose static constructor must have run before `method` is
     /// offered to [`NativeTier::try_execute`], if one has not.
     ///
@@ -2047,7 +2055,7 @@ impl Interpreter {
         // Offer the call to the code generator before building a frame. A
         // compiled method needs no interpreter state at all, so this is where
         // the saving is: no frame, no locals vector, no decode loop.
-        if self.native_tier.is_some() && !runtime_async {
+        if !runtime_async && self.native_tier.as_ref().is_some_and(|t| !t.skips(method)) {
             // The tier and the roots it may ask for are borrowed from the same
             // interpreter, so the pieces it needs are moved out for the call
             // and put back after. Splitting the borrow any other way would

@@ -25,12 +25,13 @@
 //! assembler here does explicitly rather than pretending a pseudo-instruction
 //! exists.
 
+#[allow(unused_imports)]
+use crate::prelude::*;
 use crate::translate::{translate, Backend, BinOp, Cond, UnOp};
 use crate::verify::MethodAnalysis;
 use crate::{analyse, CompileError, CompiledCode, Compiler, Tier};
 use rustclr_core::opcode::{decode_all, Instruction, Op};
 use rustclr_core::{Loader, MethodId, MethodKind, TypeRegistry};
-use std::collections::HashMap;
 
 const ZERO: u32 = 0;
 const RA: u32 = 1;

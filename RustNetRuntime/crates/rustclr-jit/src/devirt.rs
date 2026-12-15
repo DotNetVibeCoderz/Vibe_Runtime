@@ -33,9 +33,10 @@
 //! That is a narrow capability and it is described narrowly on purpose. It is
 //! not "the backend compiles virtual calls".
 
+#[allow(unused_imports)]
+use crate::prelude::*;
 use rustclr_core::opcode::{Instruction, Op};
 use rustclr_core::{Loader, MethodId, TypeId, TypeKind};
-use std::collections::BTreeMap;
 
 /// How many overrides a guard chain is willing to test.
 ///
