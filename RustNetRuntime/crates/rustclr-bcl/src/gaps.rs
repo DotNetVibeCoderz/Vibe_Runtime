@@ -188,7 +188,9 @@ fn register_runtime(interp: &mut Interpreter) {
     for name in ["WriteUnaligned/2", "Write/2"] {
         interp.register_native(k(format!("{UNSAFE}::{name}")), |i, a| {
             let t = generic_arg(i, 0);
-            let target = arg(i, a, 0)?;
+            // The raw argument: `arg` would read through a `ref byte`.
+            let raw = a.first().cloned().unwrap_or(Value::Null);
+            let target = match byte_ref_as_pointer(i, &raw) { Some(p) => p, None => arg(i, a, 0)? };
             let value = arg(i, a, 1)?;
             write_image(i, target, t, value)?;
             Ok(None)
@@ -197,7 +199,8 @@ fn register_runtime(interp: &mut Interpreter) {
     for name in ["ReadUnaligned/1", "Read/1"] {
         interp.register_native(k(format!("{UNSAFE}::{name}")), |i, a| {
             let t = generic_arg(i, 0);
-            let source = arg(i, a, 0)?;
+            let raw = a.first().cloned().unwrap_or(Value::Null);
+            let source = match byte_ref_as_pointer(i, &raw) { Some(p) => p, None => arg(i, a, 0)? };
             Ok(Some(read_image(i, source, t)?))
         });
     }
@@ -999,22 +1002,68 @@ fn register_text(interp: &mut Interpreter) {
     });
     // Guid is a string here; these convert to and from the 16 bytes .NET
     // uses (the first three groups little-endian).
-    interp.register_native("System.Guid::ToByteArray()", |i, a| {
+    fn guid_bytes(i: &mut Interpreter, a: &[Value]) -> ExecResult<[u8; 16]> {
         let this = match a.first() {
             Some(Value::Ref(r)) => i.load_indirect_public(r.clone())?,
             Some(v) => v.clone(),
             None => Value::Null,
         };
         let text = display(i, &this).replace('-', "");
-        let mut raw = [0u8; 16];
+        let mut out = [0u8; 16];
         for n in 0..16 {
-            raw[n] = u8::from_str_radix(text.get(n * 2..n * 2 + 2).unwrap_or("00"), 16).unwrap_or(0);
+            out[n] = u8::from_str_radix(text.get(n * 2..n * 2 + 2).unwrap_or("00"), 16).unwrap_or(0);
         }
-        let mut out = raw;
         out[0..4].reverse();
         out[4..6].reverse();
         out[6..8].reverse();
+        Ok(out)
+    }
+    interp.register_native("System.Guid::ToByteArray()", |i, a| {
+        let out = guid_bytes(i, a)?;
         Ok(Some(Value::Obj(byte_array(i, &out))))
+    });
+    // TryWriteBytes(Span<byte>): the 16 bytes into the span, false when it
+    // is shorter.
+    interp.register_native("System.Guid::TryWriteBytes/1", |i, a| {
+        let out = guid_bytes(i, a)?;
+        let (source, start, length) = crate::spans::window_of(i, a, 1)?;
+        if length < 16 {
+            return Ok(Some(Value::I32(0)));
+        }
+        let buffer = match source {
+            Source::Array(h) | Source::Raw { buffer: h, .. } => h,
+            Source::Text(_) => return Ok(Some(Value::I32(0))),
+        };
+        let s = start as usize;
+        let done = i.heap.with_mut::<ClrArray, _>(buffer, |arr| match &mut arr.storage {
+            ArrayStorage::U8(dst) if s + 16 <= dst.len() => {
+                dst[s..s + 16].copy_from_slice(&out);
+                true
+            }
+            _ => false,
+        });
+        Ok(Some(Value::I32((done == Some(true)) as i32)))
+    });
+    // new Guid(int a, short b, short c, byte d..k): the field form.
+    interp.register_native("System.Guid::.ctor(int,short,short,byte,byte,byte,byte,byte,byte,byte,byte)", |i, a| {
+        let off = if matches!(a.first(), Some(Value::Ref(_))) { 1 } else { 0 };
+        let mut n = [0i64; 11];
+        for (k, slot) in n.iter_mut().enumerate() {
+            *slot = arg_i64(i, a, off + k)?;
+        }
+        let mut text = format!("{:08x}-{:04x}-{:04x}-", n[0] as u32, n[1] as u16, n[2] as u16);
+        for (k, b) in n[3..].iter().enumerate() {
+            if k == 2 {
+                text.push('-');
+            }
+            text.push_str(&format!("{:02x}", *b as u8));
+        }
+        let v = string_value(i, &text);
+        if let Some(Value::Ref(r)) = a.first() {
+            i.store_indirect_public(r.clone(), v)?;
+            return Ok(None);
+        }
+        Ok(Some(v))
     });
     interp.register_native("System.Guid::.ctor(byte[])", |i, a| {
         let bytes = arg_bytes(i, a, 1)?;
@@ -1615,8 +1664,23 @@ fn decode(i: &Interpreter, t: TypeId, bytes: &[u8], at: &mut usize) -> Option<Va
 fn raw_pointer(v: &Value) -> Option<(Handle, usize)> {
     match v {
         Value::Ptr(p) if !p.is_null() && p.offset >= 0 => Some((p.buffer, p.offset as usize)),
+        Value::NativeInt(n) | Value::I64(n) => rustclr_core::RawPtr::from_number(*n).map(|p| (p.buffer, p.offset as usize)),
         _ => None,
     }
+}
+
+/// A `ref byte` into a byte array, as the raw pointer it amounts to: the
+/// `ref` form of `Unsafe.ReadUnaligned` / `WriteUnaligned` reads or writes the
+/// value's bytes there (System.Reflection.Metadata's BlobBuilder), not the
+/// one element.
+fn byte_ref_as_pointer(i: &Interpreter, v: &Value) -> Option<Value> {
+    if let Value::Ref(rustclr_core::ByRef::ArrayElement { array, index }) = v {
+        let bytes = i.heap.with::<ClrArray, _>(*array, |a| matches!(a.storage, ArrayStorage::U8(_) | ArrayStorage::I8(_))).unwrap_or(false);
+        if bytes {
+            return Some(Value::Ptr(rustclr_core::RawPtr { buffer: *array, offset: *index as i64 }));
+        }
+    }
+    None
 }
 
 fn write_image(i: &mut Interpreter, target: Value, t: Option<TypeId>, value: Value) -> ExecResult<()> {

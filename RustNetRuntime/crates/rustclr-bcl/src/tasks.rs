@@ -294,6 +294,20 @@ fn register_parallel(interp: &mut Interpreter) {
         });
     }
 
+    // `Parallel.For(from, to, options, body)`: the options only cap the
+    // parallelism, which the runtime decides anyway.
+    for member in ["For/4", "For(int,int,System.Threading.Tasks.ParallelOptions,System.Action`1)"] {
+        interp.register_native(key(parallel, member), |i, a| {
+            let from = arg_i32(i, a, 0)?;
+            let to = arg_i32(i, a, 1)?;
+            let body = arg(i, a, 3)?;
+            let work: Vec<Vec<Value>> = (from..to).map(|n| alloc::vec![Value::I32(n)]).collect();
+            run_in_parallel(i, &body, work)?;
+            Ok(Some(Value::Null))
+        });
+    }
+
+
     // `Parallel.ForEach(source, body)`.
     interp.register_native(key(parallel, "ForEach/2"), |i, a| {
         let source = arg(i, a, 0)?;

@@ -1761,6 +1761,43 @@ so its stack effect is unknown.
 Running either is the surface above, built out; it is not a runtime feature
 that is missing.
 
+## Roslyn compiles C# on RustCLR
+
+`Microsoft.CodeAnalysis.CSharp` 4.12, unmodified, parses, binds, emits and
+the program `Assembly.Load(byte[])`s and runs the result: a `CSharpCompilation`
+with `System.Runtime` and `System.Console` reference assemblies turns a
+summing loop into a 2,560-byte DLL **identical byte for byte to the one .NET's
+own Roslyn writes**, apart from the timestamp and the MVID. About 13 s on the
+host (186 M IL instructions before the span search below; the interpreter, no
+JIT); System.Reflection.Metadata 9 is loaded from the program's `.deps.json`.
+
+Pass `concurrentBuild: false` in `CSharpCompilationOptions`: with the default
+(parallel) build the compilation does not finish -- a hang in the parallel
+path that is still open.
+
+What it took, each with a check in
+`tests/fixtures/Conformance/CompilerGapChecks.cs`:
+
+- **`EqualityComparer<T>.Default` called `Equals(object)`** where the type
+  implements `IEquatable<T>` -- also explicitly, and on a struct nested in a
+  generic class; Roslyn's keys throw from `Equals(object)`.
+- **A generic struct constructed in place** (`ldloca; call Seg<int>::.ctor`)
+  did not know its `T`: its `new T[n]` made an `object[]`, and ints stored in
+  it were lost (Roslyn's `SegmentedArray<T>`, so every `SegmentedDictionary`
+  lost keys). The frame now takes `T` from the construction the call names.
+- `Unsafe.ReadUnaligned` / `WriteUnaligned` through a `ref byte` (BlobBuilder),
+  `MemoryMarshal.AsBytes`, `string.GetPinnableReference` (`fixed (char* p = s)`),
+  pointers that round-trip through `nint` (`RawPtr::to_number`).
+- `IndexOf` / `LastIndexOf` / `Contains` / `Count` of one byte or char in a
+  span over a byte or char array or a string scan the storage directly --
+  turning a megabyte metadata heap into values per call was 45 % of a compile.
+- New: `SpinWait`, `LazyInitializer`, `StrongBox<T>`, `System.Tuple`,
+  `ResourceManager` (lookups answer null, so SR classes show their keys),
+  `ParallelOptions`, `Func`/`Action` up to 16 arguments, the
+  `System.Reflection` attribute enums, `ImmutableCollectionsMarshal`,
+  `Guid.TryWriteBytes`, `SelectMany` with a result selector, Unicode
+  categories, `StringBuilder.GetChunks`, `Assembly.Load(byte[])`.
+
 ## `System.Collections.Immutable`
 
 Written in C# (`crates/rustclr-bcl/managed/RustBCL.Immutable`) under the real

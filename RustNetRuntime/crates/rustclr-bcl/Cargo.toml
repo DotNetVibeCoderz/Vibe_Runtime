@@ -55,6 +55,9 @@ rustclr-crypto = { path = "../rustclr-crypto", version = "0.1.0", default-featur
 rustclr-gfx = { path = "../rustclr-gfx", version = "0.1.0", default-features = false }
 # The 2D engine behind System.Drawing and SkiaSharp (feature `drawing`).
 rustclr-canvas = { path = "../rustclr-canvas", version = "0.1.0", default-features = false, optional = true }
+# General categories for `char.GetUnicodeCategory` (Roslyn's lexer asks it
+# for every identifier character). no_std.
+unicode-properties = { version = "0.1.5", default-features = false, features = ["general-category"] }
 # The MQTT client behind `RustNet.Net`. `std`-only, like its sockets.
 rustclr-net = { path = "../rustclr-net", version = "0.1.0", optional = true }
 

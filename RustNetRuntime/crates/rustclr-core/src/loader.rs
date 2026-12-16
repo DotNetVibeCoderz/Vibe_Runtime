@@ -858,6 +858,9 @@ impl Loader {
             ("System.Runtime.CompilerServices", "DefaultInterpolatedStringHandler"),
             // `sb.Append($"...")` appends through this nested handler.
             ("System.Text", "StringBuilder+AppendInterpolatedStringHandler"),
+            // `foreach (var chunk in sb.GetChunks())` (Roslyn hashes text this
+            // way). A class here, like the collection enumerators.
+            ("System.Text", "StringBuilder+ChunkEnumerator"),
             // Ranges and indices: `a[^1]` and `a[1..4]`.
             ("System", "Index"),
             ("System", "Range"),
@@ -1185,6 +1188,12 @@ impl Loader {
             self.registry.ty_mut(type_type).base = Some(member_info);
         }
 
+        // `TypeInfo` (what `GetTypeInfo()` returns) derives from `Type`; here
+        // the type object serves as its own TypeInfo, as on .NET Core.
+        if let Some(type_type) = self.registry.find_type_by_name("System.Type") {
+            self.add_native_type(REFLECT, "TypeInfo", TypeKind::Class, Some(type_type), synth());
+            self.add_native_type(REFLECT, "IntrospectionExtensions", TypeKind::Class, Some(object), synth());
+        }
         for name in ["Assembly", "Module", "MethodBase", "ParameterInfo", "Binder"] {
             self.add_native_type(REFLECT, name, TypeKind::Class, Some(object), synth());
         }
@@ -1490,6 +1499,8 @@ impl Loader {
 
         // A lambda compiles to `newobj Func`n::.ctor(object, native int)`, so
         // the delegate type has to resolve before the lambda can be built.
+        // Func`10..17 and Action`9..16 come from RustBCL.Framework (C#):
+        // native, each would cost every interpreter memory at start.
         for arity in 1..=9usize {
             let id = self.add_native_type(
                 "System",
@@ -3164,6 +3175,7 @@ impl Loader {
             ("System.Diagnostics.Stopwatch", &["Frequency", "IsHighResolution"][..]),
             ("System.IntPtr", &["Zero"][..]),
             ("System.UIntPtr", &["Zero"][..]),
+            ("System.BitConverter", &["IsLittleEndian"][..]),
             ("System.Decimal", &["Zero", "One", "MinusOne", "MaxValue", "MinValue"][..]),
             ("System.IO.Path", &["DirectorySeparatorChar", "AltDirectorySeparatorChar", "PathSeparator", "VolumeSeparatorChar"][..]),
         ] {

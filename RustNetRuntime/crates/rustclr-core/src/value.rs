@@ -94,8 +94,83 @@ pub struct RawPtr {
     pub offset: i64,
 }
 
+/// Buffers whose pointers have been turned into numbers, so the number can
+/// come back as a pointer: `(nint)p`, `IntPtr` fields, `p + (long)n` --
+/// System.Reflection.Metadata keeps every metadata block's start this way.
+/// A slot holds the buffer's handle bits; the number is
+/// `1 << 61 | slot << 40 | offset`. A full table starts over at slot 1 (the
+/// oldest conversions then stop mapping back -- a far-off corner: 4095
+/// distinct buffers seen as numbers).
+#[cfg(target_has_atomic = "64")]
+mod pointer_numbers {
+    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    pub(super) const SLOTS: usize = 4096;
+    #[allow(clippy::declare_interior_mutable_const)]
+    const EMPTY: AtomicU64 = AtomicU64::new(0);
+    pub(super) static TABLE: [AtomicU64; SLOTS] = [EMPTY; SLOTS];
+    pub(super) static USED: AtomicUsize = AtomicUsize::new(1);
+
+    pub(super) fn slot_of(bits: u64) -> usize {
+        let used = USED.load(Ordering::Acquire).min(SLOTS);
+        for (k, t) in TABLE.iter().enumerate().take(used).skip(1) {
+            if t.load(Ordering::Relaxed) == bits {
+                return k;
+            }
+        }
+        let mut k = USED.fetch_add(1, Ordering::AcqRel);
+        if k >= SLOTS {
+            k = 1 + k % (SLOTS - 1);
+        }
+        TABLE[k].store(bits, Ordering::Release);
+        k
+    }
+}
+
 impl RawPtr {
     pub const NULL: RawPtr = RawPtr { buffer: Handle::NULL, offset: 0 };
+
+    /// This pointer as a number (`(long)p`): its offset when null, else a
+    /// stand-in address that is never 0, keeps the distance between two
+    /// pointers into one buffer, and [`RawPtr::from_number`] turns back.
+    pub fn to_number(&self) -> i64 {
+        if self.is_null() {
+            return self.offset;
+        }
+        #[cfg(target_has_atomic = "64")]
+        {
+            let slot = pointer_numbers::slot_of(self.buffer.to_bits()) as i64;
+            (1i64 << 61 | slot << 40).wrapping_add(self.offset)
+        }
+        #[cfg(not(target_has_atomic = "64"))]
+        {
+            let base = ((self.buffer.to_bits() as i64) & 0xFF_FFFF_FFFF) << 20 | 1 << 61;
+            base.wrapping_add(self.offset)
+        }
+    }
+
+    /// The pointer a number from [`RawPtr::to_number`] stands for.
+    pub fn from_number(n: i64) -> Option<RawPtr> {
+        #[cfg(target_has_atomic = "64")]
+        {
+            if (n >> 61) & 0b111 != 1 {
+                return None;
+            }
+            let slot = ((n >> 40) & 0x1F_FFFF) as usize;
+            if slot == 0 || slot >= pointer_numbers::SLOTS {
+                return None;
+            }
+            let bits = pointer_numbers::TABLE[slot].load(core::sync::atomic::Ordering::Acquire);
+            if bits == 0 {
+                return None;
+            }
+            Some(RawPtr { buffer: Handle::from_bits(bits), offset: n & 0xFF_FFFF_FFFF })
+        }
+        #[cfg(not(target_has_atomic = "64"))]
+        {
+            let _ = n;
+            None
+        }
+    }
 
     pub fn is_null(&self) -> bool {
         self.buffer.is_null()

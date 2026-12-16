@@ -7,6 +7,7 @@
 //! * `RustBCL.Core` — `DateOnly`, `TimeOnly`, `Version` and
 //!   `GetCustomAttribute<T>`;
 //! * `RustBCL.Immutable` — `System.Collections.Immutable`;
+//! * `RustBCL.Reflection` — the `System.Reflection` attribute enums;
 //! * `RustBCL.Annotations` — `System.ComponentModel.DataAnnotations`: the
 //!   validation attributes, `ValidationContext` and `Validator`, with .NET's
 //!   messages;
@@ -56,6 +57,12 @@ const PROJECTS: &[(&str, &str, &str, &str)] = &[
         "RUSTBCL_IMMUTABLE_DLL",
         "managed_immutable",
         "System.Collections.Immutable",
+    ),
+    (
+        "RustBCL.Reflection",
+        "RUSTBCL_REFLECTION_DLL",
+        "managed_reflection",
+        "the System.Reflection attribute enums (TypeAttributes, MethodAttributes, ...)",
     ),
     (
         "RustBCL.Core",

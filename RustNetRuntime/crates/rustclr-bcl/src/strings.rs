@@ -624,7 +624,7 @@ fn builder_handle(interp: &mut Interpreter, args: &[Value]) -> ExecResult<Handle
     arg_handle(interp, args, 0)
 }
 
-fn get_builder(interp: &mut Interpreter, args: &[Value]) -> ExecResult<String> {
+pub(crate) fn get_builder(interp: &mut Interpreter, args: &[Value]) -> ExecResult<String> {
     let this = builder_handle(interp, args)?;
     let inner = interp
         .heap.with::<ClrObject, _>(this, |o| o.fields.first().cloned()).flatten();
@@ -1051,10 +1051,13 @@ fn register_encoding(interp: &mut Interpreter) {
     const ASCII: i32 = 20127;
 
     fn encoding_instance(interp: &mut Interpreter, code_page: i32) -> ExecResult<Value> {
-        let ty = interp
+        // `Encoding.UTF8 is UTF8Encoding` holds on .NET, and
+        // System.Reflection.Metadata refuses a decoder whose encoding is not.
+        let utf8 = if code_page == UTF8 { interp.loader.registry.find_type_by_name("System.Text.UTF8Encoding") } else { None };
+        let ty = utf8.or_else(|| interp
             .loader
             .registry
-            .find_type_by_name("System.Text.Encoding")
+            .find_type_by_name("System.Text.Encoding"))
             .ok_or_else(|| {
                 ExecutionError::exception(
                     rustclr_core::ClrExceptionKind::TypeLoad,

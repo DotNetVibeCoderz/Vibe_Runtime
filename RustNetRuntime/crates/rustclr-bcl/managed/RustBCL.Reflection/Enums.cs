@@ -1,0 +1,218 @@
+// The System.Reflection enums metadata readers (System.Reflection.Metadata,
+// Roslyn) name: assembly identity, type/member attributes. Values from .NET.
+#nullable enable
+namespace System.Reflection
+{
+    public enum AssemblyContentType { Default = 0, WindowsRuntime = 1 }
+    public enum ProcessorArchitecture { None = 0, MSIL = 1, X86 = 2, IA64 = 3, Amd64 = 4, Arm = 5 }
+    [Flags]
+    public enum AssemblyNameFlags { None = 0, PublicKey = 1, Retargetable = 256, EnableJITcompileOptimizer = 16384, EnableJITcompileTracking = 32768 }
+    [Flags]
+    public enum TypeAttributes
+    {
+        VisibilityMask = 7,
+        NotPublic = 0,
+        Public = 1,
+        NestedPublic = 2,
+        NestedPrivate = 3,
+        NestedFamily = 4,
+        NestedAssembly = 5,
+        NestedFamANDAssem = 6,
+        NestedFamORAssem = 7,
+        LayoutMask = 24,
+        AutoLayout = 0,
+        SequentialLayout = 8,
+        ExplicitLayout = 16,
+        ClassSemanticsMask = 32,
+        Class = 0,
+        Interface = 32,
+        Abstract = 128,
+        Sealed = 256,
+        SpecialName = 1024,
+        Import = 4096,
+        WindowsRuntime = 16384,
+        StringFormatMask = 196608,
+        AnsiClass = 0,
+        UnicodeClass = 65536,
+        AutoClass = 131072,
+        CustomFormatClass = 196608,
+        CustomFormatMask = 12582912,
+        BeforeFieldInit = 1048576,
+        RTSpecialName = 2048,
+        HasSecurity = 262144,
+        ReservedMask = 264192,
+    }
+    [Flags]
+    public enum MethodAttributes
+    {
+        MemberAccessMask = 7,
+        PrivateScope = 0,
+        Private = 1,
+        FamANDAssem = 2,
+        Assembly = 3,
+        Family = 4,
+        FamORAssem = 5,
+        Public = 6,
+        Static = 16,
+        Final = 32,
+        Virtual = 64,
+        HideBySig = 128,
+        CheckAccessOnOverride = 512,
+        VtableLayoutMask = 256,
+        ReuseSlot = 0,
+        NewSlot = 256,
+        Abstract = 1024,
+        SpecialName = 2048,
+        PinvokeImpl = 8192,
+        UnmanagedExport = 8,
+        RTSpecialName = 4096,
+        HasSecurity = 16384,
+        RequireSecObject = 32768,
+        ReservedMask = 53248,
+    }
+    [Flags]
+    public enum FieldAttributes
+    {
+        FieldAccessMask = 7,
+        PrivateScope = 0,
+        Private = 1,
+        FamANDAssem = 2,
+        Assembly = 3,
+        Family = 4,
+        FamORAssem = 5,
+        Public = 6,
+        Static = 16,
+        InitOnly = 32,
+        Literal = 64,
+        SpecialName = 512,
+        PinvokeImpl = 8192,
+        RTSpecialName = 1024,
+        HasFieldMarshal = 4096,
+        HasDefault = 32768,
+        HasFieldRVA = 256,
+        ReservedMask = 38144,
+    }
+    [Flags]
+    public enum ParameterAttributes
+    {
+        None = 0,
+        In = 1,
+        Out = 2,
+        Lcid = 4,
+        Retval = 8,
+        Optional = 16,
+        HasDefault = 4096,
+        HasFieldMarshal = 8192,
+        Reserved3 = 16384,
+        Reserved4 = 32768,
+        ReservedMask = 61440,
+    }
+    [Flags]
+    public enum PropertyAttributes
+    {
+        None = 0,
+        SpecialName = 512,
+        RTSpecialName = 1024,
+        HasDefault = 4096,
+        Reserved2 = 8192,
+        Reserved3 = 16384,
+        Reserved4 = 32768,
+        ReservedMask = 62464,
+    }
+    [Flags]
+    public enum EventAttributes
+    {
+        None = 0,
+        SpecialName = 512,
+        RTSpecialName = 1024,
+        ReservedMask = 1024,
+    }
+    public enum MethodImplAttributes
+    {
+        CodeTypeMask = 3,
+        IL = 0,
+        Native = 1,
+        OPTIL = 2,
+        Runtime = 3,
+        ManagedMask = 4,
+        Unmanaged = 4,
+        Managed = 0,
+        ForwardRef = 16,
+        PreserveSig = 128,
+        InternalCall = 4096,
+        Synchronized = 32,
+        NoInlining = 8,
+        AggressiveInlining = 256,
+        NoOptimization = 64,
+        AggressiveOptimization = 512,
+        Async = 8192,
+        MaxMethodImplVal = 65535,
+    }
+    [Flags]
+    public enum GenericParameterAttributes
+    {
+        None = 0,
+        VarianceMask = 3,
+        Covariant = 1,
+        Contravariant = 2,
+        SpecialConstraintMask = 28,
+        ReferenceTypeConstraint = 4,
+        NotNullableValueTypeConstraint = 8,
+        DefaultConstructorConstraint = 16,
+        AllowByRefLike = 32,
+    }
+    [Flags]
+    public enum CallingConventions
+    {
+        Standard = 1,
+        VarArgs = 2,
+        Any = 3,
+        HasThis = 32,
+        ExplicitThis = 64,
+    }
+    [Flags]
+    public enum ResourceLocation
+    {
+        ContainedInAnotherAssembly = 2,
+        ContainedInManifestFile = 4,
+        Embedded = 1,
+    }
+    [Flags]
+    public enum PortableExecutableKinds
+    {
+        NotAPortableExecutableImage = 0,
+        ILOnly = 1,
+        Required32Bit = 2,
+        PE32Plus = 4,
+        Unmanaged32Bit = 8,
+        Preferred32Bit = 16,
+    }
+    public enum ImageFileMachine
+    {
+        I386 = 332,
+        IA64 = 512,
+        AMD64 = 34404,
+        ARM = 452,
+    }
+    [Flags]
+    public enum ExceptionHandlingClauseOptions
+    {
+        Clause = 0,
+        Filter = 1,
+        Finally = 2,
+        Fault = 4,
+    }
+}
+
+namespace System.Configuration.Assemblies
+{
+    public enum AssemblyHashAlgorithm
+    {
+        None = 0,
+        MD5 = 32771,
+        SHA1 = 32772,
+        SHA256 = 32780,
+        SHA384 = 32781,
+        SHA512 = 32782,
+    }
+}

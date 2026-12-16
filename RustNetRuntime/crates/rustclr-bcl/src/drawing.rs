@@ -1085,6 +1085,10 @@ fn glyphs_path(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
 fn pointer_arg(i: &mut Interpreter, a: &[Value], at: usize) -> ExecResult<Option<(Handle, usize)>> {
     match arg(i, a, at)? {
         Value::Ptr(p) if !p.is_null() && p.offset >= 0 => Ok(Some((p.buffer, p.offset as usize))),
+        Value::NativeInt(n) | Value::I64(n) if rustclr_core::RawPtr::from_number(n).is_some() => {
+            let p = rustclr_core::RawPtr::from_number(n).unwrap_or(rustclr_core::RawPtr::NULL);
+            Ok(Some((p.buffer, p.offset as usize)))
+        }
         _ => Ok(None),
     }
 }

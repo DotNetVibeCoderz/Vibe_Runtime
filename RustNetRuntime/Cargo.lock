@@ -89,6 +89,7 @@ dependencies = [
  "rustclr-hal-host",
  "rustclr-net",
  "rustclr-thread",
+ "unicode-properties",
 ]
 
 [[package]]

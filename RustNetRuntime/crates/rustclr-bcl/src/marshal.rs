@@ -222,6 +222,10 @@ fn blittable_width(sig: &rustclr_core::metadata::TypeSig) -> Option<usize> {
 fn raw_at(i: &mut Interpreter, v: &Value) -> ExecResult<(rustclr_gc::Handle, usize)> {
     match v {
         Value::Ptr(p) if !p.is_null() && p.offset >= 0 => Ok((p.buffer, p.offset as usize)),
+        Value::NativeInt(n) | Value::I64(n) if rustclr_core::RawPtr::from_number(*n).is_some() => {
+            let p = rustclr_core::RawPtr::from_number(*n).unwrap_or(rustclr_core::RawPtr::NULL);
+            Ok((p.buffer, p.offset as usize))
+        }
         Value::Ref(r) => {
             let inner = i.load_indirect_public(r.clone())?;
             raw_at(i, &inner)

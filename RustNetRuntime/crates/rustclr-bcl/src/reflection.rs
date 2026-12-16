@@ -2045,8 +2045,16 @@ fn register_assembly(interp: &mut Interpreter) {
     // assemblies it has and any registered search path; then (and without
     // `std`, only) the host is asked for the bytes ([`Host::assembly_bytes`]),
     // which is how an embedder with its own file system serves it.
+    // `Assembly.Load(byte[] rawAssembly[, byte[] rawSymbolStore])`: an image
+    // in memory, such as one a compiler running here just emitted.
+    for member in ["Load(byte[])", "Load(byte[],byte[])", "Load/2"] {
+        interp.register_native(key(assembly_type, member), |i, a| load_raw(i, a).map(Some));
+    }
     for member in ["Load(string)", "Load/1", "LoadFrom(string)"] {
         interp.register_native(key(assembly_type, member), |i, a| {
+            if raw_image(i, a).is_some() {
+                return load_raw(i, a).map(Some);
+            }
             let name = arg_string_or_empty(i, a, 0)?;
             let simple = {
                 let s = name.split(',').next().unwrap_or("").trim();
@@ -2184,4 +2192,29 @@ fn value_array(interp: &mut Interpreter, values: Vec<Value>) -> Value {
         }
     });
     Value::Obj(array)
+}
+
+/// The bytes of a `byte[]` first argument.
+fn raw_image(i: &Interpreter, a: &[Value]) -> Option<Vec<u8>> {
+    let h = a.first()?.as_handle().filter(|h| !h.is_null())?;
+    i.heap
+        .with::<rustclr_core::ClrArray, _>(h, |arr| match &arr.storage {
+            rustclr_core::ArrayStorage::U8(b) => Some(b.clone()),
+            _ => None,
+        })
+        .flatten()
+}
+
+fn load_raw(i: &mut Interpreter, a: &[Value]) -> ExecResult<Value> {
+    let bytes = raw_image(i, a).ok_or_else(|| {
+        ExecutionError::exception(ClrExceptionKind::ArgumentNull, "Value cannot be null. (Parameter 'rawAssembly')")
+    })?;
+    let image = rustclr_core::metadata::Image::from_bytes(bytes).map_err(|e| {
+        ExecutionError::exception(
+            ClrExceptionKind::Managed("System.BadImageFormatException".into()),
+            format!("Bad IL format: not a .NET assembly ({e})"),
+        )
+    })?;
+    let id = i.loader.load_image(image)?;
+    Ok(new_assembly(i, "Assembly", id))
 }

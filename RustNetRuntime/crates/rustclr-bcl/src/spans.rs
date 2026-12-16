@@ -103,6 +103,23 @@ pub fn register(interp: &mut Interpreter) {
             }
         });
 
+        // `fixed (T* p = span)`: a managed pointer to the first element, which
+        // the caller converts to a pointer. An empty span pins to null.
+        interp.register_native(key(name, "GetPinnableReference()"), |i, a| {
+            let (source, start, length) = window_of(i, a, 0)?;
+            if length == 0 {
+                return Ok(Some(Value::NativeInt(0)));
+            }
+            Ok(Some(match source {
+                Source::Array(array) => Value::Ref(ByRef::ArrayElement { array, index: start as u32 }),
+                Source::Raw { buffer, .. } => Value::Ptr(RawPtr { buffer, offset: start as i64 }),
+                Source::Text(units) => {
+                    let text = String::from_utf16_lossy(&units[start as usize..(start + length) as usize]);
+                    let chars = crate::support::char_array(i, &text);
+                    Value::Ref(ByRef::ArrayElement { array: chars, index: 0 })
+                }
+            }))
+        });
         interp.register_native(key(name, "get_Length()"), |i, a| {
             let (_, _, length) = window_of(i, a, 0)?;
             Ok(Some(Value::I32(length)))
@@ -259,6 +276,24 @@ pub fn register(interp: &mut Interpreter) {
         });
     }
 
+    // `memory.Equals(other)`: the same source, start and length (.NET
+    // compares the object reference, not the elements).
+    for name in [MEMORY, READONLY_MEMORY] {
+        for member in ["Equals/1", "Equals(object)"] {
+            interp.register_native(key(name, member), |i, a| {
+                let (s1, st1, l1) = window_of(i, a, 0)?;
+                let (s2, st2, l2) = window_of(i, a, 1)?;
+                let same = match (&s1, &s2) {
+                    (Source::Array(x), Source::Array(y)) => x == y,
+                    (Source::Raw { buffer: x, .. }, Source::Raw { buffer: y, .. }) => x == y,
+                    (Source::Text(x), Source::Text(y)) => x == y,
+                    _ => false,
+                };
+                Ok(Some(Value::I32((same && st1 == st2 && l1 == l2) as i32)))
+            });
+        }
+    }
+
     // `Memory<T>` and its span are the same window, so this is the identity.
     for name in [MEMORY, READONLY_MEMORY] {
         for member in ["get_Span()", "get_Memory()"] {
@@ -365,7 +400,56 @@ fn searched(i: &mut Interpreter, v: &Value) -> Option<Vec<Value>> {
     }
 }
 
+/// `IndexOf` / `LastIndexOf` / `Contains` / `Count` of one byte or char in a
+/// span over a byte or char array or a string, without turning every element
+/// into a `Value`: System.Reflection.Metadata looks for the NUL ending each
+/// name in a metadata heap of megabytes this way (45 % of a Roslyn compile).
+fn search_scalar(i: &mut Interpreter, a: &[Value], what: Search) -> ExecResult<Option<i32>> {
+    if a.len() != 2 || !matches!(what, Search::First | Search::Last | Search::Contains | Search::Count) {
+        return Ok(None);
+    }
+    let needle = match arg(i, a, 1)? {
+        Value::I32(n) => n as i64,
+        Value::I64(n) => n,
+        _ => return Ok(None),
+    };
+    let (source, start, length) = window_of(i, a, 0)?;
+    let (s, n) = (start.max(0) as usize, length.max(0) as usize);
+    fn answer<T: Copy + PartialEq>(items: &[T], wanted: T, what: Search) -> i32 {
+        match what {
+            Search::First => items.iter().position(|x| *x == wanted).map_or(-1, |p| p as i32),
+            Search::Last => items.iter().rposition(|x| *x == wanted).map_or(-1, |p| p as i32),
+            Search::Contains => items.contains(&wanted) as i32,
+            _ => items.iter().filter(|x| **x == wanted).count() as i32,
+        }
+    }
+    let found = match source {
+        Source::Text(units) => {
+            let end = (s + n).min(units.len());
+            Some(answer(&units[s.min(end)..end], needle as u16, what))
+        }
+        Source::Array(h) | Source::Raw { buffer: h, width: 1 } if !h.is_null() => i
+            .heap
+            .with::<ClrArray, _>(h, |arr| {
+                let range = |len: usize| s.min(len)..(s + n).min(len);
+                match &arr.storage {
+                    rustclr_core::ArrayStorage::U8(v) => Some(answer(&v[range(v.len())], needle as u8, what)),
+                    rustclr_core::ArrayStorage::I8(v) => Some(answer(&v[range(v.len())], needle as i8, what)),
+                    rustclr_core::ArrayStorage::Char(v) | rustclr_core::ArrayStorage::U16(v) => Some(answer(&v[range(v.len())], needle as u16, what)),
+                    rustclr_core::ArrayStorage::I32(v) => Some(answer(&v[range(v.len())], needle as i32, what)),
+                    _ => None,
+                }
+            })
+            .flatten(),
+        _ => None,
+    };
+    Ok(found)
+}
+
 fn search(i: &mut Interpreter, a: &[Value], what: Search) -> ExecResult<Option<Value>> {
+    if let Some(found) = search_scalar(i, a, what)? {
+        return Ok(Some(Value::I32(found)));
+    }
     let (subject, needle) = (arg(i, a, 0)?, arg(i, a, 1)?);
     let compare = if a.len() > 2 {
         let third = arg(i, a, 2)?;
@@ -663,6 +747,11 @@ pub(crate) fn new_window(
     set_field(interp, window, LENGTH, Value::I32(length));
     set_field(interp, window, WIDTH, Value::I32(0));
     Ok(window)
+}
+
+/// Marks a window as one over raw memory with elements `width` bytes wide.
+pub(crate) fn set_window_width(interp: &mut Interpreter, window: Handle, width: i32) {
+    set_field(interp, window, WIDTH, Value::I32(width));
 }
 
 /// A window onto raw memory: start is in bytes and `width` is the element size.

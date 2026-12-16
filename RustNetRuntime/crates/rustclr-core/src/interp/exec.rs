@@ -451,6 +451,9 @@ impl Interpreter {
                 // A raw pointer is byte-addressed; a managed one is a path.
                 let v = match addr {
                     Value::Ptr(p) => self.load_through_pointer(p, ins.op)?,
+                    Value::NativeInt(n) | Value::I64(n) if RawPtr::from_number(n).is_some() => {
+                        self.load_through_pointer(RawPtr::from_number(n).unwrap_or(RawPtr::NULL), ins.op)?
+                    }
                     other => {
                         let r = other.as_byref().ok_or_else(ExecutionError::null_reference)?;
                         self.load_indirect(r)?
@@ -465,6 +468,9 @@ impl Interpreter {
                 let narrowed = self.narrow_for_stind(ins.op, value);
                 match addr {
                     Value::Ptr(p) => self.store_through_pointer(p, narrowed, ins.op)?,
+                    Value::NativeInt(n) | Value::I64(n) if RawPtr::from_number(n).is_some() => {
+                        self.store_through_pointer(RawPtr::from_number(n).unwrap_or(RawPtr::NULL), narrowed, ins.op)?
+                    }
                     other => {
                         let r = other.as_byref().ok_or_else(ExecutionError::null_reference)?;
                         self.store_indirect(r, narrowed)?;
@@ -1388,15 +1394,33 @@ impl Interpreter {
         // An instance method of a struct — every async state machine's
         // `MoveNext` — receives `this` as a managed pointer, so the
         // construction is read from the struct it points at.
-        let receiver = match self.frame_ref().args.first()?.clone() {
-            Value::Obj(h) if !h.is_null() => self.type_of(h)?,
-            Value::Struct(s) => s.type_id,
-            Value::Ref(r) => match self.load_indirect(r).ok()? {
-                Value::Struct(s) => s.type_id,
-                Value::Obj(h) if !h.is_null() => self.type_of(h)?,
-                _ => return None,
+        // The construction the call site named, when it is one of the method's
+        // own declaring type: what a struct constructor called as `ldloca;
+        // call SegmentedArray<int>::.ctor` has to go by, because the local it
+        // initialises holds no struct of that construction yet (`new T[n]`
+        // inside it made an `object[]`, and ints stored there were lost).
+        let named = self.frame_ref().construction.filter(|c| {
+            let ty = self.loader.registry.ty(*c);
+            *c == declaring || ty.generic_definition == Some(declaring)
+        });
+        let receiver = match self.frame_ref().args.first().cloned() {
+            Some(Value::Obj(h)) if !h.is_null() => self.type_of(h),
+            Some(Value::Struct(s)) => Some(s.type_id),
+            Some(Value::Ref(r)) => match self.load_indirect(r).ok() {
+                Some(Value::Struct(s)) => Some(s.type_id),
+                Some(Value::Obj(h)) if !h.is_null() => self.type_of(h),
+                _ => None,
             },
-            _ => return None,
+            _ => None,
+        };
+        let receiver = match (receiver, named) {
+            // A struct of the open definition (a zeroed local) says nothing.
+            (Some(r), Some(c)) if r == declaring || self.loader.registry.ty(r).generic_args.is_empty() && r != c => {
+                return self.loader.registry.ty(c).generic_args.get(index as usize).copied();
+            }
+            (Some(r), _) => r,
+            (None, Some(c)) => return self.loader.registry.ty(c).generic_args.get(index as usize).copied(),
+            (None, None) => return None,
         };
         // The receiver may be a subclass of the construction: `C :
         // B<string>` calling `B<T>.Init`. The arguments belong to the
@@ -3010,8 +3034,23 @@ impl Interpreter {
         if i < 0 || i as usize >= len {
             return Err(ExecutionError::index_out_of_range(i, len));
         }
-        self.heap.with::<ClrArray, _>(h, |a| a.storage.get(i as usize)).flatten()
-            .ok_or_else(|| ExecutionError::index_out_of_range(i, len))
+        let (v, element) = self
+            .heap
+            .with::<ClrArray, _>(h, |a| (a.storage.get(i as usize), a.element_type))
+            .ok_or_else(|| ExecutionError::index_out_of_range(i, len))?;
+        let v = v.ok_or_else(|| ExecutionError::index_out_of_range(i, len))?;
+        // A struct array's slots start as a placeholder `I32(0)` and become
+        // struct values when first written (or taken by address); `ldelem`
+        // of one never written is the struct's zero value -- `(h, e) =
+        // table[i]` on a fresh `(int, T)[]` (Roslyn's TextKeyedCache) read a
+        // field of the placeholder and threw NullReferenceException.
+        if matches!(v, Value::Null | Value::I32(0)) && element != TypeId::INVALID {
+            let ty = self.loader.registry.ty(element);
+            if ty.kind.is_value_like() && ty.primitive.is_none() {
+                return Ok(self.zero_of(element));
+            }
+        }
+        Ok(v)
     }
 
     fn store_element(&mut self, array: &Value, index: &Value, value: Value) -> ExecResult<()> {

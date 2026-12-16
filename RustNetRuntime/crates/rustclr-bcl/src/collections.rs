@@ -745,7 +745,14 @@ pub(crate) fn is_collection(interp: &Interpreter, h: Handle) -> bool {
     registry.base_chain(ty).into_iter().any(|t| {
         let info = registry.ty(t);
         (info.namespace == GENERIC
-            && matches!(info.name.as_str(), "List`1" | "Queue`1" | "Stack`1" | "HashSet`1" | "Dictionary`2" | "SortedDictionary`2"))
+            && matches!(
+                info.name.as_str(),
+                "List`1" | "Queue`1" | "Stack`1" | "HashSet`1" | "Dictionary`2" | "SortedDictionary`2"
+                    | "Dictionary`2+KeyCollection" | "Dictionary`2+ValueCollection"
+            ))
+            // A framework type RustBCL enumerates natively (`dict.Keys` passed
+            // to `new HashSet<T>(...)`: Roslyn's optimizer).
+            || interp.has_native(&format!("{}::GetEnumerator()", info.full_name()))
             // An iterator method's object implements it explicitly, under the
             // interface's name.
             || info.methods.iter().any(|m| {
@@ -2042,24 +2049,47 @@ pub(crate) fn find_get_hash_code(interp: &Interpreter, type_id: TypeId) -> Optio
 pub(crate) fn find_equals(interp: &Interpreter, type_id: TypeId) -> Option<MethodId> {
     use rustclr_core::metadata::TypeSig;
     let mut typed = None;
+    let mut object = None;
+    let open = interp.loader.registry.ty(type_id).generic_definition;
     for t in interp.loader.registry.base_chain(type_id) {
         for m in &interp.loader.registry.ty(t).methods {
             let info = interp.loader.registry.method(*m);
-            let is_equals = info.name == "Equals" && info.signature.params.len() == 1;
+            // `bool IEquatable<K>.Equals(K)` implemented explicitly has the
+            // interface in its name.
+            let explicit = info.name.starts_with("System.IEquatable<") && info.name.ends_with(">.Equals");
+            let is_equals = (info.name == "Equals" || explicit) && info.signature.params.len() == 1;
             if !is_equals || info.is_static() || !matches!(info.kind, MethodKind::Il(_)) {
                 continue;
             }
             match info.signature.params[0].unwrap_modifiers() {
-                TypeSig::Object => return Some(*m),
-                // `Equals(string)` on another type is an ordinary method.
-                TypeSig::Class(_) | TypeSig::ValueType(_) | TypeSig::GenericInst { .. } if t == type_id => {
+                // `IEquatable<T>.Equals(T)` of the type itself wins, as with
+                // .NET's EqualityComparer<T>.Default: a struct may implement
+                // only that and throw from `Equals(object)` (Roslyn's
+                // BinderCacheKey does).
+                TypeSig::ValueType(tok) | TypeSig::Class(tok) | TypeSig::GenericInst { definition: tok, .. } if t == type_id || Some(t) == open => {
+                    // A struct nested in a generic class (Roslyn's
+                    // VariableIdentifier) names itself as a generic instance
+                    // of its own definition.
+                    let own = interp
+                        .loader
+                        .assembly_opt(info.assembly)
+                        .and_then(|a| interp.loader.resolve_type_token(a, *tok))
+                        .is_some_and(|p| p == type_id || Some(p) == open);
+                    if own {
+                        return Some(*m);
+                    }
                     typed = typed.or(Some(*m))
                 }
+                TypeSig::Object => {
+                    object = object.or(Some(*m));
+                }
+                // `Equals(string)` on another type is an ordinary method.
+
                 _ => {}
             }
         }
     }
-    typed
+    object.or(typed)
 }
 
 /// `IComparable.CompareTo(object)` with a framework value as the receiver:

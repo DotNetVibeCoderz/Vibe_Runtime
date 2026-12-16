@@ -166,6 +166,7 @@ pub mod paths;
 pub mod files;
 pub mod support;
 mod gaps;
+mod compiler;
 mod emit;
 
 use rustclr_core::Interpreter;
@@ -214,6 +215,7 @@ pub fn install(interp: &mut Interpreter) {
     intrinsics::register(interp);
     // Members a UI toolkit (Avalonia) needed; last among the general sets.
     gaps::register(interp);
+    compiler::register(interp);
     emit::register(interp);
     // System.Net.Sockets: natives over Host::socket, so they are bound on
     // every tier that has the feature; a host without a network answers
@@ -247,6 +249,12 @@ pub static CONCURRENT: &[u8] = include_bytes!(env!("RUSTBCL_CONCURRENT_DLL"));
 /// `managed/RustBCL.Immutable`.
 #[cfg(managed_immutable)]
 pub static IMMUTABLE: &[u8] = include_bytes!(env!("RUSTBCL_IMMUTABLE_DLL"));
+
+/// `RustBCL.Reflection.dll`: the `System.Reflection` attribute enums
+/// (`TypeAttributes`, `MethodAttributes`, ...), in C#. See
+/// `managed/RustBCL.Reflection`.
+#[cfg(managed_reflection)]
+pub static REFLECTION: &[u8] = include_bytes!(env!("RUSTBCL_REFLECTION_DLL"));
 
 /// `RustBCL.IO.dll`: the `System.IO` streams, in C#. See `managed/RustBCL.IO`.
 #[cfg(managed_io)]
@@ -310,6 +318,10 @@ pub fn offer_managed(interp: &mut Interpreter) {
     if let Err(e) = interp.loader.offer_framework_assembly(IMMUTABLE) {
         panic!("RustBCL.Immutable cannot be offered: {e}");
     }
+    #[cfg(managed_reflection)]
+    if let Err(e) = interp.loader.offer_framework_assembly(REFLECTION) {
+        panic!("RustBCL.Reflection cannot be offered: {e}");
+    }
     #[cfg(managed_io)]
     if let Err(e) = interp.loader.offer_framework_assembly(IO) {
         panic!("RustBCL.IO cannot be offered: {e}");
@@ -361,7 +373,7 @@ pub fn offer_managed(interp: &mut Interpreter) {
     if let Err(e) = interp.loader.offer_framework_assembly(OBJECT_MODEL) {
         panic!("RustBCL.ObjectModel cannot be offered: {e}");
     }
-    #[cfg(not(any(managed_bcl, managed_immutable, managed_io, managed_objectmodel, managed_annotations, managed_core, managed_net, managed_security, managed_drawing, managed_skia, managed_framework)))]
+    #[cfg(not(any(managed_bcl, managed_immutable, managed_io, managed_objectmodel, managed_annotations, managed_core, managed_net, managed_security, managed_drawing, managed_skia, managed_framework, managed_reflection)))]
     let _ = interp;
 }
 

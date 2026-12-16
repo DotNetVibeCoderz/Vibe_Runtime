@@ -173,6 +173,22 @@ fn register_filters(interp: &mut Interpreter) {
         Ok(Some(new_list(i, out)))
     });
 
+    // `SelectMany(source, collectionSelector, resultSelector)`: what a query
+    // with two `from` clauses compiles to.
+    interp.register_native(key("SelectMany/3"), |i, a| {
+        let items = source(i, a, 0);
+        let selector = a.get(1).cloned().unwrap_or(Value::Null);
+        let result = a.get(2).cloned().unwrap_or(Value::Null);
+        let mut out = Vec::new();
+        for item in items {
+            let inner = call(i, &selector, &[item.clone()])?;
+            for element in sequence_values(i, &inner) {
+                out.push(call(i, &result, &[item.clone(), element])?);
+            }
+        }
+        Ok(Some(new_list(i, out)))
+    });
+
     interp.register_native(key("Take/2"), |i, a| {
         let items = source(i, a, 0);
         let count = arg_i32(i, a, 1)?.max(0) as usize;

@@ -402,10 +402,10 @@ pub struct TypeRegistry {
 }
 
 /// Room for the types the loader registers natively before any assembly
-/// (257 today), plus three. Reserved up front: a `Vec` that grows past a
+/// (263 today), plus one. Reserved up front: a `Vec` that grows past a
 /// power of two doubles, and at 288 bytes a type, crossing 256 cost a board
 /// 73 KB of peak heap for three new exception types.
-const NATIVE_TYPES_RESERVED: usize = 260;
+const NATIVE_TYPES_RESERVED: usize = 264;
 
 impl TypeRegistry {
     pub fn new() -> Self {

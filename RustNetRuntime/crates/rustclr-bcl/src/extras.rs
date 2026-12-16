@@ -1001,6 +1001,7 @@ fn fill_value_statics(interp: &mut Interpreter) {
         ("System.Diagnostics.Stopwatch", "IsHighResolution", Value::I32(1)),
         ("System.IntPtr", "Zero", Value::NativeInt(0)),
         ("System.UIntPtr", "Zero", Value::NativeInt(0)),
+        ("System.BitConverter", "IsLittleEndian", Value::I32(cfg!(target_endian = "little") as i32)),
         // `Path.Combine` here always joins with '/', which every host (and
         // Windows) accepts, so that is the separator it reports.
         ("System.IO.Path", "DirectorySeparatorChar", Value::I32('/' as i32)),

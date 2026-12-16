@@ -27,6 +27,11 @@ pub(crate) fn register(interp: &mut Interpreter) {
     for ty in ["MemberInfo", "MethodBase", "MethodInfo", "ConstructorInfo", "FieldInfo"] {
         interp.register_native(Box::leak(format!("System.Reflection.{ty}::.ctor()").into_boxed_str()), |_, _| Ok(None));
     }
+    // Abstract framework bases user code (Roslyn among others) derives from:
+    // their constructors set nothing the runtime keeps.
+    for ty in ["System.StringComparer"] {
+        interp.register_native(Box::leak(format!("{ty}::.ctor()").into_boxed_str()), |_, _| Ok(None));
+    }
 }
 
 /// Whether `h` is a `DynamicMethod` (or derives from one).

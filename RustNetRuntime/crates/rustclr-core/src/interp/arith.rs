@@ -667,16 +667,10 @@ fn to_i64(v: &Value) -> i64 {
     }
 }
 
-/// A raw pointer seen as a number (`(long)p`, `p == IntPtr.Zero`): its
-/// offset when it is null, else a stand-in address that is never 0 and keeps
-/// the distance between two pointers into the same buffer. It cannot be
-/// turned back into a pointer.
+/// A raw pointer seen as a number (`(long)p`, `p == IntPtr.Zero`); see
+/// [`RawPtr::to_number`], which can be turned back.
 fn pointer_bits(p: &RawPtr) -> i64 {
-    if p.is_null() {
-        return p.offset;
-    }
-    let base = ((p.buffer.to_bits() as i64) & 0xFF_FFFF_FFFF) << 20 | 1 << 61;
-    base.wrapping_add(p.offset)
+    p.to_number()
 }
 
 fn to_u64(v: &Value) -> u64 {
