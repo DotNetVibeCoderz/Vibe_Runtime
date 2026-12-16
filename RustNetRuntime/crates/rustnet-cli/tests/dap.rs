@@ -370,3 +370,144 @@ fn the_whole_conformance_fixture_runs_under_the_adapter() {
     }
     panic!("the program never terminated:\n{printed}");
 }
+
+const DEBUGGING: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../tests/fixtures/Debugging/bin/Release/net10.0/Debugging.dll"
+);
+const DEBUGGING_SOURCE: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/Debugging/Program.cs");
+
+fn debugging_line(marker: &str) -> u32 {
+    std::fs::read_to_string(DEBUGGING_SOURCE)
+        .unwrap()
+        .lines()
+        .position(|l| l.contains(marker))
+        .unwrap_or_else(|| panic!("the fixture has `{marker}`")) as u32
+        + 1
+}
+
+/// The first `"variablesReference":N` after `"name":"<name>"` in an answer.
+fn reference_of(answer: &str, name: &str) -> i64 {
+    let at = answer.find(&format!(r#""name":"{name}""#)).unwrap_or_else(|| panic!("no `{name}` in {answer}"));
+    // the entry's own fields come before the next entry's name
+    let entry_end = answer[at + 1..].find(r#""name":"#).map_or(answer.len(), |e| at + 1 + e);
+    let entry = &answer[at..entry_end];
+    let r = entry.find(r#""variablesReference":"#).unwrap_or_else(|| panic!("no reference in {entry}"));
+    entry[r + 21..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap()
+}
+
+fn debugging_session(lines: &[u32]) -> Option<Session> {
+    let mut session = Session::start_on(DEBUGGING)?;
+    session.request("initialize", r#"{"adapterID":"rustnet"}"#);
+    let init = session.read_until(r#""command":"initialize""#).expect("initialize");
+    assert!(init.contains("supportsEvaluateForHovers"), "{init}");
+    session.read_until(r#""event":"initialized""#).expect("initialized");
+    let points: Vec<String> = lines.iter().map(|l| format!(r#"{{"line":{l}}}"#)).collect();
+    session.request(
+        "setBreakpoints",
+        &format!(
+            r#"{{"source":{{"path":"{}"}},"breakpoints":[{}]}}"#,
+            DEBUGGING_SOURCE.replace('\\', "\\\\"),
+            points.join(",")
+        ),
+    );
+    let set = session.read_until(r#""command":"setBreakpoints""#).expect("answered");
+    assert!(!set.contains(r#""verified":false"#), "{set}");
+    session.request("configurationDone", "{}");
+    Some(session)
+}
+
+#[test]
+fn objects_open_and_expressions_evaluate() {
+    let Some(mut session) = debugging_session(&[debugging_line("BREAK-GROW")]) else { return };
+    session.read_until(r#""event":"stopped""#).expect("stopped in Grow");
+
+    // Grow(Plant plant, int by): `plant` opens into its fields, the
+    // auto-property under its own name, bool and char as such.
+    session.request("variables", r#"{"variablesReference":1}"#);
+    let args = session.read_until(r#""command":"variables""#).unwrap();
+    assert!(args.contains(r#""value":"{Plant}""#), "{args}");
+    let plant = reference_of(&args, "plant");
+    assert!(plant > 0, "an object must be openable: {args}");
+
+    session.request("variables", &format!(r#"{{"variablesReference":{plant}}}"#));
+    let fields = session.read_until(r#""command":"variables""#).unwrap();
+    for expected in [
+        r#""name":"Name","type":"String","value":"\"Anggrek\"""#,
+        r#""name":"Height","value":"25""#,
+        r#""name":"Flowering","value":"true""#,
+        r#""name":"Grade","value":"'A'""#,
+        r#""name":"Place","type":"Spot","value":"{Spot}""#,
+    ] {
+        assert!(fields.contains(expected), "missing {expected} in {fields}");
+    }
+
+    // a struct opens too, and a reference chain: Neighbour.Leaves[2]
+    let place = reference_of(&fields, "Place");
+    session.request("variables", &format!(r#"{{"variablesReference":{place}}}"#));
+    let spot = session.read_until(r#""command":"variables""#).unwrap();
+    assert!(spot.contains(r#""name":"Y","value":"7""#), "{spot}");
+
+    for (expression, result) in [
+        ("plant.Neighbour.Name", r#"\"Pakis\""#),
+        ("plant.Neighbour.Leaves[2]", "8"),
+        ("plant.Neighbour.Leaves.Length", "3"),
+        ("plant.Place.X", "2"),
+        ("by", "5"),
+    ] {
+        session.request("evaluate", &format!(r#"{{"expression":"{expression}","frameId":0,"context":"watch"}}"#));
+        let answer = session.read_until(r#""command":"evaluate""#).unwrap();
+        assert!(answer.contains(&format!(r#""result":"{result}""#)), "{expression}: {answer}");
+    }
+    // a wrong name says so instead of answering
+    session.request("evaluate", r#"{"expression":"plant.Nope","frameId":0}"#);
+    let answer = session.read_until(r#""command":"evaluate""#).unwrap();
+    assert!(answer.contains(r#""success":false"#) && answer.contains("Nope"), "{answer}");
+
+    // the caller's frame: Main's locals, the array opens into elements
+    session.request("evaluate", r#"{"expression":"fern.Leaves","frameId":1}"#);
+    let answer = session.read_until(r#""command":"evaluate""#).unwrap();
+    assert!(answer.contains(r#""result":"Int32[3]""#), "{answer}");
+    let leaves = reference_of(&answer.replace(r#""result""#, r#""name":"x","result""#), "x");
+    session.request("variables", &format!(r#"{{"variablesReference":{leaves}}}"#));
+    let items = session.read_until(r#""command":"variables""#).unwrap();
+    assert!(items.contains(r#""name":"[1]","value":"5""#), "{items}");
+
+    session.request("continue", r#"{"threadId":1}"#);
+    session.read_until(r#""event":"terminated""#).expect("ran to the end");
+}
+
+#[test]
+fn a_breakpoint_on_another_thread_stops_that_thread() {
+    let Some(mut session) = debugging_session(&[debugging_line("BREAK-WORKER")]) else { return };
+    let stopped = session.read_until(r#""event":"stopped""#).expect("stopped in the worker");
+    assert!(stopped.contains(r#""reason":"breakpoint""#), "{stopped}");
+    let at = stopped.find(r#""threadId":"#).unwrap();
+    let thread: i64 = stopped[at + 11..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap();
+    assert!(thread > 1, "the worker must be reported as its own thread: {stopped}");
+
+    session.request("threads", "{}");
+    let threads = session.read_until(r#""command":"threads""#).unwrap();
+    assert!(threads.contains(r#""name":"main""#) && threads.contains(&format!(r#""id":{thread}"#)), "{threads}");
+
+    session.request("stackTrace", &format!(r#"{{"threadId":{thread}}}"#));
+    let stack = session.read_until(r#""command":"stackTrace""#).unwrap();
+    assert!(stack.contains("Worker"), "{stack}");
+    session.request("evaluate", r#"{"expression":"rounds","frameId":0}"#);
+    let answer = session.read_until(r#""command":"evaluate""#).unwrap();
+    assert!(answer.contains(r#""result":"3""#), "{answer}");
+
+    // the breakpoint is in a loop: three stops, i = 0, 1, 2, then the end
+    for i in 0..3 {
+        session.request("evaluate", r#"{"expression":"i","frameId":0}"#);
+        let answer = session.read_until(r#""command":"evaluate""#).unwrap();
+        assert!(answer.contains(&format!(r#""result":"{i}""#)), "round {i}: {answer}");
+        session.request("continue", &format!(r#"{{"threadId":{thread}}}"#));
+        if i < 2 {
+            session.read_until(r#""event":"stopped""#).expect("stopped again");
+        }
+    }
+    let rest = session.read_until(r#""event":"terminated""#).expect("ran to the end");
+    let _ = rest;
+}

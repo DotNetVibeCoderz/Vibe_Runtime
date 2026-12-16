@@ -28,8 +28,6 @@ use crate::value::Value;
 use alloc::boxed::Box;
 use alloc::collections::BTreeSet;
 use alloc::string::String;
-// Only the std-side scripted debugger keeps a log.
-#[cfg(feature = "std")]
 use alloc::vec::Vec;
 
 /// Somewhere a program can be stopped: an instruction of a method.
@@ -147,6 +145,263 @@ pub struct DebugFrame<'a> {
 /// saying so in the signature is what makes that safe rather than incidental.
 pub struct DebugControl<'a> {
     pub breakpoints: &'a mut Breakpoints,
+    /// Reads the heap and the type registry, to look inside what the frames'
+    /// values point at.
+    pub inspect: Inspector<'a>,
+}
+
+/// Looks inside values while the program is stopped: an object's fields, an
+/// array's elements, a string's text, a boxed or struct value.
+///
+/// Read-only, and it runs no managed code: a property is shown only through
+/// its backing field, and nothing a getter would compute.
+#[derive(Clone, Copy)]
+pub struct Inspector<'a> {
+    pub heap: &'a rustclr_gc::SharedHeap,
+    pub registry: &'a crate::types::TypeRegistry,
+}
+
+/// A value as a debugger shows it.
+pub struct Described {
+    /// The value in one line: `42`, `"text"`, `{Point}`, `Int32[3]`.
+    pub text: String,
+    /// The type's name, when known.
+    pub type_name: String,
+    /// What it holds, for an editor to expand: fields, elements.
+    pub children: Vec<(String, Value)>,
+}
+
+/// How a primitive-typed slot reads (a bool and a char are `I32` on the
+/// evaluation stack).
+#[derive(Clone, Copy, PartialEq)]
+enum Shown {
+    Plain,
+    Bool,
+    Char,
+}
+
+/// The most elements of an array an editor is handed at once.
+pub const MAX_ELEMENTS: usize = 200;
+
+impl<'a> Inspector<'a> {
+    /// A type, if the id names one (a field whose type was never loaded
+    /// carries a placeholder id).
+    fn ty(&self, ty: crate::types::TypeId) -> Option<&crate::types::RuntimeType> {
+        (ty.index() < self.registry.type_count()).then(|| self.registry.ty(ty))
+    }
+
+    fn type_name(&self, ty: crate::types::TypeId) -> String {
+        let Some(t) = self.ty(ty) else { return String::new() };
+        // A generic's arity marker (`List`1`) is noise to a reader.
+        String::from(t.name.split('`').next().unwrap_or(&t.name))
+    }
+
+    fn shown(&self, ty: crate::types::TypeId) -> Shown {
+        match self.ty(ty).and_then(|t| t.primitive) {
+            Some(crate::types::Primitive::Boolean) => Shown::Bool,
+            Some(crate::types::Primitive::Char) => Shown::Char,
+            _ => Shown::Plain,
+        }
+    }
+
+    /// `value`, described.
+    pub fn describe(&self, value: &Value) -> Described {
+        self.describe_as(value, Shown::Plain)
+    }
+
+    /// `value` read as a slot of type `ty` (a field's, an element's).
+    pub fn describe_typed(&self, value: &Value, ty: crate::types::TypeId) -> Described {
+        self.describe_as(value, self.shown(ty))
+    }
+
+    fn scalar(value: &Value, shown: Shown) -> Option<String> {
+        Some(match (value, shown) {
+            (Value::Null, _) => String::from("null"),
+            (Value::I32(v), Shown::Bool) => String::from(if *v != 0 { "true" } else { "false" }),
+            (Value::I32(v), Shown::Char) => match char::from_u32(*v as u32) {
+                Some(c) if !c.is_control() => alloc::format!("'{c}'"),
+                _ => alloc::format!("'\\u{:04x}'", *v as u32),
+            },
+            (Value::I32(v), _) => alloc::format!("{v}"),
+            (Value::I64(v), _) | (Value::NativeInt(v), _) => alloc::format!("{v}"),
+            (Value::F(v), _) => alloc::format!("{v}"),
+            _ => return None,
+        })
+    }
+
+    fn describe_as(&self, value: &Value, shown: Shown) -> Described {
+        let plain = |text: String| Described { text, type_name: String::new(), children: Vec::new() };
+        if let Some(text) = Self::scalar(value, shown) {
+            return plain(text);
+        }
+        match value {
+            Value::Struct(s) => {
+                let name = self.type_name(s.type_id);
+                Described { text: alloc::format!("{{{name}}}"), type_name: name, children: self.fields_of(s.type_id, &s.fields) }
+            }
+            Value::Obj(handle) => self.describe_object(*handle),
+            Value::FnPtr(m) => plain(alloc::format!("&{}", self.registry.method(*m).qualified_name)),
+            other => plain(alloc::format!("{other:?}")),
+        }
+    }
+
+    /// The instance fields of a type over `values` (slot order), named as the
+    /// source wrote them: `<Name>k__BackingField` reads `Name`.
+    fn fields_of(&self, ty: crate::types::TypeId, values: &[Value]) -> Vec<(String, Value)> {
+        let Some(t) = self.ty(ty) else { return Vec::new() };
+        t.instance_fields
+            .iter()
+            .filter_map(|f| {
+                let field = self.registry.field(*f);
+                let value = values.get(field.slot as usize)?.clone();
+                Some((source_name(&field.name), value))
+            })
+            .collect()
+    }
+
+    fn describe_object(&self, handle: rustclr_gc::Handle) -> Described {
+        use crate::objects::{ClrArray, ClrBox, ClrDelegate, ClrException, ClrObject, ClrString};
+        if let Some(text) = self.heap.with::<ClrString, _>(handle, |s| String::from_utf16_lossy(&s.units)) {
+            let mut quoted = String::from("\"");
+            for c in text.chars() {
+                match c {
+                    '"' => quoted.push_str("\\\""),
+                    '\\' => quoted.push_str("\\\\"),
+                    '\n' => quoted.push_str("\\n"),
+                    '\r' => quoted.push_str("\\r"),
+                    '\t' => quoted.push_str("\\t"),
+                    c => quoted.push(c),
+                }
+            }
+            quoted.push('"');
+            return Described { text: quoted, type_name: String::from("String"), children: Vec::new() };
+        }
+        if let Some(d) = self.heap.with::<ClrArray, _>(handle, |a| {
+            let element = self.type_name(a.element_type);
+            // (an element's bool/char-ness comes back through `child_type`)
+            let dims: Vec<String> = a.dimensions.iter().map(|d| alloc::format!("{d}")).collect();
+            let children = (0..a.len().min(MAX_ELEMENTS))
+                .filter_map(|i| Some((alloc::format!("[{i}]"), a.storage.get(i)?)))
+                .collect();
+            Described { text: alloc::format!("{element}[{}]", dims.join(",")), type_name: alloc::format!("{element}[]"), children }
+        }) {
+            return d;
+        }
+        if let Some(d) = self.heap.with::<ClrBox, _>(handle, |b| {
+            let inner = self.describe_typed(&b.value, b.type_id);
+            Described { text: inner.text, type_name: self.type_name(b.type_id), children: inner.children }
+        }) {
+            return d;
+        }
+        if let Some(d) = self.heap.with::<ClrException, _>(handle, |e| {
+            let name = self.type_name(e.type_id);
+            let mut children: Vec<(String, Value)> = Vec::new();
+            if !e.inner.is_null() {
+                children.push((String::from("InnerException"), Value::Obj(e.inner)));
+            }
+            Described { text: alloc::format!("{{{name}: {}}}", e.message), type_name: name, children }
+        }) {
+            return d;
+        }
+        if let Some(d) = self.heap.with::<ClrDelegate, _>(handle, |dg| {
+            let name = self.type_name(dg.type_id);
+            let target = dg.targets.first().map(|t| self.registry.method(t.method).qualified_name.clone()).unwrap_or_default();
+            Described { text: alloc::format!("{{{name}: {target}}}"), type_name: name, children: Vec::new() }
+        }) {
+            return d;
+        }
+        if let Some(d) = self.heap.with::<ClrObject, _>(handle, |o| {
+            let name = self.type_name(o.type_id);
+            Described { text: alloc::format!("{{{name}}}"), type_name: name, children: self.fields_of(o.type_id, &o.fields) }
+        }) {
+            return d;
+        }
+        Described { text: String::from("{object}"), type_name: String::new(), children: Vec::new() }
+    }
+
+    /// `value`, a child `name` of `parent` (a field, an element), described
+    /// as that slot's type reads: a bool field as `true`, a char as `'A'`.
+    pub fn describe_child(&self, parent: &Value, name: &str, value: &Value) -> Described {
+        use crate::objects::{ArrayStorage, ClrArray, ClrObject};
+        let shown = match parent {
+            Value::Obj(h) if self.heap.with::<ClrArray, _>(*h, |_| ()).is_some() => self
+                .heap
+                .with::<ClrArray, _>(*h, |a| match a.storage {
+                    ArrayStorage::Bool(_) => Shown::Bool,
+                    ArrayStorage::Char(_) => Shown::Char,
+                    _ => self.shown(a.element_type),
+                })
+                .unwrap_or(Shown::Plain),
+            _ => {
+                let ty = match parent {
+                    Value::Struct(s) => Some(s.type_id),
+                    Value::Obj(h) => self.heap.with::<ClrObject, _>(*h, |o| o.type_id),
+                    _ => None,
+                };
+                let field = ty.and_then(|ty| self.ty(ty)).and_then(|t| {
+                    t.instance_fields.iter().map(|f| self.registry.field(*f)).find(|f| source_name(&f.name) == name)
+                });
+                match field {
+                    Some(f) if self.ty(f.field_type).is_some() => self.shown(f.field_type),
+                    Some(f) => match f.signature {
+                        rustclr_metadata::TypeSig::Boolean => Shown::Bool,
+                        rustclr_metadata::TypeSig::Char => Shown::Char,
+                        _ => Shown::Plain,
+                    },
+                    None => Shown::Plain,
+                }
+            }
+        };
+        self.describe_as(value, shown)
+    }
+
+    /// A member of `value` by the name a source would use: a field, an
+    /// auto-property (through its backing field), `Length`/`Count` of an
+    /// array, or `[i]` of an array.
+    pub fn member(&self, value: &Value, name: &str) -> Option<Value> {
+        use crate::objects::{ClrArray, ClrString};
+        if let Value::Obj(h) = value {
+            if let Some(n) = self.heap.with::<ClrArray, _>(*h, |a| a.len()) {
+                if name == "Length" || name == "Count" || name == "LongLength" {
+                    return Some(Value::I32(n as i32));
+                }
+            }
+            if let Some(n) = self.heap.with::<ClrString, _>(*h, |s| s.units.len()) {
+                if name == "Length" {
+                    return Some(Value::I32(n as i32));
+                }
+            }
+        }
+        self.describe(value).children.into_iter().find(|(n, _)| n == name).map(|(_, v)| v)
+    }
+
+    /// Element `index` of an array (or the char of a string).
+    pub fn element(&self, value: &Value, index: usize) -> Option<Value> {
+        use crate::objects::{ClrArray, ClrString};
+        let Value::Obj(h) = value else { return None };
+        if let Some(v) = self.heap.with::<ClrArray, _>(*h, |a| a.storage.get(index)) {
+            return v;
+        }
+        self.heap.with::<ClrString, _>(*h, |s| s.units.get(index).map(|c| Value::I32(*c as i32))).flatten()
+    }
+
+    /// Whether `value` has anything inside to show.
+    pub fn expandable(&self, value: &Value) -> bool {
+        match value {
+            Value::Struct(_) => true,
+            Value::Obj(_) => !self.describe(value).children.is_empty(),
+            _ => false,
+        }
+    }
+}
+
+/// A field's name as the source spelled it: a compiler-made backing field
+/// `<Name>k__BackingField` is the property `Name`.
+pub fn source_name(field: &str) -> String {
+    match field.strip_prefix('<').and_then(|r| r.split_once(">k__BackingField")) {
+        Some((name, "")) => String::from(name),
+        _ => String::from(field),
+    }
 }
 
 /// The hook an editor's adapter implements.
@@ -171,6 +426,11 @@ pub trait Debugger: Send {
 
     /// Called once when the program ends, normally or with an exception.
     fn finished(&mut self, _outcome: Result<i32, String>) {}
+
+    /// Asked before each instruction is checked against the breakpoints: a
+    /// debugger shared by several threads replaces `breakpoints` here when
+    /// the editor changed them while this thread ran. The default keeps them.
+    fn refresh_breakpoints(&mut self, _breakpoints: &mut Breakpoints) {}
 }
 
 /// What the interpreter is stepping towards, between stops.

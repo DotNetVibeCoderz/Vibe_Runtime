@@ -1368,7 +1368,11 @@ pub fn debug(
         if !adapter.handshake() {
             return Ok(0);
         }
-        interp.attach_debugger(Box::new(adapter));
+        // Every thread is debugged: each worker the program starts gets a
+        // hook into the same adapter.
+        let (main, factory) = adapter.into_shared();
+        interp.debugger_factory = Some(factory);
+        interp.attach_debugger(main);
         let outcome = interp.run_entry_point(assembly);
         // `terminated` is what ends the editor's session; without it the debug
         // view keeps spinning after the program has stopped.

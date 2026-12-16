@@ -10,7 +10,9 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use rustclr_core::debug::{DebugCommand, DebugControl, DebugFrame, Debugger, StopReason};
+use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+
+use rustclr_core::debug::{Breakpoints, BoxedDebugger, DebugCommand, DebugControl, DebugFrame, Debugger, Inspector, StopReason};
 use rustclr_core::{Interpreter, MethodId, MethodKind, Value};
 use rustclr_thread::sync::Mutex;
 
@@ -238,6 +240,24 @@ impl Wire {
         );
     }
 
+    /// A request that could not be done (`evaluate` of a name that is not
+    /// there): `success: false` and the reason, which an editor shows.
+    fn fail(&mut self, request: &Json, message: &str) {
+        let seq = self.next_seq();
+        self.send(
+            Json::obj()
+                .set("seq", Json::num(seq as f64))
+                .set("type", Json::str("response"))
+                .set(
+                    "request_seq",
+                    Json::num(request.get("seq").and_then(Json::as_i64).unwrap_or(0) as f64),
+                )
+                .set("success", Json::Bool(false))
+                .set("command", Json::str(request.get("command").and_then(Json::as_str).unwrap_or("")))
+                .set("message", Json::str(message)),
+        );
+    }
+
     pub fn event(&mut self, name: &str, body: Json) {
         let seq = self.next_seq();
         self.send(
@@ -261,9 +281,41 @@ struct FrameSnapshot {
     method: MethodId,
     name: String,
     il_offset: u32,
-    arguments: Vec<(String, String)>,
-    locals: Vec<(String, String)>,
+    /// The values themselves (cheap: handles and shared structs), so an
+    /// editor can open an object while the program stays stopped.
+    arguments: Vec<(String, Value)>,
+    locals: Vec<(String, Value)>,
 }
+
+/// `variablesReference`s at and above this name a value to open (an object,
+/// an array, a struct); below it, a frame's scope (`frame * 2 + 1 | 2`).
+const VALUE_BASE: i64 = 1 << 20;
+
+/// What every thread's hook shares: the breakpoints as the editor last set
+/// them (with a generation, so a running thread notices cheaply) and the
+/// threads an editor is told about.
+pub struct Shared {
+    generation: AtomicU64,
+    breakpoints: Mutex<Breakpoints>,
+    threads: Mutex<BTreeMap<i64, String>>,
+    next_thread: AtomicI64,
+}
+
+impl Shared {
+    fn new() -> Self {
+        let mut threads = BTreeMap::new();
+        threads.insert(1, String::from("main"));
+        Self {
+            generation: AtomicU64::new(0),
+            breakpoints: Mutex::new(Breakpoints::new()),
+            threads: Mutex::new(threads),
+            next_thread: AtomicI64::new(2),
+        }
+    }
+}
+
+/// A source-level step in progress (see `Adapter::begin_step`).
+type Step = (DebugCommand, MethodId, Option<u32>, usize);
 
 /// The adapter.
 pub struct Adapter {
@@ -276,15 +328,54 @@ pub struct Adapter {
     by_file: BTreeMap<String, Vec<(MethodId, u32)>>,
     frames: Vec<FrameSnapshot>,
     stopped_once: bool,
-    /// A source-level step in progress: the command repeated at instruction
-    /// level, and where it started (method, line, depth). The runtime steps
-    /// by instruction; an editor's step is to the next *line*.
-    step: Option<(DebugCommand, MethodId, Option<u32>, usize)>,
+    /// Source-level steps in progress, per thread: the command repeated at
+    /// instruction level, and where it started (method, line, depth). The
+    /// runtime steps by instruction; an editor's step is to the next *line*.
+    steps: BTreeMap<i64, Step>,
+    /// Values handed out as `variablesReference`s during this stop.
+    values: Vec<Value>,
+    /// The thread stopped now (1 = the program's first).
+    thread: i64,
+    shared: Arc<Shared>,
 }
 
 impl Adapter {
     pub fn new(source: Box<dyn Source>, wire: SharedWire, map: SourceMap) -> Self {
-        Self { source, wire, map, by_file: BTreeMap::new(), frames: Vec::new(), stopped_once: false, step: None }
+        Self {
+            source,
+            wire,
+            map,
+            by_file: BTreeMap::new(),
+            frames: Vec::new(),
+            stopped_once: false,
+            steps: BTreeMap::new(),
+            values: Vec::new(),
+            thread: 1,
+            shared: Arc::new(Shared::new()),
+        }
+    }
+
+    /// Debugs every thread, not only the first: the hook for the program's
+    /// first thread, and the factory an interpreter calls for each worker it
+    /// starts (`Interpreter::debugger_factory`). A thread that stops takes
+    /// the adapter; the others keep running (`allThreadsStopped: false`).
+    pub fn into_shared(self) -> (BoxedDebugger, Arc<dyn Fn() -> BoxedDebugger + Send + Sync>) {
+        let shared = self.shared.clone();
+        let wire = self.wire.clone();
+        let adapter = Arc::new(Mutex::new(self));
+        let main: BoxedDebugger = Box::new(ThreadHook { adapter: adapter.clone(), shared: shared.clone(), wire: wire.clone(), id: 1, seen: 0 });
+        let factory = move || -> BoxedDebugger {
+            let id = shared.next_thread.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut threads) = shared.threads.lock() {
+                threads.insert(id, format!("Thread {id}"));
+            }
+            if let Ok(mut w) = wire.lock() {
+                w.event("thread", Json::obj().set("reason", Json::str("started")).set("threadId", Json::num(id as f64)));
+            }
+            // starts at generation 0: the first check copies the current set
+            Box::new(ThreadHook { adapter: adapter.clone(), shared: shared.clone(), wire: wire.clone(), id, seen: u64::MAX })
+        };
+        (main, Arc::new(factory))
     }
 
     fn read_message(&mut self) -> Option<Json> {
@@ -314,6 +405,7 @@ impl Adapter {
                     // Only what is actually implemented is advertised.
                     let body = Json::obj()
                         .set("supportsConfigurationDoneRequest", Json::Bool(true))
+                        .set("supportsEvaluateForHovers", Json::Bool(true))
                         .set("supportsPauseRequest", Json::Bool(true))
                         .set("supportsTerminateRequest", Json::Bool(true));
                     self.respond(&request, body);
@@ -365,7 +457,7 @@ impl Adapter {
     /// Records where a source-level step starts; a step out continues as a
     /// step over once it is in the caller, to finish the caller's statement.
     fn begin_step(&mut self, command: DebugCommand, frames: &[DebugFrame<'_>]) -> DebugCommand {
-        self.step = frames.first().map(|top| {
+        let step = frames.first().map(|top| {
             let line = self.map.position(top.method, top.il_offset).map(|(_, l)| l);
             match command {
                 DebugCommand::StepOut => {
@@ -375,6 +467,10 @@ impl Adapter {
                 _ => (command, top.method, line, frames.len()),
             }
         });
+        match step {
+            Some(step) => self.steps.insert(self.thread, step),
+            None => self.steps.remove(&self.thread),
+        };
         command
     }
 
@@ -383,19 +479,33 @@ impl Adapter {
         for (method, offset) in self.all_breakpoints() {
             control.breakpoints.add(method, offset);
         }
+        // the other threads pick the set up before their next instruction
+        if let Ok(mut set) = self.shared.breakpoints.lock() {
+            *set = control.breakpoints.clone();
+        }
+        self.shared.generation.fetch_add(1, Ordering::Release);
     }
 
     fn threads(&mut self, request: &Json) {
-        let body = Json::obj().set(
-            "threads",
-            Json::Arr(vec![Json::obj().set("id", Json::num(1)).set("name", Json::str("main"))]),
-        );
-        self.respond(request, body);
+        let list: Vec<Json> = match self.shared.threads.lock() {
+            Ok(threads) => threads
+                .iter()
+                .map(|(id, name)| Json::obj().set("id", Json::num(*id as f64)).set("name", Json::str(name.clone())))
+                .collect(),
+            Err(_) => vec![Json::obj().set("id", Json::num(1)).set("name", Json::str("main"))],
+        };
+        self.respond(request, Json::obj().set("threads", Json::Arr(list)));
+    }
+
+    fn thread_count(&self) -> usize {
+        self.shared.threads.lock().map(|t| t.len()).unwrap_or(1)
     }
 
     fn stack_trace(&mut self, request: &Json) {
-        let frames: Vec<Json> = self
-            .frames
+        // Only the stopped thread's frames are known: another one is running.
+        let thread = request.path("arguments.threadId").and_then(Json::as_i64).unwrap_or(self.thread);
+        let mine: &[FrameSnapshot] = if thread == self.thread { &self.frames } else { &[] };
+        let frames: Vec<Json> = mine
             .iter()
             .enumerate()
             .map(|(index, frame)| {
@@ -444,27 +554,115 @@ impl Adapter {
         );
     }
 
-    fn variables(&mut self, request: &Json) {
+    /// A value as a `variables` entry or an `evaluate` answer: its text, its
+    /// type, and a reference to open it when there is something inside.
+    fn shown(&mut self, inspect: &Inspector<'_>, value: &Value, parent: Option<(&Value, &str)>) -> (String, String, i64) {
+        let described = match parent {
+            Some((parent, name)) => inspect.describe_child(parent, name, value),
+            None => inspect.describe(value),
+        };
+        let reference = if described.children.is_empty() {
+            0
+        } else {
+            self.values.push(value.clone());
+            VALUE_BASE + self.values.len() as i64 - 1
+        };
+        (described.text, described.type_name, reference)
+    }
+
+    fn variables(&mut self, request: &Json, inspect: &Inspector<'_>) {
         let reference = request.path("arguments.variablesReference").and_then(Json::as_i64).unwrap_or(0);
-        let frame_index = ((reference - 1) / 2) as usize;
-        let wants_locals = reference % 2 == 0;
-        let variables: Vec<Json> = self
-            .frames
-            .get(frame_index)
-            .map(|frame| if wants_locals { &frame.locals } else { &frame.arguments })
-            .map(|values| {
-                values
-                    .iter()
-                    .map(|(name, value)| {
-                        Json::obj()
-                            .set("name", Json::str(name.clone()))
-                            .set("value", Json::str(value.clone()))
-                            .set("variablesReference", Json::num(0))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        // (name, value), and what they are the children of
+        let parent = if reference >= VALUE_BASE { self.values.get((reference - VALUE_BASE) as usize).cloned() } else { None };
+        let items: Vec<(String, Value)> = if reference >= VALUE_BASE {
+            parent.as_ref().map(|p| inspect.describe(p).children).unwrap_or_default()
+        } else {
+            let frame_index = ((reference - 1) / 2) as usize;
+            let wants_locals = reference % 2 == 0;
+            self.frames
+                .get(frame_index)
+                .map(|frame| if wants_locals { &frame.locals } else { &frame.arguments })
+                .map(|values| values.iter().map(|(n, v)| (n.clone(), v.clone())).collect())
+                .unwrap_or_default()
+        };
+        let mut variables = Vec::new();
+        for (name, value) in items {
+            let (text, type_name, reference) = self.shown(inspect, &value, parent.as_ref().map(|p| (p, name.as_str())));
+            let mut entry = Json::obj()
+                .set("name", Json::str(name))
+                .set("value", Json::str(text))
+                .set("variablesReference", Json::num(reference as f64));
+            if !type_name.is_empty() {
+                entry = entry.set("type", Json::str(type_name));
+            }
+            variables.push(entry);
+        }
         self.respond(request, Json::obj().set("variables", Json::Arr(variables)));
+    }
+
+    /// `evaluate`: a name in the frame, then members and indexes --
+    /// `point.X`, `items[2].Name`, `this.count`, `names.Length` -- read from
+    /// the heap. No managed code runs, so a property is read only through
+    /// its backing field and a method call is refused.
+    fn evaluate(&mut self, request: &Json, inspect: &Inspector<'_>) {
+        let expression = request.path("arguments.expression").and_then(Json::as_str).unwrap_or("").trim().to_string();
+        let frame = request.path("arguments.frameId").and_then(Json::as_i64).unwrap_or(0) as usize;
+        match self.resolve(&expression, frame, inspect) {
+            Ok(value) => {
+                let (text, type_name, reference) = self.shown(inspect, &value, None);
+                let mut body = Json::obj().set("result", Json::str(text)).set("variablesReference", Json::num(reference as f64));
+                if !type_name.is_empty() {
+                    body = body.set("type", Json::str(type_name));
+                }
+                self.respond(request, body);
+            }
+            Err(message) => {
+                if let Ok(mut wire) = self.wire.lock() {
+                    wire.fail(request, &message);
+                }
+            }
+        }
+    }
+
+    fn resolve(&self, expression: &str, frame: usize, inspect: &Inspector<'_>) -> Result<Value, String> {
+        let snapshot = self.frames.get(frame).ok_or_else(|| String::from("no frame"))?;
+        let mut rest = expression;
+        let root_len = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len());
+        if root_len == 0 {
+            return Err(format!("cannot evaluate '{expression}': start with a name"));
+        }
+        let root = &rest[..root_len];
+        rest = &rest[root_len..];
+        let lookup = |list: &[(String, Value)]| list.iter().find(|(n, _)| n == root).map(|(_, v)| v.clone());
+        let this = snapshot.arguments.iter().find(|(n, _)| n == "this").map(|(_, v)| v.clone());
+        let mut value = lookup(&snapshot.locals)
+            .or_else(|| lookup(&snapshot.arguments))
+            .or_else(|| this.as_ref().and_then(|t| inspect.member(t, root)))
+            .ok_or_else(|| format!("'{root}' is not a local, an argument or a field of this"))?;
+        while !rest.is_empty() {
+            rest = rest.trim_start();
+            if let Some(after) = rest.strip_prefix('.') {
+                let after = after.trim_start();
+                let len = after.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(after.len());
+                let name = &after[..len];
+                if name.is_empty() {
+                    return Err(String::from("a name must follow '.'"));
+                }
+                if after[len..].trim_start().starts_with('(') {
+                    return Err(String::from("method calls are not evaluated (no code runs while stopped)"));
+                }
+                value = inspect.member(&value, name).ok_or_else(|| format!("no member '{name}'"))?;
+                rest = &after[len..];
+            } else if let Some(after) = rest.strip_prefix('[') {
+                let close = after.find(']').ok_or_else(|| String::from("missing ']'"))?;
+                let index: usize = after[..close].trim().parse().map_err(|_| String::from("an index must be a number"))?;
+                value = inspect.element(&value, index).ok_or_else(|| format!("no element [{index}]"))?;
+                rest = &after[close + 1..];
+            } else {
+                return Err(format!("cannot evaluate '{expression}' (names, '.member' and '[index]' only)"));
+            }
+        }
+        Ok(value)
     }
 
     /// Answers what arrived while the program ran. `None` keeps running;
@@ -485,6 +683,11 @@ impl Adapter {
                     self.arm(control);
                 }
                 "threads" => self.threads(&request),
+                "evaluate" => {
+                    if let Ok(mut wire) = self.wire.lock() {
+                        wire.fail(&request, "the program is running: pause it first");
+                    }
+                }
                 "disconnect" | "terminate" => {
                     self.respond(&request, Json::obj());
                     return Some(Some(DebugCommand::Detach));
@@ -524,7 +727,7 @@ impl Debugger for Adapter {
         // A step continues, instruction by instruction, until it reaches the
         // start of a statement on another line (or the step's frame is left).
         if reason == StopReason::Step {
-            if let (Some((command, method, line, depth)), Some(top)) = (self.step, frames.first()) {
+            if let (Some((command, method, line, depth)), Some(top)) = (self.steps.get(&self.thread).copied(), frames.first()) {
                 let here = self.map.position(top.method, top.il_offset).map(|(_, l)| l);
                 let now = frames.len();
                 if !self.map.has_source(top.method) {
@@ -539,7 +742,7 @@ impl Debugger for Adapter {
             }
         }
         if reason != StopReason::Step {
-            self.step = None;
+            self.steps.remove(&self.thread);
         }
         if reason == StopReason::Pause {
             match self.service_while_running(control) {
@@ -561,7 +764,7 @@ impl Debugger for Adapter {
                     .enumerate()
                     .map(|(i, v)| {
                         let name = self.map.param_name(frame.method, i).map(String::from).unwrap_or_else(|| format!("arg{i}"));
-                        (name, render(v))
+                        (name, v.clone())
                     })
                     .collect(),
                 locals: frame
@@ -574,7 +777,7 @@ impl Debugger for Adapter {
                             .local_name(frame.method, i)
                             .map(String::from)
                             .unwrap_or_else(|| format!("local{i}"));
-                        (name, render(v))
+                        (name, v.clone())
                     })
                     .collect(),
             })
@@ -592,9 +795,10 @@ impl Debugger for Adapter {
                         StopReason::Pause => "pause",
                     }),
                 )
-                .set("threadId", Json::num(1))
-                .set("allThreadsStopped", Json::Bool(true)),
+                .set("threadId", Json::num(self.thread as f64))
+                .set("allThreadsStopped", Json::Bool(self.thread_count() <= 1)),
         );
+        self.values.clear();
 
         // Answer questions until told to move: the frames are valid exactly
         // as long as this call.
@@ -607,7 +811,14 @@ impl Debugger for Adapter {
                 "threads" => self.threads(&request),
                 "stackTrace" => self.stack_trace(&request),
                 "scopes" => self.scopes(&request),
-                "variables" => self.variables(&request),
+                "variables" => {
+                    let inspect = control.inspect;
+                    self.variables(&request, &inspect);
+                }
+                "evaluate" => {
+                    let inspect = control.inspect;
+                    self.evaluate(&request, &inspect);
+                }
                 "setBreakpoints" => {
                     self.set_breakpoints(&request);
                     self.arm(control);
@@ -651,15 +862,64 @@ impl Debugger for Adapter {
     }
 }
 
-/// A value as an editor should show it. Handles are not dereferenced: that
-/// would need the heap, which the hook does not hand over.
-fn render(value: &Value) -> String {
-    match value {
-        Value::Null => "null".into(),
-        Value::I32(v) => v.to_string(),
-        Value::I64(v) | Value::NativeInt(v) => v.to_string(),
-        Value::F(v) => format!("{v}"),
-        other => format!("{other:?}"),
+/// One thread's hook into a shared adapter (see [`Adapter::into_shared`]).
+struct ThreadHook {
+    adapter: Arc<Mutex<Adapter>>,
+    shared: Arc<Shared>,
+    wire: SharedWire,
+    id: i64,
+    /// The breakpoint generation this thread's set was copied at.
+    seen: u64,
+}
+
+impl Debugger for ThreadHook {
+    fn stopped(&mut self, reason: StopReason, frames: &[DebugFrame<'_>], control: &mut DebugControl<'_>) -> DebugCommand {
+        // Waits while another thread is stopped and being looked at.
+        let Ok(mut adapter) = self.adapter.lock() else { return DebugCommand::Detach };
+        adapter.thread = self.id;
+        let command = adapter.stopped(reason, frames, control);
+        self.seen = self.shared.generation.load(Ordering::Acquire);
+        command
+    }
+
+    fn pause_requested(&mut self) -> bool {
+        // Never waits: with another thread stopped, this one keeps running.
+        match self.adapter.try_lock() {
+            Ok(mut adapter) => adapter.source.waiting(),
+            Err(_) => false,
+        }
+    }
+
+    fn refresh_breakpoints(&mut self, breakpoints: &mut Breakpoints) {
+        let now = self.shared.generation.load(Ordering::Acquire);
+        if now != self.seen {
+            if let Ok(set) = self.shared.breakpoints.lock() {
+                *breakpoints = set.clone();
+            }
+            self.seen = now;
+        }
+    }
+
+    fn finished(&mut self, outcome: Result<i32, String>) {
+        if self.id == 1 {
+            if let Ok(mut adapter) = self.adapter.lock() {
+                adapter.finished(outcome);
+            }
+        }
+    }
+}
+
+impl Drop for ThreadHook {
+    fn drop(&mut self) {
+        if self.id == 1 {
+            return;
+        }
+        if let Ok(mut threads) = self.shared.threads.lock() {
+            threads.remove(&self.id);
+        }
+        if let Ok(mut w) = self.wire.lock() {
+            w.event("thread", Json::obj().set("reason", Json::str("exited")).set("threadId", Json::num(self.id as f64)));
+        }
     }
 }
 

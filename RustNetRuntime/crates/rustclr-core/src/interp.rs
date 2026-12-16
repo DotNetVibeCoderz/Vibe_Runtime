@@ -477,6 +477,10 @@ pub struct Interpreter {
     /// the breakpoint set is not consulted — so a program run without one pays
     /// essentially nothing for the hook existing.
     pub debugger: Option<crate::debug::BoxedDebugger>,
+    /// Makes the debugger of a thread this program starts (a worker): set by
+    /// an adapter that debugs every thread, not only the first.
+    #[cfg(feature = "threads")]
+    pub debugger_factory: Option<alloc::sync::Arc<dyn Fn() -> crate::debug::BoxedDebugger + Send + Sync>>,
 
     /// A device service polled while a program runs.
     ///
@@ -681,6 +685,8 @@ impl Interpreter {
             #[cfg(feature = "threads")]
             host_factory: None,
             debugger: None,
+            #[cfg(feature = "threads")]
+            debugger_factory: None,
             cancel: None,
             attention: false,
             device: None,
@@ -1372,6 +1378,14 @@ impl Interpreter {
         worker.loaded_size = self.loader.registry.method_count() - self.loader.logged_method_count();
         // A thread this worker starts in turn gets the same console.
         worker.host_factory = self.host_factory.clone();
+        // Debugged too, when the debugger debugs every thread: no entry stop
+        // (the program already started), the breakpoints as they are now.
+        if let Some(factory) = &self.debugger_factory {
+            worker.debugger = Some(factory());
+            worker.debugger_factory = Some(factory.clone());
+            worker.announced_entry = true;
+            worker.breakpoints = self.breakpoints.clone();
+        }
         worker
     }
 
@@ -2521,6 +2535,9 @@ impl Interpreter {
     #[cold]
     #[inline(never)]
     fn debug_poll(&mut self, il_offset: u32) {
+        if let Some(debugger) = self.debugger.as_mut() {
+            debugger.refresh_breakpoints(&mut self.breakpoints);
+        }
         let depth = self.frames.len();
         let method = self.frame_ref().method;
 
@@ -2579,7 +2596,10 @@ impl Interpreter {
             })
             .collect();
 
-        let mut control = crate::debug::DebugControl { breakpoints: &mut self.breakpoints };
+        let mut control = crate::debug::DebugControl {
+            breakpoints: &mut self.breakpoints,
+            inspect: crate::debug::Inspector { heap: &self.heap, registry: &self.loader.registry },
+        };
         let command = debugger.stopped(reason, &frames, &mut control);
         drop(frames);
 
