@@ -8,8 +8,8 @@
 // * a WeakReference and a ConditionalWeakTable hold their targets strongly,
 //   because the collector has no weak handles. A program sees every target
 //   alive for as long as the reference is reachable.
-// * a GCHandle never pins: AddrOfPinnedObject has nothing to return, since a
-//   managed address is not a machine address here.
+// * a GCHandle pins only arrays of primitives and strings: AddrOfPinnedObject
+//   is the pointer `fixed` would give, not a machine address.
 
 using System.Collections;
 using System.Collections.Generic;
@@ -1034,8 +1034,24 @@ namespace System.Runtime.InteropServices
             }
         }
 
-        public IntPtr AddrOfPinnedObject() =>
-            throw new NotSupportedException("A managed object has no machine address under RustCLR; pass the array itself.");
+        // An array or a string: the pointer `fixed` gives to its first
+        // element, which RustCLR can turn back into the array from the number
+        // (System.Reflection.Metadata reads metadata from a pinned byte[]).
+        public unsafe IntPtr AddrOfPinnedObject()
+        {
+            switch (Target)
+            {
+                case null: return IntPtr.Zero;
+                case byte[] b: if (b.Length == 0) return IntPtr.Zero; fixed (byte* p = b) return (IntPtr)p;
+                case sbyte[] sb: if (sb.Length == 0) return IntPtr.Zero; fixed (sbyte* p = sb) return (IntPtr)p;
+                case char[] c: if (c.Length == 0) return IntPtr.Zero; fixed (char* p = c) return (IntPtr)p;
+                case short[] h: if (h.Length == 0) return IntPtr.Zero; fixed (short* p = h) return (IntPtr)p;
+                case int[] n: if (n.Length == 0) return IntPtr.Zero; fixed (int* p = n) return (IntPtr)p;
+                case long[] l: if (l.Length == 0) return IntPtr.Zero; fixed (long* p = l) return (IntPtr)p;
+                case string s: fixed (char* p = s) return (IntPtr)p;
+            }
+            throw new NotSupportedException("Only arrays of primitives and strings can be pinned under RustCLR.");
+        }
 
         public static IntPtr ToIntPtr(GCHandle value) => new IntPtr(value._id);
         public static GCHandle FromIntPtr(IntPtr value) => new GCHandle(value.ToInt64());

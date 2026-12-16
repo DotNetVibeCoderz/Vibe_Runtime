@@ -1796,7 +1796,10 @@ What it took, each with a check in
   `ParallelOptions`, `Func`/`Action` up to 16 arguments, the
   `System.Reflection` attribute enums, `ImmutableCollectionsMarshal`,
   `Guid.TryWriteBytes`, `SelectMany` with a result selector, Unicode
-  categories, `StringBuilder.GetChunks`, `Assembly.Load(byte[])`.
+  categories, `StringBuilder.GetChunks`, `Assembly.Load(byte[])`,
+  `Assembly.EntryPoint`, `CompareTo` of the unsigned and narrow integers.
+- `GCHandle.AddrOfPinnedObject` of an array of primitives or a string is the
+  pointer `fixed` gives (`MetadataReference.CreateFromImage` pins the image).
 
 ## `System.Collections.Immutable`
 

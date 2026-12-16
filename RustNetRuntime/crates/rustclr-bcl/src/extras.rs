@@ -4476,6 +4476,18 @@ fn register_framework_gaps(interp: &mut Interpreter) {
     interp.register_native("System.Double::CompareTo(double)", |i, a| Ok(Some(Value::I32(compare_f(arg_f64(i, a, 0)?, arg_f64(i, a, 1)?)))));
     interp.register_native("System.Single::CompareTo(float)", |i, a| Ok(Some(Value::I32(compare_f(arg_f64(i, a, 0)?, arg_f64(i, a, 1)?)))));
     interp.register_native("System.Int64::CompareTo(long)", |i, a| Ok(Some(Value::I32(arg_i64(i, a, 0)?.cmp(&arg_i64(i, a, 1)?) as i32))));
+    // The narrower and unsigned ones (System.Reflection.Metadata orders
+    // handles with uint.CompareTo): compared as unsigned where they are.
+    fn unsigned(i: &mut Interpreter, a: &[Value], n: usize, mask: u64) -> rustclr_core::ExecResult<u64> {
+        Ok(arg_i64(i, a, n)? as u64 & mask)
+    }
+    interp.register_native("System.UInt32::CompareTo(uint)", |i, a| Ok(Some(Value::I32(unsigned(i, a, 0, 0xFFFF_FFFF)?.cmp(&unsigned(i, a, 1, 0xFFFF_FFFF)?) as i32))));
+    interp.register_native("System.UInt64::CompareTo(ulong)", |i, a| Ok(Some(Value::I32(unsigned(i, a, 0, u64::MAX)?.cmp(&unsigned(i, a, 1, u64::MAX)?) as i32))));
+    interp.register_native("System.UInt16::CompareTo(ushort)", |i, a| Ok(Some(Value::I32(unsigned(i, a, 0, 0xFFFF)? as i32 - unsigned(i, a, 1, 0xFFFF)? as i32))));
+    interp.register_native("System.Char::CompareTo(char)", |i, a| Ok(Some(Value::I32(unsigned(i, a, 0, 0xFFFF)? as i32 - unsigned(i, a, 1, 0xFFFF)? as i32))));
+    interp.register_native("System.Byte::CompareTo(byte)", |i, a| Ok(Some(Value::I32(unsigned(i, a, 0, 0xFF)? as i32 - unsigned(i, a, 1, 0xFF)? as i32))));
+    interp.register_native("System.Int16::CompareTo(short)", |i, a| Ok(Some(Value::I32(arg_i64(i, a, 0)? as i16 as i32 - arg_i64(i, a, 1)? as i16 as i32))));
+    interp.register_native("System.SByte::CompareTo(sbyte)", |i, a| Ok(Some(Value::I32(arg_i64(i, a, 0)? as i8 as i32 - arg_i64(i, a, 1)? as i8 as i32))));
 }
 
 /// A GUID in any of the `D`, `N`, `B` or `P` shapes → the lower-case `D` form.

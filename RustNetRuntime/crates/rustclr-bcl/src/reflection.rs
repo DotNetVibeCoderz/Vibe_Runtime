@@ -2089,6 +2089,14 @@ fn register_assembly(interp: &mut Interpreter) {
         });
     }
 
+    // The `Main` the assembly's CLI header names; null for a library.
+    interp.register_native(key(assembly_type, "get_EntryPoint()"), |i, a| {
+        let id = assembly_of(i, a)?;
+        let Some(token) = i.loader.assembly(id).entry_point else { return Ok(Some(Value::Null)) };
+        let Some(m) = i.loader.registry.find_method_by_token(id, token) else { return Ok(Some(Value::Null)) };
+        let declaring = i.loader.registry.method(m).declaring_type;
+        Ok(Some(new_member(i, "MethodInfo", m.0, declaring)))
+    });
     interp.register_native(key(assembly_type, "GetName()"), |i, a| {
         let id = assembly_of(i, a)?;
         Ok(Some(new_assembly(i, "AssemblyName", id)))

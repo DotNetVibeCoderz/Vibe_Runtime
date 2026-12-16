@@ -105,6 +105,17 @@ static partial class Program
             fixed (char* p = "abc") CheckEq("fixed over a string", p[1], 'b');
         }
 
+        var pinnedBytes = new byte[] { 7, 8, 9 };
+        var pin = GCHandle.Alloc(pinnedBytes, GCHandleType.Pinned);
+        unsafe { CheckEq("GCHandle.AddrOfPinnedObject", ((byte*)pin.AddrOfPinnedObject())[1], (byte)8); }
+        pin.Free();
+
+        CheckStr("CompareTo of unsigned and narrow numbers",
+            $"{3u.CompareTo(4u)}|{uint.MaxValue.CompareTo(1u)}|{((ushort)5).CompareTo((ushort)5)}|{'b'.CompareTo('a') > 0}|{((short)-2).CompareTo((short)1) < 0}",
+            "-1|1|0|True|True");
+
+        Check("Assembly.EntryPoint", typeof(Program).Assembly.EntryPoint?.Name == "Main");
+
         var opts = new ParallelOptions { MaxDegreeOfParallelism = 2 };
         int total = 0;
         Parallel.For(0, 10, opts, n => Interlocked.Add(ref total, n));
