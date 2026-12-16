@@ -719,13 +719,14 @@ enormous; past the budget the splicing is abandoned and the method is compiled,
 or declined, as written. `--no-inline` turns the whole thing off, and the output
 must be identical either way.
 
-**The AArch64 and RISC-V backends emit code that has never been executed.**
-Both encode the same IL the x86-64 backend does, through the same shared
-translation, and both are checked by disassembling their output and reading it.
-Neither has ever run a compiled method: this host is x86-64, and only the
-x86-64 backend is dispatched to at runtime. Treat them as reviewed encoders,
-not as working backends — an unexecuted backend that claims to work is worse
-than no backend at all.
+**The AArch64 and RISC-V backends have a tier, `LeafTier`.** Both encode the
+same IL subset (leaf methods: integer arguments, locals and result; no calls,
+objects or exception clauses), checked by disassembling their output.
+`LeafTier::for_this_machine` drives the backend of the running architecture:
+it counts calls, compiles on the threshold-th call (or the first, when the
+body loops), commits the code through `CodePage` and calls it. Buitenzorg's
+clrhost installs it on its ARM64 and RISC-V kernels. Everything outside that
+subset stays interpreted; the x86-64 tier remains the only rich one.
 
 **Code memory is write-xor-execute.** A page is mapped readable and writable,
 filled, and only then flipped to readable and executable. It is never both at
@@ -973,6 +974,21 @@ reads the alignment, and gives a two-character span a length of one.
 ---
 
 ## Reflection works, except for attributes
+
+**`System.Reflection.Emit`: `DynamicMethod` + `ILGenerator`** (RustBCL.Core,
+`Emit.cs`; natives in `rustclr-bcl/src/emit.rs`). `ILGenerator` writes real IL
+(every opcode, labels and branches, `switch`, locals, `try`/`catch`/`filter`/
+`finally`/`fault` blocks) and numbers each member it is handed; `CreateDelegate`,
+`CreateDelegate<T>` and `Invoke` give the method an assembly of its own whose
+tables resolve those numbers, registered as loader growth so every thread
+sees it. A dynamic method may call itself or another dynamic method. On a
+framework type without metadata (`string`, `Console`, `Math`),
+`GetMethod(name, Type[])` returns an internal-call stub, static unless the
+flags ask for instance methods; `callvirt` takes the instance form. Not here:
+`AssemblyBuilder`/`TypeBuilder` (whole types), `calli` signatures,
+`DefineParameter`, `GetParameters` on a `DynamicMethod`, and `call` (not
+`callvirt`) of an instance method on a framework type. Conformance
+`EmitChecks.cs`.
 
 **What works.** `System.Type` is a real object, interned one per runtime type,
 so `typeof(T) == typeof(T)` is reference equality as .NET guarantees.
@@ -1374,7 +1390,7 @@ front, a heap that quietly grows has not been bounded at all.
 | --- | --- |
 | Ahead-of-time compilation | Needs Arm and RISC-V code generators that *execute*; only x86-64 does |
 | The Pico, Netduino and Nucleo-F401RE | Their images build; none has been flashed, because no board was connected |
-| The RISC-V and AArch64 code generators on a board | Both emit, and both have their exact bytes asserted against a disassembler, but neither has executed an instruction. The Maix Go is now an RV64 board that could run one — what is in the way is that `rustclr-jit` is `std`-only (`cargo build -p rustclr-jit --target riscv64gc-unknown-none-elf` cannot find `std`) and that `codepage.rs` takes its executable pages from `mmap`/`VirtualAlloc`, which bare metal has neither of |
+| The RISC-V and AArch64 code generators on a board | Both emit, and both have their exact bytes asserted against a disassembler; `LeafTier` runs them where an OS provides code pages (Buitenzorg). The Maix Go is now an RV64 board that could run one — what is in the way is that `rustclr-jit` is `std`-only (`cargo build -p rustclr-jit --target riscv64gc-unknown-none-elf` cannot find `std`) and that `codepage.rs` takes its executable pages from `mmap`/`VirtualAlloc`, which bare metal has neither of |
 
 This table used to have a first row saying IL execution did not run on hardware
 at all — that the chip could read an assembly and manage a heap but not execute

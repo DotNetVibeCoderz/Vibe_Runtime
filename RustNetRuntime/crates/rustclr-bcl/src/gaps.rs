@@ -342,7 +342,7 @@ fn register_delegates(interp: &mut Interpreter) {
         interp.register_native(member, |i, a| {
             let ty = crate::reflection::described(i, a, 0)?;
             let (target, method_arg) = match arg(i, a, 1)? {
-                v if is_method_info(i, &v) => (Value::Null, v),
+                v if is_method_info(i, &v) || v.as_handle().is_some_and(|h| crate::emit::is_dynamic_handle(i, h)) => (Value::Null, v),
                 v => (v, arg(i, a, 2)?),
             };
             let method = method_of(i, &method_arg)?;
@@ -379,6 +379,9 @@ fn is_method_info(i: &Interpreter, v: &Value) -> bool {
 
 fn method_of(i: &mut Interpreter, info: &Value) -> ExecResult<rustclr_core::types::MethodId> {
     let h = info.as_handle().filter(|h| !h.is_null()).ok_or_else(ExecutionError::null_reference)?;
+    if let Some(id) = crate::emit::dynamic_method_id(i, h) {
+        return Ok(rustclr_core::types::MethodId(id?));
+    }
     let id = i.heap.with::<ClrObject, _>(h, |o| o.fields.first().and_then(|v| v.as_i32())).flatten().unwrap_or(-1);
     if id < 0 {
         return Err(ExecutionError::null_reference());
@@ -1084,6 +1087,17 @@ fn register_reflection(interp: &mut Interpreter) {
                         });
                         if same { chosen = Some(m); break; }
                     }
+                }
+            }
+            // A framework type without metadata: an internal-call stub the
+            // natives answer, when the parameter types were given. Static
+            // unless the flags ask only for instance methods; ILGenerator's
+            // `callvirt` asks for the instance form itself.
+            if chosen.is_none() && i.loader.is_framework_type(id) && i.loader.registry.ty(id).methods.is_empty() {
+                if let Some(types) = &wanted_types {
+                    let flags = a.iter().skip(2).find_map(|v| v.as_i32()).unwrap_or(0x1C);
+                    let instance = flags & 4 != 0 && flags & 8 == 0;
+                    chosen = Some(i.loader.framework_method(id, &name, types, instance));
                 }
             }
             Ok(Some(match chosen {

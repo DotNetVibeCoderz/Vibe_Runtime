@@ -270,7 +270,7 @@ pub struct Loader {
     thread_values: core::cell::RefCell<HashMap<u32, Value>>,
     /// Internal-call stubs synthesised for interface dispatch onto native
     /// types, keyed by the receiver type and the native binding name.
-    interned_calls: HashMap<(TypeId, String), MethodId>,
+    interned_calls: HashMap<(TypeId, String, bool), MethodId>,
     /// One runtime type per closed construction, keyed by definition and
     /// arguments, so `Box<int>` named twice is one type. Keyed by definition,
     /// then searched by argument list, so a lookup needs no `Vec` built just
@@ -313,6 +313,7 @@ enum Growth {
     ArrayOf(TypeId),
     Intern { type_id: TypeId, name: String, signature: MethodSig, qualified_name: String },
     Instantiate { method: MethodId, args: Vec<TypeId> },
+    Dynamic(alloc::sync::Arc<DynamicMethodSpec>),
 }
 
 /// Registry growth, shared by every copy of one loader.
@@ -3353,6 +3354,10 @@ impl Loader {
                 let id = self.instantiate_method_now(*method, args);
                 TypeId(id.index() as u32)
             }
+            Growth::Dynamic(spec) => {
+                let id = self.define_dynamic_now(spec);
+                TypeId(id.index() as u32)
+            }
         };
         self.logged_methods += self.registry.method_count() - methods;
         out
@@ -3952,7 +3957,7 @@ impl Loader {
         signature: MethodSig,
         qualified_name: String,
     ) -> MethodId {
-        let cache_key = (type_id, qualified_name.clone());
+        let cache_key = (type_id, qualified_name.clone(), signature.has_this);
         if let Some(id) = self.interned_calls.get(&cache_key) {
             return *id;
         }
@@ -3966,7 +3971,7 @@ impl Loader {
         signature: MethodSig,
         qualified_name: String,
     ) -> MethodId {
-        let cache_key = (type_id, qualified_name.clone());
+        let cache_key = (type_id, qualified_name.clone(), signature.has_this);
         if let Some(id) = self.interned_calls.get(&cache_key) {
             return *id;
         }
@@ -4705,4 +4710,268 @@ fn type_sigs_match_strict(a: &TypeSig, b: &TypeSig) -> bool {
         }
         _ => a == b,
     }
+}
+
+
+/// What one token of a dynamic method's IL names (`System.Reflection.Emit`).
+#[derive(Debug, Clone)]
+pub enum DynamicToken {
+    Type(TypeId),
+    Method(MethodId),
+    Field(FieldId),
+    String(String),
+    /// The method being defined: a dynamic method that calls itself.
+    Itself,
+}
+
+/// A method built at run time by `DynamicMethod` + `ILGenerator`.
+///
+/// The IL refers to members by tokens `ILGenerator` numbered itself: row `k`
+/// of table TypeRef (0x01), Field (0x04), MethodDef (0x06) or user string
+/// (0x70) is entry `k - 1` of `tokens`. The method gets an assembly of its
+/// own whose row maps say exactly that, so the interpreter resolves its
+/// tokens through the ordinary path and nothing downstream knows the body
+/// was not read from a file.
+#[derive(Debug, Clone)]
+pub struct DynamicMethodSpec {
+    pub name: String,
+    pub return_type: TypeId,
+    pub params: Vec<TypeId>,
+    pub il: Vec<u8>,
+    pub max_stack: u16,
+    pub locals: Vec<TypeId>,
+    pub init_locals: bool,
+    pub clauses: Vec<rustclr_metadata::ExceptionClause>,
+    pub tokens: Vec<DynamicToken>,
+    pub owner: Option<TypeId>,
+}
+
+impl Loader {
+    /// Defines a dynamic method and returns its id. Logged as registry growth,
+    /// so every thread's copy of the loader learns it in the same order.
+    pub fn define_dynamic_method(&mut self, spec: DynamicMethodSpec) -> MethodId {
+        MethodId(self.grow(Growth::Dynamic(alloc::sync::Arc::new(spec))).index() as u32)
+    }
+
+    fn define_dynamic_now(&mut self, spec: &DynamicMethodSpec) -> MethodId {
+        let id = AssemblyId(self.assemblies.len() as u32);
+        let me = MethodId(self.registry.method_count() as u32);
+        let mut asm = LoadedAssembly {
+            id,
+            name: format!("RefEmit_{}", id.0),
+            version: "0.0.0.0".into(),
+            module_name: "RefEmit_InMemoryManifestModule".into(),
+            #[cfg(feature = "std")]
+            path: None,
+            user_strings: vec![0],
+            type_by_row: RowMap::new(),
+            method_by_row: RowMap::new(),
+            field_by_row: RowMap::new(),
+            type_ref_by_row: RowMap::new(),
+            member_ref_by_row: RowMap::new(),
+            property_by_row: RowMap::new(),
+            call_sites: HashMap::new(),
+            field_ref_by_row: RowMap::new(),
+            method_spec_by_row: RowMap::new(),
+            method_spec_open: RowMap::new(),
+            unresolved_members: HashMap::new(),
+            resources: Vec::new(),
+            unresolved_method_shapes: HashMap::new(),
+            unresolved_method_specs: HashMap::new(),
+            method_impls: HashMap::new(),
+            method_impl_args: HashMap::new(),
+            attributes: HashMap::new(),
+            type_specs: RowMap::new(),
+            interface_specs: HashMap::new(),
+            param_defaults: HashMap::new(),
+            generic_instances: HashMap::new(),
+            member_ref_owner: RowMap::new(),
+            member_ref_open_class: RowMap::new(),
+            md_array_refs: RowMap::new(),
+            member_ref_type_args: RowMap::new(),
+            field_data: HashMap::new(),
+            entry_point: None,
+            references: Vec::new(),
+        };
+        // Tokens: rows 1..=n as numbered by the generator. A string's row is
+        // its offset in the #US heap, so ldstr operands are patched below.
+        let mut string_offsets: HashMap<u32, u32> = HashMap::new();
+        for (k, token) in spec.tokens.iter().enumerate() {
+            let row = k as u32 + 1;
+            match token {
+                DynamicToken::Type(t) => {
+                    asm.type_ref_by_row.insert(row, *t);
+                }
+                DynamicToken::Method(m) => {
+                    asm.method_by_row.insert(row, *m);
+                }
+                DynamicToken::Itself => {
+                    asm.method_by_row.insert(row, me);
+                }
+                DynamicToken::Field(f) => {
+                    asm.field_by_row.insert(row, *f);
+                }
+                DynamicToken::String(text) => {
+                    string_offsets.insert(row, asm.user_strings.len() as u32);
+                    push_user_string(&mut asm.user_strings, text);
+                }
+            }
+        }
+        let mut il = spec.il.clone();
+        if !string_offsets.is_empty() {
+            if let Ok(instructions) = crate::opcode::decode_all(&il) {
+                for ins in instructions {
+                    if ins.op != crate::opcode::Op::Ldstr {
+                        continue;
+                    }
+                    let at = ins.offset as usize + ins.length as usize - 4;
+                    let Some(bytes) = il.get(at..at + 4) else { continue };
+                    let raw = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                    if let Some(off) = string_offsets.get(&(raw & 0x00FF_FFFF)) {
+                        il[at..at + 4].copy_from_slice(&(0x7000_0000 | off).to_le_bytes());
+                    }
+                }
+            }
+        }
+        // Signature types get TypeRef rows of their own, above the generator's.
+        let mut next_row = 0x10_0000u32;
+        let mut sig = |loader: &Loader, asm: &mut LoadedAssembly, t: TypeId| -> TypeSig {
+            loader.sig_for_type(t, &mut |t| {
+                let row = next_row;
+                next_row += 1;
+                asm.type_ref_by_row.insert(row, t);
+                Token::new(TableId::TypeRef, row)
+            })
+        };
+        let return_type = sig(self, &mut asm, spec.return_type);
+        let params: Vec<TypeSig> = spec.params.iter().map(|t| sig(self, &mut asm, *t)).collect();
+        let locals: Vec<TypeSig> = spec.locals.iter().map(|t| sig(self, &mut asm, *t)).collect();
+        let declaring = spec.owner.unwrap_or(self.core.object);
+        let signature = MethodSig {
+            calling_convention: 0,
+            has_this: false,
+            explicit_this: false,
+            generic_param_count: 0,
+            return_type,
+            params,
+            sentinel_at: None,
+        };
+        let qualified_name = format!("{}::{}", self.registry.ty(declaring).full_name(), spec.name);
+        self.assemblies.push(asm);
+        let added = self.registry.add_method(MethodInfo {
+            id: MethodId(0),
+            name: spec.name.clone(),
+            declaring_type: declaring,
+            token: Token::new(TableId::MethodDef, 0x00FF_FFFF),
+            assembly: id,
+            signature,
+            flags: rustclr_metadata::method_attributes::STATIC | 0x0006,
+            impl_flags: 0,
+            kind: MethodKind::Il(alloc::boxed::Box::new(IlBody {
+                il,
+                max_stack: spec.max_stack,
+                locals,
+                init_locals: spec.init_locals,
+                exception_clauses: spec.clauses.clone(),
+            })),
+            vtable_slot: None,
+            qualified_name,
+            generic_args: Vec::new(),
+            param_names: Vec::new(),
+        });
+        debug_assert_eq!(added, me);
+        added
+    }
+
+    /// A framework method that has no metadata (`typeof(string).GetMethod
+    /// ("Concat", ...)`), as an internal call RustBCL services by name. The
+    /// parameters are the types reflection was asked for; class and struct
+    /// parameters are typed `object`, which is what the native keys of most
+    /// such methods spell, and the arity key catches the rest.
+    pub fn framework_method(&mut self, type_id: TypeId, name: &str, params: &[TypeId], instance: bool) -> MethodId {
+        let mut named = |_t: TypeId| Token::new(TableId::TypeRef, 0);
+        let params: Vec<TypeSig> = params
+            .iter()
+            .map(|t| match self.sig_for_type(*t, &mut named) {
+                TypeSig::Class(_) | TypeSig::ValueType(_) => TypeSig::Object,
+                other => other,
+            })
+            .collect();
+        let signature = MethodSig {
+            calling_convention: if instance { 0x20 } else { 0 },
+            has_this: instance,
+            explicit_this: false,
+            generic_param_count: 0,
+            return_type: TypeSig::Object,
+            params,
+            sentinel_at: None,
+        };
+        let declaring = self.registry.ty(type_id).full_name();
+        let qualified = crate::naming::native_key_typed(&declaring, name, &signature);
+        self.intern_internal_call(type_id, name, signature, qualified)
+    }
+
+    /// The signature type that names `t`; `named` gives a class or value type
+    /// a token.
+    pub fn sig_for_type(&self, t: TypeId, named: &mut dyn FnMut(TypeId) -> Token) -> TypeSig {
+        let core = &self.core;
+        if t == core.void {
+            return TypeSig::Void;
+        }
+        if t == core.object {
+            return TypeSig::Object;
+        }
+        if t == core.string {
+            return TypeSig::String;
+        }
+        let ty = self.registry.ty(t);
+        if let Some(p) = ty.primitive {
+            return match p {
+                Primitive::Boolean => TypeSig::Boolean,
+                Primitive::Char => TypeSig::Char,
+                Primitive::SByte => TypeSig::I1,
+                Primitive::Byte => TypeSig::U1,
+                Primitive::Int16 => TypeSig::I2,
+                Primitive::UInt16 => TypeSig::U2,
+                Primitive::Int32 => TypeSig::I4,
+                Primitive::UInt32 => TypeSig::U4,
+                Primitive::Int64 => TypeSig::I8,
+                Primitive::UInt64 => TypeSig::U8,
+                Primitive::Single => TypeSig::R4,
+                Primitive::Double => TypeSig::R8,
+                Primitive::IntPtr => TypeSig::IntPtr,
+                Primitive::UIntPtr => TypeSig::UIntPtr,
+                Primitive::Void => TypeSig::Void,
+            };
+        }
+        if ty.kind == TypeKind::SzArray {
+            if let Some(element) = ty.element_type {
+                return TypeSig::SzArray(alloc::boxed::Box::new(self.sig_for_type(element, named)));
+            }
+        }
+        let token = named(t);
+        if ty.is_value_type() { TypeSig::ValueType(token) } else { TypeSig::Class(token) }
+    }
+}
+
+/// Appends one entry to a #US heap: compressed length, UTF-16LE, final byte.
+fn push_user_string(heap: &mut Vec<u8>, text: &str) {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let len = units.len() * 2 + 1;
+    if len < 0x80 {
+        heap.push(len as u8);
+    } else if len < 0x4000 {
+        heap.push(0x80 | (len >> 8) as u8);
+        heap.push(len as u8);
+    } else {
+        heap.extend_from_slice(&(0xC000_0000u32 | len as u32).to_be_bytes());
+    }
+    let mut special = 0u8;
+    for u in units {
+        if u >= 0x80 || (u < 0x20 && u != 0) || u == 0x27 || u == 0x2D || u == 0x7F {
+            special = 1;
+        }
+        heap.extend_from_slice(&u.to_le_bytes());
+    }
+    heap.push(special);
 }

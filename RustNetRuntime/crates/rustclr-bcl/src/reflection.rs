@@ -963,6 +963,9 @@ fn member_id(interp: &mut Interpreter, args: &[Value]) -> ExecResult<u32> {
         .as_handle()
         .filter(|h| !h.is_null())
         .ok_or_else(ExecutionError::null_reference)?;
+    if let Some(id) = crate::emit::dynamic_method_id(interp, handle) {
+        return id;
+    }
     Ok(field(interp, handle, 0).as_i32().unwrap_or(0) as u32)
 }
 

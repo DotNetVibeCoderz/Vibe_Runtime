@@ -166,6 +166,7 @@ pub mod paths;
 pub mod files;
 pub mod support;
 mod gaps;
+mod emit;
 
 use rustclr_core::Interpreter;
 
@@ -213,6 +214,7 @@ pub fn install(interp: &mut Interpreter) {
     intrinsics::register(interp);
     // Members a UI toolkit (Avalonia) needed; last among the general sets.
     gaps::register(interp);
+    emit::register(interp);
     // System.Net.Sockets: natives over Host::socket, so they are bound on
     // every tier that has the feature; a host without a network answers
     // OperationNotSupported.
