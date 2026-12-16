@@ -586,7 +586,7 @@ impl JitTier {
 /// A `double` goes across as its bit pattern, which is what compiled code
 /// expects: floats travel through slots and general-purpose registers as bits
 /// there, and only the arithmetic moves them into xmm.
-fn as_i64(v: &Value) -> Option<i64> {
+pub(crate) fn as_i64(v: &Value) -> Option<i64> {
     match v {
         Value::I32(n) => Some(*n as i64),
         Value::I64(n) | Value::NativeInt(n) => Some(*n),
@@ -600,7 +600,7 @@ fn as_i64(v: &Value) -> Option<i64> {
 /// The stack type matters: an `int` result must come back as `Value::I32`, or
 /// the very next `add` would promote to 64-bit and diverge from the
 /// interpreter. Narrow types are truncated exactly as `conv` would.
-fn widen(return_type: &TypeSig, raw: i64) -> Value {
+pub(crate) fn widen(return_type: &TypeSig, raw: i64) -> Value {
     match return_type.unwrap_modifiers() {
         TypeSig::Boolean => Value::I32((raw != 0) as i32),
         TypeSig::I1 => Value::I32(raw as i8 as i32),
