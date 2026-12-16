@@ -1084,21 +1084,24 @@ pipeline, ported to Rust) for paths, strokes, gradients, blending, masks and
 clipping, `ttf-parser` for fonts, zune-png/zune-jpeg plus our own BMP/GIF
 codec. It builds with and without `std` (the `drawing` feature, on by default).
 
-Checked: the `Graphics2D` fixture (53 checks) prints the same on .NET and on
+Checked: the `Graphics2D` fixture (99 checks) prints the same on .NET and on
 RustCLR, and its pictures were compared with GDI+ and real SkiaSharp: text
 metrics match SkiaSharp to the 1/64 pixel (`MeasureText` 32.90625, spacing
 18.398438), GDI+ line height within a pixel.
 
 | | |
 | --- | --- |
-| No raw pixel memory | `Bitmap.LockBits`, `new Bitmap(w, h, stride, format, scan0)`, `GetHbitmap`/`FromHbitmap`/`FromHicon`, `Graphics.FromHwnd/FromHdc`, `CopyFromScreen` throw `PlatformNotSupportedException` with a message naming the alternative. SkiaSharp's `GetPixels()` hands out a copy in a `Marshal` buffer that is copied back on `NotifyPixelsChanged`, and `SKSurface.Create(info, IntPtr, rowBytes)` draws into its own bitmap and copies out on `Flush`, `Dispose` or the memory owner's `NotifyPixelsChanged` -- the order SkiaSharp clients (Avalonia) follow; `Pixels`/`GetPixel`/`SetPixel`/`Bytes` work |
+| Raw pixel memory is a copy | `Bitmap.LockBits` (32bppArgb / PArgb / Rgb, 24bppRgb; any sub-rectangle) hands out the pixels in a `Marshal.AllocHGlobal` buffer that `UnlockBits` copies back when the lock allows writing; `new Bitmap(w, h, stride, format, scan0)` copies the memory in (GDI+ keeps drawing into it). `GetHbitmap`/`FromHbitmap`/`FromHicon`, `Graphics.FromHwnd/FromHdc`, `CopyFromScreen` throw `PlatformNotSupportedException` with a message naming the alternative. SkiaSharp's `GetPixels()` hands out a copy in a `Marshal` buffer that is copied back on `NotifyPixelsChanged`, and `SKSurface.Create(info, IntPtr, rowBytes)` draws into its own bitmap and copies out on `Flush`, `Dispose` or the memory owner's `NotifyPixelsChanged` -- the order SkiaSharp clients (Avalonia) follow; `Pixels`/`GetPixel`/`SetPixel`/`Bytes` work |
 | Pixels are a managed `int[]` | premultiplied RGBA, R in the low byte (`Pixels`/`Px` fields, which an embedder may read to present a frame) |
 | Fonts | whatever `Host::font_file(family, bold, italic)` finds: with `std`, the OS font folders; an embedder maps families to its own files. A family that is not found falls back to a sans face, never to nothing; bold and italic without a face of their own are synthesised |
-| Skia path effects | dashes are drawn; corner, discrete, 1D/2D path and trim effects are accepted and ignored |
-| `SKPath.Op` | boolean path operations return `null` (no path ops in the engine) |
-| Perlin noise | `CreatePerlinNoise*` returns a flat 50 % grey shader |
-| Regions | `SKRegion` is a path: unions are exact, intersections and the rect iterator use bounds |
-| Not there | `GRContext` (no GPU: the factories return null), `SKRuntimeEffect`, `SKDocument` (PDF/XPS), `SKCodec` frame-by-frame access, `SKTypeface` from a stream of a collection; multi-frame `Image.SaveAdd`; metafiles (`Metafile` loads nothing) |
+| Skia path effects | all of them (dash, corner, discrete, 1D/2D path, 2D line, trim, compose, sum), on the flattened path: curves come back as short lines; discrete uses its own random sequence, so the jitter is not Skia's |
+| `SKPath.Op` | union / intersect / difference / reverse difference / xor, `Simplify` and `OpBuilder`, on flattened outlines (curves become short lines, tolerance ~1/1000 of the size); results are equal as areas, their contours are not Skia's |
+| Perlin noise | `CreatePerlinNoiseFractalNoise/Turbulence` are the SVG `feTurbulence` algorithm (as Skia); `ImprovedNoise` uses the same lattice |
+| Shaders, filters, blenders | `CreateCompose`/`CreateBlend` shaders, table colour filters, the arithmetic blender, dilate/erode/merge/blend/matrix image filters are drawn; procedural shaders are rendered over the shape's device rectangle first |
+| `SKRuntimeEffect` | SkSL shaders, colour filters and blenders run in an interpreter (`rustclr-canvas::sksl`): functions, control flow, vectors/matrices/swizzles, the common built-ins, `uniform shader` children with `.eval`. No arrays, structs, colour-filter/blender children or `sk_FragCoord`-dependent tricks beyond the coordinate; slow (per pixel, interpreted) |
+| Regions | `SKRegion` is a path combined with the path operations; its rect/span/clip iterators come from the non-anti-aliased coverage, banded like Skia's |
+| `SKDocument` | PDF only: each page is drawn on the raster canvas and stored as an image (FlateDecode, alpha as an SMask) at twice the raster dpi -- right picture, no selectable text or vectors. XPS returns null |
+| Not there | `GRContext` (no GPU: the factories return null), `SKCodec` frame-by-frame access, `SKTypeface` from a stream of a collection; multi-frame `Image.SaveAdd`; metafiles (`Metafile` loads nothing) |
 | Speed | the engine is native, but every call is an interpreted call: draw with few large primitives, not per-pixel loops in C# |
 
 ### `HarfBuzzSharp`, and Avalonia on top
@@ -1113,13 +1116,21 @@ applies no GSUB/GPOS (ligatures, Arabic joining, Indic reordering, mark
 positioning).
 
 **System.Drawing and SkiaSharp text do shape right-to-left scripts**: a
-paragraph whose first strong character is Arabic, Hebrew, Syriac, Thaana or
-N'Ko is shaped word by word with rustybuzz (HarfBuzz's algorithm in Rust:
-joining forms, ligatures such as lam-alef, GPOS mark placement -- the
-Qur'an's harakat) and laid out right to left; `StringFormatFlags.DirectionRightToLeft`
-mirrors Near/Far as GDI+ does. Left-to-right paragraphs keep the simple
-path (cmap + `kern`). Not done: bidirectional runs inside one paragraph
-(a Latin word in Arabic text is placed as one RTL word), Indic reordering.
+paragraph that contains Arabic, Hebrew, Syriac, Thaana or N'Ko, or any
+direction control (LRM/RLM/ALM, LRE/RLE/PDF/LRO/RLO, LRI/RLI/FSI/PDI), is
+run through the Unicode Bidirectional Algorithm (UAX #9, the `unicode-bidi`
+crate): every character gets its level, each piece of one level between
+spaces is shaped with rustybuzz (HarfBuzz's algorithm in Rust: joining
+forms, ligatures such as lam-alef, GPOS mark placement -- the Qur'an's
+harakat), and each line's runs are put in visual order -- so a Latin phrase
+in Arabic text, a Hebrew part inside a Latin word, numbers and overrides
+all land where .NET puts them. The paragraph direction is the first strong
+character's (rule P2, isolates skipped); `StringFormatFlags.DirectionRightToLeft`
+mirrors Near/Far as GDI+ does. Left-to-right paragraphs without any of
+these keep the simple path (cmap + `kern`). Not done: Indic reordering,
+mirrored brackets drawn as their mirror glyph only when the font's `rtlm`
+feature does it, and a paragraph with tabs and right-to-left text is laid
+out without bidi (tab stops would need the runs in logical order).
 `PrivateFontCollection.AddFontFile/AddMemoryFont` register the file under
 its own family name.
 

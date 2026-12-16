@@ -480,6 +480,355 @@ fn path_flatten(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
     Ok(Some(float_array(i, &v)))
 }
 
+
+// ---- path operations, path effects, procedural shaders -----------------------------
+
+// PathOp(float[] a, bool aEvenOdd, float[] b, bool bEvenOdd, int op, float tolerance) -> float[]
+fn path_op(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
+    let pa = f32s(i, a, 0)?;
+    let ea = arg_bool(i, a, 1)?;
+    let pb = f32s(i, a, 2)?;
+    let eb = arg_bool(i, a, 3)?;
+    let op = rustclr_canvas::pathops::Op::from_i32(arg_i32(i, a, 4)?);
+    let tol = f32(i, a, 5)?;
+    let v = rustclr_canvas::pathops::op(&pa, ea, &pb, eb, op, if tol > 0.0 { tol } else { 0.1 });
+    Ok(Some(float_array(i, &v)))
+}
+
+// PathEffect(float[] path, float[] effect) -> float[]: [stroke width or -1, commands...]
+fn path_effect(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
+    let p = f32s(i, a, 0)?;
+    let spec = f32s(i, a, 1)?;
+    let r = rustclr_canvas::effects::apply(&p, &spec);
+    let mut out = Vec::with_capacity(r.cmds.len() + 1);
+    out.push(r.stroke_width.unwrap_or(-1.0));
+    out.extend_from_slice(&r.cmds);
+    Ok(Some(float_array(i, &out)))
+}
+
+fn invert_xf(xf: &[f32]) -> [f32; 6] {
+    let m = |k: usize, d: f32| xf.get(k).copied().unwrap_or(d);
+    let (a, b, c, d, e, f) = (m(0, 1.0), m(1, 0.0), m(2, 0.0), m(3, 1.0), m(4, 0.0), m(5, 0.0));
+    let det = a * d - b * c;
+    if det.abs() < 1e-12 {
+        return [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    }
+    let k = 1.0 / det;
+    let (ia, ib, ic, id) = (d * k, -b * k, -c * k, a * k);
+    [ia, ib, ic, id, -(ia * e + ic * f), -(ib * e + id * f)]
+}
+
+/// The clipped device rectangle (x0, y0, x1, y1) of a procedural fill.
+fn device_rect(i: &mut Interpreter, a: &[Value], at: usize, w: usize, h: usize) -> ExecResult<(usize, usize, usize, usize)> {
+    let x0 = arg_i32(i, a, at)?.clamp(0, w as i32) as usize;
+    let y0 = arg_i32(i, a, at + 1)?.clamp(0, h as i32) as usize;
+    let x1 = arg_i32(i, a, at + 2)?.clamp(0, w as i32) as usize;
+    let y1 = arg_i32(i, a, at + 3)?.clamp(0, h as i32) as usize;
+    Ok((x0, y0, x1.max(x0), y1.max(y0)))
+}
+
+// Noise(int[] px, int w, int h, int x0, int y0, int x1, int y1, float[] xf, float[] spec)
+// spec = fractal (1/0), base frequency x, y, octaves, seed, tile w, tile h
+fn noise(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
+    let w = arg_i32(i, a, 1)?.max(0) as usize;
+    let h = arg_i32(i, a, 2)?.max(0) as usize;
+    let (x0, y0, x1, y1) = device_rect(i, a, 3, w, h)?;
+    let inv = invert_xf(&f32s(i, a, 7)?);
+    let s = f32s(i, a, 8)?;
+    let g = |k: usize| s.get(k).copied().unwrap_or(0.0);
+    let (rw, rh) = (x1 - x0, y1 - y0);
+    let mut tmp = vec![0i32; rw * rh];
+    rustclr_canvas::noise::render(&mut tmp, rw, rh, x0 as f32, y0 as f32, &inv, g(0) != 0.0, (g(1), g(2)), g(3) as i32, g(4), (g(5), g(6)));
+    let done = with_pixels(i, a, 0, |px| {
+        for y in 0..rh {
+            let d = (y0 + y) * w + x0;
+            if d + rw <= px.len() {
+                px[d..d + rw].copy_from_slice(&tmp[y * rw..y * rw + rw]);
+            }
+        }
+        true
+    })?;
+    ok(done)
+}
+
+struct Programs {
+    list: Vec<Option<rustclr_canvas::sksl::Program>>,
+    error: String,
+}
+static SKSL: Locked<Programs> = Locked::new(Programs { list: Vec::new(), error: String::new() });
+
+// SkslCompile(string source) -> int handle (0 = error, see SkslError)
+fn sksl_compile(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
+    let src = arg_string_or_empty(i, a, 0)?;
+    let r = rustclr_canvas::sksl::compile(&src);
+    let id = SKSL.with(|s| match r {
+        Ok(p) => {
+            s.list.push(Some(p));
+            s.list.len() as i32
+        }
+        Err(e) => {
+            s.error = e;
+            0
+        }
+    });
+    Ok(Some(Value::I32(id)))
+}
+
+// SkslError() -> string
+fn sksl_error(i: &mut Interpreter, _a: &[Value]) -> ExecResult<Option<Value>> {
+    let e = SKSL.with(|s| s.error.clone());
+    Ok(Some(string_value(i, &e)))
+}
+
+// SkslInfo(int id) -> string: "kind;u name offset count rows cols color;...;c name;..."
+fn sksl_info(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
+    let id = arg_i32(i, a, 0)?;
+    let s = SKSL.with(|s| {
+        let Some(Some(p)) = s.list.get((id - 1).max(0) as usize) else { return String::new() };
+        let mut out = String::from(match p.kind {
+            rustclr_canvas::sksl::Kind::Shader => "shader",
+            rustclr_canvas::sksl::Kind::ColorFilter => "colorfilter",
+            rustclr_canvas::sksl::Kind::Blender => "blender",
+        });
+        for u in &p.uniforms {
+            out.push_str(&format!(";u {} {} {} {} {} {}", u.name, u.offset, u.count, u.ty.rows, u.ty.cols, u.is_color as i32));
+        }
+        for c in &p.children {
+            out.push_str(&format!(";c {c}"));
+        }
+        out
+    });
+    Ok(Some(string_value(i, &s)))
+}
+
+fn unpack(p: i32) -> [f32; 4] {
+    let p = p as u32;
+    [(p & 0xFF) as f32 / 255.0, ((p >> 8) & 0xFF) as f32 / 255.0, ((p >> 16) & 0xFF) as f32 / 255.0, (p >> 24) as f32 / 255.0]
+}
+
+fn pack(c: [f32; 4]) -> i32 {
+    let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    (q(c[3]) << 24 | q(c[2]) << 16 | q(c[1]) << 8 | q(c[0])) as i32
+}
+
+/// Children rendered as device-size images, sampled through the CTM.
+struct DeviceKids<'a> {
+    images: &'a [i32],
+    w: usize,
+    h: usize,
+    xf: [f32; 6],
+}
+
+impl rustclr_canvas::sksl::Children for DeviceKids<'_> {
+    fn eval(&self, child: usize, x: f32, y: f32) -> [f32; 4] {
+        let n = self.w * self.h;
+        if n == 0 || (child + 1) * n > self.images.len() {
+            return [0.0; 4];
+        }
+        let m = &self.xf;
+        let dx = m[0] * x + m[2] * y + m[4];
+        let dy = m[1] * x + m[3] * y + m[5];
+        let fl = |v: f32| -> i64 { let t = v as i64; if (t as f32) > v { t - 1 } else { t } };
+        let (px, py) = (fl(dx), fl(dy));
+        let px = px.clamp(0, self.w as i64 - 1) as usize;
+        let py = py.clamp(0, self.h as i64 - 1) as usize;
+        unpack(self.images[child * n + py * self.w + px])
+    }
+}
+
+fn with_program<R>(id: i32, f: impl FnOnce(&rustclr_canvas::sksl::Program) -> R) -> Option<R> {
+    // Programs are only ever appended, so a clone-free borrow under the lock is fine
+    // for the duration of one draw.
+    SKSL.with(|s| s.list.get((id - 1).max(0) as usize).and_then(|p| p.as_ref()).map(f))
+}
+
+// SkslShade(int id, int[] px, int w, int h, int x0, int y0, int x1, int y1, float[] xf, float[] uniforms, int[] children) -> string error or null
+fn sksl_shade(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
+    let id = arg_i32(i, a, 0)?;
+    let w = arg_i32(i, a, 2)?.max(0) as usize;
+    let h = arg_i32(i, a, 3)?.max(0) as usize;
+    let (x0, y0, x1, y1) = device_rect(i, a, 4, w, h)?;
+    let xfv = f32s(i, a, 8)?;
+    let uni = f32s(i, a, 9)?;
+    let kids = i32s(i, a, 10)?.unwrap_or_default();
+    let mut xf = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    for (k, v) in xfv.iter().take(6).enumerate() {
+        xf[k] = *v;
+    }
+    let inv = invert_xf(&xf);
+    let (rw, rh) = (x1 - x0, y1 - y0);
+    let mut tmp = vec![0i32; rw * rh];
+    let r: Option<Result<(), String>> = with_program(id, |p| {
+        let dk = DeviceKids { images: &kids, w, h, xf };
+        let mut inst = p.instance(&uni, &dk)?;
+        for y in 0..rh {
+            for x in 0..rw {
+                let (dx, dy) = ((x0 + x) as f32 + 0.5, (y0 + y) as f32 + 0.5);
+                let lx = inv[0] * dx + inv[2] * dy + inv[4];
+                let ly = inv[1] * dx + inv[3] * dy + inv[5];
+                tmp[y * rw + x] = pack(inst.main(&[[lx, ly, 0.0, 0.0]])?);
+            }
+        }
+        Ok(())
+    });
+    match r {
+        None => Ok(Some(string_value(i, "no such runtime effect"))),
+        Some(Err(e)) => Ok(Some(string_value(i, &e))),
+        Some(Ok(())) => {
+            with_pixels(i, a, 1, |px| {
+                for y in 0..rh {
+                    let d = (y0 + y) * w + x0;
+                    if d + rw <= px.len() {
+                        px[d..d + rw].copy_from_slice(&tmp[y * rw..y * rw + rw]);
+                    }
+                }
+                true
+            })?;
+            Ok(Some(Value::Null))
+        }
+    }
+}
+
+// SkslFilter(int id, int[] px, int count, float[] uniforms) -> string error or null
+fn sksl_filter(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
+    let id = arg_i32(i, a, 0)?;
+    let count = arg_i32(i, a, 2)?.max(0) as usize;
+    let uni = f32s(i, a, 3)?;
+    let mut px = i32s(i, a, 1)?.unwrap_or_default();
+    let n = count.min(px.len());
+    let r: Option<Result<(), String>> = with_program(id, |p| {
+        let mut inst = p.instance_no_children(&uni)?;
+        let mut last = (i32::MIN, 0i32);
+        for v in px[..n].iter_mut() {
+            if *v == last.0 {
+                *v = last.1;
+                continue;
+            }
+            let out = pack(inst.main(&[unpack(*v)])?);
+            last = (*v, out);
+            *v = out;
+        }
+        Ok(())
+    });
+    match r {
+        None => Ok(Some(string_value(i, "no such runtime effect"))),
+        Some(Err(e)) => Ok(Some(string_value(i, &e))),
+        Some(Ok(())) => {
+            with_pixels(i, a, 1, |dst| {
+                dst[..n].copy_from_slice(&px[..n]);
+                true
+            })?;
+            Ok(Some(Value::Null))
+        }
+    }
+}
+
+// SkslBlend(int id, int[] src, int[] dst, int count, float[] uniforms) -> string error or null.
+// Pixels where the source is fully transparent are left alone.
+fn sksl_blend(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
+    let id = arg_i32(i, a, 0)?;
+    let src = i32s(i, a, 1)?.unwrap_or_default();
+    let mut dst = i32s(i, a, 2)?.unwrap_or_default();
+    let count = arg_i32(i, a, 3)?.max(0) as usize;
+    let uni = f32s(i, a, 4)?;
+    let n = count.min(src.len()).min(dst.len());
+    let r: Option<Result<(), String>> = with_program(id, |p| {
+        let mut inst = p.instance_no_children(&uni)?;
+        for k in 0..n {
+            if (src[k] as u32) >> 24 == 0 {
+                continue;
+            }
+            dst[k] = pack(inst.main(&[unpack(src[k]), unpack(dst[k])])?);
+        }
+        Ok(())
+    });
+    match r {
+        None => Ok(Some(string_value(i, "no such runtime effect"))),
+        Some(Err(e)) => Ok(Some(string_value(i, &e))),
+        Some(Ok(())) => {
+            with_pixels(i, a, 2, |d| {
+                d[..n].copy_from_slice(&dst[..n]);
+                true
+            })?;
+            Ok(Some(Value::Null))
+        }
+    }
+}
+
+
+// ColorTable(int[] px, int count, byte[] tables): tables = 256 entries each for A, R, G, B
+// (unpremultiplied lookups, as Skia's table colour filter).
+fn color_table(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
+    let count = arg_i32(i, a, 1)?.max(0) as usize;
+    let t = bytes_opt(i, a, 2)?.unwrap_or_default();
+    if t.len() < 1024 {
+        return ok(false);
+    }
+    let done = with_pixels(i, a, 0, |px| {
+        let n = count.min(px.len());
+        for v in px[..n].iter_mut() {
+            let c = rustclr_canvas::to_argb(*v);
+            let (al, r, g, b) = ((c >> 24) as usize, ((c >> 16) & 0xFF) as usize, ((c >> 8) & 0xFF) as usize, (c & 0xFF) as usize);
+            let o = (t[al] as u32) << 24 | (t[256 + r] as u32) << 16 | (t[512 + g] as u32) << 8 | t[768 + b] as u32;
+            *v = rustclr_canvas::from_argb(o);
+        }
+        true
+    })?;
+    ok(done)
+}
+
+// Morphology(int[] px, int w, int h, int rx, int ry, bool dilate): max (dilate) or min (erode)
+// of every channel over a (2rx+1) x (2ry+1) box, done as two passes.
+fn morphology(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
+    let w = arg_i32(i, a, 1)?.max(0) as usize;
+    let h = arg_i32(i, a, 2)?.max(0) as usize;
+    let rx = arg_i32(i, a, 3)?.max(0) as usize;
+    let ry = arg_i32(i, a, 4)?.max(0) as usize;
+    let dilate = arg_bool(i, a, 5)?;
+    let done = with_pixels(i, a, 0, |px| {
+        if px.len() < w * h {
+            return false;
+        }
+        let pick = |x: u32, y: u32| -> u32 {
+            let mut o = 0u32;
+            for sh in [0, 8, 16, 24] {
+                let (p, q) = ((x >> sh) & 0xFF, (y >> sh) & 0xFF);
+                o |= (if dilate { p.max(q) } else { p.min(q) }) << sh;
+            }
+            o
+        };
+        let mut tmp = vec![0u32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let mut acc = px[y * w + x] as u32;
+                for k in x.saturating_sub(rx)..(x + rx + 1).min(w) {
+                    acc = pick(acc, px[y * w + k] as u32);
+                }
+                tmp[y * w + x] = acc;
+            }
+        }
+        for y in 0..h {
+            for x in 0..w {
+                let mut acc = tmp[y * w + x];
+                for k in y.saturating_sub(ry)..(y + ry + 1).min(h) {
+                    acc = pick(acc, tmp[k * w + x]);
+                }
+                px[y * w + x] = acc as i32;
+            }
+        }
+        true
+    })?;
+    ok(done)
+}
+
+
+// Zlib(byte[] data) -> byte[]: a zlib stream (for PDF FlateDecode).
+fn zlib(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
+    let d = bytes_opt(i, a, 0)?.unwrap_or_default();
+    let z = rustclr_canvas::codec::zlib_compress(&d);
+    Ok(Some(bytes_value(i, &z)))
+}
+
 /// The last decode, so `ImageInfo` + `ImageDecode` cost one decode.
 static DECODED: Locked<Option<(u64, (usize, usize, Vec<(Vec<i32>, u32)>))>> = Locked::new(None);
 
@@ -800,6 +1149,88 @@ fn ptr_to_pixels(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> 
     ok(r)
 }
 
+
+/// Bytes per pixel of a LockBits layout: 1 = 32bppArgb, 2 = 32bppPArgb,
+/// 3 = 32bppRgb, 4 = 24bppRgb (all B, G, R[, A] in memory, as GDI+).
+fn lock_bpp(format: i32) -> usize {
+    if format == 4 { 3 } else { 4 }
+}
+
+// LockOut(int[] px, int w, int h, int rx, int ry, int rw, int rh, IntPtr dst, int stride, int format) -> bool
+fn lock_out(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
+    let w = arg_i32(i, a, 1)?.max(0) as usize;
+    let (rx, ry) = (arg_i32(i, a, 3)?.max(0) as usize, arg_i32(i, a, 4)?.max(0) as usize);
+    let (rw, rh) = (arg_i32(i, a, 5)?.max(0) as usize, arg_i32(i, a, 6)?.max(0) as usize);
+    let Some((buf, off)) = pointer_arg(i, a, 7)? else { return ok(false) };
+    let stride = arg_i32(i, a, 8)?.max(0) as usize;
+    let format = arg_i32(i, a, 9)?;
+    let bpp = lock_bpp(format);
+    let src = i32s(i, a, 0)?.unwrap_or_default();
+    let done = i.heap.with_mut::<ClrArray, _>(buf, |arr| {
+        let ArrayStorage::U8(dst) = &mut arr.storage else { return false };
+        for y in 0..rh {
+            let base = off + y * stride;
+            if base + rw * bpp > dst.len() {
+                return false;
+            }
+            for x in 0..rw {
+                let p = src.get((ry + y) * w + rx + x).copied().unwrap_or(0);
+                let o = base + x * bpp;
+                let c = if format == 2 { p as u32 } else { rustclr_canvas::to_argb(p) };
+                let (r, g, b, al) = if format == 2 { (c & 0xFF, (c >> 8) & 0xFF, (c >> 16) & 0xFF, c >> 24) } else { ((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF, c >> 24) };
+                dst[o] = b as u8;
+                dst[o + 1] = g as u8;
+                dst[o + 2] = r as u8;
+                if bpp == 4 {
+                    dst[o + 3] = if format == 3 { 255 } else { al as u8 };
+                }
+            }
+        }
+        true
+    });
+    ok(done.unwrap_or(false))
+}
+
+// LockIn(IntPtr src, int stride, int[] px, int w, int h, int rx, int ry, int rw, int rh, int format) -> bool
+fn lock_in(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
+    let Some((buf, off)) = pointer_arg(i, a, 0)? else { return ok(false) };
+    let stride = arg_i32(i, a, 1)?.max(0) as usize;
+    let w = arg_i32(i, a, 3)?.max(0) as usize;
+    let (rx, ry) = (arg_i32(i, a, 5)?.max(0) as usize, arg_i32(i, a, 6)?.max(0) as usize);
+    let (rw, rh) = (arg_i32(i, a, 7)?.max(0) as usize, arg_i32(i, a, 8)?.max(0) as usize);
+    let format = arg_i32(i, a, 9)?;
+    let bpp = lock_bpp(format);
+    let bytes = i
+        .heap
+        .with::<ClrArray, _>(buf, |arr| match &arr.storage {
+            ArrayStorage::U8(v) => Some(v.clone()),
+            _ => None,
+        })
+        .flatten();
+    let Some(bytes) = bytes else { return ok(false) };
+    let r = with_pixels(i, a, 2, |px| {
+        for y in 0..rh {
+            for x in 0..rw {
+                let o = off + y * stride + x * bpp;
+                let at = (ry + y) * w + rx + x;
+                if o + bpp > bytes.len() || at >= px.len() {
+                    return false;
+                }
+                let (b, g, r) = (bytes[o] as u32, bytes[o + 1] as u32, bytes[o + 2] as u32);
+                let al = if bpp == 4 && format != 3 { bytes[o + 3] as u32 } else { 255 };
+                px[at] = if format == 2 {
+                    // already premultiplied; keep the colour inside its alpha
+                    (al << 24 | b.min(al) << 16 | g.min(al) << 8 | r.min(al)) as i32
+                } else {
+                    rustclr_canvas::from_argb(al << 24 | r << 16 | g << 8 | b)
+                };
+            }
+        }
+        true
+    })?;
+    ok(r)
+}
+
 // BytesToPtr(byte[] src, int offset, int count, IntPtr dst) -> bool
 fn bytes_to_ptr(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
     let src = arg_bytes(i, a, 0)?;
@@ -829,6 +1260,8 @@ const NATIVES: &[(&str, rustclr_core::interp::NativeFn)] = &[
     ("PixelsToPtr/6", pixels_to_ptr),
     ("PtrToPixels/6", ptr_to_pixels),
     ("BytesToPtr/4", bytes_to_ptr),
+    ("LockOut/10", lock_out),
+    ("LockIn/10", lock_in),
     ("Blur(int[],int,int,float,float)", blur),
     ("FontData(byte[],string,int)", font_data),
     ("Fill(int[],int,int,float[],bool,float[],float[],int[],int[],byte[])", fill),
@@ -851,6 +1284,18 @@ const NATIVES: &[(&str, rustclr_core::interp::NativeFn)] = &[
     ("PathTransform(float[],float[])", path_transform),
     ("PathWiden(float[],float[],float[])", path_widen),
     ("PathFlatten(float[],float)", path_flatten),
+    ("PathOp(float[],bool,float[],bool,int,float)", path_op),
+    ("PathEffect(float[],float[])", path_effect),
+    ("Noise(int[],int,int,int,int,int,int,float[],float[])", noise),
+    ("SkslCompile(string)", sksl_compile),
+    ("SkslError()", sksl_error),
+    ("SkslInfo(int)", sksl_info),
+    ("SkslShade(int,int[],int,int,int,int,int,int,float[],float[],int[])", sksl_shade),
+    ("SkslFilter(int,int[],int,float[])", sksl_filter),
+    ("SkslBlend(int,int[],int[],int,float[])", sksl_blend),
+    ("ColorTable(int[],int,byte[])", color_table),
+    ("Zlib(byte[])", zlib),
+    ("Morphology(int[],int,int,int,int,bool)", morphology),
     ("ImageInfo(byte[])", image_info),
     ("ImageDecode(byte[],int,int[])", image_decode),
     ("ImageFrameDelay(byte[],int)", image_delay),

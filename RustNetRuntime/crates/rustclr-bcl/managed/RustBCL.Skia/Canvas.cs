@@ -636,7 +636,7 @@ namespace SkiaSharp
                 px = s.LayerParent;
                 SKPaint p = s.LayerPaint;
                 if (p?.ImageFilter != null) p.ImageFilter.Apply(layer, W, H, Scale());
-                if (p?.ColorFilter != null) CanvasPal.ColorMatrix(layer, layer.Length, SKColorFilter.ToEngine(p.ColorFilter.Matrix));
+                p?.ColorFilter?.ApplyTo(layer, layer.Length);
                 float opacity = p == null ? 1f : p.Color.Alpha / 255f;
                 int blend = p == null ? 3 : (int)p.BlendMode;
                 CanvasPal.DrawImage(px, W, H, layer, W, H, new float[] { 0, 0, W, H, 0, 0, W, H }, null, opacity, 0, blend, s.Mask);
@@ -706,18 +706,96 @@ namespace SkiaSharp
         void Shape(float[] path, bool evenOdd, SKPaint paint, bool forceFill = false)
         {
             if (paint == null) throw new ArgumentNullException(nameof(paint));
+            SKPaintStyle style = forceFill ? SKPaintStyle.Fill : paint.Style;
+            float[] strokeRec = paint.StrokeRecord();
+            if (paint.PathEffect != null && !paint.PathEffect.IsDashOnly && !forceFill)
+            {
+                path = paint.PathEffect.Apply(path, out float lineWidth);
+                if (lineWidth == -2) style = SKPaintStyle.Fill; // path stamps are filled
+                else if (lineWidth >= 0)
+                {
+                    // a 2D line effect hands back lines drawn with its width
+                    style = SKPaintStyle.Stroke;
+                    strokeRec = new float[] { lineWidth, (int)paint.StrokeCap, (int)paint.StrokeJoin, paint.StrokeMiter };
+                }
+                if (path.Length == 0) return;
+            }
             float[] xf = matrix.ToXf();
-            bool layered = paint.MaskFilter != null && paint.MaskFilter.Sigma > 0 || paint.ImageFilter != null;
+            bool runtimeBlend = paint.Blender?.Effect != null;
+            bool filterLayer = paint.ColorFilter != null && !paint.ColorFilter.IsMatrix;
+            bool layered = paint.MaskFilter != null && paint.MaskFilter.Sigma > 0 || paint.ImageFilter != null || runtimeBlend || filterLayer;
             int[] dst = px;
             byte[] m = mask;
             if (layered) { dst = new int[W * H]; m = null; }
-            paint.Build(out float[] pf, out int[] colors, out int[] image);
-            SKPaintStyle style = forceFill ? SKPaintStyle.Fill : paint.Style;
+            SKPaint use = paint;
+            if (paint.Shader != null && paint.Shader.NeedsPixels)
+            {
+                // procedural shaders are rendered for the area the shape covers
+                float[] dev = CanvasPal.PathBounds(CanvasPal.PathTransform(path, xf));
+                float pad = style == SKPaintStyle.Fill ? 2 : Math.Max(paint.StrokeWidth, 1) * Math.Max(1, Scale()) * Math.Max(paint.StrokeMiter, 1) + 2;
+                SKRectI r = SKRectI.Intersect(SKRectI.Ceiling(SKRect.Create(dev[0] - pad, dev[1] - pad, dev[2] + 2 * pad, dev[3] + 2 * pad)), SKRectI.Ceiling(clipBounds));
+                if (r.IsEmpty) return;
+                int[] img = Realize(paint.Shader, r, matrix);
+                use = paint.Clone();
+                SKMatrix inv = matrix.TryInvert(out SKMatrix i) ? i : SKMatrix.Identity;
+                use.Shader = SKShader.Image(img, W, H, SKShaderTileMode.Clamp, SKShaderTileMode.Clamp, 0, inv);
+            }
+            use.Build(out float[] pf, out int[] colors, out int[] image);
             if (style == SKPaintStyle.Fill || style == SKPaintStyle.StrokeAndFill)
                 CanvasPal.Fill(dst, W, H, path, evenOdd, xf, pf, colors, image, m);
             if (style == SKPaintStyle.Stroke || style == SKPaintStyle.StrokeAndFill)
-                CanvasPal.Stroke(dst, W, H, path, xf, pf, colors, image, paint.StrokeRecord(), m);
+                CanvasPal.Stroke(dst, W, H, path, xf, pf, colors, image, strokeRec, m);
             if (layered) Composite(dst, paint);
+        }
+
+        /// <summary>A shader drawn into a canvas-size image over the device
+        /// rectangle <paramref name="r"/> (premultiplied pixels).</summary>
+        internal int[] Realize(SKShader s, SKRectI r, SKMatrix ctm)
+        {
+            int[] img = new int[W * H];
+            SKMatrix total = SKMatrix.Concat(ctm, s.Local);
+            if (s.Kind == 5)
+            {
+                CanvasPal.Noise(img, W, H, r.Left, r.Top, r.Right, r.Bottom, total.ToXf(), s.NoiseSpec);
+            }
+            else if (s.Kind == 6)
+            {
+                SKShader[] kids = s.Kids ?? new SKShader[0];
+                int[] all = new int[W * H * kids.Length];
+                for (int k = 0; k < kids.Length; k++)
+                {
+                    if (kids[k] == null) continue;
+                    // a child is sampled anywhere the parent asks: render it over the whole canvas
+                    int[] child = Realize(kids[k], SKRectI.Create(0, 0, W, H), total);
+                    Array.Copy(child, 0, all, k * W * H, W * H);
+                }
+                string err = CanvasPal.SkslShade(s.Effect.Id, img, W, H, r.Left, r.Top, r.Right, r.Bottom, total.ToXf(), s.Uniforms ?? new float[0], all);
+                if (err != null) throw new InvalidOperationException("SkSL shader: " + err);
+            }
+            else if (s.Kind == 7)
+            {
+                img = Realize(s.A, r, total);
+                int[] src = Realize(s.B, r, total);
+                if (s.Effect != null)
+                {
+                    string err = CanvasPal.SkslBlend(s.Effect.Id, src, img, img.Length, s.Uniforms ?? new float[0]);
+                    if (err != null) throw new InvalidOperationException("SkSL blender: " + err);
+                }
+                else CanvasPal.DrawImage(img, W, H, src, W, H, new float[] { 0, 0, W, H, 0, 0, W, H }, null, 1, 0, (int)s.Mode, null);
+            }
+            else
+            {
+                // gradient, image or colour: fill the rectangle with it
+                SKShader plain = s.Copy();
+                plain.Filter = null;
+                SKPaint p = new SKPaint { Shader = plain, IsAntialias = false, BlendMode = SKBlendMode.Src };
+                p.Build(out float[] pf, out int[] colors, out int[] image);
+                SKMatrix inv = ctm.TryInvert(out SKMatrix i) ? i : SKMatrix.Identity;
+                float[] local = CanvasPal.PathTransform(new float[] { 7, r.Left, r.Top, r.Width, r.Height }, inv.ToXf());
+                CanvasPal.Fill(img, W, H, local, false, ctm.ToXf(), pf, colors, image, null);
+            }
+            s.Filter?.ApplyTo(img, img.Length);
+            return img;
         }
 
         void Composite(int[] layer, SKPaint paint)
@@ -736,8 +814,23 @@ namespace SkiaSharp
                     // keep the blur only inside the original shape: approximated as the normal blur
                 }
             }
+            if (paint.ColorFilter != null && !paint.ColorFilter.IsMatrix) paint.ColorFilter.ApplyTo(layer, layer.Length);
             paint.ImageFilter?.Apply(layer, W, H, Scale());
-            CanvasPal.DrawImage(px, W, H, layer, W, H, new float[] { 0, 0, W, H, 0, 0, W, H }, null, 1, 0, 3, mask);
+            if (paint.Blender?.Effect != null)
+            {
+                if (mask != null)
+                {
+                    // the clip applies to the source before the blender sees it
+                    int[] clipped = new int[W * H];
+                    CanvasPal.DrawImage(clipped, W, H, layer, W, H, new float[] { 0, 0, W, H, 0, 0, W, H }, null, 1, 0, 3, mask);
+                    layer = clipped;
+                }
+                string err = CanvasPal.SkslBlend(paint.Blender.Effect.Id, layer, px, px.Length, paint.Blender.Uniforms ?? new float[0]);
+                if (err != null) throw new InvalidOperationException("SkSL blender: " + err);
+                return;
+            }
+            int blend = paint.Blender != null ? (int)paint.Blender.Mode : 3;
+            CanvasPal.DrawImage(px, W, H, layer, W, H, new float[] { 0, 0, W, H, 0, 0, W, H }, null, 1, 0, blend, mask);
         }
 
         public void Clear() => Clear(SKColors.Transparent);
@@ -854,7 +947,7 @@ namespace SkiaSharp
             if (paint?.ColorFilter != null)
             {
                 src = (int[])src.Clone();
-                CanvasPal.ColorMatrix(src, src.Length, SKColorFilter.ToEngine(paint.ColorFilter.Matrix));
+                paint.ColorFilter.ApplyTo(src, src.Length);
             }
             if (quality < 0) quality = paint == null || paint.FilterQuality == SKFilterQuality.None ? 0 : paint.FilterQuality == SKFilterQuality.High ? 2 : 1;
             bool layered = paint != null && (paint.MaskFilter != null && paint.MaskFilter.Sigma > 0 || paint.ImageFilter != null);
@@ -1093,9 +1186,8 @@ namespace SkiaSharp
         public void Dispose() => Restore();
     }
 
-    /// <summary>A region kept as a path (rectangles and paths combined by
-    /// set operation where the result stays a single path: union, and
-    /// intersection/difference of rectangles).</summary>
+    /// <summary>A region kept as a path; set operations are exact boolean
+    /// path operations (SKPath.Op). The rect iterator yields the bounds.</summary>
     public class SKRegion : SKObject
     {
         internal SKPath Path = new SKPath();
@@ -1130,28 +1222,106 @@ namespace SkiaSharp
         public ClipIterator CreateClipIterator(SKRectI clip) => new ClipIterator(this, clip);
         public SpanIterator CreateSpanIterator(int y, int left, int right) => new SpanIterator(this, y, left, right);
 
-        /// <summary>The region's rectangles. Regions are kept as paths here, so
-        /// this yields the bounds as one rectangle (a superset).</summary>
+        /// <summary>The region as Skia's run-length form: bands of rows with
+        /// the same spans, each span a rectangle. Pixels are in the region when
+        /// their centre is inside the path (non-anti-aliased coverage).</summary>
+        internal List<(int Top, int Bottom, int[] Spans)> Bands()
+        {
+            var bands = new List<(int, int, int[])>();
+            if (IsEmpty) return bands;
+            SKRectI b = Bounds;
+            int w = b.Width, h = b.Height;
+            if (w <= 0 || h <= 0) return bands;
+            if ((long)w * h > 16L * 1024 * 1024) { bands.Add((b.Top, b.Bottom, new[] { b.Left, b.Right })); return bands; }
+            byte[] m = CanvasPal.Mask(w, h, null, Path.Commands, Path.FillType == SKPathFillType.EvenOdd || Path.FillType == SKPathFillType.InverseEvenOdd,
+                new float[] { 1, 0, 0, 1, -b.Left, -b.Top }, false, 0);
+            var row = new List<int>();
+            int[] prev = null;
+            int start = 0;
+            for (int y = 0; y <= h; y++)
+            {
+                int[] spans = null;
+                if (y < h)
+                {
+                    row.Clear();
+                    int o = y * w;
+                    for (int x = 0; x < w; x++)
+                    {
+                        if (m[o + x] < 128) continue;
+                        int x0 = x;
+                        while (x < w && m[o + x] >= 128) x++;
+                        row.Add(b.Left + x0); row.Add(b.Left + x);
+                    }
+                    spans = row.ToArray();
+                }
+                bool same = prev != null && spans != null && prev.Length == spans.Length;
+                if (same) for (int k = 0; k < spans.Length; k++) if (prev[k] != spans[k]) { same = false; break; }
+                if (same) continue;
+                if (prev != null && prev.Length > 0) bands.Add((b.Top + start, b.Top + y, prev));
+                prev = spans; start = y;
+            }
+            return bands;
+        }
+
         public class RectIterator : SKObject
         {
-            readonly SKRectI bounds;
-            bool done;
-            internal RectIterator(SKRegion r) { bounds = r.Bounds; done = r.IsEmpty; }
-            public bool Next(out SKRectI rect) { rect = bounds; if (done) return false; done = true; return true; }
+            readonly List<SKRectI> rects = new List<SKRectI>();
+            int next;
+            internal RectIterator(SKRegion r)
+            {
+                foreach (var band in r.Bands())
+                    for (int k = 0; k + 1 < band.Spans.Length; k += 2)
+                        rects.Add(new SKRectI(band.Spans[k], band.Top, band.Spans[k + 1], band.Bottom));
+            }
+            public bool Next(out SKRectI rect)
+            {
+                if (next >= rects.Count) { rect = SKRectI.Empty; return false; }
+                rect = rects[next++];
+                return true;
+            }
         }
         public class ClipIterator : SKObject
         {
-            readonly SKRectI rect;
-            bool done;
-            internal ClipIterator(SKRegion r, SKRectI clip) { rect = SKRectI.Intersect(r.Bounds, clip); done = rect.IsEmpty; }
-            public bool Next(out SKRectI r) { r = rect; if (done) return false; done = true; return true; }
+            readonly List<SKRectI> rects = new List<SKRectI>();
+            int next;
+            internal ClipIterator(SKRegion r, SKRectI clip)
+            {
+                var it = new RectIterator(r);
+                while (it.Next(out SKRectI k))
+                {
+                    SKRectI c = SKRectI.Intersect(k, clip);
+                    if (!c.IsEmpty) rects.Add(c);
+                }
+            }
+            public bool Next(out SKRectI r)
+            {
+                if (next >= rects.Count) { r = SKRectI.Empty; return false; }
+                r = rects[next++];
+                return true;
+            }
         }
         public class SpanIterator : SKObject
         {
-            readonly int left, right;
-            bool done;
-            internal SpanIterator(SKRegion r, int y, int l, int rt) { SKRectI b = r.Bounds; left = Math.Max(l, b.Left); right = Math.Min(rt, b.Right); done = y < b.Top || y >= b.Bottom || left >= right; }
-            public bool Next(out int l, out int r) { l = left; r = right; if (done) return false; done = true; return true; }
+            readonly List<int> spans = new List<int>();
+            int next;
+            internal SpanIterator(SKRegion r, int y, int l, int rt)
+            {
+                foreach (var band in r.Bands())
+                {
+                    if (y < band.Top || y >= band.Bottom) continue;
+                    for (int k = 0; k + 1 < band.Spans.Length; k += 2)
+                    {
+                        int a = Math.Max(l, band.Spans[k]), b = Math.Min(rt, band.Spans[k + 1]);
+                        if (a < b) { spans.Add(a); spans.Add(b); }
+                    }
+                }
+            }
+            public bool Next(out int l, out int r)
+            {
+                if (next + 1 >= spans.Count) { l = r = 0; return false; }
+                l = spans[next]; r = spans[next + 1]; next += 2;
+                return true;
+            }
         }
 
         public bool Op(SKRectI rect, SKRegionOperation op) => Op(new SKRegion(rect), op);
@@ -1160,19 +1330,16 @@ namespace SkiaSharp
         public bool Op(SKRegion region, SKRegionOperation op)
         {
             if (region == null) throw new ArgumentNullException(nameof(region));
-            switch (op)
+            if (op == SKRegionOperation.Replace) { Path = new SKPath(region.Path); return !IsEmpty; }
+            SKPathOp pop = op switch
             {
-                case SKRegionOperation.Replace: Path = new SKPath(region.Path); break;
-                case SKRegionOperation.Union: Path.AddPath(region.Path); break;
-                case SKRegionOperation.Intersect:
-                    {
-                        SKRectI r = SKRectI.Intersect(Bounds, region.Bounds);
-                        Path.Reset();
-                        if (!r.IsEmpty) Path.AddRect(r);
-                        break;
-                    }
-                default: break;
-            }
+                SKRegionOperation.Union => SKPathOp.Union,
+                SKRegionOperation.Intersect => SKPathOp.Intersect,
+                SKRegionOperation.Difference => SKPathOp.Difference,
+                SKRegionOperation.ReverseDifference => SKPathOp.ReverseDifference,
+                _ => SKPathOp.Xor,
+            };
+            Path = Path.Op(region.Path, pop) ?? new SKPath();
             return !IsEmpty;
         }
     }

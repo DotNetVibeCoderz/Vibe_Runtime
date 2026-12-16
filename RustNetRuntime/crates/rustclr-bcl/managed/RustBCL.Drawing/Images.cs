@@ -160,9 +160,14 @@ namespace System.Drawing
             Pixels = new int[width * height];
             if (!IsAlphaPixelFormat(format)) CanvasPal.Clear(Pixels, width, height, unchecked((int)0xFF000000));
         }
+        /// <summary>The pixels at <paramref name="scan0"/> are copied in (GDI+
+        /// would keep drawing into that memory; here the Bitmap owns its own).</summary>
         public Bitmap(int width, int height, int stride, PixelFormat format, IntPtr scan0) : this(width, height, format)
         {
-            if (scan0 != IntPtr.Zero) throw new PlatformNotSupportedException("Bitmaps over unmanaged memory are not supported; draw into the Bitmap or use SetPixel.");
+            if (scan0 == IntPtr.Zero) return;
+            int layout = Layout(format);
+            if (layout == 0) throw new NotSupportedException("Bitmaps over memory support Format32bppArgb, Format32bppPArgb, Format32bppRgb and Format24bppRgb.");
+            CanvasPal.LockIn(scan0, stride, Pixels, width, height, 0, 0, width, height, layout);
         }
         public Bitmap(string filename) : this(filename, false) { }
         public Bitmap(string filename, bool useIcm)
@@ -322,10 +327,54 @@ namespace System.Drawing
             return b;
         }
 
-        public BitmapData LockBits(Rectangle rect, ImageLockMode flags, PixelFormat format) =>
-            throw new PlatformNotSupportedException("LockBits needs raw memory, which managed code on RustCLR does not have; use GetPixel/SetPixel or draw with Graphics.");
-        public BitmapData LockBits(Rectangle rect, ImageLockMode flags, PixelFormat format, BitmapData bitmapData) => LockBits(rect, flags, format);
-        public void UnlockBits(BitmapData bitmapdata) { }
+        // LockBits hands out a copy of the pixels in the asked layout in a
+        // Marshal.AllocHGlobal buffer (on RustCLR a pointer into a managed
+        // byte[]); UnlockBits copies it back when the lock allows writing.
+        BitmapData locked;
+        ImageLockMode lockMode;
+        Rectangle lockRect;
+        int lockLayout;
+
+        static int Layout(PixelFormat f) => f switch
+        {
+            PixelFormat.Format32bppArgb => 1,
+            PixelFormat.Format32bppPArgb => 2,
+            PixelFormat.Format32bppRgb => 3,
+            PixelFormat.Format24bppRgb => 4,
+            _ => 0,
+        };
+
+        public BitmapData LockBits(Rectangle rect, ImageLockMode flags, PixelFormat format) => LockBits(rect, flags, format, new BitmapData());
+        public BitmapData LockBits(Rectangle rect, ImageLockMode flags, PixelFormat format, BitmapData bitmapData)
+        {
+            if (bitmapData == null) throw new ArgumentNullException(nameof(bitmapData));
+            if (locked != null) throw new InvalidOperationException("Bitmap region is already locked.");
+            if (rect.X < 0 || rect.Y < 0 || rect.Width <= 0 || rect.Height <= 0 || rect.Right > width || rect.Bottom > height) throw new ArgumentException("Parameter is not valid.");
+            int layout = Layout(format);
+            if (layout == 0) throw new NotSupportedException("LockBits supports Format32bppArgb, Format32bppPArgb, Format32bppRgb and Format24bppRgb.");
+            int bpp = layout == 4 ? 3 : 4;
+            int stride = (rect.Width * bpp + 3) & ~3;
+            IntPtr mem = System.Runtime.InteropServices.Marshal.AllocHGlobal(stride * rect.Height);
+            if ((flags & ImageLockMode.ReadOnly) != 0 || flags == ImageLockMode.UserInputBuffer)
+                CanvasPal.LockOut(Pixels, width, height, rect.X, rect.Y, rect.Width, rect.Height, mem, stride, layout);
+            bitmapData.Width = rect.Width; bitmapData.Height = rect.Height; bitmapData.Stride = stride;
+            bitmapData.PixelFormat = format; bitmapData.Scan0 = mem;
+            locked = bitmapData; lockMode = flags; lockRect = rect; lockLayout = layout;
+            return bitmapData;
+        }
+
+        public void UnlockBits(BitmapData bitmapdata)
+        {
+            if (bitmapdata == null) throw new ArgumentNullException(nameof(bitmapdata));
+            if (locked == null) return;
+            if ((lockMode & ImageLockMode.WriteOnly) != 0)
+            {
+                CanvasPal.LockIn(bitmapdata.Scan0, bitmapdata.Stride, Pixels, width, height, lockRect.X, lockRect.Y, lockRect.Width, lockRect.Height, lockLayout);
+                if (Opaque) ForceOpaque();
+            }
+            System.Runtime.InteropServices.Marshal.FreeHGlobal(bitmapdata.Scan0);
+            locked = null;
+        }
         public void ConvertFormat(PixelFormat format) { this.format = format; if (Opaque) ForceOpaque(); }
 
         public override void RotateFlip(RotateFlipType rotateFlipType)

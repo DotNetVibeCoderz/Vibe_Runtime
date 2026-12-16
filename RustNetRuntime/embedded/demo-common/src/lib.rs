@@ -80,7 +80,9 @@ use rustclr_metadata::{Image, TableId};
 /// Raised to 880,000 (measured 855,338 on a host build) for the BCL gaps an
 /// unmodified Avalonia needs (HashCode, delegates, spans, Marshal.Copy,
 /// IConvertible, thread data slots, ...); no firmware's heap lies in between.
-pub const FULL_BCL_BYTES: usize = 880_000;
+/// Raised to 900,000 (measured 886,238) for the SkiaSharp natives (path ops,
+/// path effects, noise, SkSL, LockBits); still nothing between 376 KiB and 3 MiB.
+pub const FULL_BCL_BYTES: usize = 900_000;
 
 /// Peak allocation with only the bindings a console program needs.
 ///

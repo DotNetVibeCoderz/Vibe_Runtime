@@ -40,6 +40,8 @@ namespace System.Drawing
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern void ColorMatrix(int[] px, int count, float[] m);
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern void Blur(int[] px, int w, int h, float sigmaX, float sigmaY);
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern int FontData(byte[] data, string family, int style);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern bool LockOut(int[] px, int w, int h, int rx, int ry, int rw, int rh, IntPtr dst, int stride, int format);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern bool LockIn(IntPtr src, int stride, int[] px, int w, int h, int rx, int ry, int rw, int rh, int format);
 
         /// <summary>0xAARRGGBB -> premultiplied word (managed; for single pixels).</summary>
         internal static int Premul(uint argb)

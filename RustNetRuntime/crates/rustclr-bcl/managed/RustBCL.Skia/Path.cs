@@ -275,13 +275,61 @@ namespace SkiaSharp
         public Iterator CreateIterator(bool forceClose) => new Iterator(this, forceClose);
         public RawIterator CreateRawIterator() => new RawIterator(this);
 
-        /// <summary>Boolean path operations are not implemented (tiny-skia has
-        /// none): <see cref="Op(SKPath, SKPathOp)"/> returns null, as SkiaSharp
-        /// does when an operation fails.</summary>
-        public bool Op(SKPath other, SKPathOp op, SKPath result) => false;
-        public SKPath Op(SKPath other, SKPathOp op) => null;
-        public bool Simplify(SKPath result) { if (result == null) return false; result.Reset(); result.Cmd.Append(Commands); result.FillType = FillType; return true; }
-        public SKPath Simplify() { SKPath p = new SKPath(this); return p; }
+        /// <summary>Boolean operations (rustclr-canvas pathops.rs): the result
+        /// is made of line segments, its contours never cross, and its fill
+        /// type is Winding.</summary>
+        public bool Op(SKPath other, SKPathOp op, SKPath result)
+        {
+            if (other == null) throw new ArgumentNullException(nameof(other));
+            if (result == null) throw new ArgumentNullException(nameof(result));
+            float[] c = CanvasPal.PathOp(Commands, EvenOdd, other.Commands, other.EvenOdd, (int)op, Tolerance(this, other));
+            result.Reset();
+            result.FillType = SKPathFillType.Winding;
+            result.AppendCommands(c);
+            return true;
+        }
+        public SKPath Op(SKPath other, SKPathOp op)
+        {
+            SKPath r = new SKPath();
+            return Op(other, op, r) ? r : null;
+        }
+
+        static float Tolerance(SKPath a, SKPath b)
+        {
+            SKRect ra = a.IsEmpty ? SKRect.Empty : a.Bounds, rb = b == null || b.IsEmpty ? SKRect.Empty : b.Bounds;
+            float size = Math.Max(Math.Max(ra.Width, ra.Height), Math.Max(rb.Width, rb.Height));
+            return Math.Max(0.01f, Math.Min(0.25f, size / 1000f));
+        }
+
+        /// <summary>The same area with no overlapping contours.</summary>
+        public bool Simplify(SKPath result)
+        {
+            if (result == null) throw new ArgumentNullException(nameof(result));
+            float[] c = CanvasPal.PathOp(Commands, EvenOdd, new float[0], false, (int)SKPathOp.Union, Tolerance(this, null));
+            result.Reset();
+            result.FillType = SKPathFillType.Winding;
+            result.AppendCommands(c);
+            return true;
+        }
+        public SKPath Simplify() { SKPath p = new SKPath(); return Simplify(p) ? p : null; }
+
+        /// <summary>Combines many paths in order (Skia's SkOpBuilder).</summary>
+        public class OpBuilder : SKObject
+        {
+            readonly System.Collections.Generic.List<(SKPath, SKPathOp)> items = new System.Collections.Generic.List<(SKPath, SKPathOp)>();
+            public void Add(SKPath path, SKPathOp op) { if (path == null) throw new ArgumentNullException(nameof(path)); items.Add((new SKPath(path), op)); }
+            public bool Resolve(SKPath result)
+            {
+                if (result == null) throw new ArgumentNullException(nameof(result));
+                SKPath acc = new SKPath();
+                foreach (var (p, op) in items) acc = acc.Op(p, op) ?? new SKPath();
+                result.Reset();
+                result.FillType = SKPathFillType.Winding;
+                result.AppendCommands(acc.Commands);
+                items.Clear();
+                return true;
+            }
+        }
         public bool ToWinding(SKPath result) { if (result == null) return false; result.Reset(); result.Cmd.Append(Commands); result.FillType = SKPathFillType.Winding; return true; }
         public SKPath ToWinding() { SKPath p = new SKPath(this) { FillType = SKPathFillType.Winding }; return p; }
 

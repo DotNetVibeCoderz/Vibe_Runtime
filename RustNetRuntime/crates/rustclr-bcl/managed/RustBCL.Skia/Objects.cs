@@ -527,15 +527,24 @@ namespace SkiaSharp
             if (src == null) throw new ArgumentNullException(nameof(src));
             if (dst == null) throw new ArgumentNullException(nameof(dst));
             dst.Reset();
-            if (Style == SKPaintStyle.Fill) { dst.AppendCommands(src.Commands); return true; }
-            dst.AppendCommands(CanvasPal.PathWiden(src.Commands, StrokeRecord(), null));
-            if (Style == SKPaintStyle.StrokeAndFill) dst.AppendCommands(src.Commands);
+            float[] cmds = src.Commands;
+            SKPaintStyle style = Style;
+            float[] rec = StrokeRecord();
+            if (PathEffect != null && !PathEffect.IsDashOnly)
+            {
+                cmds = PathEffect.Apply(cmds, out float lineWidth);
+                if (lineWidth == -2) style = SKPaintStyle.Fill;
+                else if (lineWidth >= 0) { style = SKPaintStyle.Stroke; rec = new float[] { lineWidth, (int)StrokeCap, (int)StrokeJoin, StrokeMiter }; }
+            }
+            if (style == SKPaintStyle.Fill) { dst.AppendCommands(cmds); return true; }
+            dst.AppendCommands(CanvasPal.PathWiden(cmds, rec, null));
+            if (style == SKPaintStyle.StrokeAndFill) dst.AppendCommands(cmds);
             return true;
         }
 
         internal float[] StrokeRecord()
         {
-            float[] dash = PathEffect?.Dash;
+            float[] dash = PathEffect != null && PathEffect.IsDashOnly ? PathEffect.Dash : null;
             if (dash == null) return new float[] { StrokeWidth, (int)StrokeCap, (int)StrokeJoin, StrokeMiter };
             float[] r = new float[5 + Math.Max(2, dash.Length)];
             r[0] = StrokeWidth; r[1] = (int)StrokeCap; r[2] = (int)StrokeJoin; r[3] = StrokeMiter; r[4] = PathEffect.Phase;
@@ -547,11 +556,11 @@ namespace SkiaSharp
         internal void Build(out float[] pf, out int[] colors, out int[] image)
         {
             int blend = (int)BlendMode;
-            float[] cf = ColorFilter?.Matrix;
+            float[] cf = ColorFilter != null && ColorFilter.IsMatrix ? ColorFilter.Matrix : null;
             image = null;
-            if (Shader == null || Shader.Kind == 0)
+            if (Shader == null || Shader.Kind == 0 || Shader.Kind >= 5)
             {
-                SKColor c = Shader != null ? Shader.Solid : color;
+                SKColor c = Shader != null ? (Shader.Kind >= 5 ? SKColors.Transparent : Shader.Solid) : color;
                 if (Shader != null) c = c.WithAlpha((byte)(c.Alpha * color.Alpha / 255));
                 if (cf != null) c = SKColorFilter.Apply(cf, c);
                 pf = new float[] { 0, IsAntialias ? 1 : 0, blend, 0, 1, 1 };
@@ -577,7 +586,18 @@ namespace SkiaSharp
 
     public sealed class SKShader : SKObject
     {
-        internal int Kind;          // 0 solid, 1 linear, 2 radial, 3 sweep, 4 image
+        internal int Kind;          // 0 solid, 1 linear, 2 radial, 3 sweep, 4 image, 5 noise, 6 runtime, 7 blend
+        internal float[] NoiseSpec;
+        internal SKRuntimeEffect Effect;
+        internal float[] Uniforms;
+        internal SKShader[] Kids;
+        internal SKShader A, B;
+        internal SKBlendMode Mode;
+        internal SKMatrix Local = SKMatrix.Identity;
+        internal SKColorFilter Filter;
+        /// <summary>Procedural or filtered: drawn into pixels before use.</summary>
+        internal bool NeedsPixels => Kind >= 5 || Filter != null;
+        internal SKShader Copy() => (SKShader)MemberwiseClone();
         internal float[] Tail = new float[0];
         internal int[] Colors;
         internal SKColor Solid;
@@ -695,22 +715,44 @@ namespace SkiaSharp
         public static SKShader CreateImage(SKImage src, SKShaderTileMode tmx, SKShaderTileMode tmy, SKSamplingOptions sampling, SKMatrix localMatrix) => Image(src.Px, src.Width, src.Height, tmx, tmy, sampling.Quality, localMatrix);
         public static SKShader CreateImage(SKImage src, SKShaderTileMode tmx, SKShaderTileMode tmy, SKFilterQuality quality, SKMatrix localMatrix) => Image(src.Px, src.Width, src.Height, tmx, tmy, quality == SKFilterQuality.None ? 0 : 1, localMatrix);
 
-        /// <summary>Perlin noise is not generated: a neutral grey (documented limit).</summary>
-        public static SKShader CreatePerlinNoiseFractalNoise(float baseFrequencyX, float baseFrequencyY, int numOctaves, float seed) => CreateColor(new SKColor(128, 128, 128, 128));
-        public static SKShader CreatePerlinNoiseFractalNoise(float baseFrequencyX, float baseFrequencyY, int numOctaves, float seed, SKPointI tileSize) => CreateColor(new SKColor(128, 128, 128, 128));
-        public static SKShader CreatePerlinNoiseFractalNoise(float baseFrequencyX, float baseFrequencyY, int numOctaves, float seed, SKSizeI tileSize) => CreateColor(new SKColor(128, 128, 128, 128));
-        public static SKShader CreatePerlinNoiseTurbulence(float baseFrequencyX, float baseFrequencyY, int numOctaves, float seed) => CreateColor(new SKColor(128, 128, 128, 128));
-        public static SKShader CreatePerlinNoiseTurbulence(float baseFrequencyX, float baseFrequencyY, int numOctaves, float seed, SKPointI tileSize) => CreateColor(new SKColor(128, 128, 128, 128));
-        public static SKShader CreatePerlinNoiseTurbulence(float baseFrequencyX, float baseFrequencyY, int numOctaves, float seed, SKSizeI tileSize) => CreateColor(new SKColor(128, 128, 128, 128));
+        /// <summary>Perlin noise as SVG feTurbulence defines it (Skia's algorithm).</summary>
+        static SKShader Noise(bool fractal, float fx, float fy, int octaves, float seed, float tw, float th) =>
+            new SKShader { Kind = 5, NoiseSpec = new float[] { fractal ? 1 : 0, fx, fy, Math.Max(0, Math.Min(255, octaves)), seed, tw, th } };
+        public static SKShader CreatePerlinNoiseFractalNoise(float baseFrequencyX, float baseFrequencyY, int numOctaves, float seed) => Noise(true, baseFrequencyX, baseFrequencyY, numOctaves, seed, 0, 0);
+        public static SKShader CreatePerlinNoiseFractalNoise(float baseFrequencyX, float baseFrequencyY, int numOctaves, float seed, SKPointI tileSize) => Noise(true, baseFrequencyX, baseFrequencyY, numOctaves, seed, tileSize.X, tileSize.Y);
+        public static SKShader CreatePerlinNoiseFractalNoise(float baseFrequencyX, float baseFrequencyY, int numOctaves, float seed, SKSizeI tileSize) => Noise(true, baseFrequencyX, baseFrequencyY, numOctaves, seed, tileSize.Width, tileSize.Height);
+        public static SKShader CreatePerlinNoiseTurbulence(float baseFrequencyX, float baseFrequencyY, int numOctaves, float seed) => Noise(false, baseFrequencyX, baseFrequencyY, numOctaves, seed, 0, 0);
+        public static SKShader CreatePerlinNoiseTurbulence(float baseFrequencyX, float baseFrequencyY, int numOctaves, float seed, SKPointI tileSize) => Noise(false, baseFrequencyX, baseFrequencyY, numOctaves, seed, tileSize.X, tileSize.Y);
+        public static SKShader CreatePerlinNoiseTurbulence(float baseFrequencyX, float baseFrequencyY, int numOctaves, float seed, SKSizeI tileSize) => Noise(false, baseFrequencyX, baseFrequencyY, numOctaves, seed, tileSize.Width, tileSize.Height);
+        public static SKShader CreatePerlinNoiseImprovedNoise(float baseFrequencyX, float baseFrequencyY, int numOctaves, float z) => Noise(true, baseFrequencyX, baseFrequencyY, numOctaves, z, 0, 0);
 
-        /// <summary>Composition keeps the source shader (documented limit).</summary>
-        public static SKShader CreateCompose(SKShader shaderA, SKShader shaderB) => shaderB ?? shaderA;
-        public static SKShader CreateCompose(SKShader shaderA, SKShader shaderB, SKBlendMode mode) => shaderB ?? shaderA;
-        public static SKShader CreateBlend(SKBlendMode mode, SKShader shaderA, SKShader shaderB) => shaderB ?? shaderA;
+        /// <summary>Two shaders blended per pixel (A = destination, B = source).</summary>
+        public static SKShader CreateCompose(SKShader shaderA, SKShader shaderB) => CreateBlend(SKBlendMode.SrcOver, shaderA, shaderB);
+        public static SKShader CreateCompose(SKShader shaderA, SKShader shaderB, SKBlendMode mode) => CreateBlend(mode, shaderA, shaderB);
+        public static SKShader CreateBlend(SKBlendMode mode, SKShader shaderA, SKShader shaderB)
+        {
+            if (shaderA == null) throw new ArgumentNullException(nameof(shaderA));
+            if (shaderB == null) throw new ArgumentNullException(nameof(shaderB));
+            return new SKShader { Kind = 7, A = shaderA, B = shaderB, Mode = mode };
+        }
+        public static SKShader CreateBlend(SKBlender blender, SKShader shaderA, SKShader shaderB)
+        {
+            if (blender?.Effect != null)
+            {
+                SKShader s = CreateBlend(SKBlendMode.SrcOver, shaderA, shaderB);
+                s.Effect = blender.Effect; s.Uniforms = blender.Uniforms;
+                return s;
+            }
+            return CreateBlend(blender?.Mode ?? SKBlendMode.SrcOver, shaderA, shaderB);
+        }
+        internal static SKShader Runtime(SKRuntimeEffect effect, float[] uniforms, SKShader[] kids, SKMatrix local) =>
+            new SKShader { Kind = 6, Effect = effect, Uniforms = uniforms, Kids = kids, Local = local };
+
         public static SKShader CreateColorFilter(SKShader shader, SKColorFilter filter)
         {
             if (shader == null || filter == null) return shader;
             SKShader s = (SKShader)shader.MemberwiseClone();
+            if (shader.Kind >= 5 || !filter.IsMatrix) { s.Filter = filter; return s; }
             if (s.Kind == 0) s.Solid = SKColorFilter.Apply(filter.Matrix, s.Solid);
             else if (s.Colors != null)
             {
@@ -726,6 +768,7 @@ namespace SkiaSharp
         public SKShader WithLocalMatrix(SKMatrix localMatrix)
         {
             SKShader s = (SKShader)MemberwiseClone();
+            if (Kind >= 5) { s.Local = SKMatrix.Concat(localMatrix, Local); return s; }
             int at = Kind == 1 ? 4 : Kind == 2 ? 5 : Kind == 3 ? 4 : Kind == 4 ? 2 : -1;
             if (at < 0) return s;
             s.Tail = (float[])Tail.Clone();
@@ -736,29 +779,90 @@ namespace SkiaSharp
         }
     }
 
-    /// <summary>Dashes are drawn; the other effects are accepted and ignored
-    /// (corner, discrete, 1D/2D path, trim: a documented limit).</summary>
+    /// <summary>Path effects, applied by the engine to the path before it is
+    /// filled or stroked (rustclr-canvas effects.rs). A plain dash keeps the
+    /// engine's dasher (exact caps); every other effect, and combinations,
+    /// turn curves into short lines first.</summary>
     public sealed class SKPathEffect : SKObject
     {
         internal float[] Dash;
         internal float Phase;
+        internal float[] Spec;
         SKPathEffect() { }
+
+        internal bool IsDashOnly => Dash != null && Spec[0] == 1;
+
+        static float[] Join(float kind, float[] a, float[] b)
+        {
+            float[] r = new float[1 + a.Length + b.Length];
+            r[0] = kind;
+            Array.Copy(a, 0, r, 1, a.Length);
+            Array.Copy(b, 0, r, 1 + a.Length, b.Length);
+            return r;
+        }
+        static float[] WithPath(float[] head, SKPath path)
+        {
+            float[] c = path?.Commands ?? new float[0];
+            float[] r = new float[head.Length + 1 + c.Length];
+            Array.Copy(head, r, head.Length);
+            r[head.Length] = c.Length;
+            Array.Copy(c, 0, r, head.Length + 1, c.Length);
+            return r;
+        }
+        static float[] M(SKMatrix m) => m.ToXf();
+
+        /// <summary>The effect applied to a command stream: the new stream and
+        /// the stroke width a 2D line effect asks for (or -1).</summary>
+        internal float[] Apply(float[] path, out float strokeWidth)
+        {
+            float[] r = CanvasPal.PathEffect(path, Spec);
+            strokeWidth = r.Length > 0 ? r[0] : -1;
+            float[] c = new float[Math.Max(0, r.Length - 1)];
+            if (c.Length > 0) Array.Copy(r, 1, c, 0, c.Length);
+            return c;
+        }
 
         public static SKPathEffect CreateDash(float[] intervals, float phase)
         {
             if (intervals == null) throw new ArgumentNullException(nameof(intervals));
             if (intervals.Length % 2 != 0) throw new ArgumentException("The intervals must have an even number of entries.", nameof(intervals));
-            return new SKPathEffect { Dash = (float[])intervals.Clone(), Phase = phase };
+            float[] spec = new float[3 + intervals.Length];
+            spec[0] = 1; spec[1] = phase; spec[2] = intervals.Length;
+            Array.Copy(intervals, 0, spec, 3, intervals.Length);
+            return new SKPathEffect { Dash = (float[])intervals.Clone(), Phase = phase, Spec = spec };
         }
-        public static SKPathEffect CreateCompose(SKPathEffect outer, SKPathEffect inner) => outer?.Dash != null ? outer : inner;
-        public static SKPathEffect CreateSum(SKPathEffect first, SKPathEffect second) => first?.Dash != null ? first : second;
-        public static SKPathEffect CreateDiscrete(float segLength, float deviation, uint seedAssist = 0) => new SKPathEffect();
-        public static SKPathEffect CreateCorner(float radius) => new SKPathEffect();
-        public static SKPathEffect Create1DPath(SKPath path, float advance, float phase, SKPath1DPathEffectStyle style) => new SKPathEffect();
-        public static SKPathEffect Create2DLine(float width, SKMatrix matrix) => new SKPathEffect();
-        public static SKPathEffect Create2DPath(SKMatrix matrix, SKPath path) => new SKPathEffect();
-        public static SKPathEffect CreateTrim(float start, float stop) => new SKPathEffect();
-        public static SKPathEffect CreateTrim(float start, float stop, SKTrimPathEffectMode mode) => new SKPathEffect();
+        public static SKPathEffect CreateCompose(SKPathEffect outer, SKPathEffect inner)
+        {
+            if (outer == null) return inner;
+            if (inner == null) return outer;
+            return new SKPathEffect { Spec = Join(8, outer.Spec, inner.Spec) };
+        }
+        public static SKPathEffect CreateSum(SKPathEffect first, SKPathEffect second)
+        {
+            if (first == null) return second;
+            if (second == null) return first;
+            return new SKPathEffect { Spec = Join(9, first.Spec, second.Spec) };
+        }
+        public static SKPathEffect CreateDiscrete(float segLength, float deviation, uint seedAssist = 0) => new SKPathEffect { Spec = new float[] { 3, segLength, deviation, seedAssist } };
+        public static SKPathEffect CreateCorner(float radius) => radius <= 0 ? null : new SKPathEffect { Spec = new float[] { 2, radius } };
+        public static SKPathEffect Create1DPath(SKPath path, float advance, float phase, SKPath1DPathEffectStyle style)
+        {
+            if (path == null) throw new ArgumentNullException(nameof(path));
+            return advance <= 0 ? null : new SKPathEffect { Spec = WithPath(new float[] { 4, advance, phase, (int)style }, path) };
+        }
+        public static SKPathEffect Create2DLine(float width, SKMatrix matrix)
+        {
+            float[] m = M(matrix);
+            return new SKPathEffect { Spec = new float[] { 5, width, m[0], m[1], m[2], m[3], m[4], m[5] } };
+        }
+        public static SKPathEffect Create2DPath(SKMatrix matrix, SKPath path)
+        {
+            if (path == null) throw new ArgumentNullException(nameof(path));
+            float[] m = M(matrix);
+            return new SKPathEffect { Spec = WithPath(new float[] { 6, m[0], m[1], m[2], m[3], m[4], m[5] }, path) };
+        }
+        public static SKPathEffect CreateTrim(float start, float stop) => CreateTrim(start, stop, SKTrimPathEffectMode.Normal);
+        public static SKPathEffect CreateTrim(float start, float stop, SKTrimPathEffectMode mode) => new SKPathEffect { Spec = new float[] { 7, start, stop, (int)mode } };
     }
 
     /// <summary>A colour filter as a 4x5 Skia colour matrix (row-major, the
@@ -768,7 +872,42 @@ namespace SkiaSharp
         public const int ColorMatrixSize = 20;
         public const int TableMaxLength = 256;
         internal float[] Matrix;
+        internal byte[] Tables;              // 4 x 256: A, R, G, B
+        internal SKRuntimeEffect Effect;     // runtime colour filter
+        internal float[] Uniforms;
+        internal SKColorFilter Outer, Inner; // a composition with a non-matrix part
         SKColorFilter(float[] m) { Matrix = m; }
+        SKColorFilter() { }
+
+        /// <summary>A plain colour matrix (applied while building the paint);
+        /// other filters run on the drawn pixels.</summary>
+        internal bool IsMatrix => Matrix != null;
+
+        /// <summary>Applies the filter to premultiplied pixels in place.</summary>
+        internal void ApplyTo(int[] px, int count)
+        {
+            if (Matrix != null) { CanvasPal.ColorMatrix(px, count, ToEngine(Matrix)); return; }
+            if (Tables != null) { CanvasPal.ColorTable(px, count, Tables); return; }
+            if (Effect != null)
+            {
+                string err = CanvasPal.SkslFilter(Effect.Id, px, count, Uniforms ?? new float[0]);
+                if (err != null) throw new InvalidOperationException("SkSL colour filter: " + err);
+                return;
+            }
+            Inner?.ApplyTo(px, count);
+            Outer?.ApplyTo(px, count);
+        }
+
+        /// <summary>One colour through the filter.</summary>
+        internal SKColor Filter(SKColor c)
+        {
+            if (Matrix != null) return Apply(Matrix, c);
+            int[] one = { CanvasPal.Premul((uint)c) };
+            ApplyTo(one, 1);
+            return new SKColor(CanvasPal.Unpremul(one[0]));
+        }
+
+        internal static SKColorFilter Runtime(SKRuntimeEffect effect, float[] uniforms) => new SKColorFilter { Effect = effect, Uniforms = uniforms };
 
         static float[] Identity() => new float[] { 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0 };
 
@@ -810,6 +949,7 @@ namespace SkiaSharp
         {
             if (outer == null) return inner;
             if (inner == null) return outer;
+            if (!outer.IsMatrix || !inner.IsMatrix) return new SKColorFilter { Outer = outer, Inner = inner };
             float[] o = outer.Matrix, i = inner.Matrix, r = new float[20];
             for (int row = 0; row < 4; row++)
             {
@@ -828,6 +968,7 @@ namespace SkiaSharp
 
         public static SKColorFilter CreateLerp(float weight, SKColorFilter filter0, SKColorFilter filter1)
         {
+            if (filter0 != null && !filter0.IsMatrix || filter1 != null && !filter1.IsMatrix) return weight < 0.5f ? filter0 : filter1;
             float[] a = filter0?.Matrix ?? Identity(), b = filter1?.Matrix ?? Identity(), r = new float[20];
             for (int k = 0; k < 20; k++) r[k] = a[k] + (b[k] - a[k]) * weight;
             return new SKColorFilter(r);
@@ -836,8 +977,19 @@ namespace SkiaSharp
         public static SKColorFilter CreateSrgbToLinearGamma() => new SKColorFilter(Identity());
         public static SKColorFilter CreateLinearToSrgbGamma() => new SKColorFilter(Identity());
         public static SKColorFilter CreateLumaColor() => new SKColorFilter(new float[] { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.2126f, 0.7152f, 0.0722f, 0, 0 });
-        public static SKColorFilter CreateTable(byte[] table) => new SKColorFilter(Identity());
-        public static SKColorFilter CreateTable(byte[] tableA, byte[] tableR, byte[] tableG, byte[] tableB) => new SKColorFilter(Identity());
+        public static SKColorFilter CreateTable(byte[] table) => CreateTable(table, table, table, table);
+        public static SKColorFilter CreateTable(byte[] tableA, byte[] tableR, byte[] tableG, byte[] tableB)
+        {
+            byte[] t = new byte[1024];
+            byte[][] all = { tableA, tableR, tableG, tableB };
+            for (int k = 0; k < 4; k++)
+            {
+                byte[] src = all[k];
+                if (src != null && src.Length < TableMaxLength) throw new ArgumentException("Table must have a length of 256.");
+                for (int i = 0; i < 256; i++) t[k * 256 + i] = src == null ? (byte)i : src[i];
+            }
+            return new SKColorFilter { Tables = t };
+        }
         public static SKColorFilter CreateHighContrast(bool grayscale, SKHighContrastConfigInvertStyle invertStyle, float contrast)
         {
             if (!grayscale) return new SKColorFilter(Identity());
@@ -887,7 +1039,10 @@ namespace SkiaSharp
     /// applied; the others pass the image through (a documented limit).</summary>
     public sealed class SKImageFilter : SKObject
     {
-        internal enum K { Pass, Blur, Shadow, ShadowOnly, Offset, Color }
+        internal enum K { Pass, Blur, Shadow, ShadowOnly, Offset, Color, Dilate, Erode, Merge, Blend, Matrix }
+        internal SKImageFilter Second;
+        internal SKBlendMode BlendMode;
+        internal SKMatrix Transform;
         internal K Kind;
         internal float A, B, C, D;
         internal SKColor Color;
@@ -922,24 +1077,57 @@ namespace SkiaSharp
             o.Input = o.Input == null ? inner : CreateCompose(o.Input, inner);
             return o;
         }
-        public static SKImageFilter CreateMerge(SKImageFilter first, SKImageFilter second) => first ?? second;
-        public static SKImageFilter CreateMerge(SKImageFilter first, SKImageFilter second, SKRect cropRect) => first ?? second;
-        public static SKImageFilter CreateDilate(float radiusX, float radiusY) => Pass();
-        public static SKImageFilter CreateDilate(float radiusX, float radiusY, SKImageFilter input) => Pass(input);
-        public static SKImageFilter CreateErode(float radiusX, float radiusY) => Pass();
-        public static SKImageFilter CreateErode(float radiusX, float radiusY, SKImageFilter input) => Pass(input);
-        public static SKImageFilter CreateMatrix(SKMatrix matrix) => Pass();
+        public static SKImageFilter CreateMerge(SKImageFilter first, SKImageFilter second) => new SKImageFilter { Kind = K.Merge, Input = first, Second = second };
+        public static SKImageFilter CreateMerge(SKImageFilter first, SKImageFilter second, SKRect cropRect) => CreateMerge(first, second);
+        public static SKImageFilter CreateMerge(SKImageFilter[] filters)
+        {
+            if (filters == null || filters.Length == 0) return null;
+            SKImageFilter r = filters[0];
+            for (int i = 1; i < filters.Length; i++) r = CreateMerge(r, filters[i]);
+            return filters.Length == 1 ? CreateMerge(r, null) : r;
+        }
+        public static SKImageFilter CreateDilate(float radiusX, float radiusY) => CreateDilate(radiusX, radiusY, null);
+        public static SKImageFilter CreateDilate(float radiusX, float radiusY, SKImageFilter input) => new SKImageFilter { Kind = K.Dilate, A = radiusX, B = radiusY, Input = input };
+        public static SKImageFilter CreateDilate(int radiusX, int radiusY) => CreateDilate((float)radiusX, radiusY, null);
+        public static SKImageFilter CreateErode(float radiusX, float radiusY) => CreateErode(radiusX, radiusY, null);
+        public static SKImageFilter CreateErode(float radiusX, float radiusY, SKImageFilter input) => new SKImageFilter { Kind = K.Erode, A = radiusX, B = radiusY, Input = input };
+        public static SKImageFilter CreateErode(int radiusX, int radiusY) => CreateErode((float)radiusX, radiusY, null);
+        public static SKImageFilter CreateMatrix(SKMatrix matrix) => new SKImageFilter { Kind = K.Matrix, Transform = matrix };
+        public static SKImageFilter CreateMatrix(SKMatrix matrix, SKSamplingOptions sampling, SKImageFilter input) => new SKImageFilter { Kind = K.Matrix, Transform = matrix, Input = input };
         public static SKImageFilter CreateTile(SKRect src, SKRect dst) => Pass();
         public static SKImageFilter CreateTile(SKRect src, SKRect dst, SKImageFilter input) => Pass(input);
-        public static SKImageFilter CreateBlendMode(SKBlendMode mode, SKImageFilter background) => Pass(background);
-        public static SKImageFilter CreateBlendMode(SKBlendMode mode, SKImageFilter background, SKImageFilter foreground) => Pass(foreground);
+        public static SKImageFilter CreateBlendMode(SKBlendMode mode, SKImageFilter background) => CreateBlendMode(mode, background, null);
+        public static SKImageFilter CreateBlendMode(SKBlendMode mode, SKImageFilter background, SKImageFilter foreground) =>
+            new SKImageFilter { Kind = K.Blend, BlendMode = mode, Input = background, Second = foreground };
 
         /// <summary>Applies the filter chain to a layer (premultiplied pixels) in place.</summary>
         internal void Apply(int[] layer, int w, int h, float scale)
         {
+            if (Kind == K.Merge || Kind == K.Blend)
+            {
+                // two inputs from the same source, combined
+                int[] first = (int[])layer.Clone(), second = (int[])layer.Clone();
+                Input?.Apply(first, w, h, scale);
+                Second?.Apply(second, w, h, scale);
+                int mode = Kind == K.Merge ? 3 : (int)BlendMode;
+                CanvasPal.DrawImage(first, w, h, second, w, h, new float[] { 0, 0, w, h, 0, 0, w, h }, null, 1, 0, mode, null);
+                Array.Copy(first, layer, layer.Length);
+                return;
+            }
             Input?.Apply(layer, w, h, scale);
             switch (Kind)
             {
+                case K.Dilate:
+                case K.Erode:
+                    CanvasPal.Morphology(layer, w, h, (int)Math.Round(A * scale), (int)Math.Round(B * scale), Kind == K.Dilate);
+                    break;
+                case K.Matrix:
+                    {
+                        int[] src = (int[])layer.Clone();
+                        Array.Clear(layer, 0, layer.Length);
+                        CanvasPal.DrawImage(layer, w, h, src, w, h, new float[] { 0, 0, w, h, 0, 0, w, h }, Transform.ToXf(), 1, 1, 3, null);
+                        break;
+                    }
                 case K.Blur:
                     CanvasPal.Blur(layer, w, h, A * scale, B * scale);
                     break;
@@ -947,7 +1135,7 @@ namespace SkiaSharp
                     Shift(layer, w, h, (int)Math.Round(A * scale), (int)Math.Round(B * scale));
                     break;
                 case K.Color:
-                    if (ColorFilter != null) CanvasPal.ColorMatrix(layer, layer.Length, SKColorFilter.ToEngine(ColorFilter.Matrix));
+                    ColorFilter?.ApplyTo(layer, layer.Length);
                     break;
                 case K.Shadow:
                 case K.ShadowOnly:
@@ -974,11 +1162,28 @@ namespace SkiaSharp
         }
     }
 
+    /// <summary>A blend mode, or a runtime blender (SkSL, also used for the
+    /// arithmetic blender) applied to the drawn pixels.</summary>
     public sealed class SKBlender : SKObject
     {
-        internal SKBlendMode Mode;
+        internal SKBlendMode Mode = SKBlendMode.SrcOver;
+        internal SKRuntimeEffect Effect;
+        internal float[] Uniforms;
         SKBlender() { }
+        internal static SKBlender Runtime(SKRuntimeEffect effect, float[] uniforms) => new SKBlender { Effect = effect, Uniforms = uniforms };
         public static SKBlender CreateBlendMode(SKBlendMode mode) => new SKBlender { Mode = mode };
-        public static SKBlender CreateArithmetic(float k1, float k2, float k3, float k4, bool enforcePMColor) => new SKBlender { Mode = SKBlendMode.SrcOver };
+
+        static SKRuntimeEffect arithmetic;
+        const string ArithmeticSksl =
+            "uniform float4 k; uniform float pm;\n" +
+            "half4 main(half4 src, half4 dst) {\n" +
+            "  half4 c = saturate(k.x * src * dst + k.y * src + k.z * dst + k.w);\n" +
+            "  if (pm != 0) c.rgb = min(c.rgb, c.a);\n" +
+            "  return c;\n}";
+        public static SKBlender CreateArithmetic(float k1, float k2, float k3, float k4, bool enforcePMColor)
+        {
+            arithmetic ??= SKRuntimeEffect.CreateBlender(ArithmeticSksl, out _);
+            return Runtime(arithmetic, new float[] { k1, k2, k3, k4, enforcePMColor ? 1 : 0 });
+        }
     }
 }

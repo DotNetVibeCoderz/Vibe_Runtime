@@ -199,7 +199,7 @@ pub fn layout(store: &FontStore, id: usize, text: &str, size: f32, max_width: f3
         let base = para_at;
         para_at += raw.len() as u32 + 1;
         let para = raw.strip_suffix('\r').unwrap_or(raw);
-        if is_rtl(para) || (has_rtl(para) && !para.contains('\t')) {
+        if is_rtl(para) || ((has_rtl(para) || has_bidi_controls(para)) && !para.contains('\t')) {
             if let Some(e) = entry {
                 layout_words(&e.data, para, base, scale, size, embolden, max_width, !is_rtl(para), &mut lines);
                 continue;
@@ -248,23 +248,37 @@ pub fn layout(store: &FontStore, id: usize, text: &str, size: f32, max_width: f3
     Layout { lines, size, metrics }
 }
 
-/// A paragraph that starts (first strong character) in a right-to-left script.
+/// A paragraph that starts (first strong character, UAX #9 rule P2) in a
+/// right-to-left script. Text inside isolates (LRI/RLI/FSI ... PDI) is
+/// skipped, as P2 says; RLM and ALM count as right-to-left, LRM as left.
 fn is_rtl(text: &str) -> bool {
+    let mut isolate = 0u32;
     for c in text.chars() {
         let u = c as u32;
-        let rtl = (0x0590..=0x08FF).contains(&u) || (0xFB1D..=0xFDFF).contains(&u) || (0xFE70..=0xFEFF).contains(&u);
-        if rtl {
-            return true;
-        }
-        if c.is_alphabetic() {
-            return false;
+        match u {
+            0x2066..=0x2068 => isolate += 1,
+            0x2069 => isolate = isolate.saturating_sub(1),
+            _ if isolate > 0 => {}
+            0x200F | 0x061C => return true,
+            0x200E => return false,
+            _ => {
+                let rtl = (0x0590..=0x08FF).contains(&u) || (0xFB1D..=0xFDFF).contains(&u) || (0xFE70..=0xFEFF).contains(&u);
+                if rtl {
+                    return true;
+                }
+                if c.is_alphabetic() {
+                    return false;
+                }
+            }
         }
     }
     false
 }
 
-fn is_digit(c: char) -> bool {
-    c.is_ascii_digit() || ('\u{0660}'..='\u{0669}').contains(&c) || ('\u{06F0}'..='\u{06F9}').contains(&c)
+/// Explicit direction controls: LRM/RLM/ALM, the embeddings and overrides
+/// (LRE RLE PDF LRO RLO) and the isolates (LRI RLI FSI PDI).
+fn has_bidi_controls(text: &str) -> bool {
+    text.chars().any(|c| matches!(c as u32, 0x200E | 0x200F | 0x061C | 0x202A..=0x202E | 0x2066..=0x2069))
 }
 
 /// Marks that enclose the digits after them (the end-of-ayah sign, the year
@@ -273,40 +287,19 @@ fn encloses(c: char) -> bool {
     ('\u{0600}'..='\u{0605}').contains(&c) || c == '\u{06DD}' || c == '\u{08E2}'
 }
 
-/// One word shaped: glyphs at pen positions from 0 (visual order), and its width.
-/// Numbers keep left-to-right order inside right-to-left text (the bidi rule
-/// for digits), except digits an enclosing mark takes in.
-fn shape_word(face: &rustybuzz::Face, word: &str, scale: f32, extra: f32) -> (Vec<Placed>, f32) {
-    // runs in logical order: (text, left to right)
-    let mut runs: Vec<(String, bool, u32)> = Vec::new();
-    let mut prev: Option<char> = None;
-    let mut enclosed = false;
-    for (at, c) in word.char_indices() {
-        let digit = is_digit(c) || (c == '.' || c == ',' || c == '\u{066B}' || c == '\u{066C}') && prev.map(is_digit).unwrap_or(false);
-        if prev.map(encloses).unwrap_or(false) {
-            enclosed = true;
-        } else if !digit {
-            enclosed = false;
-        }
-        let ltr = digit && !enclosed;
-        match runs.last_mut() {
-            Some((t, l, _)) if *l == ltr => t.push(c),
-            _ => runs.push((String::from(c), ltr, at as u32)),
-        }
-        prev = Some(c);
-    }
-    if runs.len() <= 1 && !runs.first().map(|r| r.1).unwrap_or(false) {
-        return shape_run(face, word, scale, extra, None);
-    }
-    // right to left: the last run is leftmost
-    let mut glyphs = Vec::new();
-    let mut pen = 0.0f32;
-    for (text, ltr, start) in runs.iter().rev() {
-        let (g, w) = shape_run(face, text, scale, extra, if *ltr { Some(rustybuzz::Direction::LeftToRight) } else { None });
-        glyphs.extend(g.into_iter().map(|p| Placed { x: p.x + pen, cluster: p.cluster + start, ..p }));
-        pen += w;
-    }
-    (glyphs, pen)
+
+/// One piece (no space, one bidi level) shaped: glyphs at pen positions from
+/// 0 in visual order, and its width. A piece with an enclosing mark is shaped
+/// in its script's own direction, as the font expects the mark and its digits.
+fn shape_piece(face: &rustybuzz::Face, text: &str, rtl: bool, scale: f32, extra: f32) -> (Vec<Placed>, f32) {
+    let dir = if text.chars().any(encloses) {
+        None
+    } else if rtl {
+        Some(rustybuzz::Direction::RightToLeft)
+    } else {
+        Some(rustybuzz::Direction::LeftToRight)
+    };
+    shape_run(face, text, scale, extra, dir)
 }
 
 fn shape_run(face: &rustybuzz::Face, word: &str, scale: f32, extra: f32, dir: Option<rustybuzz::Direction>) -> (Vec<Placed>, f32) {
@@ -333,42 +326,6 @@ fn shape_run(face: &rustybuzz::Face, word: &str, scale: f32, extra: f32, dir: Op
     (glyphs, pen)
 }
 
-/// The strong direction of a word: `Some(true)` left to right (its first
-/// letter is Latin, Greek, Cyrillic, ...), `Some(false)` right to left, `None`
-/// for a word with no letters (digits, punctuation).
-fn word_dir(word: &str) -> Option<bool> {
-    for c in word.chars() {
-        let u = c as u32;
-        if (0x0590..=0x08FF).contains(&u) || (0xFB1D..=0xFDFF).contains(&u) || (0xFE70..=0xFEFF).contains(&u) {
-            return Some(false);
-        }
-        if c.is_alphabetic() {
-            return Some(true);
-        }
-    }
-    None
-}
-
-/// Each word's resolved direction (a cut-down UAX #9 at word level): letters
-/// decide; a word without letters (a number, punctuation) between two words
-/// of the direction opposite to the paragraph's joins them, anything else
-/// follows the paragraph.
-fn resolve_dirs(dirs: &[Option<bool>], para_ltr: bool) -> Vec<bool> {
-    let mut out = Vec::with_capacity(dirs.len());
-    for (i, d) in dirs.iter().enumerate() {
-        out.push(match d {
-            Some(l) => *l,
-            None => {
-                let before = dirs[..i].iter().rev().find_map(|x| *x);
-                let after = dirs[i + 1..].iter().find_map(|x| *x);
-                let other = Some(!para_ltr);
-                if before == other && after == other { !para_ltr } else { para_ltr }
-            }
-        });
-    }
-    out
-}
-
 /// True when a paragraph has any right-to-left letter (then even a
 /// left-to-right paragraph needs shaping: an Arabic word in Indonesian text).
 fn has_rtl(text: &str) -> bool {
@@ -378,79 +335,114 @@ fn has_rtl(text: &str) -> bool {
     })
 }
 
-/// Lays out a paragraph word by word: each word shaped on its own (joining
-/// never crosses a space), lines filled in reading order. Words run from the
-/// paragraph's starting edge (right for a right-to-left paragraph); a run of
-/// words in the other direction -- a Latin name inside Arabic, an Arabic term
-/// inside Indonesian -- keeps its own order: the run takes its place in the
-/// sequence as one block, read in its own direction.
+/// Lays out a paragraph with the Unicode Bidirectional Algorithm (UAX #9,
+/// `unicode-bidi`): every character gets its level -- explicit embeddings,
+/// overrides and isolates included -- and each piece of one level between
+/// spaces is shaped on its own (joining never crosses a space or a change of
+/// direction, so a Hebrew or Arabic part inside a Latin word works). Lines are
+/// filled in logical order, at spaces; each line's runs are then put in
+/// visual order (rules L1-L2) from the left edge.
 fn layout_words(data: &[u8], para: &str, base: u32, scale: f32, size: f32, embolden: bool, max_width: f32, para_ltr: bool, lines: &mut Vec<Line>) {
+    use unicode_bidi::{BidiInfo, Level};
     let Some(face) = rustybuzz::Face::from_slice(data, 0) else { return };
     let extra = if embolden { size * 0.02 } else { 0.0 };
-    let (_, space_w) = shape_word(&face, " ", scale, extra);
-    let texts: Vec<&str> = para.split(' ').collect();
-    let mut word_at = Vec::with_capacity(texts.len());
-    let mut at = base;
-    for w in &texts {
-        word_at.push(at);
-        at += w.len() as u32 + 1;
+    let (_, space_w) = shape_run(&face, " ", scale, extra, None);
+    let info = BidiInfo::new(para, Some(if para_ltr { Level::ltr() } else { Level::rtl() }));
+    let levels = &info.levels;
+    let level_at = |i: usize| levels.get(i).copied().unwrap_or(Level::ltr());
+
+    // words = byte ranges between single spaces (empty for repeated spaces)
+    let mut words: Vec<(usize, usize)> = Vec::new();
+    let mut s0 = 0;
+    for (i, c) in para.char_indices() {
+        if c == ' ' {
+            words.push((s0, i));
+            s0 = i + 1;
+        }
     }
-    let words: Vec<(Vec<Placed>, f32)> = texts
-        .iter()
-        .zip(&word_at)
-        .map(|(w, &o)| {
-            if w.is_empty() {
-                (Vec::new(), 0.0)
-            } else {
-                let (g, width) = shape_word(&face, w, scale, extra);
-                (g.into_iter().map(|p| Placed { cluster: p.cluster + o, ..p }).collect(), width)
+    words.push((s0, para.len()));
+
+    let mut cache: BTreeMap<(usize, usize, bool), (Vec<Placed>, f32)> = BTreeMap::new();
+    let shaped = |a: usize, b: usize, rtl: bool, cache: &mut BTreeMap<(usize, usize, bool), (Vec<Placed>, f32)>| -> (Vec<Placed>, f32) {
+        cache
+            .entry((a, b, rtl))
+            .or_insert_with(|| {
+                let (g, w) = shape_piece(&face, &para[a..b], rtl, scale, extra);
+                (g.into_iter().map(|p| Placed { cluster: p.cluster + base + a as u32, ..p }).collect(), w)
+            })
+            .clone()
+    };
+    // a word's width: the sum of its pieces of one level
+    let mut word_w = Vec::with_capacity(words.len());
+    for &(a, b) in &words {
+        let mut w = 0.0f32;
+        let mut start = a;
+        let mut chars = para[a..b].char_indices().map(|(k, _)| a + k).peekable();
+        while let Some(i) = chars.next() {
+            let next = chars.peek().copied().unwrap_or(b);
+            if next == b || level_at(next) != level_at(i) {
+                w += shaped(start, next, level_at(start).is_rtl(), &mut cache).1;
+                start = next;
             }
-        })
-        .collect();
-    let ltr = resolve_dirs(&texts.iter().map(|w| word_dir(w)).collect::<Vec<_>>(), para_ltr);
+        }
+        word_w.push(w);
+    }
+
     let mut start = 0;
     while start < words.len() {
-        // As many words as fit (at least one).
         let mut end = start;
         let mut width = 0.0f32;
         while end < words.len() {
-            let w = words[end].1 + if end > start { space_w } else { 0.0 };
+            let w = word_w[end] + if end > start { space_w } else { 0.0 };
             if max_width > 0.0 && end > start && width + w > max_width {
                 break;
             }
             width += w;
             end += 1;
         }
-        // Blocks of words with one direction, in logical order; the first
-        // block sits at the paragraph's starting edge.
+        let (lo, hi) = (words[start].0, words[end - 1].1);
         let mut glyphs = Vec::new();
-        let mut edge = if para_ltr { 0.0 } else { width };
-        let mut k = start;
-        while k < end {
-            let dir = ltr[k];
-            let mut j = k;
-            let mut block = 0.0f32;
-            while j < end && ltr[j] == dir {
-                block += words[j].1 + if j > k { space_w } else { 0.0 };
-                j += 1;
-            }
-            let gap = if k > start { space_w } else { 0.0 };
-            let left = if para_ltr { edge + gap } else { edge - gap - block };
-            // inside the block: left to right for a left-to-right block, else
-            // the first word at the block's right end
-            let mut x = if dir { left } else { left + block };
-            for (n, (g, w)) in words[k..j].iter().enumerate() {
-                if n > 0 {
-                    x += if dir { space_w } else { -space_w };
+        let mut x = 0.0f32;
+        if lo < hi {
+            let pi = info.paragraphs.iter().find(|p| p.range.contains(&lo)).or(info.paragraphs.last());
+            if let Some(pi) = pi {
+                let hi = hi.min(pi.range.end).max(lo);
+                let (lv, runs) = info.visual_runs(pi, lo..hi);
+                for run in runs {
+                    let rtl = lv.get(run.start).map(|l| l.is_rtl()).unwrap_or(false);
+                    // pieces of the run in logical order: Some(range) or None = a space
+                    let mut pieces: Vec<Option<(usize, usize)>> = Vec::new();
+                    let mut a = run.start;
+                    for (k, c) in para[run.start..run.end].char_indices() {
+                        let i = run.start + k;
+                        if c == ' ' {
+                            if a < i {
+                                pieces.push(Some((a, i)));
+                            }
+                            pieces.push(None);
+                            a = i + 1;
+                        }
+                    }
+                    if a < run.end {
+                        pieces.push(Some((a, run.end)));
+                    }
+                    if rtl {
+                        pieces.reverse();
+                    }
+                    for piece in pieces {
+                        match piece {
+                            None => x += space_w,
+                            Some((a, b)) => {
+                                let (g, w) = shaped(a, b, rtl, &mut cache);
+                                glyphs.extend(g.iter().map(|p| Placed { x: x + p.x, ..*p }));
+                                x += w;
+                            }
+                        }
+                    }
                 }
-                let at = if dir { x } else { x - w };
-                glyphs.extend(g.iter().map(|p| Placed { x: at + p.x, ..*p }));
-                x += if dir { *w } else { -*w };
             }
-            edge = if para_ltr { left + block } else { left };
-            k = j;
         }
-        lines.push(Line { glyphs, width });
+        lines.push(Line { glyphs, width: x });
         start = end;
     }
     if words.is_empty() {
@@ -757,19 +749,14 @@ mod bidi_tests {
     use super::*;
 
     #[test]
-    fn words_resolve_by_their_letters_and_neighbours() {
-        let d = |s: &str| word_dir(s);
-        assert_eq!(d("\u{0627}\u{0644}\u{0644}\u{0647}"), Some(false));
-        assert_eq!(d("Hello"), Some(true));
-        assert_eq!(d("(2024)"), None);
-        // a number between two Latin words joins them; next to Arabic it
-        // follows the paragraph
-        assert_eq!(resolve_dirs(&[Some(true), None, Some(true)], false), vec![true, true, true]);
-        assert_eq!(resolve_dirs(&[Some(false), None, Some(true)], false), vec![false, false, true]);
-        assert_eq!(resolve_dirs(&[None, Some(true)], false), vec![false, true]);
-        // the mirror case in a left-to-right paragraph
-        assert_eq!(resolve_dirs(&[Some(false), None, Some(false)], true), vec![false, false, false]);
-        assert_eq!(resolve_dirs(&[Some(true), None, Some(false)], true), vec![true, true, false]);
+    fn direction_of_a_paragraph_follows_rule_p2() {
+        assert!(is_rtl("\u{0627}\u{0644} abc"));
+        assert!(!is_rtl("abc \u{0627}"));
+        assert!(is_rtl("123 \u{05D0}"));
+        assert!(is_rtl("\u{200F}abc"));
+        // an isolate's content does not decide the paragraph
+        assert!(!is_rtl("\u{2067}\u{05D0}\u{2069} abc"));
+        assert!(has_bidi_controls("a\u{202E}b\u{202C}") && !has_bidi_controls("ab"));
     }
 
     /// A font with Latin and Arabic from the machine running the test (none
@@ -830,6 +817,50 @@ mod bidi_tests {
         let (s, j) = (find(&alone(shukran)), find(&alone(jazilan)));
         let (kata, di) = (find(&alone("kata")), find(&alone("di")));
         assert!(kata < j && j < s && s < di, "kata {} jazilan {} shukran {} di {}", kata, j, s, di);
+    }
+
+    fn x_of(lay: &Layout, face: &ttf_parser::Face, c: char) -> f32 {
+        let g = face.glyph_index(c).map(|g| g.0).unwrap();
+        lay.lines[0].glyphs.iter().find(|p| p.glyph == g).map(|p| p.x).expect("glyph drawn")
+    }
+
+    #[test]
+    fn hebrew_inside_a_latin_word_is_reversed_on_its_own() {
+        let Some(data) = system_font() else { return };
+        let mut store = FontStore::default();
+        let id = store.register("t", false, false, Arc::new(data)).unwrap();
+        let face = ttf_parser::Face::parse(&store.entry(id).unwrap().data, 0).unwrap();
+        // "ab" + alef bet + "cd" in one word: a b | bet alef | c d
+        let lay = layout(&store, id, "ab\u{05D0}\u{05D1}cd", 20.0, 0.0);
+        let (a, b, alef, bet, c) = (x_of(&lay, &face, 'a'), x_of(&lay, &face, 'b'), x_of(&lay, &face, '\u{05D0}'), x_of(&lay, &face, '\u{05D1}'), x_of(&lay, &face, 'c'));
+        assert!(a < b && b < bet && bet < alef && alef < c, "a {a} b {b} bet {bet} alef {alef} c {c}");
+    }
+
+    #[test]
+    fn overrides_and_isolates_are_honoured() {
+        let Some(data) = system_font() else { return };
+        let mut store = FontStore::default();
+        let id = store.register("t", false, false, Arc::new(data)).unwrap();
+        let face = ttf_parser::Face::parse(&store.entry(id).unwrap().data, 0).unwrap();
+        // right-to-left override: "abc" is drawn c b a
+        let lay = layout(&store, id, "x \u{202E}abc\u{202C} y", 20.0, 0.0);
+        let (x, a, c, y) = (x_of(&lay, &face, 'x'), x_of(&lay, &face, 'a'), x_of(&lay, &face, 'c'), x_of(&lay, &face, 'y'));
+        assert!(x < c && c < a && a < y, "x {x} c {c} a {a} y {y}");
+        // a left-to-right isolate inside Hebrew keeps "ok" readable and in place
+        let lay = layout(&store, id, "\u{05D0} \u{2066}ok 1\u{2069} \u{05D1}", 20.0, 0.0);
+        let (alef, o, k, bet) = (x_of(&lay, &face, '\u{05D0}'), x_of(&lay, &face, 'o'), x_of(&lay, &face, 'k'), x_of(&lay, &face, '\u{05D1}'));
+        assert!(bet < o && o < k && k < alef, "bet {bet} o {o} k {k} alef {alef}");
+    }
+
+    #[test]
+    fn numbers_in_hebrew_read_left_to_right() {
+        let Some(data) = system_font() else { return };
+        let mut store = FontStore::default();
+        let id = store.register("t", false, false, Arc::new(data)).unwrap();
+        let face = ttf_parser::Face::parse(&store.entry(id).unwrap().data, 0).unwrap();
+        let lay = layout(&store, id, "\u{05D0} 12 \u{05D1}", 20.0, 0.0);
+        let (alef, one, two, bet) = (x_of(&lay, &face, '\u{05D0}'), x_of(&lay, &face, '1'), x_of(&lay, &face, '2'), x_of(&lay, &face, '\u{05D1}'));
+        assert!(bet < one && one < two && two < alef, "bet {bet} 1 {one} 2 {two} alef {alef}");
     }
 }
 

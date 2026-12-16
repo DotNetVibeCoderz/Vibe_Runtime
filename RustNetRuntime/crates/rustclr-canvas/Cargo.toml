@@ -18,6 +18,9 @@ tiny-skia = { version = "0.11", default-features = false }
 ttf-parser = { version = "0.25", default-features = false }
 # HarfBuzz's shaping, ported to Rust: Arabic joining, ligatures, marks (GSUB/GPOS).
 rustybuzz = { version = "0.20", default-features = false }
+# The Unicode Bidirectional Algorithm (UAX #9): levels per character,
+# explicit embeddings/overrides/isolates, runs in visual order.
+unicode-bidi = { version = "0.3", default-features = false, features = ["hardcoded-data"] }
 zune-png = { version = "0.4", default-features = false }
 zune-jpeg = { version = "0.4", default-features = false }
 zune-core = { version = "0.4", default-features = false }
@@ -27,6 +30,6 @@ libm = "0.2"
 
 [features]
 default = ["std"]
-std = ["tiny-skia/std", "ttf-parser/std", "rustybuzz/std"]
+std = ["tiny-skia/std", "ttf-parser/std", "rustybuzz/std", "unicode-bidi/std"]
 # Without std: the float functions come from libm.
 no-std = ["tiny-skia/no-std-float", "ttf-parser/no-std-float"]

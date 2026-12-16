@@ -258,7 +258,69 @@ namespace SkiaSharp
         protected override void Dispose(bool disposing) { if (disposing && dispose) stream.Dispose(); base.Dispose(disposing); }
     }
 
-    public abstract class SKWStream : SKObject { }
+    /// <summary>A write stream; the concrete ones write to a .NET Stream.</summary>
+    public abstract class SKWStream : SKObject
+    {
+        internal abstract void WriteBytes(byte[] buffer, int offset, int count);
+        public virtual int BytesWritten => 0;
+        public bool Write(byte[] buffer, int size) { WriteBytes(buffer, 0, size); return true; }
+        public bool NewLine() { WriteBytes(new byte[] { 10 }, 0, 1); return true; }
+        public virtual void Flush() { }
+        public bool Write8(byte value) { WriteBytes(new[] { value }, 0, 1); return true; }
+        public bool Write16(ushort value) { WriteBytes(BitConverter.GetBytes(value), 0, 2); return true; }
+        public bool Write32(uint value) { WriteBytes(BitConverter.GetBytes(value), 0, 4); return true; }
+        public bool WriteScalar(float value) { WriteBytes(BitConverter.GetBytes(value), 0, 4); return true; }
+        public bool WriteBool(bool value) => Write8((byte)(value ? 1 : 0));
+        public bool WriteDecimalAsTest(int value) => WriteText(value.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        public bool WriteBigDecimalAsText(long value, int minDigits) => WriteText(value.ToString(System.Globalization.CultureInfo.InvariantCulture).PadLeft(minDigits, '0'));
+        public bool WriteHexAsText(uint value, int minDigits) => WriteText(value.ToString("X").PadLeft(minDigits, '0'));
+        public bool WriteScalarAsText(float value) => WriteText(value.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        public bool WritePackedUInt32(uint value)
+        {
+            if (value < 0xFE) return Write8((byte)value);
+            if (value <= 0xFFFF) return Write8(0xFE) && Write16((ushort)value);
+            return Write8(0xFF) && Write32(value);
+        }
+        public static int GetSizeOfPackedUInt32(uint value) => value < 0xFE ? 1 : value <= 0xFFFF ? 3 : 5;
+        public bool WriteStream(SKStream input, int length) { if (input == null) return false; byte[] b = new byte[length]; int n = input.Read(b, length); WriteBytes(b, 0, n); return n == length; }
+        public bool WriteText(string value) { byte[] b = System.Text.Encoding.UTF8.GetBytes(value ?? ""); WriteBytes(b, 0, b.Length); return true; }
+    }
+
+    public class SKManagedWStream : SKWStream
+    {
+        readonly Stream stream;
+        readonly bool dispose;
+        int written;
+        public SKManagedWStream(Stream managedStream) : this(managedStream, false) { }
+        public SKManagedWStream(Stream managedStream, bool disposeManagedStream)
+        {
+            stream = managedStream ?? throw new ArgumentNullException(nameof(managedStream));
+            dispose = disposeManagedStream;
+        }
+        internal override void WriteBytes(byte[] buffer, int offset, int count) { stream.Write(buffer, offset, count); written += count; }
+        public override int BytesWritten => written;
+        public override void Flush() => stream.Flush();
+        protected override void Dispose(bool disposing) { if (disposing && dispose) stream.Dispose(); base.Dispose(disposing); }
+    }
+
+    public class SKFileWStream : SKManagedWStream
+    {
+        public SKFileWStream(string path) : base(File.Create(path), true) { }
+        public bool IsValid => true;
+    }
+
+    public class SKDynamicMemoryWStream : SKWStream
+    {
+        readonly MemoryStream ms = new MemoryStream();
+        internal override void WriteBytes(byte[] buffer, int offset, int count) => ms.Write(buffer, offset, count);
+        public override int BytesWritten => (int)ms.Length;
+        public SKData CopyToData() => SKData.CreateCopy(ms.ToArray());
+        public SKData DetachAsData() { SKData d = SKData.CreateCopy(ms.ToArray()); ms.SetLength(0); return d; }
+        public SKStreamAsset DetachAsStream() => new SKMemoryStream(DetachAsData());
+        public bool CopyTo(Stream destination) { if (destination == null) throw new ArgumentNullException(nameof(destination)); ms.Position = 0; ms.CopyTo(destination); return true; }
+        public void CopyTo(Span<byte> data) => ms.ToArray().AsSpan(0, Math.Min(data.Length, (int)ms.Length)).CopyTo(data);
+        public bool CopyTo(SKWStream destination) { if (destination == null) throw new ArgumentNullException(nameof(destination)); byte[] b = ms.ToArray(); destination.WriteBytes(b, 0, b.Length); return true; }
+    }
 
     // -- codec -------------------------------------------------------------------
 

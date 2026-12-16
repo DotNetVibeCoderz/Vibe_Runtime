@@ -29,6 +29,18 @@ namespace SkiaSharp
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern float[] PathTransform(float[] path, float[] xf);
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern float[] PathWiden(float[] path, float[] stroke, float[] xf);
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern float[] PathFlatten(float[] path, float tolerance);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern float[] PathOp(float[] a, bool aEvenOdd, float[] b, bool bEvenOdd, int op, float tolerance);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern float[] PathEffect(float[] path, float[] effect);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern bool Noise(int[] px, int w, int h, int x0, int y0, int x1, int y1, float[] xf, float[] spec);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern int SkslCompile(string source);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern string SkslError();
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern string SkslInfo(int id);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern string SkslShade(int id, int[] px, int w, int h, int x0, int y0, int x1, int y1, float[] xf, float[] uniforms, int[] children);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern string SkslFilter(int id, int[] px, int count, float[] uniforms);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern string SkslBlend(int id, int[] src, int[] dst, int count, float[] uniforms);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern bool ColorTable(int[] px, int count, byte[] tables);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern byte[] Zlib(byte[] data);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern bool Morphology(int[] px, int w, int h, int rx, int ry, bool dilate);
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern long ImageInfo(byte[] data);
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern bool ImageDecode(byte[] data, int frame, int[] px);
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern int ImageFrameDelay(byte[] data, int frame);

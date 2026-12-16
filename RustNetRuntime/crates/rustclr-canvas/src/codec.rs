@@ -454,3 +454,8 @@ pub fn encode_jpeg(w: usize, h: usize, argb: &[u32], quality: u8) -> Vec<u8> {
     }
     out
 }
+
+/// A zlib stream of `data` (deflate level 6).
+pub fn zlib_compress(data: &[u8]) -> Vec<u8> {
+    miniz_oxide::deflate::compress_to_vec_zlib(data, 6)
+}

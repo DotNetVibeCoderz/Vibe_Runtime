@@ -15,6 +15,10 @@
 extern crate alloc;
 
 pub mod codec;
+pub mod effects;
+pub mod noise;
+pub mod pathops;
+pub mod sksl;
 pub mod geom;
 pub mod text;
 
