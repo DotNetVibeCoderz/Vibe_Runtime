@@ -1771,9 +1771,25 @@ own Roslyn writes**, apart from the timestamp and the MVID. About 13 s on the
 host (186 M IL instructions before the span search below; the interpreter, no
 JIT); System.Reflection.Metadata 9 is loaded from the program's `.deps.json`.
 
-Pass `concurrentBuild: false` in `CSharpCompilationOptions`: with the default
-(parallel) build the compilation does not finish -- a hang in the parallel
-path that is still open.
+The default (parallel) build works too, about as fast on the host. It used
+to hang, for three reasons, each with a check in
+`tests/fixtures/Conformance/SafePointChecks.cs`:
+
+- **The interpreter polled for a collection only at `ret`, `newobj` and
+  `newarr`.** A loop that only waits -- `while (Volatile.Read(ref f) == 0)`,
+  arithmetic and a native call -- reached none of them, so a thread spinning
+  for another stopped that thread's collection for good. Backward branches
+  poll now (one relaxed load), fused compare-and-branch runs included.
+- **A `Task.Wait` loop published every root on each yield** (`blocking`
+  walks every frame and every static under the statics lock). The worker it
+  waited for queued on that lock behind it. Short waits now poll the safe
+  point and yield (`Interpreter::yield_briefly`); `Thread.Yield`, which
+  `SpinWait` needs and which was missing, does the same.
+- **Compiled code (x86-64) did not park at its back-edge poll** unless the
+  method held a reference: the helper had no context to park through. A
+  method with a loop or a call now always gets one, and a loop whose back-edge
+  has a non-empty evaluation stack -- where a poll cannot describe the frame --
+  is no longer compiled.
 
 What it took, each with a check in
 `tests/fixtures/Conformance/CompilerGapChecks.cs`:

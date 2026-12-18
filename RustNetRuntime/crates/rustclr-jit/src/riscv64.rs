@@ -506,6 +506,7 @@ impl Compiler for RiscVBackend {
             array_slots: Vec::new(),
             frame_map: None,
             call_table: Vec::new(),
+            polls: false,
         })
     }
 }

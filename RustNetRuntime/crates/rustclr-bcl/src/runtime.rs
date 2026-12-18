@@ -939,6 +939,12 @@ fn register_time(interp: &mut Interpreter) {
         sleep_millis(i, ms);
         Ok(None)
     });
+    // SpinWait.SpinOnce calls it once spinning has gone on for a while, so a
+    // spinner gives its core to the thread it waits for.
+    interp.register_native("System.Threading.Thread::Yield()", |i, _a| {
+        i.yield_briefly();
+        Ok(Some(Value::I32(1)))
+    });
 }
 
 fn register_random(interp: &mut Interpreter) {

@@ -257,8 +257,13 @@ impl NativeTier for JitTier {
         // constructions, and a method that never allocates has no use for the
         // answer — which described almost every compiled method in the
         // benchmark suite, called a quarter of a million times each.
+        // A body that polls needs one too, even if it holds nothing: the poll
+        // parks through the sink, and without it a loop never stops for
+        // another thread's collection. So does a body that calls, since its
+        // callee may poll through the same sink.
+        let parks = native.polls || !native.call_table.is_empty();
         let needs_context = native.allocates || !native.reference_slots.is_empty()
-            || !argument_handles.is_empty();
+            || !argument_handles.is_empty() || parks;
         let mut sink = needs_context.then(|| self.array_types(loader)).flatten().map(
             |mut types| {
                 // The classes this body names, in its own numbering. Copied per
@@ -300,7 +305,7 @@ impl NativeTier for JitTier {
         // prune the allocation list using the frame description without two
         // aliasing pointers to state that must change together.
         if let Some(sink) = sink.as_mut() {
-            if !native.reference_slots.is_empty() || !native.array_slots.is_empty() {
+            if parks || !native.reference_slots.is_empty() || !native.array_slots.is_empty() {
                 sink.safepoint = Some(crate::alloc::SafepointState {
                     mutators: mutators.clone(),
                     interpreter_roots,

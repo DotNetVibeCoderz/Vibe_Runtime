@@ -450,6 +450,7 @@ impl Compiler for Arm64Backend {
             array_slots: Vec::new(),
             frame_map: None,
             call_table: Vec::new(),
+            polls: false,
         })
     }
 }

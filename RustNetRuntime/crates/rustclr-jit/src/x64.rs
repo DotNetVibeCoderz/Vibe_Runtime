@@ -204,6 +204,13 @@ pub struct NativeMethod {
     pub array_slots: Vec<i32>,
     /// The methods this body calls, in the order its code indexes them.
     pub call_table: Vec<MethodId>,
+    /// Whether the body polls for a collection at its loop back-edges.
+    ///
+    /// Such a call must be able to park even when it holds no reference and
+    /// allocates nothing: a loop that waits for another thread — a spin on a
+    /// flag — otherwise never stops for that thread's collection, and the two
+    /// wait for each other for ever.
+    pub polls: bool,
     /// Their entry addresses, resolved before this body first runs.
     ///
     /// Boxed so the address handed to compiled code is stable, and separate
@@ -318,6 +325,7 @@ impl X64Backend {
             reference_slots: compiled.reference_slots,
             array_slots: compiled.array_slots,
             call_table: compiled.call_table,
+            polls: compiled.polls,
             call_addresses: None,
             frame_map: compiled.frame_map,
             object_shapes: compiled.object_shapes,
@@ -479,8 +487,14 @@ impl Compiler for X64Backend {
         let assembly = loader.registry.method(method).assembly;
         // Decided before the allocation gates, because whether this body can
         // be stopped mid-loop is what decides whether it may allocate there.
-        let safepoints =
-            crate::translate::safepoints(&instructions, &analysis).unwrap_or_default();
+        // A body with a loop it cannot poll in is declined: it could spin
+        // waiting for a thread that is itself waiting for this one to park.
+        let Some(safepoints) = crate::translate::safepoints(&instructions, &analysis) else {
+            return Err(CompileError::Unsupported(
+                "a loop back-edge with a non-empty evaluation stack cannot poll for a collection"
+                    .into(),
+            ));
+        };
         let polls = !safepoints.is_empty();
         let mut shapes = crate::translate::ShapeTable::default();
         let Some(newarr_kinds) =
@@ -676,6 +690,7 @@ impl Compiler for X64Backend {
             array_slots,
             frame_map: Some(frame_map),
             call_table,
+            polls,
         })
     }
 }

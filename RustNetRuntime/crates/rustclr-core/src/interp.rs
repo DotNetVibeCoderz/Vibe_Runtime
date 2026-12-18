@@ -1754,6 +1754,22 @@ impl Interpreter {
         out
     }
 
+    /// Gives up the core for a moment, for a loop waiting on another thread.
+    ///
+    /// Not [`blocking`](Self::blocking): that publishes this thread's roots —
+    /// every frame and every static, under the statics lock — on the way in,
+    /// which is right for a wait of unknown length and ruinous for a loop that
+    /// yields thousands of times a second. A `Task.Wait` loop doing that held
+    /// the statics lock nearly all the time, and the worker it was waiting for
+    /// queued on that lock: Roslyn's concurrent build stalled for minutes.
+    /// A yield is short, so polling the safe point before it is enough to keep
+    /// a collection from waiting on this thread.
+    pub fn yield_briefly(&mut self) {
+        self.mutators.poll(|| self.roots());
+        #[cfg(feature = "threads")]
+        rustclr_thread::thread::yield_now();
+    }
+
     /// Marks this interpreter as one of the pool's own workers.
     #[cfg(feature = "threads")]
     pub fn mark_as_pool_worker(&mut self, pool: crate::pool::TaskPool, index: usize) {
@@ -2850,8 +2866,26 @@ impl Interpreter {
 
     fn branch_to(&mut self, offset: u32) -> ExecResult<()> {
         let index = self.frame_ref().code.index_for(offset)?;
+        // `pc` already names the next instruction, so a target before it is a
+        // loop back-edge.
+        let backward = index < self.frame_ref().pc;
         self.frame().pc = index;
+        if backward {
+            self.back_edge();
+        }
         Ok(())
+    }
+
+    /// The safe point at a loop back-edge: park if another thread is
+    /// collecting. One relaxed load when nobody is.
+    ///
+    /// `ret`, `newobj` and `newarr` poll too, but a loop needs none of them —
+    /// `while (Volatile.Read(ref flag) == 0) { }` is arithmetic and a native
+    /// call — and a thread spinning like that while another waited for it to
+    /// park stopped both for good. Roslyn's concurrent build did exactly that.
+    #[inline]
+    pub(crate) fn back_edge(&mut self) {
+        self.mutators.poll(|| self.roots());
     }
 
     // -- returning -----------------------------------------------------------

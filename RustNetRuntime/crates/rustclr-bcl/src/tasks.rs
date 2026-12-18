@@ -197,7 +197,7 @@ fn run_in_parallel(
         if interp.help_with_queued_work() {
             continue;
         }
-        interp.blocking(|_| rustclr_thread::thread::yield_now());
+        interp.yield_briefly();
     }
 
     let error = outcome.lock().expect("parallel outcome poisoned").take();
@@ -237,7 +237,7 @@ fn run_each_in_parallel(interp: &mut Interpreter, actions: Vec<Value>) -> ExecRe
         if interp.help_with_queued_work() {
             continue;
         }
-        interp.blocking(|_| rustclr_thread::thread::yield_now());
+        interp.yield_briefly();
     }
     let error = outcome.lock().expect("parallel outcome poisoned").take();
     match error {
@@ -1342,16 +1342,11 @@ fn settle(interp: &mut Interpreter, task: Handle) -> ExecResult<()> {
                 break;
             }
         }
-        settled = interp.blocking(|i| {
-            if status_of(i, task) != PENDING {
-                return true;
-            }
-            // A yield rather than a sleep: the common case is a task about to
-            // finish on another thread, and the samples above only need to be
-            // separated, not spaced out.
-            rustclr_thread::thread::yield_now();
-            status_of(i, task) != PENDING
-        });
+        // A yield rather than a sleep: the common case is a task about to
+        // finish on another thread, and the samples above only need to be
+        // separated, not spaced out.
+        interp.yield_briefly();
+        settled = status_of(interp, task) != PENDING;
     }
 
     if settled {

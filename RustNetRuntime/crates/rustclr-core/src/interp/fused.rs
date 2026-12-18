@@ -277,6 +277,7 @@ impl Interpreter {
     pub(super) fn run_fused(&mut self, f: Fused, pc: usize, code: &CompiledMethod) -> ExecResult<bool> {
         let top = self.frames.len() - 1;
         let n = f.len();
+        let mut backward = false;
         match f {
             Fused::None => return Ok(false),
             Fused::BinStore { a, b, op, dst } => {
@@ -297,7 +298,9 @@ impl Interpreter {
                 let (Some(x), Some(y)) = (read_i32(fr, a), read_i32(fr, b)) else { return Ok(false) };
                 fr.pc = if test(c, x, y) {
                     let Some(t) = code.instructions[pc + 2].operand.as_target() else { return Ok(false) };
-                    code.index_for(t)?
+                    let index = code.index_for(t)?;
+                    backward = index <= pc;
+                    index
                 } else {
                     pc + n
                 };
@@ -307,7 +310,9 @@ impl Interpreter {
                 let Some(v) = read(fr, a) else { return Ok(false) };
                 fr.pc = if v.is_truthy() == when {
                     let Some(t) = code.instructions[pc + 1].operand.as_target() else { return Ok(false) };
-                    code.index_for(t)?
+                    let index = code.index_for(t)?;
+                    backward = index <= pc;
+                    index
                 } else {
                     pc + n
                 };
@@ -343,6 +348,9 @@ impl Interpreter {
             }
         }
         self.stats.instructions_executed += n as u64;
+        if backward {
+            self.back_edge();
+        }
         Ok(true)
     }
 }

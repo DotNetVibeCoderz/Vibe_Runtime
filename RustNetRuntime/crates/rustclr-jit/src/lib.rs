@@ -111,6 +111,8 @@ pub struct CompiledCode {
     ///
     /// The tier turns these into entry addresses before the body first runs.
     pub call_table: Vec<MethodId>,
+    /// Whether the body polls for a collection at its loop back-edges.
+    pub polls: bool,
 }
 
 /// Why a method could not be compiled by a backend.
@@ -226,6 +228,7 @@ impl Compiler for InterpreterTier {
             array_slots: Vec::new(),
             frame_map: None,
             call_table: Vec::new(),
+            polls: false,
         })
     }
 }
