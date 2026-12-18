@@ -19,6 +19,12 @@ public class Plant
     public Spot Place;
     public int[] Leaves;
     public Plant Neighbour;
+    // computed: evaluate runs the getter, the override, the method
+    public int Doubled => Height * 2;
+    public int Wilted => throw new InvalidOperationException("layu");
+    public bool TallerThan(int than) => Height > than;
+    public bool Named(string prefix) => Name.StartsWith(prefix);
+    public override string ToString() => Name + "/" + Height;
 }
 
 public static class Program
@@ -27,7 +33,10 @@ public static class Program
 
     static int Grow(Plant plant, int by)
     {
+        bool big = by > 3;
+        char mark = 'G';
         plant.Height += by; // BREAK-GROW
+        if (big && mark == 'G') s_total += 0;
         return plant.Height;
     }
 

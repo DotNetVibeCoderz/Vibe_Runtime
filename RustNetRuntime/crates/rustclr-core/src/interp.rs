@@ -2582,6 +2582,10 @@ impl Interpreter {
         // checker see that, rather than a lock or a copy.
         let Some(mut debugger) = self.debugger.take() else { return };
 
+        // `Call` comes back here: the debugger asked for a method to run while
+        // the program stays stopped (a getter, a `ToString`), and is asked
+        // again, at the same place, once it has the answer.
+        let command = loop {
         let frames: Vec<crate::debug::DebugFrame<'_>> = self
             .frames
             .iter()
@@ -2618,19 +2622,83 @@ impl Interpreter {
         };
         let command = debugger.stopped(reason, &frames, &mut control);
         drop(frames);
+        if command != crate::debug::DebugCommand::Call {
+            break command;
+        }
+        if let Some(call) = debugger.take_call() {
+            let result = self.run_debug_call(call);
+            debugger.call_finished(result);
+        }
+        };
 
         self.stepping = match command {
             crate::debug::DebugCommand::Run => None,
             crate::debug::DebugCommand::StepInto => Some(crate::debug::Stepping::Into),
             crate::debug::DebugCommand::StepOver => Some(crate::debug::Stepping::Over(depth)),
             crate::debug::DebugCommand::StepOut => Some(crate::debug::Stepping::Out(depth)),
-            crate::debug::DebugCommand::Detach => None,
+            crate::debug::DebugCommand::Detach | crate::debug::DebugCommand::Call => None,
         };
         // Detaching drops the debugger rather than leaving it attached and
         // ignored, so the per-instruction branch goes back to costing nothing.
         if command != crate::debug::DebugCommand::Detach {
             self.debugger = Some(debugger);
         }
+        // A call the debugger ran re-read `attention` without a debugger.
+        self.refresh_attention();
+    }
+
+    /// Runs a method for a stopped debugger, nested on this thread.
+    ///
+    /// The debugger is out of `self` while this runs, so a breakpoint inside
+    /// the getter does not stop it and a step in progress is not disturbed.
+    /// Bounded by [`crate::debug::CALL_INSTRUCTION_BUDGET`]: a getter that
+    /// never returns must not take the debugger down with it.
+    fn run_debug_call(&mut self, call: crate::debug::DebugCall) -> Result<Option<Value>, String> {
+        let limit = self.limits.max_instructions;
+        let budget = self.stats.instructions_executed.saturating_add(crate::debug::CALL_INSTRUCTION_BUDGET);
+        self.limits.max_instructions = Some(limit.map_or(budget, |l| l.min(budget)));
+        let stepping = self.stepping.take();
+        let depth = self.frames.len();
+        let result = self.invoke(call.method, call.args);
+        // An exception unwinds only the frames the call pushed; anything left
+        // above them belongs to it too.
+        self.frames.truncate(depth);
+        self.stepping = stepping;
+        self.limits.max_instructions = limit;
+        match result {
+            Ok(v) => Ok(v),
+            Err(ExecutionError::InstructionBudgetExceeded(_)) => {
+                Err(String::from("the call ran too long and was abandoned"))
+            }
+            Err(e) => Err(self.describe_debug_error(&e)),
+        }
+    }
+
+    fn describe_debug_error(&self, error: &ExecutionError) -> String {
+        if let ExecutionError::Exception { kind, message, object } = error {
+            let mut message = message.clone();
+            let name = if object.is_null() {
+                String::new()
+            } else {
+                let inspect = crate::debug::Inspector { heap: &self.heap, registry: &self.loader.registry };
+                let exception = Value::Obj(*object);
+                // a managed `throw` keeps its message in the object
+                if message.is_empty() {
+                    for field in ["_message", "Message", "message"] {
+                        if let Some(Value::Obj(h)) = inspect.member(&exception, field) {
+                            if let Some(text) = self.string_value(h) {
+                                message = text;
+                                break;
+                            }
+                        }
+                    }
+                }
+                inspect.describe(&exception).type_name
+            };
+            let name = if name.is_empty() { String::from(kind.type_name()) } else { name };
+            return if message.is_empty() { name } else { alloc::format!("{name}: {message}") };
+        }
+        alloc::format!("{error}")
     }
 
     /// Attaches a debugger. The program stops before its first instruction.

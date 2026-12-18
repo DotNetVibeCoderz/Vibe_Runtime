@@ -118,7 +118,25 @@ pub enum DebugCommand {
     StepOut,
     /// Stop debugging; the program runs to completion with no further hooks.
     Detach,
+    /// Run [`Debugger::take_call`] while the program stays stopped, hand the
+    /// result to [`Debugger::call_finished`], then ask [`Debugger::stopped`]
+    /// again at the same place. How an editor's `evaluate` reads a property
+    /// through its getter or calls `ToString()`.
+    Call,
 }
+
+/// A method a debugger wants run while the program is stopped: a getter, a
+/// `ToString()`, a method an editor's expression names. `args[0]` is `this`
+/// for an instance method.
+#[derive(Debug, Clone)]
+pub struct DebugCall {
+    pub method: MethodId,
+    pub args: Vec<Value>,
+}
+
+/// How many instructions a [`DebugCall`] may run before it is abandoned: a
+/// getter that loops must not hang the debugger with it.
+pub const CALL_INSTRUCTION_BUDGET: u64 = 20_000_000;
 
 /// One frame of a stopped program.
 ///
@@ -153,8 +171,9 @@ pub struct DebugControl<'a> {
 /// Looks inside values while the program is stopped: an object's fields, an
 /// array's elements, a string's text, a boxed or struct value.
 ///
-/// Read-only, and it runs no managed code: a property is shown only through
-/// its backing field, and nothing a getter would compute.
+/// It runs no managed code itself: a property is read through its backing
+/// field. A getter, a `ToString()` or a method an editor names runs through
+/// [`DebugCommand::Call`], which the interpreter performs between stops.
 #[derive(Clone, Copy)]
 pub struct Inspector<'a> {
     pub heap: &'a rustclr_gc::SharedHeap,
@@ -355,6 +374,96 @@ impl<'a> Inspector<'a> {
         self.describe_as(value, shown)
     }
 
+    /// The type of the object or struct `value` holds, for finding a method
+    /// to call on it. `None` for an array, a primitive or null.
+    pub fn runtime_type(&self, value: &Value) -> Option<crate::types::TypeId> {
+        use crate::objects::{ClrBox, ClrDelegate, ClrException, ClrObject, ClrString};
+        match value {
+            Value::Struct(s) => Some(s.type_id),
+            Value::Obj(h) if !h.is_null() => self
+                .heap
+                .with::<ClrObject, _>(*h, |o| o.type_id)
+                .or_else(|| self.heap.with::<ClrBox, _>(*h, |b| b.type_id))
+                .or_else(|| self.heap.with::<ClrException, _>(*h, |e| e.type_id))
+                .or_else(|| self.heap.with::<ClrDelegate, _>(*h, |d| d.type_id))
+                .or_else(|| {
+                    self.heap
+                        .with::<ClrString, _>(*h, |_| ())
+                        .and_then(|_| self.registry.find_type_by_name("System.String"))
+                }),
+            _ => None,
+        }
+    }
+
+    /// An instance method `name` taking `args` arguments, declared on the
+    /// type of `value` or inherited -- the most derived first, so an override
+    /// of `ToString` wins over `Object`'s.
+    pub fn find_instance_method(&self, value: &Value, name: &str, args: usize) -> Option<MethodId> {
+        let ty = self.runtime_type(value)?;
+        for id in self.registry.base_chain(ty) {
+            let Some(t) = self.ty(id) else { continue };
+            for m in &t.methods {
+                let info = self.registry.method(*m);
+                if info.name == name && !info.is_static() && info.signature.params.len() == args {
+                    return Some(*m);
+                }
+            }
+        }
+        // A framework method with no managed body (`string.StartsWith`) is a
+        // stub the loader made when some IL called it, and it is not in its
+        // type's list -- so look through every method for one. Only on an
+        // editor's request, so the scan's cost does not matter.
+        let chain: Vec<crate::types::TypeId> = self.registry.base_chain(ty).collect();
+        (0..self.registry.method_count() as u32).map(MethodId).find(|m| {
+            let info = self.registry.method(*m);
+            info.name == name
+                && !info.is_static()
+                && info.signature.params.len() == args
+                && chain.contains(&info.declaring_type)
+        })
+    }
+
+    /// The parameter types of `method` (without `this`).
+    pub fn parameters(&self, method: MethodId) -> &[rustclr_metadata::TypeSig] {
+        &self.registry.method(method).signature.params
+    }
+
+    /// The return type of `method`.
+    pub fn return_type(&self, method: MethodId) -> &rustclr_metadata::TypeSig {
+        self.registry.method(method).signature.return_type.unwrap_modifiers()
+    }
+
+    /// Whether `method` takes `this` as its first argument.
+    pub fn has_this(&self, method: MethodId) -> bool {
+        !self.registry.method(method).is_static()
+    }
+
+    /// A new managed string, for an argument an editor's expression spells
+    /// out (`name.StartsWith("a")`). Only reachable from the call it is passed
+    /// to; nothing collects while the thread that asked is stopped.
+    pub fn alloc_string(&self, text: &str) -> Value {
+        Value::Obj(self.heap.alloc(crate::objects::ClrString::from_str(text)))
+    }
+
+    /// The declared types of `method`'s locals, when it has an IL body.
+    pub fn local_types(&self, method: MethodId) -> &[rustclr_metadata::TypeSig] {
+        match &self.registry.method(method).kind {
+            crate::types::MethodKind::Il(body) => &body.locals,
+            _ => &[],
+        }
+    }
+
+    /// `value` read as a slot declared `sig`: a `bool` local as `true`, a
+    /// `char` as `'A'` (both are `I32` while the program runs).
+    pub fn describe_sig(&self, value: &Value, sig: &rustclr_metadata::TypeSig) -> Described {
+        let shown = match sig.unwrap_modifiers() {
+            rustclr_metadata::TypeSig::Boolean => Shown::Bool,
+            rustclr_metadata::TypeSig::Char => Shown::Char,
+            _ => Shown::Plain,
+        };
+        self.describe_as(value, shown)
+    }
+
     /// A member of `value` by the name a source would use: a field, an
     /// auto-property (through its backing field), `Length`/`Count` of an
     /// array, or `[i]` of an array.
@@ -426,6 +535,15 @@ pub trait Debugger: Send {
 
     /// Called once when the program ends, normally or with an exception.
     fn finished(&mut self, _outcome: Result<i32, String>) {}
+
+    /// After [`DebugCommand::Call`]: the call to run. `None` runs nothing.
+    fn take_call(&mut self) -> Option<DebugCall> {
+        None
+    }
+
+    /// What the call returned, or why it failed (an exception's type and
+    /// message, or the instruction budget).
+    fn call_finished(&mut self, _result: Result<Option<Value>, String>) {}
 
     /// Asked before each instruction is checked against the breakpoints: a
     /// debugger shared by several threads replaces `breakpoints` here when

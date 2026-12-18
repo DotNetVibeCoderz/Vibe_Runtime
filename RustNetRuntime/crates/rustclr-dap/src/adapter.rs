@@ -12,7 +12,8 @@ use alloc::vec::Vec;
 
 use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
-use rustclr_core::debug::{Breakpoints, BoxedDebugger, DebugCommand, DebugControl, DebugFrame, Debugger, Inspector, StopReason};
+use rustclr_core::debug::{Breakpoints, BoxedDebugger, DebugCall, DebugCommand, DebugControl, DebugFrame, Debugger, Inspector, StopReason};
+use rustclr_core::metadata::TypeSig;
 use rustclr_core::{Interpreter, MethodId, MethodKind, Value};
 use rustclr_thread::sync::Mutex;
 
@@ -287,6 +288,120 @@ struct FrameSnapshot {
     locals: Vec<(String, Value)>,
 }
 
+/// Where an `evaluate` got to.
+enum Eval {
+    /// A value, with its declared type when known, and what it was read from.
+    Done(Value, Option<TypeSig>, Option<(Value, String)>),
+    /// An answer that is only text (`ToString()` of a primitive).
+    Text(String),
+    /// A method has to run before the rest of the expression can be read.
+    Call { call: DebugCall, returns: TypeSig, rest: String, expression: String },
+}
+
+/// An `evaluate` waiting for its call.
+struct Pending {
+    request: Json,
+    returns: TypeSig,
+    rest: String,
+    expression: String,
+}
+
+/// The declared type of argument `index` of `method` (`this` has none).
+fn argument_type(inspect: &Inspector<'_>, method: MethodId, index: usize) -> Option<TypeSig> {
+    let index = if inspect.has_this(method) { index.checked_sub(1)? } else { index };
+    inspect.parameters(method).get(index).cloned()
+}
+
+/// The index of the `)` closing an argument list that starts just after `(`.
+fn closing_paren(text: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (i, c) in text.char_indices() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => quote = Some(c),
+            '(' => depth += 1,
+            ')' if depth == 0 => return Some(i),
+            ')' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// An argument list split at its top-level commas.
+fn split_args(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for c in text.chars() {
+        if let Some(q) = quote {
+            current.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => {
+                quote = Some(c);
+                current.push(c);
+            }
+            '(' | '[' => {
+                depth += 1;
+                current.push(c);
+            }
+            ')' | ']' => {
+                depth = depth.saturating_sub(1);
+                current.push(c);
+            }
+            ',' if depth == 0 => out.push(core::mem::take(&mut current)),
+            c => current.push(c),
+        }
+    }
+    if !current.trim().is_empty() || !out.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+/// A C# literal's escapes (`\n`, `\"`, `\\`, `\t`, `\'`, `\0`).
+fn unescape(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('0') => out.push('\0'),
+            Some(other) => out.push(other),
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
 /// `variablesReference`s at and above this name a value to open (an object,
 /// an array, a struct); below it, a frame's scope (`frame * 2 + 1 | 2`).
 const VALUE_BASE: i64 = 1 << 20;
@@ -337,6 +452,14 @@ pub struct Adapter {
     /// The thread stopped now (1 = the program's first).
     thread: i64,
     shared: Arc<Shared>,
+    /// An `evaluate` waiting for a call, the call, and what it returned.
+    pending: Option<Pending>,
+    call: Option<DebugCall>,
+    call_result: Option<Result<Option<Value>, String>>,
+    /// The frame the current `evaluate` reads names in.
+    eval_frame: usize,
+    /// The thread whose `evaluate` is waiting for a call (shared adapters).
+    pending_thread: Option<i64>,
 }
 
 impl Adapter {
@@ -352,6 +475,11 @@ impl Adapter {
             values: Vec::new(),
             thread: 1,
             shared: Arc::new(Shared::new()),
+            pending: None,
+            call: None,
+            call_result: None,
+            eval_frame: 0,
+            pending_thread: None,
         }
     }
 
@@ -570,24 +698,50 @@ impl Adapter {
         (described.text, described.type_name, reference)
     }
 
+    /// [`Self::shown`] for a slot of a declared type: a `bool` local reads
+    /// `true`, a `char` `'A'`.
+    fn shown_sig(&mut self, inspect: &Inspector<'_>, value: &Value, sig: &TypeSig) -> (String, String, i64) {
+        let described = inspect.describe_sig(value, sig);
+        let reference = if described.children.is_empty() {
+            0
+        } else {
+            self.values.push(value.clone());
+            VALUE_BASE + self.values.len() as i64 - 1
+        };
+        (described.text, described.type_name, reference)
+    }
+
     fn variables(&mut self, request: &Json, inspect: &Inspector<'_>) {
         let reference = request.path("arguments.variablesReference").and_then(Json::as_i64).unwrap_or(0);
         // (name, value), and what they are the children of
         let parent = if reference >= VALUE_BASE { self.values.get((reference - VALUE_BASE) as usize).cloned() } else { None };
-        let items: Vec<(String, Value)> = if reference >= VALUE_BASE {
-            parent.as_ref().map(|p| inspect.describe(p).children).unwrap_or_default()
+        // (name, value, declared type): a frame's slots have one, children
+        // are typed by what holds them
+        let items: Vec<(String, Value, Option<TypeSig>)> = if reference >= VALUE_BASE {
+            parent.as_ref().map(|p| inspect.describe(p).children).unwrap_or_default().into_iter().map(|(n, v)| (n, v, None)).collect()
         } else {
             let frame_index = ((reference - 1) / 2) as usize;
             let wants_locals = reference % 2 == 0;
-            self.frames
-                .get(frame_index)
-                .map(|frame| if wants_locals { &frame.locals } else { &frame.arguments })
-                .map(|values| values.iter().map(|(n, v)| (n.clone(), v.clone())).collect())
-                .unwrap_or_default()
+            match self.frames.get(frame_index) {
+                Some(frame) if wants_locals => {
+                    let types = inspect.local_types(frame.method);
+                    frame.locals.iter().enumerate().map(|(i, (n, v))| (n.clone(), v.clone(), types.get(i).cloned())).collect()
+                }
+                Some(frame) => frame
+                    .arguments
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (n, v))| (n.clone(), v.clone(), argument_type(inspect, frame.method, i)))
+                    .collect(),
+                None => Vec::new(),
+            }
         };
         let mut variables = Vec::new();
-        for (name, value) in items {
-            let (text, type_name, reference) = self.shown(inspect, &value, parent.as_ref().map(|p| (p, name.as_str())));
+        for (name, value, sig) in items {
+            let (text, type_name, reference) = match &sig {
+                Some(sig) => self.shown_sig(inspect, &value, sig),
+                None => self.shown(inspect, &value, parent.as_ref().map(|p| (p, name.as_str()))),
+            };
             let mut entry = Json::obj()
                 .set("name", Json::str(name))
                 .set("value", Json::str(text))
@@ -600,47 +754,120 @@ impl Adapter {
         self.respond(request, Json::obj().set("variables", Json::Arr(variables)));
     }
 
-    /// `evaluate`: a name in the frame, then members and indexes --
-    /// `point.X`, `items[2].Name`, `this.count`, `names.Length` -- read from
-    /// the heap. No managed code runs, so a property is read only through
-    /// its backing field and a method call is refused.
-    fn evaluate(&mut self, request: &Json, inspect: &Inspector<'_>) {
+    /// `evaluate`: a name in the frame, then members, indexes and calls --
+    /// `point.X`, `items[2].Name`, `this.count`, `names.Length`,
+    /// `order.Total` (a property: its getter runs), `item.ToString()`,
+    /// `name.StartsWith("a")`. A field or an array element is read from the
+    /// heap; a getter or a method runs on the stopped thread, nested, through
+    /// [`DebugCommand::Call`] -- so this may answer later, from
+    /// [`Self::resume_evaluate`].
+    fn evaluate(&mut self, request: &Json, inspect: &Inspector<'_>) -> Option<DebugCommand> {
         let expression = request.path("arguments.expression").and_then(Json::as_str).unwrap_or("").trim().to_string();
         let frame = request.path("arguments.frameId").and_then(Json::as_i64).unwrap_or(0) as usize;
-        match self.resolve(&expression, frame, inspect) {
-            Ok(value) => {
-                let (text, type_name, reference) = self.shown(inspect, &value, None);
+        self.eval_frame = frame;
+        let step = self.resolve_root(&expression, frame, inspect).and_then(|(value, sig, rest)| {
+            self.advance(value, sig, None, String::from(rest), &expression, inspect)
+        });
+        self.finish_evaluate(request.clone(), step, inspect)
+    }
+
+    /// Answers `request` with `step`, or parks it behind a call.
+    fn finish_evaluate(&mut self, request: Json, step: Result<Eval, String>, inspect: &Inspector<'_>) -> Option<DebugCommand> {
+        match step {
+            Ok(Eval::Done(value, sig, parent)) => {
+                let (text, type_name, reference) = match (&sig, &parent) {
+                    (Some(sig), _) => self.shown_sig(inspect, &value, sig),
+                    (None, Some((p, name))) => self.shown(inspect, &value, Some((p, name.as_str()))),
+                    _ => self.shown(inspect, &value, None),
+                };
                 let mut body = Json::obj().set("result", Json::str(text)).set("variablesReference", Json::num(reference as f64));
                 if !type_name.is_empty() {
                     body = body.set("type", Json::str(type_name));
                 }
-                self.respond(request, body);
+                self.respond(&request, body);
+                None
+            }
+            Ok(Eval::Text(text)) => {
+                self.respond(&request, Json::obj().set("result", Json::str(text)).set("variablesReference", Json::num(0.0)));
+                None
+            }
+            Ok(Eval::Call { call, returns, rest, expression }) => {
+                self.call = Some(call);
+                self.pending = Some(Pending { request, returns, rest, expression });
+                Some(DebugCommand::Call)
             }
             Err(message) => {
                 if let Ok(mut wire) = self.wire.lock() {
-                    wire.fail(request, &message);
+                    wire.fail(&request, &message);
                 }
+                None
             }
         }
     }
 
-    fn resolve(&self, expression: &str, frame: usize, inspect: &Inspector<'_>) -> Result<Value, String> {
+    /// Picks up an `evaluate` that was waiting for a call to finish.
+    fn resume_evaluate(&mut self, inspect: &Inspector<'_>) -> Option<DebugCommand> {
+        let pending = self.pending.take()?;
+        let result = self.call_result.take().unwrap_or_else(|| Err(String::from("the call did not run")));
+        let step = match result {
+            Ok(Some(value)) => self.advance(value, Some(pending.returns), None, pending.rest, &pending.expression, inspect),
+            Ok(None) if pending.rest.trim().is_empty() => Ok(Eval::Text(String::from("(no value)"))),
+            Ok(None) => Err(String::from("the call returned nothing to go on from")),
+            Err(message) => Err(format!("the call threw: {message}")),
+        };
+        self.finish_evaluate(pending.request, step, inspect)
+    }
+
+    /// The expression's first name, looked up in the frame: a local, an
+    /// argument, then a field of `this`. With its declared type when it has
+    /// one, so a `bool` reads `true`.
+    fn resolve_root<'e>(&self, expression: &'e str, frame: usize, inspect: &Inspector<'_>) -> Result<(Value, Option<TypeSig>, &'e str), String> {
         let snapshot = self.frames.get(frame).ok_or_else(|| String::from("no frame"))?;
-        let mut rest = expression;
-        let root_len = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len());
+        let root_len = expression.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(expression.len());
         if root_len == 0 {
             return Err(format!("cannot evaluate '{expression}': start with a name"));
         }
-        let root = &rest[..root_len];
-        rest = &rest[root_len..];
-        let lookup = |list: &[(String, Value)]| list.iter().find(|(n, _)| n == root).map(|(_, v)| v.clone());
+        let root = &expression[..root_len];
+        let rest = &expression[root_len..];
+        if let Some(i) = snapshot.locals.iter().position(|(n, _)| n == root) {
+            let sig = inspect.local_types(snapshot.method).get(i).cloned();
+            return Ok((snapshot.locals[i].1.clone(), sig, rest));
+        }
+        if let Some(i) = snapshot.arguments.iter().position(|(n, _)| n == root) {
+            return Ok((snapshot.arguments[i].1.clone(), argument_type(inspect, snapshot.method, i), rest));
+        }
         let this = snapshot.arguments.iter().find(|(n, _)| n == "this").map(|(_, v)| v.clone());
-        let mut value = lookup(&snapshot.locals)
-            .or_else(|| lookup(&snapshot.arguments))
-            .or_else(|| this.as_ref().and_then(|t| inspect.member(t, root)))
-            .ok_or_else(|| format!("'{root}' is not a local, an argument or a field of this"))?;
-        while !rest.is_empty() {
+        if let Some(this) = this {
+            if let Some(v) = inspect.member(&this, root) {
+                return Ok((v, None, rest));
+            }
+            // `Total` alone, in a method of the class that declares it
+            if rest.trim().is_empty() || !rest.trim_start().starts_with('(') {
+                return self.advance(this, None, None, format!(".{root}{rest}"), expression, inspect).and_then(|e| match e {
+                    Eval::Done(v, sig, _) => Ok((v, sig, "")),
+                    _ => Err(format!("'{root}' needs code to run: write this.{root}")),
+                });
+            }
+        }
+        Err(format!("'{root}' is not a local, an argument or a member of this"))
+    }
+
+    /// Follows `rest` (`.member`, `[index]`, `.Method(args)`) from `value`.
+    fn advance(
+        &self,
+        mut value: Value,
+        mut sig: Option<TypeSig>,
+        mut parent: Option<(Value, String)>,
+        rest: String,
+        expression: &str,
+        inspect: &Inspector<'_>,
+    ) -> Result<Eval, String> {
+        let mut rest = rest.as_str();
+        loop {
             rest = rest.trim_start();
+            if rest.is_empty() {
+                return Ok(Eval::Done(value, sig, parent));
+            }
             if let Some(after) = rest.strip_prefix('.') {
                 let after = after.trim_start();
                 let len = after.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(after.len());
@@ -648,21 +875,112 @@ impl Adapter {
                 if name.is_empty() {
                     return Err(String::from("a name must follow '.'"));
                 }
-                if after[len..].trim_start().starts_with('(') {
-                    return Err(String::from("method calls are not evaluated (no code runs while stopped)"));
+                let tail = after[len..].trim_start();
+                if let Some(args_text) = tail.strip_prefix('(') {
+                    let close = closing_paren(args_text).ok_or_else(|| String::from("missing ')'"))?;
+                    let args = split_args(&args_text[..close]);
+                    let after_call = &args_text[close + 1..];
+                    let Some(method) = inspect.find_instance_method(&value, name, args.len()) else {
+                        if name == "ToString" && args.is_empty() {
+                            // a primitive, an array: what the editor shows
+                            let shown = match &sig {
+                                Some(sig) => inspect.describe_sig(&value, sig).text,
+                                None => inspect.describe(&value).text,
+                            };
+                            if after_call.trim().is_empty() {
+                                return Ok(Eval::Text(shown));
+                            }
+                            return Err(String::from("nothing follows ToString() of a value like this"));
+                        }
+                        return Err(match value {
+                            Value::Struct(_) => format!("methods of a struct are not evaluated ('{name}')"),
+                            _ => format!("no method '{name}' taking {} argument(s)", args.len()),
+                        });
+                    };
+                    if matches!(value, Value::Struct(_)) {
+                        return Err(format!("methods of a struct are not evaluated ('{name}')"));
+                    }
+                    let mut call_args = vec![value.clone()];
+                    for (text, param) in args.iter().zip(inspect.parameters(method)) {
+                        call_args.push(self.argument(text, param, expression, inspect)?);
+                    }
+                    return Ok(Eval::Call {
+                        call: DebugCall { method, args: call_args },
+                        returns: inspect.return_type(method).clone(),
+                        rest: String::from(after_call),
+                        expression: String::from(expression),
+                    });
                 }
-                value = inspect.member(&value, name).ok_or_else(|| format!("no member '{name}'"))?;
-                rest = &after[len..];
+                if let Some(v) = inspect.member(&value, name) {
+                    parent = Some((value, String::from(name)));
+                    value = v;
+                    sig = None;
+                    rest = tail;
+                    continue;
+                }
+                // a property without a backing field: its getter computes it
+                let getter = format!("get_{name}");
+                if let Some(method) = inspect.find_instance_method(&value, &getter, 0) {
+                    if matches!(value, Value::Struct(_)) {
+                        return Err(format!("properties of a struct that compute a value are not evaluated ('{name}')"));
+                    }
+                    return Ok(Eval::Call {
+                        call: DebugCall { method, args: vec![value] },
+                        returns: inspect.return_type(method).clone(),
+                        rest: String::from(tail),
+                        expression: String::from(expression),
+                    });
+                }
+                return Err(format!("no member '{name}'"));
             } else if let Some(after) = rest.strip_prefix('[') {
                 let close = after.find(']').ok_or_else(|| String::from("missing ']'"))?;
                 let index: usize = after[..close].trim().parse().map_err(|_| String::from("an index must be a number"))?;
-                value = inspect.element(&value, index).ok_or_else(|| format!("no element [{index}]"))?;
+                let element = inspect.element(&value, index).ok_or_else(|| format!("no element [{index}]"))?;
+                parent = Some((value, format!("[{index}]")));
+                value = element;
+                sig = None;
                 rest = &after[close + 1..];
             } else {
-                return Err(format!("cannot evaluate '{expression}' (names, '.member' and '[index]' only)"));
+                return Err(format!("cannot evaluate '{expression}' (names, '.member', '[index]' and calls only)"));
             }
         }
-        Ok(value)
+    }
+
+    /// One argument an expression spells out, as the parameter it is passed
+    /// to expects: a number, a string or char literal, `true`/`false`,
+    /// `null`, or a name in the frame read without running anything.
+    fn argument(&self, text: &str, param: &TypeSig, expression: &str, inspect: &Inspector<'_>) -> Result<Value, String> {
+        let text = text.trim();
+        let param = param.unwrap_modifiers();
+        if let Some(inner) = text.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
+            return Ok(inspect.alloc_string(&unescape(inner)));
+        }
+        if let Some(inner) = text.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')) {
+            let c = unescape(inner).chars().next().ok_or_else(|| String::from("an empty char literal"))?;
+            return Ok(Value::I32(c as i32));
+        }
+        match text {
+            "true" => return Ok(Value::I32(1)),
+            "false" => return Ok(Value::I32(0)),
+            "null" => return Ok(Value::Null),
+            _ => {}
+        }
+        let number = text.trim_end_matches(|c: char| matches!(c, 'L' | 'l' | 'f' | 'F' | 'd' | 'D' | 'm' | 'M' | 'u' | 'U'));
+        if number.starts_with(|c: char| c.is_ascii_digit() || c == '-') {
+            return match param {
+                TypeSig::R4 | TypeSig::R8 => number.parse::<f64>().map(Value::F).map_err(|_| format!("'{text}' is not a number")),
+                TypeSig::I8 | TypeSig::U8 => number.parse::<i64>().map(Value::I64).map_err(|_| format!("'{text}' is not a number")),
+                TypeSig::IntPtr | TypeSig::UIntPtr => number.parse::<i64>().map(Value::NativeInt).map_err(|_| format!("'{text}' is not a number")),
+                _ => number.parse::<i32>().map(Value::I32).map_err(|_| format!("'{text}' is not an int")),
+            };
+        }
+        // a name in the frame, or a path from one, read from the heap
+        let frame = self.eval_frame;
+        let (value, sig, rest) = self.resolve_root(text, frame, inspect)?;
+        match self.advance(value, sig, None, String::from(rest), expression, inspect)? {
+            Eval::Done(v, _, _) => Ok(v),
+            _ => Err(format!("an argument must not need code to run ('{text}')")),
+        }
     }
 
     /// Answers what arrived while the program ran. `None` keeps running;
@@ -710,6 +1028,16 @@ impl Debugger for Adapter {
         frames: &[DebugFrame<'_>],
         control: &mut DebugControl<'_>,
     ) -> DebugCommand {
+        // Back from a call an `evaluate` needed: answer it (or ask for the
+        // next call) and go on answering, without announcing the stop again.
+        let resuming = self.pending.is_some();
+        if resuming {
+            let inspect = control.inspect;
+            if let Some(command) = self.resume_evaluate(&inspect) {
+                return command;
+            }
+        }
+        if !resuming {
         // The entry stop lets the adapter arm itself; the editor did not ask
         // for it and does not see it.
         let mut reason = reason;
@@ -799,6 +1127,7 @@ impl Debugger for Adapter {
                 .set("allThreadsStopped", Json::Bool(self.thread_count() <= 1)),
         );
         self.values.clear();
+        }
 
         // Answer questions until told to move: the frames are valid exactly
         // as long as this call.
@@ -817,7 +1146,9 @@ impl Debugger for Adapter {
                 }
                 "evaluate" => {
                     let inspect = control.inspect;
-                    self.evaluate(&request, &inspect);
+                    if let Some(command) = self.evaluate(&request, &inspect) {
+                        return command;
+                    }
                 }
                 "setBreakpoints" => {
                     self.set_breakpoints(&request);
@@ -850,6 +1181,14 @@ impl Debugger for Adapter {
         }
     }
 
+    fn take_call(&mut self) -> Option<DebugCall> {
+        self.call.take()
+    }
+
+    fn call_finished(&mut self, result: Result<Option<Value>, String>) {
+        self.call_result = Some(result);
+    }
+
     fn finished(&mut self, outcome: Result<i32, String>) {
         match outcome {
             Ok(code) => self.event("exited", Json::obj().set("exitCode", Json::num(code as f64))),
@@ -875,9 +1214,21 @@ struct ThreadHook {
 impl Debugger for ThreadHook {
     fn stopped(&mut self, reason: StopReason, frames: &[DebugFrame<'_>], control: &mut DebugControl<'_>) -> DebugCommand {
         // Waits while another thread is stopped and being looked at.
-        let Ok(mut adapter) = self.adapter.lock() else { return DebugCommand::Detach };
+        // An `evaluate` of another thread waiting for its call keeps the
+        // adapter: its answer must come back to that thread's frames.
+        let mut adapter = loop {
+            let Ok(adapter) = self.adapter.lock() else { return DebugCommand::Detach };
+            match adapter.pending_thread {
+                Some(owner) if owner != self.id => {
+                    drop(adapter);
+                    rustclr_thread::thread::yield_now();
+                }
+                _ => break adapter,
+            }
+        };
         adapter.thread = self.id;
         let command = adapter.stopped(reason, frames, control);
+        adapter.pending_thread = adapter.pending.as_ref().map(|_| self.id);
         self.seen = self.shared.generation.load(Ordering::Acquire);
         command
     }
@@ -887,6 +1238,16 @@ impl Debugger for ThreadHook {
         match self.adapter.try_lock() {
             Ok(mut adapter) => adapter.source.waiting(),
             Err(_) => false,
+        }
+    }
+
+    fn take_call(&mut self) -> Option<DebugCall> {
+        self.adapter.lock().ok()?.call.take()
+    }
+
+    fn call_finished(&mut self, result: Result<Option<Value>, String>) {
+        if let Ok(mut adapter) = self.adapter.lock() {
+            adapter.call_result = Some(result);
         }
     }
 

@@ -460,6 +460,31 @@ fn objects_open_and_expressions_evaluate() {
         let answer = session.read_until(r#""command":"evaluate""#).unwrap();
         assert!(answer.contains(&format!(r#""result":"{result}""#)), "{expression}: {answer}");
     }
+    // code runs for what the heap does not hold: a getter, an override of
+    // ToString, a method with arguments; a getter that throws says so
+    for (expression, result) in [
+        ("plant.Doubled", "50"),
+        ("plant.ToString()", r#"\"Anggrek/25\""#),
+        ("plant.TallerThan(20)", "true"),
+        ("plant.TallerThan(by)", "true"),
+        (r#"plant.Named(\"Ang\")"#, "true"),
+        ("plant.Neighbour.Doubled", "80"),
+        ("plant.Name.Length", "7"),
+        ("big", "true"),
+        ("mark", "'G'"),
+    ] {
+        session.request("evaluate", &format!(r#"{{"expression":"{expression}","frameId":0,"context":"watch"}}"#));
+        let answer = session.read_until(r#""command":"evaluate""#).unwrap();
+        assert!(answer.contains(&format!(r#""result":"{result}""#)), "{expression}: {answer}");
+    }
+    session.request("evaluate", r#"{"expression":"plant.Wilted","frameId":0}"#);
+    let answer = session.read_until(r#""command":"evaluate""#).unwrap();
+    assert!(answer.contains(r#""success":false"#) && answer.contains("layu"), "{answer}");
+    // the locals scope shows bool and char as such too
+    session.request("variables", r#"{"variablesReference":2}"#);
+    let locals = session.read_until(r#""command":"variables""#).unwrap();
+    assert!(locals.contains(r#""name":"big","value":"true""#) && locals.contains(r#""name":"mark","value":"'G'""#), "{locals}");
+
     // a wrong name says so instead of answering
     session.request("evaluate", r#"{"expression":"plant.Nope","frameId":0}"#);
     let answer = session.read_until(r#""command":"evaluate""#).unwrap();
