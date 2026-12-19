@@ -651,6 +651,16 @@ impl Compiler for X64Backend {
             newobj_shapes,
             devirt,
             safepoints,
+            widths: {
+                // Argument 0 of an instance method is `this`, which the
+                // signature does not list.
+                let mut all = Vec::with_capacity(params.len() + 1);
+                if info.signature.has_this {
+                    all.push(rustclr_metadata::TypeSig::Object);
+                }
+                all.extend(params.iter().cloned());
+                crate::widths::infer(&instructions, &analysis, &all, &effective_locals)
+            },
         };
 
         // The frame is sized from the depth the verifier *measured*, not from
@@ -1295,6 +1305,14 @@ impl X64Emitter {
         self.asm.patch_short(skip);
     }
 
+    /// Writes `code` to the trap slot and leaves; the tier raises the exception.
+    fn trap_and_leave(&mut self, code: i64) {
+        self.asm.mov_ri(RAX, code);
+        self.asm.mov_mem_r(ARGS, (self.trap_slot * 8) as i32, RAX);
+        self.asm.mov_ri(RAX, 0);
+        self.epilogue_inline();
+    }
+
     /// The epilogue without going through the trait, for the trap path.
     fn epilogue_inline(&mut self) {
         self.asm.rex(true, 0, RSP);
@@ -1525,6 +1543,25 @@ impl Backend for X64Emitter {
                 self.asm.modrm(0b11, extension, dst);
             }
         }
+    }
+
+    fn check_divisor(&mut self, lhs: u8, rhs: u8, int32: bool) {
+        // `idiv` by zero, or of the minimum by -1, raises #DE: the process
+        // would die. Trap instead, as the interpreter throws.
+        self.asm.mov_ri(RDX, 0);
+        self.asm.cmp_rr(rhs, RDX);
+        let nonzero = self.asm.jcc_short_forward(CC_NE);
+        self.trap_and_leave(crate::translate::TRAP_DIVIDE_BY_ZERO);
+        self.asm.patch_short(nonzero);
+        self.asm.mov_ri(RDX, -1);
+        self.asm.cmp_rr(rhs, RDX);
+        let not_minus_one = self.asm.jcc_short_forward(CC_NE);
+        self.asm.mov_ri(RDX, if int32 { i32::MIN as i64 } else { i64::MIN });
+        self.asm.cmp_rr(lhs, RDX);
+        let not_min = self.asm.jcc_short_forward(CC_NE);
+        self.trap_and_leave(crate::translate::TRAP_OVERFLOW);
+        self.asm.patch_short(not_minus_one);
+        self.asm.patch_short(not_min);
     }
 
     fn unop(&mut self, op: UnOp, dst: u8, src: u8) {

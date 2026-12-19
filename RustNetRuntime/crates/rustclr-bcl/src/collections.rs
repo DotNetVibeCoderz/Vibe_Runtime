@@ -2092,6 +2092,25 @@ pub(crate) fn find_equals(interp: &Interpreter, type_id: TypeId) -> Option<Metho
     object.or(typed)
 }
 
+/// The type's own (or inherited) IL `Equals(object)`, if it overrides it.
+pub(crate) fn find_object_equals(interp: &Interpreter, type_id: TypeId) -> Option<MethodId> {
+    use rustclr_core::metadata::TypeSig;
+    for t in interp.loader.registry.base_chain(type_id) {
+        for m in &interp.loader.registry.ty(t).methods {
+            let info = interp.loader.registry.method(*m);
+            if info.name == "Equals"
+                && info.signature.params.len() == 1
+                && !info.is_static()
+                && matches!(info.kind, MethodKind::Il(_))
+                && matches!(info.signature.params[0].unwrap_modifiers(), TypeSig::Object)
+            {
+                return Some(*m);
+            }
+        }
+    }
+    None
+}
+
 /// `IComparable.CompareTo(object)` with a framework value as the receiver:
 /// null sorts first, and a value of another type is an `ArgumentException`,
 /// as on .NET.

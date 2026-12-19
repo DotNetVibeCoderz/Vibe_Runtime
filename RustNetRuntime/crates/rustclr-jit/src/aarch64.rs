@@ -4,18 +4,14 @@
 //! arithmetic — driven by the same [`crate::translate`] walk. Only the encoding
 //! is here.
 //!
-//! # It emits, it has not run
+//! # Where it has run
 //!
-//! This host is x86-64, and there is no emulator on it. Every encoding below
-//! was checked by disassembling the emitted bytes, and the tests assert those
-//! exact bytes with the disassembly recorded beside them — but **no compiled
-//! AArch64 method has ever been executed**. `can_compile` answers `false` off
-//! an AArch64 host, so nothing here can be reached by accident; on one, the
-//! differential test that guards the x86-64 backend would be the thing to run
-//! first.
-//!
-//! Saying so plainly matters more than usual: an unexecuted backend that claims
-//! to work is worse than no backend at all.
+//! The development host is x86-64, so the unit tests here assert encodings
+//! (checked by disassembling the emitted bytes). The code itself runs on
+//! Buitenzorg's AArch64 kernel under qemu-system-aarch64 through [`crate::LeafTier`]: integer
+//! arithmetic with `int` wrapping, division traps, recursion, calls between
+//! compiled methods and the stack limit, checked against .NET's answers.
+//! `can_compile` answers `false` off an AArch64 host.
 //!
 //! # Registers
 //!
@@ -28,8 +24,11 @@
 use crate::prelude::*;
 use crate::translate::{translate, Backend, BinOp, Cond, UnOp};
 use crate::verify::MethodAnalysis;
+#[allow(unused_imports)]
 use crate::{analyse, CompileError, CompiledCode, Compiler, Tier};
+#[allow(unused_imports)]
 use rustclr_core::opcode::{decode_all, Instruction, Op};
+#[allow(unused_imports)]
 use rustclr_core::{Loader, MethodId, MethodKind, TypeRegistry};
 
 const X0: u32 = 0;
@@ -41,14 +40,21 @@ const X11: u32 = 11;
 const ARGS: u32 = 19;
 /// Evaluation-stack slots kept in registers, shallowest first. Callee-saved.
 const CACHED: [u32; 2] = [20, 21];
+/// The callee table (see [`crate::LeafTier`]): pairs of code address and that
+/// callee's own table. Callee-saved.
+const TABLE: u32 = 22;
+/// The lowest stack address compiled recursion may reach. Callee-saved.
+const LIMIT: u32 = 23;
+const X1: u32 = 1;
+const X2: u32 = 2;
 const FP: u32 = 29;
 const LR: u32 = 30;
 const SP: u32 = 31;
 const ZR: u32 = 31;
 
-/// Bytes of frame holding `fp`, `lr` and the three callee-saved registers.
-/// Locals and spill slots start above it.
-const SAVED_BYTES: i32 = 48;
+/// Bytes of frame holding `fp`, `lr` and the five callee-saved registers.
+/// Locals, spill slots and the outgoing argument array start above it.
+const SAVED_BYTES: i32 = 64;
 
 // Condition codes (ARM ARM C1.2.4).
 const EQ: u32 = 0;
@@ -157,11 +163,75 @@ pub struct Arm64Emitter {
     locals: usize,
     /// Total frame bytes, including the saved registers.
     frame: i32,
+    /// The argument slot past the real arguments that a trap is reported in;
+    /// see [`crate::LeafTier`].
+    trap_slot: usize,
+    /// Arguments of the widest call this body makes (0 = it calls nothing).
+    widest: usize,
+    /// Frame offset of the outgoing argument array.
+    outgoing: i32,
+    /// Whether the frame outgrew what one instruction can address.
+    too_big: bool,
 }
 
 impl Arm64Emitter {
-    fn new() -> Self {
-        Self { asm: Assembler::new(), locals: 0, frame: 0 }
+    fn new(trap_slot: usize) -> Self {
+        Self { asm: Assembler::new(), locals: 0, frame: 0, trap_slot, widest: 0, outgoing: 0, too_big: false }
+    }
+
+    /// The common part of a call: clear the callee's trap slot, pass the
+    /// outgoing array, the callee's table and the stack limit, call, then
+    /// pass a trap the callee raised on to this method's caller.
+    fn call_through(&mut self, dst: u8, callee_args: usize, entry: Option<usize>) {
+        let trap = self.outgoing + 8 * callee_args as i32;
+        self.str(ZR, FP, trap);
+        // add x0, x29, #outgoing
+        self.asm.word(0x9100_0000 | ((self.outgoing as u32 & 0xFFF) << 10) | (FP << 5) | X0);
+        self.mov_reg(X2 as u8, LIMIT as u8);
+        match entry {
+            None => {
+                self.mov_reg(X1 as u8, TABLE as u8);
+                // bl <this method's first instruction>
+                let words = -((self.asm.code.len() / 4) as i32);
+                self.asm.word(0x9400_0000 | (words as u32 & 0x03FF_FFFF));
+            }
+            Some(index) => {
+                self.ldr(X1, TABLE, (16 * index + 8) as i32);
+                self.ldr(X11, TABLE, (16 * index) as i32);
+                // blr x11
+                self.asm.word(0xD63F_0000 | (X11 << 5));
+            }
+        }
+        self.ldr(X11, FP, trap);
+        let fine = self.forward(0xB400_0000 | X11); // cbz x11
+        self.str(X11, ARGS, (self.trap_slot * 8) as i32);
+        Backend::load_imm(self, X0 as u8, 0);
+        Backend::epilogue(self);
+        self.land(fine);
+        self.mov_reg(dst, X0 as u8);
+    }
+
+    /// A forward branch inside one instruction's expansion, patched by
+    /// [`Self::land`]: `cbz`/`cbnz`/`b.cond` carry a 19-bit word offset at bit 5.
+    fn forward(&mut self, word: u32) -> usize {
+        let at = self.asm.code.len();
+        self.asm.word(word);
+        at
+    }
+
+    fn land(&mut self, at: usize) {
+        let words = ((self.asm.code.len() - at) / 4) as u32;
+        let mut w = u32::from_le_bytes([self.asm.code[at], self.asm.code[at + 1], self.asm.code[at + 2], self.asm.code[at + 3]]);
+        w |= (words & 0x7FFFF) << 5;
+        self.asm.code[at..at + 4].copy_from_slice(&w.to_le_bytes());
+    }
+
+    /// Writes `code` to the trap slot and returns; the tier raises the exception.
+    fn trap_and_leave(&mut self, code: i64) {
+        Backend::load_imm(self, X11 as u8, code);
+        self.str(X11, ARGS, (self.trap_slot * 8) as i32);
+        Backend::load_imm(self, X0 as u8, 0);
+        Backend::epilogue(self);
     }
 
     fn finish(self) -> Result<Vec<u8>, CompileError> {
@@ -215,10 +285,15 @@ impl Backend for Arm64Emitter {
     fn prologue(&mut self, locals: usize, max_stack: usize) {
         self.locals = locals;
 
-        // AArch64 requires a 16-byte aligned stack pointer at all times.
-        let payload = 8 * (locals + max_stack) as i32;
-        let total = SAVED_BYTES + payload;
+        // AArch64 requires a 16-byte aligned stack pointer at all times. The
+        // outgoing array holds the widest callee's arguments plus its trap slot.
+        self.outgoing = SAVED_BYTES + 8 * (locals + max_stack) as i32;
+        let outgoing_words = if self.widest > 0 || self.trap_slot > 0 && false { self.widest + 1 } else { 0 };
+        let total = self.outgoing + 8 * outgoing_words as i32;
         self.frame = (total + 15) & !15;
+        if self.frame > 4080 {
+            self.too_big = true;
+        }
 
         // sub sp, sp, #frame
         self.asm.word(0xD100_0000 | ((self.frame as u32 & 0xFFF) << 10) | (SP << 5) | SP);
@@ -228,10 +303,24 @@ impl Backend for Arm64Emitter {
         self.str(ARGS, SP, 16);
         self.str(CACHED[0], SP, 24);
         self.str(CACHED[1], SP, 32);
+        self.str(TABLE, SP, 40);
+        self.str(LIMIT, SP, 48);
         // mov x29, sp — `add x29, sp, #0`, because `orr` cannot name sp.
         self.asm.word(0x9100_0000 | (SP << 5) | FP);
-        // The single incoming parameter is x0 under every AArch64 convention.
+        // x0 = the argument array, x1 = the callee table, x2 = the stack limit.
         self.mov_reg(ARGS as u8, X0 as u8);
+        self.mov_reg(TABLE as u8, X1 as u8);
+        self.mov_reg(LIMIT as u8, X2 as u8);
+        // A body that calls can recurse: past the limit, raise
+        // StackOverflowException rather than run off the thread's stack.
+        if self.widest > 0 {
+            // mov x11, sp; cmp x11, x23; b.hs fine
+            self.asm.word(0x9100_0000 | (SP << 5) | X11);
+            self.cmp(X11, LIMIT);
+            let fine = self.forward(0x5400_0000 | HS);
+            self.trap_and_leave(crate::leaf::TRAP_STACK_OVERFLOW);
+            self.land(fine);
+        }
 
         // `init_locals` semantics: every local starts at zero.
         for i in 0..locals {
@@ -246,6 +335,8 @@ impl Backend for Arm64Emitter {
         self.ldr(ARGS, SP, 16);
         self.ldr(CACHED[0], SP, 24);
         self.ldr(CACHED[1], SP, 32);
+        self.ldr(TABLE, SP, 40);
+        self.ldr(LIMIT, SP, 48);
         // add sp, sp, #frame
         self.asm.word(0x9100_0000 | ((self.frame as u32 & 0xFFF) << 10) | (SP << 5) | SP);
         // ret (x30)
@@ -323,6 +414,39 @@ impl Backend for Arm64Emitter {
             BinOp::Shr => self.rrr(0x9AC0_2800, d, n, m),
             BinOp::ShrUn => self.rrr(0x9AC0_2400, d, n, m),
         }
+    }
+
+    fn supports_self_calls(&self) -> bool {
+        true
+    }
+
+    fn outgoing_arg(&mut self, index: usize, src: u8) {
+        self.str(src as u32, FP, self.outgoing + 8 * index as i32);
+    }
+
+    fn call_other(&mut self, dst: u8, index: usize, arg_count: usize) {
+        self.call_through(dst, arg_count, Some(index));
+    }
+
+    fn call_self(&mut self, dst: u8) {
+        self.call_through(dst, self.trap_slot, None);
+    }
+
+    fn check_divisor(&mut self, lhs: u8, rhs: u8, int32: bool) {
+        // `sdiv` by zero answers 0 and the minimum by -1 answers the minimum;
+        // .NET throws for both.
+        let nonzero = self.forward(0xB500_0000 | rhs as u32); // cbnz rhs
+        self.trap_and_leave(crate::translate::TRAP_DIVIDE_BY_ZERO);
+        self.land(nonzero);
+        // cmn rhs, #1 -- `adds xzr, rhs, #1`
+        self.asm.word(0xB100_0400 | ((rhs as u32) << 5) | ZR);
+        let not_minus_one = self.forward(0x5400_0000 | NE);
+        Backend::load_imm(self, X11 as u8, if int32 { i32::MIN as i64 } else { i64::MIN });
+        self.cmp(lhs as u32, X11);
+        let not_min = self.forward(0x5400_0000 | NE);
+        self.trap_and_leave(crate::translate::TRAP_OVERFLOW);
+        self.land(not_minus_one);
+        self.land(not_min);
     }
 
     fn unop(&mut self, op: UnOp, dst: u8, src: u8) {
@@ -403,7 +527,7 @@ impl Compiler for Arm64Backend {
         if !cfg!(target_arch = "aarch64") {
             return false;
         }
-        crate::translate::shape_is_compilable(registry, method)
+        crate::leaf::shape(registry, method)
     }
 
     fn compile(
@@ -411,32 +535,15 @@ impl Compiler for Arm64Backend {
         loader: &Loader,
         method: MethodId,
     ) -> Result<CompiledCode, CompileError> {
-        let info = loader.registry.method(method);
-        let MethodKind::Il(body) = &info.kind else {
-            return Err(CompileError::NoBody);
-        };
-        if info.is_runtime_async() {
-            return Err(CompileError::Unsupported("a runtime-async method returns a task only the interpreter makes".into()));
+        let p = crate::leaf::prepare(loader, method)?;
+        let mut e = Arm64Emitter::new(p.arg_count);
+        e.widest = p.widest;
+        crate::translate::translate_with_plan(&mut e, &p.instructions, &p.analysis, p.locals, p.returns_value, &p.plan)?;
+        if e.too_big {
+            return Err(CompileError::Unsupported("a frame larger than one instruction can address".into()));
         }
-        if !crate::translate::shape_is_compilable(&loader.registry, method) {
-            return Err(CompileError::Unsupported(
-                "this method's shape is outside the baseline backend".into(),
-            ));
-        }
-
-        let instructions = decode_all(&body.il)
-            .map_err(|e| CompileError::Unsupported(format!("undecodable IL: {e}")))?;
-        let returns_value = !info.returns_void();
-        let analysis = analyse(&instructions, body.max_stack, &body.exception_clauses, |ins| {
-            if ins.op == Op::Ret && returns_value {
-                -1
-            } else {
-                0
-            }
-        })
-        .map_err(CompileError::Invalid)?;
-
-        let bytes = emit(&instructions, &analysis, body.locals.len(), returns_value)?;
+        let bytes = e.finish()?;
+        let analysis = p.analysis;
         self.methods_compiled += 1;
         self.bytes_emitted += bytes.len();
         Ok(CompiledCode {
@@ -449,7 +556,7 @@ impl Compiler for Arm64Backend {
             reference_slots: Vec::new(),
             array_slots: Vec::new(),
             frame_map: None,
-            call_table: Vec::new(),
+            call_table: p.callees,
             polls: false,
         })
     }
@@ -462,7 +569,7 @@ pub fn emit(
     locals: usize,
     returns_value: bool,
 ) -> Result<Vec<u8>, CompileError> {
-    let mut e = Arm64Emitter::new();
+    let mut e = Arm64Emitter::new(0);
     translate(&mut e, instructions, analysis, locals, returns_value)?;
     e.finish()
 }
@@ -473,7 +580,7 @@ mod tests {
 
     /// Emits one instruction through the backend and returns its word.
     fn word_of(build: impl FnOnce(&mut Arm64Emitter)) -> u32 {
-        let mut e = Arm64Emitter::new();
+        let mut e = Arm64Emitter::new(0);
         build(&mut e);
         let code = e.finish().expect("no branches");
         assert_eq!(code.len(), 4, "expected exactly one instruction");
@@ -489,7 +596,7 @@ mod tests {
         // mov x9, x10
         assert_eq!(word_of(|e| e.mov_reg(9, 10)), 0xAA0A_03E9);
         // A move to itself is not emitted at all.
-        let mut e = Arm64Emitter::new();
+        let mut e = Arm64Emitter::new(0);
         e.mov_reg(9, 9);
         assert!(e.finish().unwrap().is_empty());
     }
@@ -531,7 +638,7 @@ mod tests {
         // movn x9, #0  — that is, -1
         assert_eq!(word_of(|e| e.load_imm(9, -1)), 0x9280_0009);
         // A value needing two halves emits movz then movk.
-        let mut e = Arm64Emitter::new();
+        let mut e = Arm64Emitter::new(0);
         e.load_imm(9, 0x1234_5678);
         assert_eq!(e.finish().unwrap().len(), 8, "movz + movk");
     }
@@ -542,7 +649,7 @@ mod tests {
         // of 16 whatever the local and stack counts are.
         for locals in 0..8 {
             for stack in 0..8 {
-                let mut e = Arm64Emitter::new();
+                let mut e = Arm64Emitter::new(0);
                 e.prologue(locals, stack);
                 assert_eq!(e.frame % 16, 0, "locals={locals} stack={stack}");
                 assert!(
@@ -555,7 +662,7 @@ mod tests {
 
     #[test]
     fn slots_and_locals_never_overlap_the_saved_registers() {
-        let mut e = Arm64Emitter::new();
+        let mut e = Arm64Emitter::new(0);
         e.prologue(3, 4);
         for i in 0..3 {
             assert!(Backend::local_offset(&e, i) >= SAVED_BYTES);

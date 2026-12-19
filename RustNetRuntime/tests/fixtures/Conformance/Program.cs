@@ -1546,6 +1546,8 @@ static partial class Program
         AnnotationChecks();
         EmitChecks();
         EmitTypeChecks();
+        JitArithmeticChecks();
+        ComparerInterfaceChecks();
         CompilerGapChecks();
         SafePointChecks();
         CheckEq("LINQ callbacks that allocate", LinqUnderCollection(300), 3029);

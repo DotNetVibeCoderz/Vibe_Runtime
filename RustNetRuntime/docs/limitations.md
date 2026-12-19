@@ -719,14 +719,32 @@ enormous; past the budget the splicing is abandoned and the method is compiled,
 or declined, as written. `--no-inline` turns the whole thing off, and the output
 must be identical either way.
 
-**The AArch64 and RISC-V backends have a tier, `LeafTier`.** Both encode the
-same IL subset (leaf methods: integer arguments, locals and result; no calls,
-objects or exception clauses), checked by disassembling their output.
-`LeafTier::for_this_machine` drives the backend of the running architecture:
-it counts calls, compiles on the threshold-th call (or the first, when the
-body loops), commits the code through `CodePage` and calls it. Buitenzorg's
-clrhost installs it on its ARM64 and RISC-V kernels. Everything outside that
-subset stays interpreted; the x86-64 tier remains the only rich one.
+**The AArch64 and RISC-V backends have a tier, `LeafTier`.** Both compile
+integer methods: integer arguments, locals and result, no objects or exception
+clauses, and calls only to static methods of the same shape -- recursion,
+mutual recursion and calls between helpers included. Compiled code is
+`fn(args, table, stack_limit)`: the argument slots plus a trap slot, a table
+of (code, table) pairs for the callees, and the lowest stack address recursion
+may reach (256 KiB below where the tier entered; past it the code raises
+`StackOverflowException`). A callee is compiled with its caller, and a caller
+whose callee the backend declines is declined too. `LeafTier::for_this_machine`
+drives the backend of the running architecture: it counts calls, compiles on
+the threshold-th call (or the first, when the body loops), commits the code
+through `CodePage` and calls it. Buitenzorg's clrhost installs it on its ARM64
+and RISC-V kernels, where it has run under QEMU against .NET's answers.
+Everything outside that subset stays interpreted; the x86-64 tier remains the
+richer one.
+
+**Integer arithmetic in compiled code is .NET's on every backend.** An `int`
+lives sign-extended in a 64-bit register, so `crate::widths` finds the
+arithmetic on `int`s (a best-effort type walk; an operand it cannot type
+leaves the instruction as it was) and the walk narrows add/sub/mul/neg/shl
+back to 32 bits, takes shift counts modulo 32 and zero-extends before `>>>`.
+Before every integer `div`/`rem` a zero divisor raises `DivideByZeroException`
+and `MinValue / -1` raises `OverflowException`. Before this, x86-64 compiled
+code let `int.MaxValue + 1` stay positive and killed the process on a division
+by zero (`idiv` faults); AArch64 and RISC-V answered 0 and -1. Conformance
+`JitArithmeticChecks.cs`.
 
 **Code memory is write-xor-execute.** A page is mapped readable and writable,
 filled, and only then flipped to readable and executable. It is never both at

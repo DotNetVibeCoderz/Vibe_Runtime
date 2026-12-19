@@ -409,6 +409,8 @@ impl NativeTier for JitTier {
             // A virtual call on a null receiver, which is an ordinary program
             // error rather than anything to do with compilation.
             6 => return Some(Err(ExecutionError::null_reference())),
+            crate::translate::TRAP_DIVIDE_BY_ZERO => return Some(Err(divide_by_zero())),
+            crate::translate::TRAP_OVERFLOW => return Some(Err(arithmetic_overflow())),
             // An unknown code means the emitter wrote one this does not know
             // about, which is a bug in this crate. Say that, rather than
             // borrowing whichever message happens to be last.
@@ -591,6 +593,15 @@ impl JitTier {
 /// A `double` goes across as its bit pattern, which is what compiled code
 /// expects: floats travel through slots and general-purpose registers as bits
 /// there, and only the arithmetic moves them into xmm.
+/// The exceptions an integer `div`/`rem` raises, worded as .NET words them.
+pub(crate) fn divide_by_zero() -> ExecutionError {
+    ExecutionError::exception(rustclr_core::ClrExceptionKind::DivideByZero, "Attempted to divide by zero.")
+}
+
+pub(crate) fn arithmetic_overflow() -> ExecutionError {
+    ExecutionError::exception(rustclr_core::ClrExceptionKind::Overflow, "Arithmetic operation resulted in an overflow.")
+}
+
 pub(crate) fn as_i64(v: &Value) -> Option<i64> {
     match v {
         Value::I32(n) => Some(*n as i64),

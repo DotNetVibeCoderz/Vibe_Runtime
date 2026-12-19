@@ -286,6 +286,17 @@ pub trait Backend {
         unreachable!("this backend declines methods that need a safe point");
     }
 
+    /// Before an integer `div`/`rem`: a zero divisor raises
+    /// `DivideByZeroException` (trap [`TRAP_DIVIDE_BY_ZERO`]), and the most
+    /// negative dividend divided by -1 raises `OverflowException` (trap
+    /// [`TRAP_OVERFLOW`]) -- on x86-64 both would fault the process, on
+    /// AArch64 and RISC-V both give an answer .NET does not. `int32` says
+    /// which minimum: `int.MinValue` or `long.MinValue`. Leaves `lhs` and
+    /// `rhs` unchanged. May use temp 2.
+    fn check_divisor(&mut self, _lhs: u8, _rhs: u8, _int32: bool) {
+        unreachable!("this backend declines division");
+    }
+
     /// Whether this backend can call itself recursively.
     fn supports_self_calls(&self) -> bool {
         false
@@ -543,6 +554,11 @@ pub fn is_supported(op: Op) -> bool {
             | ConvI
             | Ret
     )
+}
+
+/// Whether a signature type occupies one integer register.
+pub fn integer_sig(sig: &rustclr_metadata::TypeSig) -> bool {
+    integer_shaped(sig)
 }
 
 /// Whether a signature type occupies one integer register.
@@ -1155,6 +1171,10 @@ fn write_slot<B: Backend>(b: &mut B, depth: usize, src: u8) {
 ///
 /// `analysis` supplies the evaluation-stack depth at every instruction, which
 /// is what makes the stack machine addressable without simulating it.
+/// Trap codes compiled code writes to its trap slot, read by the tiers.
+pub const TRAP_DIVIDE_BY_ZERO: i64 = 7;
+pub const TRAP_OVERFLOW: i64 = 8;
+
 pub fn translate<B: Backend>(
     b: &mut B,
     instructions: &[Instruction],
@@ -1201,6 +1221,9 @@ pub struct Plan {
     /// runs a bounded number of instructions reaches its own return sooner than
     /// any collection could need it to stop.
     pub safepoints: BTreeSet<u32>,
+    /// The integer arithmetic on `int`s, whose results are narrowed back to a
+    /// sign-extended 32-bit value; see [`crate::widths`].
+    pub widths: crate::widths::Widths,
 }
 
 /// [`translate`], told which instructions are floating-point.
@@ -1351,7 +1374,26 @@ fn one<B: Backend>(
             if floats.is_float_op(ins.offset) {
                 b.float_binop(op, t0, t0, t1);
             } else {
+                // `int`s live sign-extended in 64-bit registers: arithmetic that
+                // can leave the 32-bit range is narrowed back, a shift count is
+                // taken modulo 32, and `>>>` shifts the 32-bit pattern.
+                let int32 = plan.widths.is_int32(ins.offset);
+                match op {
+                    BinOp::Div | BinOp::Rem => b.check_divisor(t0, t1, int32),
+                    BinOp::Shl | BinOp::Shr | BinOp::ShrUn if int32 => {
+                        b.load_imm(t2, 31);
+                        b.binop(BinOp::And, t1, t1, t2);
+                        if op == BinOp::ShrUn {
+                            b.load_imm(t2, 0xFFFF_FFFF);
+                            b.binop(BinOp::And, t0, t0, t2);
+                        }
+                    }
+                    _ => {}
+                }
                 b.binop(op, t0, t0, t1);
+                if int32 && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Shl | BinOp::ShrUn) {
+                    b.unop(UnOp::SignExtend32, t0, t0);
+                }
             }
             write_slot(b, depth - 2, t0);
         }
@@ -1364,6 +1406,10 @@ fn one<B: Backend>(
             };
             read_slot(b, t0, depth - 1);
             match (ins.op, floats.is_float_op(ins.offset)) {
+                (Neg, false) if plan.widths.is_int32(ins.offset) => {
+                    b.unop(UnOp::Neg, t0, t0);
+                    b.unop(UnOp::SignExtend32, t0, t0);
+                }
                 (Neg, true) => b.float_neg(t0, t0),
                 // `conv.i4` on a double is a real conversion followed by the
                 // narrowing. Doing only the narrowing sign-extends the *bit

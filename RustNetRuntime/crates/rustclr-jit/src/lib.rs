@@ -61,6 +61,7 @@ pub mod riscv64;
 pub mod tier;
 pub mod translate;
 pub mod verify;
+pub mod widths;
 pub mod x64;
 
 pub use codepage::{CodePage, CodePageError};

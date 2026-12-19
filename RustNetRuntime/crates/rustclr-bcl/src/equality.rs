@@ -62,11 +62,40 @@ fn own_type(interp: &Interpreter, v: &Value) -> Option<rustclr_core::types::Type
     }
 }
 
+/// The `Equals` to call on a value of type `own` with `y`: its own
+/// `IEquatable<T>.Equals(T)` only when `y` is of that type, else
+/// `Equals(object)`. With `T` an interface or a base class (Avalonia's
+/// `EqualityComparer<IBrush>`) `y` may be another implementation, which a
+/// typed `Equals` must never receive.
+fn typed_or_object(interp: &Interpreter, own: rustclr_core::types::TypeId, y: &Value) -> Option<rustclr_core::MethodId> {
+    let method = find_equals(interp, own)?;
+    let typed = !matches!(
+        interp.loader.registry.method(method).signature.params[0].unwrap_modifiers(),
+        rustclr_core::metadata::TypeSig::Object
+    );
+    if !typed {
+        return Some(method);
+    }
+    let fits = match y {
+        Value::Struct(s) => s.type_id == own,
+        Value::Obj(h) if !h.is_null() => interp
+            .type_of(*h)
+            .is_some_and(|t| interp.loader.registry.base_chain(t).any(|b| b == own)),
+        // null: the caller answers false before calling anything.
+        _ => true,
+    };
+    if fits {
+        Some(method)
+    } else {
+        crate::collections::find_object_equals(interp, own)
+    }
+}
+
 /// `EqualityComparer<T>.Default.Equals(x, y)`.
 pub(crate) fn equal(interp: &mut Interpreter, x: &Value, y: &Value) -> ExecResult<bool> {
     let (x, y) = (opened(interp, x), opened(interp, y));
     let Some(own) = own_type(interp, &x) else { return Ok(values_equal(interp, &x, &y)) };
-    if let Some(method) = find_equals(interp, own) {
+    if let Some(method) = typed_or_object(interp, own, &y) {
         if matches!(y, Value::Null) || y.as_handle().is_some_and(|h| h.is_null()) {
             return Ok(false);
         }

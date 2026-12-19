@@ -3,12 +3,14 @@
 //! The same IL subset as the other two backends, driven by the same
 //! [`crate::translate`] walk. Only the encoding is here.
 //!
-//! # It emits, it has not run
+//! # Where it has run
 //!
-//! This host is x86-64. Every encoding below was checked by disassembling the
-//! emitted bytes, and the tests assert those exact bytes — but **no compiled
-//! RISC-V method has ever been executed**. `can_compile` answers `false` off a
-//! RISC-V host, so nothing here can be reached by accident.
+//! The development host is x86-64, so the unit tests here assert encodings
+//! (checked by disassembling the emitted bytes). The code itself runs on
+//! Buitenzorg's RISC-V kernel under qemu-system-riscv64 through [`crate::LeafTier`]: integer
+//! arithmetic with `int` wrapping, division traps, recursion, calls between
+//! compiled methods and the stack limit, checked against .NET's answers.
+//! `can_compile` answers `false` off an RISC-V host.
 //!
 //! # Registers
 //!
@@ -29,8 +31,11 @@
 use crate::prelude::*;
 use crate::translate::{translate, Backend, BinOp, Cond, UnOp};
 use crate::verify::MethodAnalysis;
+#[allow(unused_imports)]
 use crate::{analyse, CompileError, CompiledCode, Compiler, Tier};
+#[allow(unused_imports)]
 use rustclr_core::opcode::{decode_all, Instruction, Op};
+#[allow(unused_imports)]
 use rustclr_core::{Loader, MethodId, MethodKind, TypeRegistry};
 
 const ZERO: u32 = 0;
@@ -46,9 +51,16 @@ const ARGS: u32 = 9;
 const A0: u32 = 10;
 /// Evaluation-stack slots kept in registers, shallowest first. Callee-saved.
 const CACHED: [u32; 2] = [18, 19];
+/// The callee table (see [`crate::LeafTier`]): pairs of code address and that
+/// callee's own table. `s4`, callee-saved.
+const TABLE: u32 = 20;
+/// The lowest stack address compiled recursion may reach. `s5`, callee-saved.
+const LIMIT: u32 = 21;
+const A1: u32 = 11;
+const A2: u32 = 12;
 
-/// Bytes of frame holding `ra`, `fp` and the three callee-saved registers.
-const SAVED_BYTES: i32 = 40;
+/// Bytes of frame holding `ra`, `fp` and the five callee-saved registers.
+const SAVED_BYTES: i32 = 56;
 
 /// A buffer of 32-bit instructions with symbolic branch targets.
 struct Assembler {
@@ -162,11 +174,79 @@ pub struct RiscVEmitter {
     asm: Assembler,
     locals: usize,
     frame: i32,
+    /// The argument slot past the real arguments that a trap is reported in;
+    /// see [`crate::LeafTier`].
+    trap_slot: usize,
+    /// Arguments of the widest call this body makes (0 = it calls nothing).
+    widest: usize,
+    /// Frame offset of the outgoing argument array.
+    outgoing: i32,
+    /// Whether the frame outgrew a 12-bit immediate.
+    too_big: bool,
 }
 
 impl RiscVEmitter {
-    fn new() -> Self {
-        Self { asm: Assembler::new(), locals: 0, frame: 0 }
+    fn new(trap_slot: usize) -> Self {
+        Self { asm: Assembler::new(), locals: 0, frame: 0, trap_slot, widest: 0, outgoing: 0, too_big: false }
+    }
+
+    /// A conditional branch forward with `funct3`, patched by [`Self::land`].
+    fn forward_b(&mut self, funct3: u32, rs1: u32, rs2: u32) -> usize {
+        let at = self.asm.code.len();
+        self.asm.word((rs2 << 20) | (rs1 << 15) | (funct3 << 12) | 0x63);
+        at
+    }
+
+    /// See the AArch64 backend's `call_through`.
+    fn call_through(&mut self, dst: u8, callee_args: usize, entry: Option<usize>) {
+        let trap = self.outgoing + 8 * callee_args as i32;
+        self.sd(ZERO, FP, trap);
+        self.addi(A0, FP, self.outgoing);
+        self.addi(A2, LIMIT, 0);
+        match entry {
+            None => {
+                self.addi(A1, TABLE, 0);
+                // jal ra, <this method's first instruction>
+                let offset = -(self.asm.code.len() as i32);
+                self.asm.word(encode_j(offset) | (RA << 7) | 0x6F);
+            }
+            Some(index) => {
+                self.ld(A1, TABLE, (16 * index + 8) as i32);
+                self.ld(T2, TABLE, (16 * index) as i32);
+                // jalr ra, 0(t2)
+                self.asm.word(i_type(0, T2, 0b000, RA, 0x67));
+            }
+        }
+        self.ld(T2, FP, trap);
+        let fine = self.forward_b(0b000, T2, ZERO); // beqz t2
+        self.sd(T2, ARGS, (self.trap_slot * 8) as i32);
+        self.addi(A0, ZERO, 0);
+        Backend::epilogue(self);
+        self.land(fine);
+        self.mov_reg(dst, A0 as u8);
+    }
+
+    /// `bne rs1, rs2` forward inside one instruction's expansion, patched by
+    /// [`Self::land`].
+    fn forward_bne(&mut self, rs1: u32, rs2: u32) -> usize {
+        let at = self.asm.code.len();
+        self.asm.word((rs2 << 20) | (rs1 << 15) | (0b001 << 12) | 0x63);
+        at
+    }
+
+    fn land(&mut self, at: usize) {
+        let offset = (self.asm.code.len() - at) as i32;
+        let mut w = u32::from_le_bytes([self.asm.code[at], self.asm.code[at + 1], self.asm.code[at + 2], self.asm.code[at + 3]]);
+        w |= encode_b(offset);
+        self.asm.code[at..at + 4].copy_from_slice(&w.to_le_bytes());
+    }
+
+    /// Writes `code` to the trap slot and returns; the tier raises the exception.
+    fn trap_and_leave(&mut self, code: i64) {
+        Backend::load_imm(self, T2 as u8, code);
+        self.sd(T2, ARGS, (self.trap_slot * 8) as i32);
+        self.addi(A0, ZERO, 0);
+        Backend::epilogue(self);
     }
 
     fn finish(self) -> Result<Vec<u8>, CompileError> {
@@ -224,9 +304,15 @@ impl Backend for RiscVEmitter {
     fn prologue(&mut self, locals: usize, max_stack: usize) {
         self.locals = locals;
 
-        // The RISC-V ABI wants a 16-byte aligned stack pointer.
-        let total = SAVED_BYTES + 8 * (locals + max_stack) as i32;
+        // The RISC-V ABI wants a 16-byte aligned stack pointer. The outgoing
+        // array holds the widest callee's arguments plus its trap slot.
+        self.outgoing = SAVED_BYTES + 8 * (locals + max_stack) as i32;
+        let outgoing_words = if self.widest > 0 { self.widest + 1 } else { 0 };
+        let total = self.outgoing + 8 * outgoing_words as i32;
         self.frame = (total + 15) & !15;
+        if self.frame > 2032 {
+            self.too_big = true;
+        }
 
         self.addi(SP, SP, -self.frame);
         self.sd(RA, SP, 0);
@@ -234,10 +320,21 @@ impl Backend for RiscVEmitter {
         self.sd(ARGS, SP, 16);
         self.sd(CACHED[0], SP, 24);
         self.sd(CACHED[1], SP, 32);
+        self.sd(TABLE, SP, 40);
+        self.sd(LIMIT, SP, 48);
         // mv fp, sp
         self.addi(FP, SP, 0);
-        // The single incoming parameter is a0 under the RISC-V convention.
+        // a0 = the argument array, a1 = the callee table, a2 = the stack limit.
         self.addi(ARGS, A0, 0);
+        self.addi(TABLE, A1, 0);
+        self.addi(LIMIT, A2, 0);
+        // A body that calls can recurse: past the limit, raise
+        // StackOverflowException rather than run off the thread's stack.
+        if self.widest > 0 {
+            let fine = self.forward_b(0b111, SP, LIMIT); // bgeu sp, s5
+            self.trap_and_leave(crate::leaf::TRAP_STACK_OVERFLOW);
+            self.land(fine);
+        }
 
         // `init_locals` semantics: every local starts at zero. `x0` reads as
         // zero, so no register has to be set up first.
@@ -253,6 +350,8 @@ impl Backend for RiscVEmitter {
         self.ld(ARGS, SP, 16);
         self.ld(CACHED[0], SP, 24);
         self.ld(CACHED[1], SP, 32);
+        self.ld(TABLE, SP, 40);
+        self.ld(LIMIT, SP, 48);
         self.addi(SP, SP, self.frame);
         // ret — `jalr x0, 0(ra)`.
         self.asm.word(i_type(0, RA, 0b000, ZERO, 0x67));
@@ -283,22 +382,16 @@ impl Backend for RiscVEmitter {
             }
             return;
         }
-        // Anything wider is built in 16-bit steps: there is no 64-bit literal
-        // form, and a constant pool would need a relocation this backend has
-        // no way to place.
-        let bits = value as u64;
-        self.addi(dst, ZERO, ((bits >> 48) & 0xFFFF) as i16 as i32);
-        for shift in [32, 16, 0] {
-            // slli dst, dst, 16
-            self.asm.word(i_type(16, dst, 0b001, dst, 0x13));
-            let half = ((bits >> shift) & 0xFFFF) as u32;
-            if half != 0 {
-                // ori dst, dst, half — in two steps, since `ori` takes 12 bits.
-                self.asm.word(i_type((half >> 8) as i32, ZERO, 0b000, T2, 0x13));
-                self.asm.word(i_type(8, T2, 0b001, T2, 0x13)); // slli t2, t2, 8
-                self.asm.word(i_type((half & 0xFF) as i32, T2, 0b110, T2, 0x13)); // ori
-                self.asm.word(r_type(0, T2, dst, 0b110, dst, 0x33)); // or
-            }
+        // Anything wider: the value without its low 12 bits (sign-extended,
+        // as `addi` will add them back), loaded the same way, shifted up by
+        // 12, then the low 12 bits added. No scratch register: `dst` may be
+        // any of the temporaries, t2 included.
+        let low = (value << 52) >> 52;
+        let high = (value - low) >> 12;
+        Backend::load_imm(self, dst as u8, high);
+        self.asm.word(i_type(12, dst, 0b001, dst, 0x13)); // slli dst, dst, 12
+        if low != 0 {
+            self.addi(dst, dst, low as i32);
         }
     }
 
@@ -335,6 +428,37 @@ impl Backend for RiscVEmitter {
             BinOp::ShrUn => (0, 0b101),
         };
         self.asm.word(r_type(funct7, m, n, funct3, d, 0x33));
+    }
+
+    fn supports_self_calls(&self) -> bool {
+        true
+    }
+
+    fn outgoing_arg(&mut self, index: usize, src: u8) {
+        self.sd(src as u32, FP, self.outgoing + 8 * index as i32);
+    }
+
+    fn call_other(&mut self, dst: u8, index: usize, arg_count: usize) {
+        self.call_through(dst, arg_count, Some(index));
+    }
+
+    fn call_self(&mut self, dst: u8) {
+        self.call_through(dst, self.trap_slot, None);
+    }
+
+    fn check_divisor(&mut self, lhs: u8, rhs: u8, int32: bool) {
+        // `div` by zero answers -1 and the minimum by -1 answers the minimum;
+        // .NET throws for both.
+        let nonzero = self.forward_bne(rhs as u32, ZERO);
+        self.trap_and_leave(crate::translate::TRAP_DIVIDE_BY_ZERO);
+        self.land(nonzero);
+        self.addi(T2, ZERO, -1);
+        let not_minus_one = self.forward_bne(rhs as u32, T2);
+        Backend::load_imm(self, T2 as u8, if int32 { i32::MIN as i64 } else { i64::MIN });
+        let not_min = self.forward_bne(lhs as u32, T2);
+        self.trap_and_leave(crate::translate::TRAP_OVERFLOW);
+        self.land(not_minus_one);
+        self.land(not_min);
     }
 
     fn unop(&mut self, op: UnOp, dst: u8, src: u8) {
@@ -459,7 +583,7 @@ impl Compiler for RiscVBackend {
         if !cfg!(target_arch = "riscv64") {
             return false;
         }
-        crate::translate::shape_is_compilable(registry, method)
+        crate::leaf::shape(registry, method)
     }
 
     fn compile(
@@ -467,32 +591,15 @@ impl Compiler for RiscVBackend {
         loader: &Loader,
         method: MethodId,
     ) -> Result<CompiledCode, CompileError> {
-        let info = loader.registry.method(method);
-        let MethodKind::Il(body) = &info.kind else {
-            return Err(CompileError::NoBody);
-        };
-        if info.is_runtime_async() {
-            return Err(CompileError::Unsupported("a runtime-async method returns a task only the interpreter makes".into()));
+        let p = crate::leaf::prepare(loader, method)?;
+        let mut e = RiscVEmitter::new(p.arg_count);
+        e.widest = p.widest;
+        crate::translate::translate_with_plan(&mut e, &p.instructions, &p.analysis, p.locals, p.returns_value, &p.plan)?;
+        if e.too_big {
+            return Err(CompileError::Unsupported("a frame larger than a 12-bit immediate".into()));
         }
-        if !crate::translate::shape_is_compilable(&loader.registry, method) {
-            return Err(CompileError::Unsupported(
-                "this method's shape is outside the baseline backend".into(),
-            ));
-        }
-
-        let instructions = decode_all(&body.il)
-            .map_err(|e| CompileError::Unsupported(format!("undecodable IL: {e}")))?;
-        let returns_value = !info.returns_void();
-        let analysis = analyse(&instructions, body.max_stack, &body.exception_clauses, |ins| {
-            if ins.op == Op::Ret && returns_value {
-                -1
-            } else {
-                0
-            }
-        })
-        .map_err(CompileError::Invalid)?;
-
-        let bytes = emit(&instructions, &analysis, body.locals.len(), returns_value)?;
+        let bytes = e.finish()?;
+        let analysis = p.analysis;
         self.methods_compiled += 1;
         self.bytes_emitted += bytes.len();
         Ok(CompiledCode {
@@ -505,7 +612,7 @@ impl Compiler for RiscVBackend {
             reference_slots: Vec::new(),
             array_slots: Vec::new(),
             frame_map: None,
-            call_table: Vec::new(),
+            call_table: p.callees,
             polls: false,
         })
     }
@@ -518,7 +625,7 @@ pub fn emit(
     locals: usize,
     returns_value: bool,
 ) -> Result<Vec<u8>, CompileError> {
-    let mut e = RiscVEmitter::new();
+    let mut e = RiscVEmitter::new(0);
     translate(&mut e, instructions, analysis, locals, returns_value)?;
     e.finish()
 }
@@ -528,7 +635,7 @@ mod tests {
     use super::*;
 
     fn word_of(build: impl FnOnce(&mut RiscVEmitter)) -> u32 {
-        let mut e = RiscVEmitter::new();
+        let mut e = RiscVEmitter::new(0);
         build(&mut e);
         let code = e.finish().expect("no branches");
         assert_eq!(code.len(), 4, "expected exactly one instruction");
@@ -577,9 +684,39 @@ mod tests {
         // li t0, -1
         assert_eq!(word_of(|e| e.load_imm(5, -1)), 0xFFF0_0293);
         // A 32-bit value needs lui + addiw.
-        let mut e = RiscVEmitter::new();
+        let mut e = RiscVEmitter::new(0);
         e.load_imm(5, 0x1234_5678);
         assert_eq!(e.finish().unwrap().len(), 8, "lui + addiw");
+    }
+
+    /// A 64-bit constant, rebuilt by interpreting the emitted `lui`/`addiw`/
+    /// `addi`/`slli` words -- including with t2 (x7) as the destination, the
+    /// temporary the old version clobbered as its own scratch.
+    #[test]
+    fn wide_constants_rebuild_exactly() {
+        fn run(words: &[u32]) -> i64 {
+            let mut r = [0i64; 32];
+            for w in words {
+                let rd = ((w >> 7) & 31) as usize;
+                let rs1 = ((w >> 15) & 31) as usize;
+                let imm = (*w as i32) >> 20;
+                match (w & 0x7F, (w >> 12) & 7) {
+                    (0x37, _) => r[rd] = (w & 0xFFFF_F000) as i32 as i64,
+                    (0x1B, 0) => r[rd] = (r[rs1] as i32).wrapping_add(imm) as i64,
+                    (0x13, 0) => r[rd] = r[rs1].wrapping_add(imm as i64),
+                    (0x13, 1) => r[rd] = r[rs1] << (imm & 63),
+                    other => panic!("unexpected {other:?}"),
+                }
+                r[0] = 0;
+            }
+            r[7]
+        }
+        for v in [i64::MIN, i64::MAX, 0xFFFF_FFFF, 0x1_0000_0000, -0x1_0000_0001, 0x7FFF_FFFF, -0x8000_0000, 0x1234_5678_9ABC_DEF0, 2047, -2048] {
+            let mut e = RiscVEmitter::new(0);
+            e.load_imm(7, v);
+            let words: Vec<u32> = e.asm.code.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            assert_eq!(run(&words), v, "{v:#x}");
+        }
     }
 
     #[test]
@@ -611,7 +748,7 @@ mod tests {
     fn a_frame_never_leaves_the_stack_misaligned() {
         for locals in 0..8 {
             for stack in 0..8 {
-                let mut e = RiscVEmitter::new();
+                let mut e = RiscVEmitter::new(0);
                 e.prologue(locals, stack);
                 assert_eq!(e.frame % 16, 0, "locals={locals} stack={stack}");
                 assert!(e.frame >= SAVED_BYTES + 8 * (locals + stack) as i32);
@@ -621,7 +758,7 @@ mod tests {
 
     #[test]
     fn slots_and_locals_never_overlap_the_saved_registers() {
-        let mut e = RiscVEmitter::new();
+        let mut e = RiscVEmitter::new(0);
         e.prologue(3, 4);
         for i in 0..3 {
             assert!(Backend::local_offset(&e, i) >= SAVED_BYTES);
