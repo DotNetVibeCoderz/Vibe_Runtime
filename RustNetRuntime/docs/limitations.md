@@ -1151,6 +1151,25 @@ to `Activator.CreateInstance<T>()`; pass the type explicitly instead.
 
 ---
 
+## `System.IO.Compression` and `System.Formats.Tar` work in memory
+
+`DeflateStream`, `GZipStream` (several members too), `ZLibStream`,
+`ZipArchive` (read, create, update; stored and deflate entries, zip64 sizes
+when reading), `ZipFile` / `ZipFileExtensions`, and `TarReader` / `TarWriter`
+/ `TarFile` (V7, ustar with its name prefix, pax extended headers, GNU long
+names) are RustBCL's own (`managed/RustBCL.IO`), with the DEFLATE coding and
+CRC-32 / Adler-32 in Rust (`compression.rs`, miniz_oxide). Archives written by
+other tools read back (the Conformance checks use files from Python's gzip,
+zlib, zipfile and tarfile).
+
+They work on whole buffers: a compressing stream compresses what was written
+when it is disposed, a decompressing one inflates its whole base stream on the
+first read, a zip is read from a seekable stream into memory and rewritten in
+full when an `Update` archive is disposed. Not there: `BrotliStream`, encrypted
+zip entries (they throw `InvalidDataException`), deflate64, sparse and
+multi-volume tar entries, `TarEntry.ExtractToFile` for links and devices
+(skipped), and asynchronous variants.
+
 ## `System.Drawing` and `SkiaSharp` are RustBCL's own
 
 A program compiled against the NuGet packages `System.Drawing.Common` or

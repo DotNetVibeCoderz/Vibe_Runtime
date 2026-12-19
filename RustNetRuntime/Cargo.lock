@@ -79,6 +79,7 @@ name = "rustclr-bcl"
 version = "0.1.3"
 dependencies = [
  "libm",
+ "miniz_oxide",
  "rustclr-canvas",
  "rustclr-core",
  "rustclr-crypto",

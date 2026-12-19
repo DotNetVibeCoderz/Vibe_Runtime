@@ -28,6 +28,11 @@ static partial class Program
 
     static void BclGapChecks()
     {
+        long octal = 146;
+        CheckStr("Convert.ToString with a base, every width",
+            Convert.ToString(octal, 8) + " " + Convert.ToString(146, 8) + " " + Convert.ToString(-1, 16) + " "
+            + Convert.ToString((short)-2, 16) + " " + Convert.ToString((byte)200, 2) + " " + Convert.ToString(-5L, 10),
+            "222 222 ffffffff fffe 11001000 -5");
         CheckStr("an unassigned static int interpolates as 0", $"{neverAssignedCount}", "0");
         CheckStr("so do a double and a long", $"{neverAssignedRatio}|{neverAssignedTotal}", "0|0");
 

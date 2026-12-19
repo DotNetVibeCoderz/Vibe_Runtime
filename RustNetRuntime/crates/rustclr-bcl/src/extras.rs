@@ -566,16 +566,39 @@ fn register_numbers(interp: &mut Interpreter) {
             .map(|v| Some(Value::I32(v as i32)))
             .map_err(|_| bad_format(&s))
     });
-    interp.register_native("System.Convert::ToString(int,int)", |i, a| {
-        let (v, base) = (arg_i32(i, a, 0)?, arg_i32(i, a, 1)?);
-        let text = match base {
-            2 => format!("{:b}", v),
-            8 => format!("{:o}", v),
-            16 => format!("{:x}", v),
-            _ => v.to_string(),
+    // `Convert.ToString(value, toBase)`: base 10 signed, 2 / 8 / 16 the
+    // two's complement of the value's own width (`(short)-2` in hex is
+    // "fffe"). The long overload was missing, so `ToString(146L, 8)` fell to
+    // the object one and answered "146" -- tar headers came out in decimal.
+    fn radix(v: i64, bits: u32, base: i32) -> ExecResult<String> {
+        let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+        let u = (v as u64) & mask;
+        Ok(match base {
+            2 => format!("{u:b}"),
+            8 => format!("{u:o}"),
+            10 => v.to_string(),
+            16 => format!("{u:x}"),
+            _ => return Err(ExecutionError::exception(ClrExceptionKind::Argument, "Invalid Base.")),
+        })
+    }
+    fn convert_radix(i: &mut Interpreter, a: &[Value], bits: u32) -> ExecResult<Option<Value>> {
+        let v = match arg(i, a, 0)? {
+            Value::I64(x) => x,
+            other => other.as_i32().unwrap_or(0) as i64,
         };
+        let v = match bits {
+            8 => v as u8 as i64,
+            16 => v as i16 as i64,
+            32 => v as i32 as i64,
+            _ => v,
+        };
+        let text = radix(v, bits, arg_i32(i, a, 1)?)?;
         Ok(Some(string_value(i, &text)))
-    });
+    }
+    interp.register_native("System.Convert::ToString(int,int)", |i, a| convert_radix(i, a, 32));
+    interp.register_native("System.Convert::ToString(long,int)", |i, a| convert_radix(i, a, 64));
+    interp.register_native("System.Convert::ToString(short,int)", |i, a| convert_radix(i, a, 16));
+    interp.register_native("System.Convert::ToString(byte,int)", |i, a| convert_radix(i, a, 8));
     interp.register_native("System.Convert::ToDouble(object)", |i, a| {
         let v = arg(i, a, 0)?;
         let v = unbox_value(i, &v);
