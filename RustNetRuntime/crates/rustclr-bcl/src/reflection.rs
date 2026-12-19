@@ -408,9 +408,7 @@ fn register_type(interp: &mut Interpreter) {
     interp.register_native(key(TYPE, "GetMethod(string)"), |i, a| {
         let id = described(i, a, 0)?;
         let name = arg_string_or_empty(i, a, 1)?;
-        match declared_methods(i, id, false).into_iter().find(|m| {
-            i.loader.registry.method(*m).name == name
-        }) {
+        match method_by_name(i, id, &name) {
             Some(m) => Ok(Some(new_member(i, "MethodInfo", m.0, id))),
             None => Ok(Some(Value::Null)),
         }
@@ -647,6 +645,47 @@ fn same_type(interp: &mut Interpreter, args: &[Value]) -> ExecResult<bool> {
 // -- members ------------------------------------------------------------------
 
 /// Methods a type declares itself, optionally only its constructors.
+/// `Type.GetMethod(name)`: the type's own method, else a public one it
+/// inherits, else a framework stub of that name -- a method without a managed
+/// body (a delegate's `Invoke`, `string.StartsWith`) is made by the loader when
+/// some IL calls it and is not in its type's list. For a constructed type
+/// (`Action<Button>`) the stub may name the generic definition.
+pub(crate) fn method_by_name(interp: &Interpreter, type_id: TypeId, name: &str) -> Option<MethodId> {
+    let registry = &interp.loader.registry;
+    if let Some(m) = declared_methods(interp, type_id, false).into_iter().find(|m| registry.method(*m).name == name) {
+        return Some(m);
+    }
+    let chain: Vec<TypeId> = registry.base_chain(type_id).collect();
+    for t in chain.iter().skip(1) {
+        if let Some(m) = declared_methods(interp, *t, false)
+            .into_iter()
+            .find(|m| registry.method(*m).name == name && registry.method(*m).flags & 0x7 == 6)
+        {
+            return Some(m);
+        }
+    }
+    let mut owners = chain.clone();
+    for t in &chain {
+        if let Some(def) = registry.ty(*t).generic_definition {
+            owners.push(def);
+        }
+    }
+    let mut fallback = None;
+    for m in (0..registry.method_count() as u32).map(MethodId) {
+        let info = registry.method(m);
+        if info.name != name || info.name == ".ctor" || info.name == ".cctor" {
+            continue;
+        }
+        if info.declaring_type == type_id {
+            return Some(m);
+        }
+        if fallback.is_none() && owners.contains(&info.declaring_type) {
+            fallback = Some(m);
+        }
+    }
+    fallback
+}
+
 pub(crate) fn declared_methods(interp: &Interpreter, type_id: TypeId, constructors: bool) -> Vec<MethodId> {
     interp
         .loader
@@ -1038,9 +1077,10 @@ fn register_members(interp: &mut Interpreter) {
             let info = i.loader.registry.method(id);
             let assembly = info.assembly;
             let signature = info.signature.return_type.clone();
+            let closed = class_arguments(i, a, info.declaring_type);
             let resolved = i
                 .loader
-                .reflect_type_sig(assembly, &signature)
+                .reflect_type_sig_in(assembly, &signature, &closed)
                 .unwrap_or_else(|| i.loader.core().object);
             let handle = i.type_object(resolved);
             Ok(Some(Value::Obj(handle)))
@@ -1059,8 +1099,18 @@ fn register_members(interp: &mut Interpreter) {
         interp.register_native(key(full, "GetParameters()"), |i, a| {
             let id = MethodId(member_id(i, a)?);
             let info = i.loader.registry.method(id);
-            let declaring = info.declaring_type;
+            let mut declaring = info.declaring_type;
             let count = info.signature.params.len();
+            // the type the MethodInfo was reached through (`Action<Button>`),
+            // so a parameter typed `!0` resolves to `Button`, not `object`
+            if let Some(h) = arg(i, a, 0).ok().and_then(|v| v.as_handle()).filter(|h| !h.is_null()) {
+                if crate::emit::dynamic_method_id(i, h).is_none() {
+                    let reached = TypeId(field(i, h, 1).as_i32().unwrap_or(-1) as u32);
+                    if reached.is_valid() && reached.index() < i.loader.registry.type_count() {
+                        declaring = reached;
+                    }
+                }
+            }
             // The id a `ParameterInfo` carries packs the method and the
             // position, because a parameter has no id of its own in the
             // registry and the pair is what identifies it.

@@ -515,7 +515,14 @@ fn split_string(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
     let s = arg_string_or_empty(i, a, 0)?;
 
     let mut separators: Vec<char> = Vec::new();
-    if let Some(second) = a.get(1) {
+    // `Split(params ReadOnlySpan<char>)` (.NET 9 and later): a span window
+    if let Some(values) = a.get(1).cloned().and_then(|v| crate::spans::window_values(i, v)) {
+        for value in values {
+            if let Some(c) = value.as_i32().and_then(|c| char::from_u32(c as u32)) {
+                separators.push(c);
+            }
+        }
+    } else if let Some(second) = a.get(1) {
         match second {
             // `Split('x')` — a char arrives as an integer.
             Value::I32(c) => {

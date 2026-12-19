@@ -1681,7 +1681,20 @@ fn split(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
     let s = arg_string(i, a, 0)?;
     // Separators.
     let mut separators: Vec<String> = Vec::new();
-    match arg(i, a, 1)? {
+    let sep_arg = arg(i, a, 1)?;
+    // `s.Split(',', ' ')` binds to `Split(params ReadOnlySpan<char>)` on .NET 9
+    // and later: a span window, not an array
+    let window = crate::spans::window_values(i, sep_arg.clone());
+    if let Some(values) = window {
+        for v in values {
+            match v {
+                Value::I32(c) => separators.push(char::from_u32(c as u32).map(String::from).unwrap_or_default()),
+                Value::Obj(sh) if !sh.is_null() => separators.push(i.string_value(sh).unwrap_or_default()),
+                _ => {}
+            }
+        }
+    } else {
+    match sep_arg {
         Value::I32(c) => separators.push(char::from_u32(c as u32).map(String::from).unwrap_or_default()),
         Value::Obj(h) if !h.is_null() => {
             if let Some(text) = i.string_value(h) {
@@ -1697,6 +1710,7 @@ fn split(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
             }
         }
         _ => {}
+    }
     }
     separators.retain(|s| !s.is_empty());
     // Count and options: Split(sep, options), Split(sep, count), Split(sep, count, options).

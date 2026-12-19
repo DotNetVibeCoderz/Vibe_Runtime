@@ -33,6 +33,17 @@ static partial class Program
 
         CheckStr("string.Split(string)", string.Join("|", "a--b--c".Split("--")), "a|b|c");
         CheckStr("string.Split(string, options)", string.Join("|", "a,,b".Split(",", StringSplitOptions.RemoveEmptyEntries)), "a|b");
+        // two chars bind to Split(params ReadOnlySpan<char>) on .NET 9+: a span window, not an array
+        CheckStr("string.Split(params ReadOnlySpan<char>)", string.Join("|", "1,2 3,,4".Split(',', ' ')), "1|2|3||4");
+        CheckStr("string.Split(char, char, char)", string.Join("|", "a;b,c d".Split(';', ',', ' ')), "a|b|c|d");
+        // reflection a markup loader uses: a delegate's Invoke, an inherited method, a
+        // thrown user exception's message
+        var invoke = typeof(Action<string>).GetMethod("Invoke");
+        Check("delegate Type.GetMethod(\"Invoke\")", invoke != null && invoke.GetParameters().Length == 1 && invoke.GetParameters()[0].ParameterType == typeof(string));
+        Check("Type.GetMethod finds an inherited public method", typeof(GapDerived).GetMethod("BaseHello") != null);
+        string thrown = "";
+        try { throw new GapException("pesan"); } catch (Exception e) { thrown = e.Message; }
+        CheckStr("user exception message through base(message)", thrown, "gap: pesan");
         var evens = new List<int> { 1, 2, 3, 4, 5, 6 };
         CheckStr("List.RemoveAll", evens.RemoveAll(x => x % 2 == 0) + ":" + string.Join(",", evens), "3:1,3,5");
         CheckStr("ToString(\"X\") / (\"x4\") / (\"X2\")", 255.ToString("X") + 255.ToString("x4") + ((byte)10).ToString("X2"), "FF00ff0A");
@@ -241,3 +252,7 @@ static partial class Program
         catch (T) { return true; }
     }
 }
+
+public class GapBase { public string BaseHello() => "hi"; }
+public sealed class GapDerived : GapBase { }
+public sealed class GapException : Exception { public GapException(string m) : base("gap: " + m) { } }

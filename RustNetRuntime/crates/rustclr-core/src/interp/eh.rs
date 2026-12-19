@@ -20,9 +20,17 @@ impl Interpreter {
     /// Turns a thrown object into a propagating error.
     pub(super) fn exception_from_handle(&mut self, handle: Handle) -> ExecutionError {
         let type_name = self.type_name_of(handle);
-        let message = self
-            .heap.with::<ClrException, _>(handle, |e| e.message.clone())
-            .unwrap_or_default();
+        // the runtime's own exceptions are ClrException; `new MyException("..")`
+        // is a plain object whose first field (System.Exception's) holds the
+        // message -- without reading it, every unhandled or traced exception a
+        // program threw itself printed an empty message
+        let message = match self.heap.with::<ClrException, _>(handle, |e| e.message.clone()) {
+            Some(m) => m,
+            None => match self.heap.with::<crate::ClrObject, _>(handle, |o| o.fields.first().cloned()) {
+                Some(Some(Value::Obj(text))) if !text.is_null() => self.string_value(text).unwrap_or_default(),
+                _ => String::new(),
+            },
+        };
         ExecutionError::Exception {
             kind: ClrExceptionKind::Managed(type_name),
             message,
