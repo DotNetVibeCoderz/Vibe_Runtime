@@ -42,6 +42,13 @@ fn key(type_name: &str, member: &str) -> &'static str {
     Box::leak(format!("{type_name}::{member}").into_boxed_str())
 }
 
+/// Whether `h` is an object of a System.Reflection.Emit class (a builder).
+fn emit_builder(i: &Interpreter, h: rustclr_gc::Handle) -> bool {
+    i.heap
+        .with::<rustclr_core::ClrObject, _>(h, |o| o.type_id)
+        .is_some_and(|t| i.loader.registry.base_chain(t).any(|b| i.loader.registry.ty(b).namespace == "System.Reflection.Emit"))
+}
+
 pub fn register(interp: &mut Interpreter) {
     // Every user attribute derives from `System.Attribute`, whose constructor
     // chain has to terminate somewhere.
@@ -332,6 +339,20 @@ fn register_type(interp: &mut Interpreter) {
                 .ok_or_else(ExecutionError::null_reference)?;
             match i.type_from_object(h) {
                 Some(t) => args.push(t),
+                // a Reflection.Emit builder (a generic parameter, a TypeBuilder):
+                // the managed side represents the instantiation
+                None if emit_builder(i, h) => {
+                    let pal = i.loader.registry.find_type_by_name("System.Reflection.Emit.EmitPalImage");
+                    let make = pal.and_then(|t| {
+                        let r = &i.loader.registry;
+                        r.ty(t).methods.iter().copied().find(|m| r.method(*m).name == "Instantiate")
+                    });
+                    if let Some(make) = make {
+                        let definition = i.type_object(open);
+                        return i.invoke(make, vec![Value::Obj(definition), Value::Obj(handle)]);
+                    }
+                    return Err(ExecutionError::exception(ClrExceptionKind::Argument, "a type argument is a builder, and Reflection.Emit is not loaded"));
+                }
                 None => {
                     return Err(ExecutionError::exception(
                         ClrExceptionKind::Argument,
@@ -2074,6 +2095,10 @@ fn register_assembly(interp: &mut Interpreter) {
             Ok(Some(string_value(i, &text)))
         });
     }
+    // No System.Version is kept for an AssemblyName: `null`, as .NET answers
+    // for a name made from a bare string. A loaded assembly's version is in
+    // FullName.
+    interp.register_native(key(name_type, "get_Version()"), |_i, _a| Ok(Some(Value::Null)));
     interp.register_native(key(name_type, "get_Name()"), |i, a| {
         let me = arg(i, a, 0)?.as_handle().filter(|h| !h.is_null()).ok_or_else(ExecutionError::null_reference)?;
         if field(i, me, 0).as_i32() == Some(-1) {
@@ -2216,6 +2241,15 @@ fn register_assembly(interp: &mut Interpreter) {
                 .values()
                 .copied()
                 .find(|t| i.loader.registry.ty(*t).full_name() == wanted);
+            // a nested type is asked for as `Outer+Inner`; it is registered
+            // under its bare name, with that spelling as an alias
+            let found = found.or_else(|| {
+                let simple = wanted.rsplit('+').next().filter(|_| wanted.contains('+'))?;
+                let r = &i.loader.registry;
+                i.loader.assembly(id).type_by_row.values().copied().find(|t| {
+                    r.ty(*t).name == simple && r.nested_name(*t).is_some_and(|n| n == wanted.as_str())
+                })
+            });
             Ok(Some(match found {
                 Some(t) => Value::Obj(i.type_object(t)),
                 None => Value::Null,
@@ -2225,6 +2259,51 @@ fn register_assembly(interp: &mut Interpreter) {
 
     // `Type.Assembly` and `Type.Module`, which is how most code reaches one.
     const TYPE: &str = "System.Type";
+
+    // Nested types: those of the same assembly registered as `Outer+Name`.
+    fn nested_of(i: &Interpreter, outer: TypeId) -> Vec<TypeId> {
+        let r = &i.loader.registry;
+        let prefix = format!("{}+", r.nested_name(outer).map(String::from).unwrap_or_else(|| r.ty(outer).full_name()));
+        let asm = r.ty(outer).assembly;
+        let mut out: Vec<TypeId> = i
+            .loader
+            .assembly(asm)
+            .type_by_row
+            .values()
+            .copied()
+            .filter(|t| {
+                r.ty(*t).namespace.is_empty()
+                    && r.nested_name(*t).is_some_and(|n| n.len() > prefix.len() && n.starts_with(prefix.as_str()) && !n[prefix.len()..].contains('+'))
+            })
+            .collect();
+        out.sort_by_key(|t| t.index());
+        out
+    }
+    for member in ["GetNestedType(string)", "GetNestedType/2"] {
+        interp.register_native(key(TYPE, member), |i, a| {
+            let outer = described(i, a, 0)?;
+            let wanted = arg_string_or_empty(i, a, 1)?;
+            let found = nested_of(i, outer).into_iter().find(|t| i.loader.registry.ty(*t).name == wanted);
+            Ok(Some(match found {
+                Some(t) => Value::Obj(i.type_object(t)),
+                None => Value::Null,
+            }))
+        });
+    }
+    for member in ["GetNestedTypes()", "GetNestedTypes/1"] {
+        interp.register_native(key(TYPE, member), |i, a| {
+            let outer = described(i, a, 0)?;
+            let objects: Vec<Value> = nested_of(i, outer).into_iter().map(|t| Value::Obj(i.type_object(t))).collect();
+            let array = i.alloc_value_array(0);
+            i.heap.with_mut::<ClrArray, _>(array, |a| {
+                if let Some(v) = a.storage.values_mut() {
+                    *v = objects;
+                    a.dimensions = vec![v.len() as u32];
+                }
+            });
+            Ok(Some(Value::Obj(array)))
+        });
+    }
     interp.register_native(key(TYPE, "get_Assembly()"), |i, a| {
         let described = described(i, a, 0)?;
         let id = i.loader.registry.ty(described).assembly;
@@ -2348,12 +2427,6 @@ fn load_raw(i: &mut Interpreter, a: &[Value]) -> ExecResult<Value> {
     let bytes = raw_image(i, a).ok_or_else(|| {
         ExecutionError::exception(ClrExceptionKind::ArgumentNull, "Value cannot be null. (Parameter 'rawAssembly')")
     })?;
-    let image = rustclr_core::metadata::Image::from_bytes(bytes).map_err(|e| {
-        ExecutionError::exception(
-            ClrExceptionKind::Managed("System.BadImageFormatException".into()),
-            format!("Bad IL format: not a .NET assembly ({e})"),
-        )
-    })?;
-    let id = i.loader.load_image(image)?;
+    let id = i.loader.load_image_bytes(bytes)?;
     Ok(new_assembly(i, "Assembly", id))
 }

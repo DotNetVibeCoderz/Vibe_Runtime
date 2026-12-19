@@ -300,6 +300,12 @@ pub struct Loader {
     /// Methods this copy added by applying logged growth, for
     /// `Interpreter::diverged`, which looks for growth that bypassed the log.
     logged_methods: usize,
+    /// Why the last `Growth::Image` this copy applied failed.
+    image_error: Option<ExecutionError>,
+    /// Inside `apply`: growth an event causes (loading an image constructs
+    /// generics) is part of that event, repeated when it is replayed, so it
+    /// is applied directly -- the log's lock is already held.
+    applying: bool,
 }
 
 /// One way the registry grows after loading.
@@ -313,8 +319,10 @@ enum Growth {
     ArrayOf(TypeId),
     Intern { type_id: TypeId, name: String, signature: MethodSig, qualified_name: String },
     Instantiate { method: MethodId, args: Vec<TypeId> },
-    Dynamic(alloc::sync::Arc<DynamicMethodSpec>),
-    DynamicType(alloc::sync::Arc<DynamicTypeSpec>),
+    Dynamic(Arc<DynamicMethodSpec>),
+    DynamicType(Arc<DynamicTypeSpec>),
+    /// `Assembly.Load(byte[])` while the program runs: every copy loads it.
+    Image(Arc<Vec<u8>>),
 }
 
 /// Registry growth, shared by every copy of one loader.
@@ -392,6 +400,8 @@ impl Loader {
             #[cfg(feature = "threads")]
             applied: 0,
             logged_methods: 0,
+            image_error: None,
+            applying: false,
         };
         loader.install_core_types();
         loader
@@ -1200,6 +1210,22 @@ impl Loader {
         for name in ["Assembly", "Module", "MethodBase", "ParameterInfo", "Binder"] {
             self.add_native_type(REFLECT, name, TypeKind::Class, Some(object), synth());
         }
+        // .NET's member hierarchy, set after the fact like Type's base (no
+        // fields move): `ctor is MethodBase` and `field is MemberInfo` hold,
+        // which Reflection.Emit's token writer relies on.
+        let find = |r: &crate::types::TypeRegistry, n: &str| r.find_type_by_name(&format!("{REFLECT}.{n}"));
+        if let (Some(member), Some(method_base)) = (find(&self.registry, "MemberInfo"), find(&self.registry, "MethodBase")) {
+            if self.registry.ty(method_base).base == Some(object) {
+                self.registry.ty_mut(method_base).base = Some(member);
+            }
+            for (n, base) in [("MethodInfo", method_base), ("ConstructorInfo", method_base), ("FieldInfo", member), ("PropertyInfo", member)] {
+                if let Some(t) = find(&self.registry, n) {
+                    if self.registry.ty(t).base == Some(object) {
+                        self.registry.ty_mut(t).base = Some(base);
+                    }
+                }
+            }
+        }
         // `BindingFlags` is an enum, so a cast to int has something to cast.
         let flags = self.add_native_type(
             REFLECT,
@@ -1768,6 +1794,18 @@ impl Loader {
     }
 
     /// Loads an already-parsed image.
+    /// Loads an assembly image at run time, as registry growth every thread's
+    /// copy of the loader repeats -- a type of it constructed on one thread
+    /// must exist on the others.
+    pub fn load_image_bytes(&mut self, bytes: Vec<u8>) -> ExecResult<AssemblyId> {
+        self.image_error = None;
+        let out = self.grow(Growth::Image(Arc::new(bytes)));
+        match self.image_error.take() {
+            Some(e) => Err(e),
+            None => Ok(AssemblyId(out.0)),
+        }
+    }
+
     pub fn load_image(&mut self, image: Image) -> ExecResult<AssemblyId> {
         let name = image.assembly_name();
         if let Some(existing) = self.by_name.get(&name) {
@@ -3304,6 +3342,9 @@ impl Loader {
     /// Returns the id the event produced; a method id travels as a `TypeId`
     /// holding the same index and is unwrapped by the caller.
     fn grow(&mut self, event: Growth) -> TypeId {
+        if self.applying {
+            return self.apply(&event);
+        }
         #[cfg(feature = "threads")]
         {
             let log = self.growth.clone();
@@ -3357,7 +3398,17 @@ impl Loader {
     }
 
     fn apply(&mut self, event: &Growth) -> TypeId {
+        let outer = core::mem::replace(&mut self.applying, true);
         let methods = self.registry.method_count();
+        let out = self.apply_inner(event);
+        self.applying = outer;
+        if !outer {
+            self.logged_methods += self.registry.method_count() - methods;
+        }
+        out
+    }
+
+    fn apply_inner(&mut self, event: &Growth) -> TypeId {
         let out = match event {
             Growth::Construct { open, args } => self.construct_generic_now(*open, args),
             Growth::ArrayOf(element) => self.array_type_now(*element),
@@ -3374,8 +3425,22 @@ impl Loader {
                 TypeId(id.index() as u32)
             }
             Growth::DynamicType(spec) => self.define_dynamic_type_now(spec),
+            Growth::Image(bytes) => {
+                let loaded = Image::from_bytes(bytes.as_ref().clone())
+                    .map_err(|e| ExecutionError::exception(
+                        crate::error::ClrExceptionKind::Managed("System.BadImageFormatException".into()),
+                        alloc::format!("Bad IL format: not a .NET assembly ({e})"),
+                    ))
+                    .and_then(|image| self.load_image(image));
+                match loaded {
+                    Ok(id) => TypeId(id.0),
+                    Err(e) => {
+                        self.image_error = Some(e);
+                        TypeId::INVALID
+                    }
+                }
+            }
         };
-        self.logged_methods += self.registry.method_count() - methods;
         out
     }
 
@@ -4818,7 +4883,7 @@ impl Loader {
     /// Defines a `TypeBuilder` type and returns its id. Logged as registry
     /// growth, like a dynamic method.
     pub fn define_dynamic_type(&mut self, spec: DynamicTypeSpec) -> TypeId {
-        self.grow(Growth::DynamicType(alloc::sync::Arc::new(spec)))
+        self.grow(Growth::DynamicType(Arc::new(spec)))
     }
 
     fn define_dynamic_type_now(&mut self, spec: &DynamicTypeSpec) -> TypeId {
@@ -5040,7 +5105,7 @@ impl Loader {
     /// Defines a dynamic method and returns its id. Logged as registry growth,
     /// so every thread's copy of the loader learns it in the same order.
     pub fn define_dynamic_method(&mut self, spec: DynamicMethodSpec) -> MethodId {
-        MethodId(self.grow(Growth::Dynamic(alloc::sync::Arc::new(spec))).index() as u32)
+        MethodId(self.grow(Growth::Dynamic(Arc::new(spec))).index() as u32)
     }
 
     fn define_dynamic_now(&mut self, spec: &DynamicMethodSpec) -> MethodId {

@@ -19,6 +19,7 @@
 extern crate alloc;
 
 mod adapter;
+pub mod expr;
 pub mod json;
 
 pub use adapter::{Adapter, Framer, SharedWire, Sink, Source, SourceMap, Wire};

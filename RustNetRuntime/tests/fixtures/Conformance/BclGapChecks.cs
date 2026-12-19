@@ -125,7 +125,8 @@ static partial class Program
         var listed = System.IO.Directory.GetFiles(dir);
         Array.Sort(listed, string.CompareOrdinal);
         var listedNames = new string[listed.Length];
-        for (int k = 0; k < listed.Length; k++) listedNames[k] = System.IO.Path.GetFileName(listed[k]);
+        // lower-cased: a FAT volume may report an 8.3-shaped name in upper case
+        for (int k = 0; k < listed.Length; k++) listedNames[k] = System.IO.Path.GetFileName(listed[k]).ToLowerInvariant();
         CheckStr("Copy + Move + GetFiles", string.Join(",", listedNames), "a.txt,b.txt,d.txt");
         bool missing = false;
         try { System.IO.File.ReadAllText(System.IO.Path.Combine(dir, "nope.txt")); } catch (System.IO.FileNotFoundException) { missing = true; }

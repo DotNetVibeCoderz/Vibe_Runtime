@@ -168,6 +168,7 @@ pub mod support;
 mod gaps;
 mod compiler;
 mod emit;
+mod emit_image;
 
 use rustclr_core::Interpreter;
 
@@ -217,6 +218,7 @@ pub fn install(interp: &mut Interpreter) {
     gaps::register(interp);
     compiler::register(interp);
     emit::register(interp);
+    emit_image::register(interp);
     // System.Net.Sockets: natives over Host::socket, so they are bound on
     // every tier that has the feature; a host without a network answers
     // OperationNotSupported.

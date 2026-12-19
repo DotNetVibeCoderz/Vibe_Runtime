@@ -477,6 +477,39 @@ fn objects_open_and_expressions_evaluate() {
         let answer = session.read_until(r#""command":"evaluate""#).unwrap();
         assert!(answer.contains(&format!(r#""result":"{result}""#)), "{expression}: {answer}");
     }
+    // operators, static calls, a struct's methods and operators
+    for (expression, result) in [
+        ("by * 2 + 1", "11"),
+        ("plant.Height - by * 2 >= 15 && big", "true"),
+        ("!big || by % 2 == 0", "false"),
+        ("(double)by / 2", "2.5"),
+        ("big ? plant.Height : -1", "25"),
+        ("1 << by", "32"),
+        ("plant.Place.Sum()", "9"),
+        ("(plant.Place + plant.Place).X", "4"),
+        ("(plant.Place + plant.Place).Sum()", "18"),
+        ("plant.Place.ToString()", r#"\"(2,7)\""#),
+        ("Twice(by)", "10"),
+        ("Program.Twice(plant.Height)", "50"),
+        ("Math.Max(by, 9)", "9"),
+        ("Rows * 10", "40"),
+        ("s_total", "0"),
+        (r#"plant.Name + \"!\""#, r#"\"Anggrek!\""#),
+        (r#"\"n=\" + by + \" \" + plant"#, r#"\"n=5 Anggrek/25\""#),
+        (r#"plant.Name == \"Anggrek\""#, "true"),
+        ("plant.Neighbour != null", "true"),
+        ("plant.Neighbour.Doubled + plant.Doubled", "130"),
+    ] {
+        session.request("evaluate", &format!(r#"{{"expression":"{expression}","frameId":0,"context":"watch"}}"#));
+        let answer = session.read_until(r#""command":"evaluate""#).unwrap();
+        assert!(answer.contains(&format!(r#""result":"{result}""#)), "{expression}: {answer}");
+    }
+    // an evaluation never changes the program, and errors say why
+    for (expression, needle) in [("by = 3", "assignments"), ("by / 0", "DivideByZero"), ("Twice()", "Twice")] {
+        session.request("evaluate", &format!(r#"{{"expression":"{expression}","frameId":0}}"#));
+        let answer = session.read_until(r#""command":"evaluate""#).unwrap();
+        assert!(answer.contains(r#""success":false"#) && answer.contains(needle), "{expression}: {answer}");
+    }
     session.request("evaluate", r#"{"expression":"plant.Wilted","frameId":0}"#);
     let answer = session.read_until(r#""command":"evaluate""#).unwrap();
     assert!(answer.contains(r#""success":false"#) && answer.contains("layu"), "{answer}");

@@ -82,7 +82,9 @@ use rustclr_metadata::{Image, TableId};
 /// IConvertible, thread data slots, ...); no firmware's heap lies in between.
 /// Raised to 900,000 (measured 886,238) for the SkiaSharp natives (path ops,
 /// path effects, noise, SkSL, LockBits); still nothing between 376 KiB and 3 MiB.
-pub const FULL_BCL_BYTES: usize = 900_000;
+/// Raised to 920,000 (measured 902,211) for Reflection.Emit's metadata writer
+/// (image + bind natives).
+pub const FULL_BCL_BYTES: usize = 920_000;
 
 /// Peak allocation with only the bindings a console program needs.
 ///

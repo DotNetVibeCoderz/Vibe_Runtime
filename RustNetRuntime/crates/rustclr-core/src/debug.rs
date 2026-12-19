@@ -178,6 +178,9 @@ pub struct DebugControl<'a> {
 pub struct Inspector<'a> {
     pub heap: &'a rustclr_gc::SharedHeap,
     pub registry: &'a crate::types::TypeRegistry,
+    /// For static fields (`Program.count` in an editor's expression); `None`
+    /// where only the heap and the types are at hand.
+    pub statics: Option<&'a crate::loader::Loader>,
 }
 
 /// A value as a debugger shows it.
@@ -492,6 +495,144 @@ impl<'a> Inspector<'a> {
             return v;
         }
         self.heap.with::<ClrString, _>(*h, |s| s.units.get(index).map(|c| Value::I32(*c as i32))).flatten()
+    }
+
+    /// A type an expression names: `Math`, `System.Math`, `Program`,
+    /// `Outer.Inner`. The full name first, then `System.` + it, then a type
+    /// whose own name (generic arity marker aside) is `name` -- a user type
+    /// before a framework one.
+    pub fn find_type(&self, name: &str) -> Option<crate::types::TypeId> {
+        if let Some(t) = self.registry.find_type_by_name(name) {
+            return Some(t);
+        }
+        if let Some(t) = self.registry.find_type_by_name(&alloc::format!("System.{name}")) {
+            return Some(t);
+        }
+        // nested types are registered as Outer/Inner or Outer+Inner
+        for sep in ['/', '+'] {
+            if let Some(i) = name.rfind('.') {
+                let alt = alloc::format!("{}{}{}", &name[..i], sep, &name[i + 1..]);
+                if let Some(t) = self.registry.find_type_by_name(&alt) {
+                    return Some(t);
+                }
+            }
+        }
+        if name.contains('.') {
+            return None;
+        }
+        let mut framework = None;
+        for i in 0..self.registry.type_count() {
+            let id = crate::types::TypeId(i as u32);
+            let t = self.registry.ty(id);
+            let own = t.name.split('`').next().unwrap_or(&t.name);
+            let own = own.rsplit(['/', '+']).next().unwrap_or(own);
+            if own == name && t.generic_args.is_empty() {
+                if t.namespace.starts_with("System") || t.namespace.starts_with("Microsoft") {
+                    framework.get_or_insert(id);
+                } else {
+                    return Some(id);
+                }
+            }
+        }
+        framework
+    }
+
+    /// Whether some loaded type lives in namespace `ns` or below it
+    /// (`System`, `System.Collections`).
+    pub fn is_namespace(&self, ns: &str) -> bool {
+        (0..self.registry.type_count()).any(|i| {
+            let n = &self.registry.ty(crate::types::TypeId(i as u32)).namespace;
+            n == ns || n.len() > ns.len() && n.starts_with(ns) && n.as_bytes()[ns.len()] == b'.'
+        })
+    }
+
+    /// The type that declares `method`.
+    pub fn declaring_type(&self, method: MethodId) -> crate::types::TypeId {
+        self.registry.method(method).declaring_type
+    }
+
+    /// The type's name as a reader knows it.
+    pub fn type_display_name(&self, ty: crate::types::TypeId) -> String {
+        self.type_name(ty)
+    }
+
+    /// Every method `name` of `ty` (and its bases) taking `args` arguments,
+    /// static or not as asked -- overloads in declaration order. Framework
+    /// stubs the loader made for calls in IL are found too.
+    pub fn methods_named(&self, ty: crate::types::TypeId, name: &str, args: usize, is_static: bool) -> Vec<MethodId> {
+        let chain: Vec<crate::types::TypeId> = self.registry.base_chain(ty).collect();
+        let mut found = Vec::new();
+        for id in &chain {
+            let Some(t) = self.ty(*id) else { continue };
+            for m in &t.methods {
+                let info = self.registry.method(*m);
+                if info.name == name && info.is_static() == is_static && info.signature.params.len() == args && !found.contains(m) {
+                    found.push(*m);
+                }
+            }
+        }
+        if found.is_empty() {
+            for m in (0..self.registry.method_count() as u32).map(MethodId) {
+                let info = self.registry.method(m);
+                if info.name == name && info.is_static() == is_static && info.signature.params.len() == args && chain.contains(&info.declaring_type) {
+                    found.push(m);
+                }
+            }
+        }
+        found
+    }
+
+    /// A static field of `ty` (or a base) by its source name: the field or
+    /// an auto-property's backing field. Needs [`Self::statics`].
+    pub fn static_field(&self, ty: crate::types::TypeId, name: &str) -> Option<(Value, crate::types::TypeId)> {
+        let loader = self.statics?;
+        for id in self.registry.base_chain(ty) {
+            let Some(t) = self.ty(id) else { continue };
+            for f in &t.static_fields {
+                let info = self.registry.field(*f);
+                if info.name == name || source_name(&info.name) == name {
+                    let value = match &info.constant {
+                        Some(c) if info.is_literal => c.clone(),
+                        _ => loader.static_value(*f),
+                    };
+                    return Some((value, info.field_type));
+                }
+            }
+        }
+        None
+    }
+
+    /// `this` for a method of a value type called on `value` (a struct): a
+    /// managed pointer into a box holding a copy, so the method can read
+    /// (and write) its fields without touching the stopped frame's copy.
+    pub fn struct_this(&self, value: &Value) -> Option<Value> {
+        let Value::Struct(s) = value else { return None };
+        let handle = self.heap.alloc(crate::objects::ClrBox { type_id: s.type_id, value: value.clone() });
+        Some(Value::Ref(crate::value::ByRef::Boxed { object: handle }))
+    }
+
+    /// `value` boxed as an instance of `ty` (an `int` passed where a method
+    /// takes `object`).
+    pub fn box_as(&self, value: &Value, ty: crate::types::TypeId) -> Value {
+        Value::Obj(self.heap.alloc(crate::objects::ClrBox { type_id: ty, value: value.clone() }))
+    }
+
+    /// The text of a managed string (`None` for anything else, null included).
+    pub fn string_text(&self, value: &Value) -> Option<String> {
+        match value {
+            Value::Obj(h) if !h.is_null() => self.heap.with::<crate::objects::ClrString, _>(*h, |s| s.to_rust_string()),
+            _ => None,
+        }
+    }
+
+    /// Whether `value` is an instance of the type `ty` or one derived from it.
+    pub fn is_instance(&self, value: &Value, ty: crate::types::TypeId) -> bool {
+        self.runtime_type(value).is_some_and(|t| self.registry.base_chain(t).any(|b| b == ty))
+    }
+
+    /// The primitive behind a type (`int`, `double`, ...).
+    pub fn primitive_of(&self, ty: crate::types::TypeId) -> Option<crate::types::Primitive> {
+        self.ty(ty).and_then(|t| t.primitive)
     }
 
     /// Whether `value` has anything inside to show.

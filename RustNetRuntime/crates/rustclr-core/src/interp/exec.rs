@@ -2246,6 +2246,31 @@ impl Interpreter {
                 if let Some(m) = self.loader.find_method_on_type(actual_type, &name, &sig) {
                     return Ok(m);
                 }
+                // A managed subclass of a native framework type overrides it
+                // in IL whose signature names its types with its own tokens
+                // (Reflection.Emit's TypeBuilder : System.Type overriding
+                // MakeGenericType(Type[])): match by name and arity, the
+                // most derived override with a body, below the declaring type.
+                if actual_type != declaring {
+                    let arity = sig.params.len();
+                    let chain: Vec<TypeId> = self.loader.registry.base_chain(actual_type).collect();
+                    for owner in chain {
+                        if owner == declaring || self.loader.registry.base_chain(declaring).any(|b| b == owner) {
+                            break;
+                        }
+                        let hit = self.loader.registry.ty(owner).methods.iter().copied().find(|m| {
+                            let mi = self.loader.registry.method(*m);
+                            mi.name == name
+                                && mi.is_virtual()
+                                && !mi.is_static()
+                                && matches!(mi.kind, MethodKind::Il(_))
+                                && mi.signature.params.len() == arity
+                        });
+                        if let Some(m) = hit {
+                            return Ok(m);
+                        }
+                    }
+                }
                 // The receiver's own native implementation wins over the one
                 // declared on its base. `System.Type` derives from
                 // `MemberInfo`, so `typeof(T).Name` is a virtual call on
@@ -3112,6 +3137,13 @@ impl Interpreter {
                     {
                         return Ok(inner);
                     }
+                    // a boxed enum unboxes as its underlying type and a boxed
+                    // integer as an enum over it (III.4.32: same storage)
+                    let (bu, tu) = (self.enum_storage(boxed_type), self.enum_storage(target));
+                    let (bp, tp) = (self.loader.registry.ty(boxed_type).primitive, self.loader.registry.ty(target).primitive);
+                    if (bu.is_some() && (bu == tp || bu == tu)) || (tu.is_some() && tu == bp) {
+                        return Ok(inner);
+                    }
                     // `unbox.any Nullable<T>` of a boxed `T` wraps it
                     // (III.4.33): `(int?)obj` where `obj` holds an int.
                     if any {
@@ -3143,6 +3175,14 @@ impl Interpreter {
                     if self.is_instance(h, actual, target) {
                         return Ok(Value::Obj(h));
                     }
+                    // a boxed enum (an object holding value__) unboxes as
+                    // the integer it is stored as (III.4.32)
+                    let storage = self.enum_storage(actual);
+                    if storage.is_some() && (storage == self.loader.registry.ty(target).primitive || storage == self.enum_storage(target)) {
+                        if let Some(v) = self.heap.with::<crate::objects::ClrObject, _>(h, |o| o.fields.first().cloned()).flatten() {
+                            return Ok(v);
+                        }
+                    }
                     let from = self.type_name_of(h);
                     let to = self.loader.registry.ty(target).full_name();
                     return Err(ExecutionError::invalid_cast(&from, &to));
@@ -3151,6 +3191,42 @@ impl Interpreter {
             }
             None => Ok(v),
         }
+    }
+
+    /// The integer type an enum is stored as: the native enums say, a loaded
+    /// one through its `value__` field. `None` for anything but an enum.
+    fn enum_storage(&self, t: TypeId) -> Option<Primitive> {
+        let r = &self.loader.registry;
+        if t.index() >= r.type_count() {
+            return None;
+        }
+        let ty = r.ty(t);
+        if ty.kind != crate::types::TypeKind::Enum {
+            return None;
+        }
+        ty.underlying.or_else(|| {
+            ty.instance_fields
+                .iter()
+                .map(|f| r.field(*f))
+                .find(|f| f.name == "value__")
+                .and_then(|f| {
+                    use rustclr_metadata::TypeSig as S;
+                    Some(match f.signature.unwrap_modifiers() {
+                        S::I1 => Primitive::SByte,
+                        S::U1 => Primitive::Byte,
+                        S::I2 => Primitive::Int16,
+                        S::U2 => Primitive::UInt16,
+                        S::I4 => Primitive::Int32,
+                        S::U4 => Primitive::UInt32,
+                        S::I8 => Primitive::Int64,
+                        S::U8 => Primitive::UInt64,
+                        S::Char => Primitive::Char,
+                        S::Boolean => Primitive::Boolean,
+                        _ if f.field_type.index() < r.type_count() => return r.ty(f.field_type).primitive,
+                        _ => return None,
+                    })
+                })
+        })
     }
 
     /// The zero value of a type, for `initobj` and default locals.

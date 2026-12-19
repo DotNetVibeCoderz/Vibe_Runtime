@@ -2618,7 +2618,7 @@ impl Interpreter {
 
         let mut control = crate::debug::DebugControl {
             breakpoints: &mut self.breakpoints,
-            inspect: crate::debug::Inspector { heap: &self.heap, registry: &self.loader.registry },
+            inspect: crate::debug::Inspector { heap: &self.heap, registry: &self.loader.registry, statics: Some(&self.loader) },
         };
         let command = debugger.stopped(reason, &frames, &mut control);
         drop(frames);
@@ -2680,7 +2680,7 @@ impl Interpreter {
             let name = if object.is_null() {
                 String::new()
             } else {
-                let inspect = crate::debug::Inspector { heap: &self.heap, registry: &self.loader.registry };
+                let inspect = crate::debug::Inspector { heap: &self.heap, registry: &self.loader.registry, statics: Some(&self.loader) };
                 let exception = Value::Obj(*object);
                 // a managed `throw` keeps its message in the object
                 if message.is_empty() {

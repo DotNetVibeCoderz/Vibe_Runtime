@@ -8,6 +8,10 @@ public struct Spot
 {
     public int X;
     public int Y;
+    // a struct's method and operator: evaluate runs them on a copy
+    public int Sum() => X + Y;
+    public static Spot operator +(Spot a, Spot b) => new Spot { X = a.X + b.X, Y = a.Y + b.Y };
+    public override string ToString() => "(" + X + "," + Y + ")";
 }
 
 public class Plant
@@ -30,6 +34,10 @@ public class Plant
 public static class Program
 {
     static int s_total;
+    const int Rows = 4;
+
+    // a static method evaluate can call
+    static int Twice(int value) => value * 2;
 
     static int Grow(Plant plant, int by)
     {
@@ -55,6 +63,7 @@ public static class Program
         var orchid = new Plant { Name = "Anggrek", Height = 25, Flowering = true, Grade = 'A', Place = new Spot { X = 2, Y = 7 }, Neighbour = fern };
         string label = "kebun";
         Grow(orchid, 5);
+        s_total += Twice(Math.Max(0, Rows - 4));
         var thread = new Thread(Worker);
         thread.Start(3);
         thread.Join();

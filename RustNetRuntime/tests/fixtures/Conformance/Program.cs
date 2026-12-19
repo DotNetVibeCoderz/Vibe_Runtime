@@ -1546,6 +1546,7 @@ static partial class Program
         AnnotationChecks();
         EmitChecks();
         EmitTypeChecks();
+        EmitMetadataChecks();
         JitArithmeticChecks();
         ComparerInterfaceChecks();
         CompilerGapChecks();

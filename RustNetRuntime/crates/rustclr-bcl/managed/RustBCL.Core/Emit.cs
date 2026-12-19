@@ -10,9 +10,12 @@
 // TypeBuilder build whole classes the same way: the builders of one type share
 // a token table, and EmitPal.DefineType hands fields, methods, constructors and
 // properties to the runtime in one step (members of the type itself travel as
-// EmitOwn / EmitSelf markers). Not here: calli signatures, generic types and
-// methods, nested types, value types, events, custom attributes, saving to a
-// file, two types that refer to each other before either is created.
+// EmitOwn / EmitSelf markers). A type that needs real metadata -- generic
+// parameters, nesting, a value type or enum, events, custom attributes,
+// constants -- is written as an assembly image instead (EmitMeta.cs) and
+// loaded; PersistedAssemblyBuilder saves such an image. Not here: calli
+// signatures, two types that refer to each other before either is created
+// (except in a PersistedAssemblyBuilder, which writes them together).
 #nullable enable
 using System.Collections.Generic;
 using System.Globalization;
@@ -809,24 +812,30 @@ namespace System.Reflection.Emit
         }
     }
 
-    public class ParameterBuilder
-    {
-        private ParameterBuilder() { }
-    }
-
     public enum AssemblyBuilderAccess { Run = 1, RunAndCollect = 9 }
 
     /// <summary>An in-memory assembly whose types are built with <see cref="TypeBuilder"/>.</summary>
-    public sealed class AssemblyBuilder
+    public class AssemblyBuilder
     {
         private readonly AssemblyName _name;
         private readonly List<ModuleBuilder> _modules = new List<ModuleBuilder>();
-        private AssemblyBuilder(AssemblyName name) { _name = name; }
+        internal readonly bool Persisted;
+        internal readonly List<CustomAttributeBuilder> AttributeList = new List<CustomAttributeBuilder>();
+        internal int Images;
+        internal AssemblyBuilder(AssemblyName name, bool persisted) { _name = name; Persisted = persisted; }
+        internal List<ModuleBuilder> Modules => _modules;
 
         public static AssemblyBuilder DefineDynamicAssembly(AssemblyName name, AssemblyBuilderAccess access)
         {
             if (name == null) throw new ArgumentNullException(nameof(name));
-            return new AssemblyBuilder(name);
+            return new AssemblyBuilder(name, false);
+        }
+
+        public static AssemblyBuilder DefineDynamicAssembly(AssemblyName name, AssemblyBuilderAccess access, IEnumerable<CustomAttributeBuilder>? assemblyAttributes)
+        {
+            var a = DefineDynamicAssembly(name, access);
+            if (assemblyAttributes != null) foreach (var c in assemblyAttributes) a.SetCustomAttribute(c);
+            return a;
         }
 
         public ModuleBuilder DefineDynamicModule(string name)
@@ -835,6 +844,9 @@ namespace System.Reflection.Emit
             _modules.Add(m);
             return m;
         }
+
+        public void SetCustomAttribute(CustomAttributeBuilder customBuilder) => AttributeList.Add(customBuilder ?? throw new ArgumentNullException(nameof(customBuilder)));
+        public void SetCustomAttribute(ConstructorInfo con, byte[] binaryAttribute) => AttributeList.Add(new CustomAttributeBuilder(con, binaryAttribute));
 
         public ModuleBuilder? GetDynamicModule(string name)
         {
@@ -861,10 +873,28 @@ namespace System.Reflection.Emit
         public TypeBuilder DefineType(string name, TypeAttributes attr, Type? parent) => DefineType(name, attr, parent, null);
         public TypeBuilder DefineType(string name, TypeAttributes attr, Type? parent, Type[]? interfaces)
         {
-            var t = new TypeBuilder(this, name, attr, parent, interfaces);
+            var t = new TypeBuilder(this, name, attr, parent, interfaces, null);
             _types.Add(t);
             return t;
         }
+
+        public TypeBuilder DefineType(string name, TypeAttributes attr, Type? parent, PackingSize packsize) => DefineType(name, attr, parent, null);
+        public TypeBuilder DefineType(string name, TypeAttributes attr, Type? parent, int typesize) => DefineType(name, attr, parent, null);
+
+        /// <summary>An enum: a sealed value type with a value__ field; add values with DefineLiteral.</summary>
+        public EnumBuilder DefineEnum(string name, TypeAttributes visibility, Type underlyingType)
+        {
+            var t = DefineType(name, visibility | TypeAttributes.Sealed, typeof(Enum));
+            var e = new EnumBuilder(t, underlyingType);
+            t.Enum = e;
+            return e;
+        }
+
+        internal readonly List<CustomAttributeBuilder> AttributeList = new List<CustomAttributeBuilder>();
+        public void SetCustomAttribute(CustomAttributeBuilder customBuilder) => AttributeList.Add(customBuilder);
+        public void SetCustomAttribute(ConstructorInfo con, byte[] binaryAttribute) => AttributeList.Add(new CustomAttributeBuilder(con, binaryAttribute));
+        internal void Register(TypeBuilder t) => _types.Add(t);
+        internal List<TypeBuilder> AllTypes() => _types;
 
         public Type? GetType(string className)
         {
@@ -903,12 +933,20 @@ namespace System.Reflection.Emit
         private readonly List<MethodInfo> _overrideDeclarations = new List<MethodInfo>();
         internal readonly EmitTokens Tokens = new EmitTokens();
         private Type? _created;
+        private bool _createdPersisted;
+        internal readonly TypeBuilder? EnclosingBuilder;
+        private readonly List<TypeBuilder> _nested = new List<TypeBuilder>();
+        internal GenericTypeParameterBuilder[]? GenericParameters;
+        internal readonly List<EventBuilder> Events = new List<EventBuilder>();
+        internal readonly List<CustomAttributeBuilder> CustomAttributes = new List<CustomAttributeBuilder>();
+        internal EnumBuilder? Enum;
 
-        internal TypeBuilder(ModuleBuilder module, string fullName, TypeAttributes attr, Type? parent, Type[]? interfaces)
+        internal TypeBuilder(ModuleBuilder module, string fullName, TypeAttributes attr, Type? parent, Type[]? interfaces, TypeBuilder? enclosing)
         {
             if (fullName == null) throw new ArgumentNullException("name");
             _module = module;
-            int dot = fullName.LastIndexOf('.');
+            EnclosingBuilder = enclosing;
+            int dot = enclosing != null ? -1 : fullName.LastIndexOf('.');
             _ns = dot < 0 ? "" : fullName.Substring(0, dot);
             _name = dot < 0 ? fullName : fullName.Substring(dot + 1);
             _attr = attr;
@@ -916,15 +954,41 @@ namespace System.Reflection.Emit
             if (interfaces != null) foreach (var i in interfaces) AddInterfaceImplementation(i);
         }
 
-        public bool IsCreated() => _created != null;
+        public bool IsCreated() => _created != null || _createdPersisted;
         public override string ToString() => FullName;
+
+        internal List<PropertyBuilder> Properties => _properties;
+        internal List<MethodBuilder> OverrideBodies => _overrideBodies;
+        internal List<MethodInfo> OverrideDeclarations => _overrideDeclarations;
+        /// <summary>The runtime type CreateType made (null before, and in a persisted assembly).</summary>
+        internal Type? RuntimeType => _created;
+        internal TypeAttributes Attributes => _attr;
+        internal bool IsValueTypeBuilder => _parent == typeof(ValueType) || _parent == typeof(System.Enum);
 
         private Type Made => _created ?? throw new NotSupportedException("The invoked member is not supported before the type is created.");
 
         // -- Type ------------------------------------------------------------
         public override string Name => _name;
-        public override string? Namespace => _ns.Length == 0 ? null : _ns;
-        public override string FullName => _ns.Length == 0 ? _name : _ns + "." + _name;
+        public override string? Namespace => EnclosingBuilder != null ? EnclosingBuilder.Namespace : (_ns.Length == 0 ? null : _ns);
+        public override string FullName => EnclosingBuilder != null ? EnclosingBuilder.FullName + "+" + _name : (_ns.Length == 0 ? _name : _ns + "." + _name);
+        public override Type? DeclaringType => EnclosingBuilder;
+        public override bool IsGenericType => GenericParameters != null;
+        public override bool IsGenericTypeDefinition => GenericParameters != null;
+        public override bool ContainsGenericParameters => GenericParameters != null;
+        public override Type[] GetGenericArguments() => GenericParameters != null ? (Type[])GenericParameters.Clone() : Type.EmptyTypes;
+        public override Type GetGenericTypeDefinition() => GenericParameters != null ? this : throw new InvalidOperationException("The type is not generic.");
+        protected override bool IsValueTypeImpl() => IsValueTypeBuilder;
+        public override bool IsEnum => _parent == typeof(System.Enum);
+        public override Type MakeGenericType(params Type[] typeArguments)
+        {
+            if (GenericParameters == null) throw new InvalidOperationException(FullName + " is not a generic type definition.");
+            if (typeArguments == null || typeArguments.Length != GenericParameters.Length) throw new ArgumentException("The number of type arguments does not match.");
+            return new EmitInstantiation(this, typeArguments);
+        }
+        public override Type MakeArrayType() => _created != null ? _created.MakeArrayType() : new EmitDerivedType(this, EmitDerivedType.SzArray, 1);
+        public override Type MakeArrayType(int rank) => new EmitDerivedType(this, EmitDerivedType.MdArray, rank);
+        public override Type MakeByRefType() => new EmitDerivedType(this, EmitDerivedType.ByRef, 0);
+        public override Type MakePointerType() => new EmitDerivedType(this, EmitDerivedType.Pointer, 0);
         public override string? AssemblyQualifiedName => FullName;
         public override Type? BaseType => _parent;
         public override Guid GUID => Guid.Empty;
@@ -952,18 +1016,130 @@ namespace System.Reflection.Emit
         protected override PropertyInfo? GetPropertyImpl(string name, BindingFlags bindingAttr, Binder? binder, Type? returnType, Type[]? types, ParameterModifier[]? modifiers)
             => Made.GetProperty(name, bindingAttr);
         public override PropertyInfo[] GetProperties(BindingFlags bindingAttr) => Made.GetProperties(bindingAttr);
-        public override EventInfo? GetEvent(string name, BindingFlags bindingAttr) => null;
-        public override EventInfo[] GetEvents(BindingFlags bindingAttr) => new EventInfo[0];
-        public override Type? GetNestedType(string name, BindingFlags bindingAttr) => null;
-        public override Type[] GetNestedTypes(BindingFlags bindingAttr) => Type.EmptyTypes;
+        public override EventInfo? GetEvent(string name, BindingFlags bindingAttr) => _created != null ? _created.GetEvent(name, bindingAttr) : null;
+        public override EventInfo[] GetEvents(BindingFlags bindingAttr) => _created != null ? _created.GetEvents(bindingAttr) : new EventInfo[0];
+        public override Type? GetNestedType(string name, BindingFlags bindingAttr)
+        {
+            foreach (var n in _nested) if (n.Name == name) return n._created ?? (Type)n;
+            return null;
+        }
+        public override Type[] GetNestedTypes(BindingFlags bindingAttr)
+        {
+            var r = new Type[_nested.Count];
+            for (int k = 0; k < r.Length; k++) r[k] = _nested[k]._created ?? (Type)_nested[k];
+            return r;
+        }
         public override MemberInfo[] GetMembers(BindingFlags bindingAttr) => Made.GetMembers(bindingAttr);
         public override object? InvokeMember(string name, BindingFlags invokeAttr, Binder? binder, object? target, object?[]? args, ParameterModifier[]? modifiers, CultureInfo? culture, string[]? namedParameters)
             => Made.InvokeMember(name, invokeAttr, binder, target, args, modifiers, culture, namedParameters);
-        public override object[] GetCustomAttributes(bool inherit) => new object[0];
-        public override object[] GetCustomAttributes(Type attributeType, bool inherit) => new object[0];
-        public override bool IsDefined(Type attributeType, bool inherit) => false;
+        public override object[] GetCustomAttributes(bool inherit) => _created != null ? _created.GetCustomAttributes(inherit) : new object[0];
+        public override object[] GetCustomAttributes(Type attributeType, bool inherit) => _created != null ? _created.GetCustomAttributes(attributeType, inherit) : new object[0];
+        public override bool IsDefined(Type attributeType, bool inherit) => _created != null && _created.IsDefined(attributeType, inherit);
 
         // -- building --------------------------------------------------------
+        public GenericTypeParameterBuilder[] DefineGenericParameters(params string[] names)
+        {
+            Open();
+            if (names == null || names.Length == 0) throw new ArgumentException("At least one name is needed.", nameof(names));
+            if (GenericParameters != null) throw new InvalidOperationException("The generic parameters are already defined.");
+            var r = new GenericTypeParameterBuilder[names.Length];
+            for (int k = 0; k < names.Length; k++) r[k] = new GenericTypeParameterBuilder(this, null, k, names[k]);
+            GenericParameters = r;
+            return r;
+        }
+
+        public TypeBuilder DefineNestedType(string name) => DefineNestedType(name, TypeAttributes.NestedPrivate, null, null);
+        public TypeBuilder DefineNestedType(string name, TypeAttributes attr) => DefineNestedType(name, attr, null, null);
+        public TypeBuilder DefineNestedType(string name, TypeAttributes attr, Type? parent) => DefineNestedType(name, attr, parent, null);
+        public TypeBuilder DefineNestedType(string name, TypeAttributes attr, Type? parent, Type[]? interfaces)
+        {
+            Open();
+            if ((attr & TypeAttributes.VisibilityMask) == TypeAttributes.Public) attr = (attr & ~TypeAttributes.VisibilityMask) | TypeAttributes.NestedPublic;
+            else if ((attr & TypeAttributes.VisibilityMask) == TypeAttributes.NotPublic) attr = (attr & ~TypeAttributes.VisibilityMask) | TypeAttributes.NestedPrivate;
+            var t = new TypeBuilder(_module, name, attr, parent, interfaces, this);
+            _nested.Add(t);
+            _module.Register(t);
+            return t;
+        }
+        public TypeBuilder DefineNestedType(string name, TypeAttributes attr, Type? parent, int typeSize) => DefineNestedType(name, attr, parent, null);
+        public TypeBuilder DefineNestedType(string name, TypeAttributes attr, Type? parent, PackingSize packSize) => DefineNestedType(name, attr, parent, null);
+
+        public EventBuilder DefineEvent(string name, EventAttributes attributes, Type eventtype)
+        {
+            Open();
+            var e = new EventBuilder(name ?? throw new ArgumentNullException(nameof(name)), attributes, eventtype ?? throw new ArgumentNullException(nameof(eventtype)));
+            Events.Add(e);
+            return e;
+        }
+
+        public void SetCustomAttribute(CustomAttributeBuilder customBuilder) { Open(); CustomAttributes.Add(customBuilder ?? throw new ArgumentNullException(nameof(customBuilder))); }
+        public void SetCustomAttribute(ConstructorInfo con, byte[] binaryAttribute) { Open(); CustomAttributes.Add(new CustomAttributeBuilder(con, binaryAttribute)); }
+
+        /// <summary>A field of an instantiation of a generic TypeBuilder (or of a generic type over builders).</summary>
+        public static FieldInfo GetField(Type type, FieldInfo field) => new EmitFieldOnType(type, field);
+        public static MethodInfo GetMethod(Type type, MethodInfo method) => new EmitMethodOnType(type, method);
+        public static ConstructorInfo GetConstructor(Type type, ConstructorInfo constructor) => new EmitConstructorOnType(type, constructor);
+
+        internal void AddWithNested(List<TypeBuilder> into)
+        {
+            into.Add(this);
+            foreach (var n in _nested) n.AddWithNested(into);
+        }
+
+        /// <summary>Whether this type needs real metadata rather than the in-memory definition.</summary>
+        internal bool NeedsImage()
+        {
+            if (GenericParameters != null || EnclosingBuilder != null || _nested.Count > 0 || IsValueTypeBuilder || Events.Count > 0 || CustomAttributes.Count > 0) return true;
+            if (IsBuilt(_parent)) return true;
+            foreach (var i in _interfaces) if (IsBuilt(i)) return true;
+            foreach (var f in Fields) if (f.HasDefault || f.CustomAttributes.Count > 0 || IsBuilt(f.DeclaredType)) return true;
+            foreach (var p in _properties) if (p.CustomAttributes.Count > 0 || p.HasDefault) return true;
+            foreach (var m in Methods)
+            {
+                var mb = m as MethodBuilder;
+                var cb = m as ConstructorBuilder;
+                if (mb != null)
+                {
+                    if (mb.GenericParameters != null || mb.CustomAttributes.Count > 0 || mb.ParameterDefs.Count > 0 || IsBuilt(mb.DeclaredReturnType)) return true;
+                    foreach (var p in mb.ParameterTypes) if (IsBuilt(p)) return true;
+                    if (mb.Generator != null) foreach (var l in mb.Generator.LocalTypes) if (IsBuilt(l)) return true;
+                }
+                else if (cb != null)
+                {
+                    if (cb.CustomAttributes.Count > 0 || cb.ParameterDefs.Count > 0) return true;
+                    foreach (var p in cb.ParameterTypes) if (IsBuilt(p)) return true;
+                    if (cb.Generator != null) foreach (var l in cb.Generator.LocalTypes) if (IsBuilt(l)) return true;
+                }
+            }
+            for (int k = 0; k < Tokens.Count; k++)
+            {
+                var o = Tokens.Items[k];
+                if (o is EmitTypeBase || o is EmitMethodOnType || o is EmitConstructorOnType || o is EmitFieldOnType || o is EmitMethodInstantiation) return true;
+                var other = o as TypeBuilder;
+                if (other != null && !ReferenceEquals(other, this) && other.NeedsImage() && other._created == null) return true;
+            }
+            return false;
+        }
+
+        private static bool IsBuilt(Type? t) => t is EmitTypeBase;
+
+        /// <summary>The default constructor (and explicit overrides kept as MethodImpl rows) before writing.</summary>
+        internal void PrepareForImage()
+        {
+            if (_prepared) return;
+            _prepared = true;
+            bool isInterface = (_attr & TypeAttributes.Interface) != 0;
+            bool hasCtor = false;
+            foreach (var m in Methods)
+            {
+                var cb = m as ConstructorBuilder;
+                if (cb != null && cb.Name == ".ctor") hasCtor = true;
+            }
+            bool isStaticClass = (_attr & (TypeAttributes.Abstract | TypeAttributes.Sealed)) == (TypeAttributes.Abstract | TypeAttributes.Sealed);
+            if (!isInterface && !hasCtor && !isStaticClass && !IsValueTypeBuilder)
+                DefineDefaultConstructor(MethodAttributes.Public);
+        }
+        private bool _prepared;
         private void Open()
         {
             if (_created != null) throw new InvalidOperationException("Unable to change after type has been created.");
@@ -1042,7 +1218,7 @@ namespace System.Reflection.Emit
         public PropertyBuilder DefineProperty(string name, PropertyAttributes attributes, Type returnType, Type[]? parameterTypes)
         {
             Open();
-            var p = new PropertyBuilder(name, returnType);
+            var p = new PropertyBuilder(name, returnType, attributes, parameterTypes ?? Type.EmptyTypes);
             _properties.Add(p);
             return p;
         }
@@ -1107,6 +1283,22 @@ namespace System.Reflection.Emit
         public Type? CreateType()
         {
             if (_created != null) return _created;
+            if (_createdPersisted) return this;
+            if (_module.Assembly.Persisted)
+            {
+                // written by Save, never run here (as on .NET)
+                PrepareForImage();
+                _createdPersisted = true;
+                return this;
+            }
+            if (EnclosingBuilder != null)
+            {
+                var outer = EnclosingBuilder;
+                while (outer.EnclosingBuilder != null) outer = outer.EnclosingBuilder;
+                outer.CreateType();
+                return _created;
+            }
+            if (NeedsImage()) return CreateFromImage();
             bool isInterface = (_attr & TypeAttributes.Interface) != 0;
             bool hasCtor = false;
             foreach (var m in Methods)
@@ -1231,6 +1423,27 @@ namespace System.Reflection.Emit
             }
             return t;
         }
+
+        /// <summary>Writes this type (and its nested types) as an assembly image and loads it.</summary>
+        private Type CreateFromImage()
+        {
+            var types = new List<TypeBuilder>();
+            AddWithNested(types);
+            var asm = _module.Assembly;
+            var an = asm.GetName();
+            int n = asm.Images++;
+            string name = (an.Name ?? "Emitted") + (n == 0 ? "" : "~" + n.ToString());
+            byte[] image = new EmitWriter(types).Write(an, name, _module.Name, n == 0 ? asm.AttributeList : null, n == 0 ? _module.AttributeList : null);
+            var loaded = System.Reflection.Assembly.Load(image);
+            foreach (var t in types)
+            {
+                var made = loaded.GetType(t.FullName) ?? throw new TypeLoadException("The emitted type " + t.FullName + " was not found in its image.");
+                t._created = made;
+                foreach (var f in t.Fields) EmitPalImage.BindImage(f, made, 1, f.Index);
+                for (int k = 0; k < t.Methods.Count; k++) EmitPalImage.BindImage(t.Methods[k], made, 2, k);
+            }
+            return _created!;
+        }
     }
 
     public sealed class FieldBuilder : FieldInfo
@@ -1241,10 +1454,19 @@ namespace System.Reflection.Emit
         private readonly string _name;
         private readonly FieldAttributes _attributes;
 
+        internal object? Default;
+        internal bool HasDefault;
+        internal readonly List<CustomAttributeBuilder> CustomAttributes = new List<CustomAttributeBuilder>();
+
         internal FieldBuilder(TypeBuilder owner, string name, Type type, FieldAttributes attributes, int index)
         {
             Owner = owner; _name = name; DeclaredType = type; _attributes = attributes; Index = index;
         }
+
+        public void SetConstant(object? defaultValue) { Default = defaultValue; HasDefault = true; }
+        public void SetCustomAttribute(CustomAttributeBuilder customBuilder) => CustomAttributes.Add(customBuilder ?? throw new ArgumentNullException(nameof(customBuilder)));
+        public void SetCustomAttribute(ConstructorInfo con, byte[] binaryAttribute) => CustomAttributes.Add(new CustomAttributeBuilder(con, binaryAttribute));
+        public void SetOffset(int iOffset) { }
 
         private FieldInfo Made()
         {
@@ -1263,7 +1485,6 @@ namespace System.Reflection.Emit
         public override object[] GetCustomAttributes(bool inherit) => new object[0];
         public override object[] GetCustomAttributes(Type attributeType, bool inherit) => new object[0];
         public override bool IsDefined(Type attributeType, bool inherit) => false;
-        public void SetConstant(object? defaultValue) { }
         public override string ToString() => DeclaredType.Name + " " + _name;
     }
 
@@ -1301,8 +1522,48 @@ namespace System.Reflection.Emit
             DeclaredReturnType = returnType;
             ParameterTypes = parameterTypes ?? Type.EmptyTypes;
         }
-        public ParameterBuilder? DefineParameter(int position, ParameterAttributes attributes, string? strParamName) => null;
-        public void SetImplementationFlags(MethodImplAttributes attributes) { }
+        internal GenericTypeParameterBuilder[]? GenericParameters;
+        internal readonly List<ParameterBuilder> ParameterDefs = new List<ParameterBuilder>();
+        internal readonly List<CustomAttributeBuilder> CustomAttributes = new List<CustomAttributeBuilder>();
+        internal MethodImplAttributes ImplFlags;
+
+        public ParameterBuilder DefineParameter(int position, ParameterAttributes attributes, string? strParamName)
+        {
+            if (position < 0 || position > ParameterTypes.Length) throw new ArgumentOutOfRangeException(nameof(position));
+            var p = new ParameterBuilder(position, attributes, strParamName);
+            ParameterDefs.Add(p);
+            ParameterDefs.Sort((a, b) => a.Seq.CompareTo(b.Seq));
+            return p;
+        }
+        public void SetImplementationFlags(MethodImplAttributes attributes) => ImplFlags = attributes;
+        public void SetCustomAttribute(CustomAttributeBuilder customBuilder) => CustomAttributes.Add(customBuilder ?? throw new ArgumentNullException(nameof(customBuilder)));
+        public void SetCustomAttribute(ConstructorInfo con, byte[] binaryAttribute) => CustomAttributes.Add(new CustomAttributeBuilder(con, binaryAttribute));
+
+        public GenericTypeParameterBuilder[] DefineGenericParameters(params string[] names)
+        {
+            if (names == null || names.Length == 0) throw new ArgumentException("At least one name is needed.", nameof(names));
+            if (GenericParameters != null) throw new InvalidOperationException("The generic parameters are already defined.");
+            var r = new GenericTypeParameterBuilder[names.Length];
+            for (int k = 0; k < names.Length; k++) r[k] = new GenericTypeParameterBuilder(null, this, k, names[k]);
+            GenericParameters = r;
+            return r;
+        }
+        public override bool IsGenericMethod => GenericParameters != null;
+        public override bool IsGenericMethodDefinition => GenericParameters != null;
+        public override bool ContainsGenericParameters => GenericParameters != null;
+        public override Type[] GetGenericArguments() => GenericParameters != null ? (Type[])GenericParameters.Clone() : Type.EmptyTypes;
+        public override MethodInfo GetGenericMethodDefinition() => GenericParameters != null ? this : throw new InvalidOperationException("The method is not generic.");
+        public override MethodInfo MakeGenericMethod(params Type[] typeArguments)
+        {
+            if (GenericParameters == null) throw new InvalidOperationException(_name + " is not a generic method definition.");
+            if (Owner.RuntimeType != null)
+            {
+                bool runtimeArgs = true;
+                foreach (var a in typeArguments) if (a is EmitTypeBase || a is TypeBuilder) runtimeArgs = false;
+                if (runtimeArgs) return base.MakeGenericMethod(typeArguments);
+            }
+            return new EmitMethodInstantiation(this, typeArguments);
+        }
 
         public override string Name => _name;
         public override Type ReturnType => DeclaredReturnType ?? typeof(void);
@@ -1351,8 +1612,20 @@ namespace System.Reflection.Emit
         public ILGenerator GetILGenerator() => Generator ??= new ILGenerator(null, Owner.Tokens);
         public ILGenerator GetILGenerator(int streamSize) => GetILGenerator();
         public bool InitLocals { get => _initLocals; set => _initLocals = value; }
-        public ParameterBuilder? DefineParameter(int iSequence, ParameterAttributes attributes, string? strParamName) => null;
-        public void SetImplementationFlags(MethodImplAttributes attributes) { }
+        internal readonly List<ParameterBuilder> ParameterDefs = new List<ParameterBuilder>();
+        internal readonly List<CustomAttributeBuilder> CustomAttributes = new List<CustomAttributeBuilder>();
+        internal MethodImplAttributes ImplFlags;
+        public ParameterBuilder DefineParameter(int iSequence, ParameterAttributes attributes, string? strParamName)
+        {
+            if (iSequence < 0 || iSequence > ParameterTypes.Length) throw new ArgumentOutOfRangeException(nameof(iSequence));
+            var p = new ParameterBuilder(iSequence, attributes, strParamName);
+            ParameterDefs.Add(p);
+            ParameterDefs.Sort((a, b) => a.Seq.CompareTo(b.Seq));
+            return p;
+        }
+        public void SetImplementationFlags(MethodImplAttributes attributes) => ImplFlags = attributes;
+        public void SetCustomAttribute(CustomAttributeBuilder customBuilder) => CustomAttributes.Add(customBuilder ?? throw new ArgumentNullException(nameof(customBuilder)));
+        public void SetCustomAttribute(ConstructorInfo con, byte[] binaryAttribute) => CustomAttributes.Add(new CustomAttributeBuilder(con, binaryAttribute));
 
         public override string Name => _name;
         public override MethodAttributes Attributes => _attributes;
@@ -1381,12 +1654,20 @@ namespace System.Reflection.Emit
     {
         internal MethodBuilder? Getter;
         internal MethodBuilder? Setter;
-        internal PropertyBuilder(string name, Type type) { Name = name; PropertyType = type; }
+        internal readonly PropertyAttributes Flags;
+        internal readonly Type[] IndexTypes;
+        internal object? Default;
+        internal bool HasDefault;
+        internal readonly List<CustomAttributeBuilder> CustomAttributes = new List<CustomAttributeBuilder>();
+        internal PropertyBuilder(string name, Type type, PropertyAttributes attributes, Type[] indexTypes) { Name = name; PropertyType = type; Flags = attributes; IndexTypes = indexTypes; }
         public string Name { get; }
         public Type PropertyType { get; }
+        public PropertyAttributes Attributes => Flags;
         public void SetGetMethod(MethodBuilder mdBuilder) => Getter = mdBuilder;
         public void SetSetMethod(MethodBuilder mdBuilder) => Setter = mdBuilder;
-        public void SetConstant(object? defaultValue) { }
+        public void SetConstant(object? defaultValue) { Default = defaultValue; HasDefault = true; }
         public void AddOtherMethod(MethodBuilder mdBuilder) { }
+        public void SetCustomAttribute(CustomAttributeBuilder customBuilder) => CustomAttributes.Add(customBuilder ?? throw new ArgumentNullException(nameof(customBuilder)));
+        public void SetCustomAttribute(ConstructorInfo con, byte[] binaryAttribute) => CustomAttributes.Add(new CustomAttributeBuilder(con, binaryAttribute));
     }
 }

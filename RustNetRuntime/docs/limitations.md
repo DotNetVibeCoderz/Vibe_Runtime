@@ -1022,14 +1022,36 @@ everything to the runtime in one step (`EmitPal.DefineType` -> the loader's
 `DynamicType` growth); the type itself, its fields and its methods travel as
 markers, so a method may return or `newobj` its own type. After `CreateType`
 each `FieldBuilder`/`MethodBuilder`/`ConstructorBuilder` is a reflection handle
-of what it defined. `new AssemblyName(text)` holds only the text. Not here:
-generic types and methods, nested types, value types and enums, events,
-custom attributes, `Save`, and two types that refer to each other before
-either is created; `CreateTypeInfo` is null (a `Type` is not a `TypeInfo`).
+of what it defined. `new AssemblyName(text)` holds only the text.
+
+A type that needs real metadata -- generic parameters (`DefineGenericParameters`,
+`TypeBuilder.GetField/GetMethod/GetConstructor` on an instantiation, generic
+methods with `MakeGenericMethod`), nesting (`DefineNestedType`), a value type
+or an enum (`DefineEnum`), events (`DefineEvent`), custom attributes
+(`SetCustomAttribute` on the assembly, module, type, members and parameters,
+`CustomAttributeBuilder` with constructor arguments, named properties and
+fields), constants (`SetConstant`), parameter names (`DefineParameter`), or
+a builder type in a signature -- is written as an ECMA-335 image instead:
+`EmitMeta.cs` serialises the builders, `rustclr-bcl/src/emit_image.rs` writes
+the tables (TypeDef, Field, MethodDef, Param, InterfaceImpl, MemberRef,
+Constant, CustomAttribute, PropertyMap/Property,
+EventMap/Event, MethodSemantics, MethodImpl, TypeSpec, GenericParam,
+GenericParamConstraint, MethodSpec, NestedClass, StandAloneSig, AssemblyRef)
+and the method bodies, and `CreateType` loads it with `Assembly.Load` (an
+assembly name of its own per image, `Name~N`) and binds the builders to what
+loaded. **`PersistedAssemblyBuilder`** writes every type of its modules
+together (so they may refer to each other) with `Save(Stream)` /
+`Save(string)`; the image loads on .NET too. A runtime `Assembly.Load(byte[])`
+is loader growth (`Growth::Image`), so every thread's copy of the registry
+loads it. Not here: two types of a *run* assembly that refer to each other
+before either is created, `Save` of a run assembly, `CreateTypeInfo` (null:
+a `Type` is not a `TypeInfo`), explicit layout and packing sizes (accepted,
+ignored), function-pointer signatures.
 
 Not here for either: `calli` signatures, `DefineParameter`, `GetParameters` on a
 `DynamicMethod`, and `call` (not `callvirt`) of an instance method on a
-framework type. Conformance `EmitChecks.cs`, `EmitTypeChecks.cs`.
+framework type. Conformance `EmitChecks.cs`, `EmitTypeChecks.cs`,
+`EmitMetadataChecks.cs`.
 
 **What works.** `System.Type` is a real object, interned one per runtime type,
 so `typeof(T) == typeof(T)` is reference equality as .NET guarantees.
@@ -1467,7 +1489,7 @@ What remains is stated rather than hidden:
 | Threads stop one at a time | every thread is debugged: `Adapter::into_shared` gives `Main` a hook and sets `Interpreter::debugger_factory`, which `Interpreter::worker` calls for each thread and pool worker (its own `threadId`, `thread` started/exited events, breakpoints copied when their generation changes). A thread that stops takes the adapter; the **other threads keep running** (`allThreadsStopped: false`), and one that hits a breakpoint meanwhile waits until the first continues. A running thread's `stackTrace` is empty |
 | Objects open, nothing runs | `DebugControl::inspect` (an `Inspector` over the heap and the type registry) shows an object's fields (an auto-property by its own name, through its backing field), an array's first 200 elements, a string's text, a struct, a boxed value, an exception's message; bool and char fields read as such. No getter, `ToString` or `DebuggerDisplay` runs, so a computed property is not shown, and a local of type bool or char reads as a number (locals carry no type) |
 | No editor extension | the adapter (`rustclr-dap`, transport-free: `Source`/`Sink`) is a stdio DAP server under `rustnet debug --dap`; an embedder can serve it over any stream (Buitenzorg: TCP). Something has to contribute the debug type and launch it |
-| `evaluate` takes names, members, indexes and calls, not operators | a watch, a hover or the debug console resolves a name (local, argument, field of `this`), then `.member`, `[index]`, `.Length`/`.Count` — `plant.Neighbour.Leaves[2]` — and runs code where the heap does not hold the answer: a property's getter, `ToString()` (most-derived override), a method with literal or frame-name arguments (`plant.Named("Ang")`, `plant.TallerThan(by)`), nested on the stopped thread through `DebugCommand::Call`, breakpoints off and capped at 20 M instructions. An exception comes back as the answer's error (`InvalidOperationException: layu`). Operators, static calls, methods of a struct and calls inside arguments are refused with a message. `bool`/`char` locals and arguments show as `true` / `'G'` |
+| `evaluate` takes C# expressions without side effects | a watch, a hover or the debug console parses a C# subset (`rustclr-dap/src/expr.rs`): names (locals, arguments, fields of `this`, statics of the frame's class, constants, type and namespace names), `.member`, `[index]`, calls, unary/binary operators with C# precedence (arithmetic with C# wrapping and shift masks, comparisons, `&&`/`\|\|` short-circuit, bitwise), `?:`, casts and string concatenation. Calls -- getters, `ToString()`, instance and static methods (`Math.Max(by, 9)`, `Program.Twice(3)`), struct methods on a boxed copy, user-defined operators (`a + b` on a struct) -- run nested on the stopped thread through `DebugCommand::Call`, breakpoints off and capped at 20 M instructions; overloads are chosen by argument fit. An exception comes back as the answer's error. Refused: assignment, `++`/`--`, `new`, `typeof`, lambdas. `bool`/`char` locals and arguments show as `true` / `'G'` |
 | Debugging is interpreted-only | `rustnet debug` does not enable the JIT: compiled code has no IL offset to stop at, and a program that ran half compiled would hit breakpoints in only half its methods |
 
 A compiler-generated local the PDB does not name is identified by its slot

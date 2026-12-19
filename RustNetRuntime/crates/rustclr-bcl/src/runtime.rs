@@ -61,7 +61,10 @@ fn register_object(interp: &mut Interpreter) {
         let y = arg_handle(i, a, 1)?;
         Ok(Some(Value::I32((x == y) as i32)))
     });
-    interp.register_native("System.Object::GetType()", |i, a| {
+    // `Type.GetType()` hides Object's (`new`), so C# binds a call on a Type
+    // to it: the same answer.
+    for name in ["System.Object::GetType()", "System.Type::GetType()"] {
+    interp.register_native(name, |i, a| {
         let value = arg(i, a, 0)?;
         // A boxed value reports the type it holds, not `System.Object`.
         let type_id = match &value {
@@ -88,6 +91,7 @@ fn register_object(interp: &mut Interpreter) {
         }
         Ok(Some(Value::Obj(i.type_object(type_id))))
     });
+    }
 }
 
 /// `System.Runtime.CompilerServices.RuntimeHelpers`.
