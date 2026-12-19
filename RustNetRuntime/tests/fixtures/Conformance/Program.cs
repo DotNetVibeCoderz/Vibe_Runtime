@@ -1545,6 +1545,7 @@ static partial class Program
         ObjectModelChecks();
         AnnotationChecks();
         EmitChecks();
+        EmitTypeChecks();
         CompilerGapChecks();
         SafePointChecks();
         CheckEq("LINQ callbacks that allocate", LinqUnderCollection(300), 3029);

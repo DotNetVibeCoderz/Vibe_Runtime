@@ -6,8 +6,13 @@
 // user string 0x70), k - 1 being its index. EmitPal.Define hands bytes, list
 // and signature to the runtime, which gives the method an assembly of its own
 // whose tables say exactly that - so the interpreter (and the JIT tier) run it
-// like any method read from a file. Not here: AssemblyBuilder/TypeBuilder
-// (whole types), calli signatures, generic method instantiation by token.
+// like any method read from a file. AssemblyBuilder / ModuleBuilder /
+// TypeBuilder build whole classes the same way: the builders of one type share
+// a token table, and EmitPal.DefineType hands fields, methods, constructors and
+// properties to the runtime in one step (members of the type itself travel as
+// EmitOwn / EmitSelf markers). Not here: calli signatures, generic types and
+// methods, nested types, value types, events, custom attributes, saving to a
+// file, two types that refer to each other before either is created.
 #nullable enable
 using System.Collections.Generic;
 using System.Globalization;
@@ -398,8 +403,42 @@ namespace System.Reflection.Emit
         public override string ToString() => _type.Name + " (" + _index.ToString() + ")";
     }
 
+    /// <summary>A token table, one per DynamicMethod or shared by a TypeBuilder's methods.</summary>
+    internal sealed class EmitTokens
+    {
+        internal object[] Items = new object[8];
+        internal int Count;
+        internal int Add(object o)
+        {
+            for (int k = 0; k < Count; k++)
+                if (ReferenceEquals(Items[k], o)) return k + 1;
+            if (Count == Items.Length) Array.Resize(ref Items, Items.Length * 2);
+            Items[Count++] = o;
+            return Count;
+        }
+    }
+
+    /// <summary>Stands for the type being defined in a signature handed to the runtime.</summary>
+    internal sealed class EmitSelf { }
+
+    /// <summary>A member of the type being defined, as a token: Kind 0 the type, 1 a field, 2 a method.</summary>
+    internal sealed class EmitOwn
+    {
+        public int Kind;
+        public int Index;
+        public EmitOwn(int kind, int index) { Kind = kind; Index = index; }
+    }
+
     internal static class EmitPal
     {
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        internal static extern Type DefineType(object self, string name, string ns, Type? parent, Type[] interfaces, int flags,
+            string[] fieldNames, Type[] fieldTypes, int[] fieldFlags,
+            string[] methodNames, int[] methodFlags, Type?[] returnTypes, object[] parameterTypes, object[] il, int[] ilLength,
+            object[] locals, int[] maxStack, int[] initLocals, object[] clauses, int[] clauseCount,
+            object[] tokens, int tokenCount, string[] propertyNames, int[] getters, int[] setters);
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        internal static extern int Bind(object builder, Type type, int kind, int index);
         [MethodImpl(MethodImplOptions.InternalCall)]
         internal static extern int Define(MethodInfo self, string name, Type? returnType, Type[]? parameterTypes, byte[] il, int ilLength, Type[] locals, int maxStack, bool initLocals, object[] tokens, int tokenCount, int[] clauses, int clauseCount, Type? owner);
     }
@@ -408,8 +447,7 @@ namespace System.Reflection.Emit
     {
         private byte[] _il = new byte[64];
         private int _length;
-        private object[] _tokens = new object[8];
-        private int _tokenCount;
+        private readonly EmitTokens _t;
         private readonly List<Type> _locals = new List<Type>();
         private int[] _labels = new int[8];
         private int _labelCount;
@@ -432,12 +470,13 @@ namespace System.Reflection.Emit
             public int FilterStart = -1;
         }
 
-        internal ILGenerator(MethodInfo? self) { _self = self; }
+        internal ILGenerator(MethodInfo? self) : this(self, new EmitTokens()) { }
+        internal ILGenerator(MethodInfo? self, EmitTokens tokens) { _self = self; _t = tokens; }
 
         internal byte[] Bytes => _il;
         internal int Length => _length;
-        internal object[] Tokens => _tokens;
-        internal int TokenCount => _tokenCount;
+        internal object[] Tokens => _t.Items;
+        internal int TokenCount => _t.Count;
         internal int MaxStack => _maxDepth + 8;
         internal int[] Clauses => _clauses.ToArray();
         internal int ClauseCount => _clauseCount;
@@ -472,11 +511,7 @@ namespace System.Reflection.Emit
 
         private int Token(object o, int table)
         {
-            for (int k = 0; k < _tokenCount; k++)
-                if (ReferenceEquals(_tokens[k], o)) return table | (k + 1);
-            if (_tokenCount == _tokens.Length) Array.Resize(ref _tokens, _tokens.Length * 2);
-            _tokens[_tokenCount++] = o;
-            return table | _tokenCount;
+            return table | _t.Add(o);
         }
 
         public virtual void Emit(OpCode opcode) => Op(opcode);
@@ -777,5 +812,581 @@ namespace System.Reflection.Emit
     public class ParameterBuilder
     {
         private ParameterBuilder() { }
+    }
+
+    public enum AssemblyBuilderAccess { Run = 1, RunAndCollect = 9 }
+
+    /// <summary>An in-memory assembly whose types are built with <see cref="TypeBuilder"/>.</summary>
+    public sealed class AssemblyBuilder
+    {
+        private readonly AssemblyName _name;
+        private readonly List<ModuleBuilder> _modules = new List<ModuleBuilder>();
+        private AssemblyBuilder(AssemblyName name) { _name = name; }
+
+        public static AssemblyBuilder DefineDynamicAssembly(AssemblyName name, AssemblyBuilderAccess access)
+        {
+            if (name == null) throw new ArgumentNullException(nameof(name));
+            return new AssemblyBuilder(name);
+        }
+
+        public ModuleBuilder DefineDynamicModule(string name)
+        {
+            var m = new ModuleBuilder(this, name);
+            _modules.Add(m);
+            return m;
+        }
+
+        public ModuleBuilder? GetDynamicModule(string name)
+        {
+            foreach (var m in _modules) if (m.Name == name) return m;
+            return null;
+        }
+
+        public string? FullName => _name.Name;
+        public AssemblyName GetName() => _name;
+        public override string ToString() => _name.Name ?? "";
+    }
+
+    public sealed class ModuleBuilder
+    {
+        private readonly AssemblyBuilder _assembly;
+        private readonly List<TypeBuilder> _types = new List<TypeBuilder>();
+        internal ModuleBuilder(AssemblyBuilder assembly, string name) { _assembly = assembly; Name = name; }
+
+        public string Name { get; }
+        public AssemblyBuilder Assembly => _assembly;
+
+        public TypeBuilder DefineType(string name) => DefineType(name, TypeAttributes.NotPublic, null, null);
+        public TypeBuilder DefineType(string name, TypeAttributes attr) => DefineType(name, attr, null, null);
+        public TypeBuilder DefineType(string name, TypeAttributes attr, Type? parent) => DefineType(name, attr, parent, null);
+        public TypeBuilder DefineType(string name, TypeAttributes attr, Type? parent, Type[]? interfaces)
+        {
+            var t = new TypeBuilder(this, name, attr, parent, interfaces);
+            _types.Add(t);
+            return t;
+        }
+
+        public Type? GetType(string className)
+        {
+            foreach (var t in _types)
+                if (t.FullName == className && t.IsCreated()) return t.CreateType();
+            return null;
+        }
+
+        public Type[] GetTypes()
+        {
+            var list = new List<Type>();
+            foreach (var t in _types) if (t.IsCreated()) list.Add(t.CreateType());
+            return list.ToArray();
+        }
+    }
+
+    /// <summary>
+    /// Builds a class (or interface) at run time: fields, methods with IL,
+    /// constructors, properties, a base class and interfaces. CreateType hands
+    /// it to the runtime, which lays it out like a class read from a file.
+    /// A type may use itself and types already created; two types that refer
+    /// to each other before either is created are not supported.
+    /// </summary>
+    public sealed class TypeBuilder : Type
+    {
+        private readonly ModuleBuilder _module;
+        private readonly string _name;
+        private readonly string _ns;
+        private readonly TypeAttributes _attr;
+        private Type? _parent;
+        private readonly List<Type> _interfaces = new List<Type>();
+        internal readonly List<FieldBuilder> Fields = new List<FieldBuilder>();
+        internal readonly List<object> Methods = new List<object>(); // MethodBuilder | ConstructorBuilder
+        private readonly List<PropertyBuilder> _properties = new List<PropertyBuilder>();
+        private readonly List<MethodBuilder> _overrideBodies = new List<MethodBuilder>();
+        private readonly List<MethodInfo> _overrideDeclarations = new List<MethodInfo>();
+        internal readonly EmitTokens Tokens = new EmitTokens();
+        private Type? _created;
+
+        internal TypeBuilder(ModuleBuilder module, string fullName, TypeAttributes attr, Type? parent, Type[]? interfaces)
+        {
+            if (fullName == null) throw new ArgumentNullException("name");
+            _module = module;
+            int dot = fullName.LastIndexOf('.');
+            _ns = dot < 0 ? "" : fullName.Substring(0, dot);
+            _name = dot < 0 ? fullName : fullName.Substring(dot + 1);
+            _attr = attr;
+            _parent = parent;
+            if (interfaces != null) foreach (var i in interfaces) AddInterfaceImplementation(i);
+        }
+
+        public bool IsCreated() => _created != null;
+        public override string ToString() => FullName;
+
+        private Type Made => _created ?? throw new NotSupportedException("The invoked member is not supported before the type is created.");
+
+        // -- Type ------------------------------------------------------------
+        public override string Name => _name;
+        public override string? Namespace => _ns.Length == 0 ? null : _ns;
+        public override string FullName => _ns.Length == 0 ? _name : _ns + "." + _name;
+        public override string? AssemblyQualifiedName => FullName;
+        public override Type? BaseType => _parent;
+        public override Guid GUID => Guid.Empty;
+        public override Assembly Assembly => Made.Assembly;
+        public override Module Module => Made.Module;
+        public override Type UnderlyingSystemType => _created ?? this;
+        protected override TypeAttributes GetAttributeFlagsImpl() => _attr;
+        protected override bool IsArrayImpl() => false;
+        protected override bool IsByRefImpl() => false;
+        protected override bool IsPointerImpl() => false;
+        protected override bool IsPrimitiveImpl() => false;
+        protected override bool IsCOMObjectImpl() => false;
+        protected override bool HasElementTypeImpl() => false;
+        public override Type? GetElementType() => null;
+        public override Type[] GetInterfaces() => _interfaces.ToArray();
+        public override Type? GetInterface(string name, bool ignoreCase) => Made.GetInterface(name, ignoreCase);
+        protected override ConstructorInfo? GetConstructorImpl(BindingFlags bindingAttr, Binder? binder, CallingConventions callConvention, Type[] types, ParameterModifier[]? modifiers)
+            => Made.GetConstructor(bindingAttr, binder, types, modifiers);
+        public override ConstructorInfo[] GetConstructors(BindingFlags bindingAttr) => Made.GetConstructors(bindingAttr);
+        protected override MethodInfo? GetMethodImpl(string name, BindingFlags bindingAttr, Binder? binder, CallingConventions callConvention, Type[]? types, ParameterModifier[]? modifiers)
+            => types == null ? Made.GetMethod(name, bindingAttr) : Made.GetMethod(name, bindingAttr, binder, types, modifiers);
+        public override MethodInfo[] GetMethods(BindingFlags bindingAttr) => Made.GetMethods(bindingAttr);
+        public override FieldInfo? GetField(string name, BindingFlags bindingAttr) => Made.GetField(name, bindingAttr);
+        public override FieldInfo[] GetFields(BindingFlags bindingAttr) => Made.GetFields(bindingAttr);
+        protected override PropertyInfo? GetPropertyImpl(string name, BindingFlags bindingAttr, Binder? binder, Type? returnType, Type[]? types, ParameterModifier[]? modifiers)
+            => Made.GetProperty(name, bindingAttr);
+        public override PropertyInfo[] GetProperties(BindingFlags bindingAttr) => Made.GetProperties(bindingAttr);
+        public override EventInfo? GetEvent(string name, BindingFlags bindingAttr) => null;
+        public override EventInfo[] GetEvents(BindingFlags bindingAttr) => new EventInfo[0];
+        public override Type? GetNestedType(string name, BindingFlags bindingAttr) => null;
+        public override Type[] GetNestedTypes(BindingFlags bindingAttr) => Type.EmptyTypes;
+        public override MemberInfo[] GetMembers(BindingFlags bindingAttr) => Made.GetMembers(bindingAttr);
+        public override object? InvokeMember(string name, BindingFlags invokeAttr, Binder? binder, object? target, object?[]? args, ParameterModifier[]? modifiers, CultureInfo? culture, string[]? namedParameters)
+            => Made.InvokeMember(name, invokeAttr, binder, target, args, modifiers, culture, namedParameters);
+        public override object[] GetCustomAttributes(bool inherit) => new object[0];
+        public override object[] GetCustomAttributes(Type attributeType, bool inherit) => new object[0];
+        public override bool IsDefined(Type attributeType, bool inherit) => false;
+
+        // -- building --------------------------------------------------------
+        private void Open()
+        {
+            if (_created != null) throw new InvalidOperationException("Unable to change after type has been created.");
+        }
+
+        public void SetParent(Type? parent) { Open(); _parent = parent; }
+
+        public void AddInterfaceImplementation(Type interfaceType)
+        {
+            if (interfaceType == null) throw new ArgumentNullException(nameof(interfaceType));
+            Open();
+            _interfaces.Add(interfaceType);
+        }
+
+        public FieldBuilder DefineField(string fieldName, Type type, FieldAttributes attributes)
+        {
+            Open();
+            var f = new FieldBuilder(this, fieldName, type, attributes, Fields.Count);
+            Fields.Add(f);
+            return f;
+        }
+
+        public FieldBuilder DefineField(string fieldName, Type type, Type[]? requiredCustomModifiers, Type[]? optionalCustomModifiers, FieldAttributes attributes)
+            => DefineField(fieldName, type, attributes);
+
+        public MethodBuilder DefineMethod(string name, MethodAttributes attributes) => DefineMethod(name, attributes, CallingConventions.Standard, null, null);
+        public MethodBuilder DefineMethod(string name, MethodAttributes attributes, CallingConventions callingConvention) => DefineMethod(name, attributes, callingConvention, null, null);
+        public MethodBuilder DefineMethod(string name, MethodAttributes attributes, Type? returnType, Type[]? parameterTypes) => DefineMethod(name, attributes, CallingConventions.Standard, returnType, parameterTypes);
+        public MethodBuilder DefineMethod(string name, MethodAttributes attributes, CallingConventions callingConvention, Type? returnType, Type[]? parameterTypes)
+        {
+            Open();
+            if (name == null) throw new ArgumentNullException(nameof(name));
+            var m = new MethodBuilder(this, name, attributes, returnType, parameterTypes, Methods.Count);
+            Methods.Add(m);
+            return m;
+        }
+
+        public ConstructorBuilder DefineConstructor(MethodAttributes attributes, CallingConventions callingConvention, Type[]? parameterTypes)
+        {
+            Open();
+            var c = new ConstructorBuilder(this, ".ctor", attributes | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName, parameterTypes, Methods.Count);
+            Methods.Add(c);
+            return c;
+        }
+
+        public ConstructorBuilder DefineConstructor(MethodAttributes attributes, CallingConventions callingConvention, Type[]? parameterTypes, Type[][]? requiredCustomModifiers, Type[][]? optionalCustomModifiers)
+            => DefineConstructor(attributes, callingConvention, parameterTypes);
+
+        public ConstructorBuilder DefineTypeInitializer()
+        {
+            Open();
+            var c = new ConstructorBuilder(this, ".cctor", MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName, null, Methods.Count);
+            Methods.Add(c);
+            return c;
+        }
+
+        /// <summary>A constructor that calls the base class's parameterless one.</summary>
+        public ConstructorBuilder DefineDefaultConstructor(MethodAttributes attributes)
+        {
+            var c = DefineConstructor(attributes, CallingConventions.Standard, Type.EmptyTypes);
+            var il = c.GetILGenerator();
+            Type parent = _parent ?? typeof(object);
+            if (parent != typeof(object))
+            {
+                var baseCtor = parent.GetConstructor(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, Type.EmptyTypes, null);
+                if (baseCtor != null)
+                {
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Call, baseCtor);
+                }
+            }
+            il.Emit(OpCodes.Ret);
+            return c;
+        }
+
+        public PropertyBuilder DefineProperty(string name, PropertyAttributes attributes, Type returnType, Type[]? parameterTypes)
+        {
+            Open();
+            var p = new PropertyBuilder(name, returnType);
+            _properties.Add(p);
+            return p;
+        }
+
+        public PropertyBuilder DefineProperty(string name, PropertyAttributes attributes, CallingConventions callingConvention, Type returnType, Type[]? parameterTypes)
+            => DefineProperty(name, attributes, returnType, parameterTypes);
+
+        /// <summary>
+        /// An explicit interface implementation. The runtime binds interface
+        /// calls by name, so the body is also defined under the interface
+        /// method's name when that name is free.
+        /// </summary>
+        public void DefineMethodOverride(MethodInfo methodInfoBody, MethodInfo methodInfoDeclaration)
+        {
+            Open();
+            var body = methodInfoBody as MethodBuilder;
+            if (body == null || !ReferenceEquals(body.Owner, this))
+                throw new ArgumentException("The body must be a MethodBuilder of this type.", nameof(methodInfoBody));
+            _overrideBodies.Add(body);
+            _overrideDeclarations.Add(methodInfoDeclaration);
+        }
+
+        // A Type as the runtime takes it: this type -> EmitSelf, a created
+        // TypeBuilder -> the type it made.
+        internal Type Sig(Type? t)
+        {
+            if (t == null) return typeof(void);
+            if (ReferenceEquals(t, this)) return typeof(EmitSelf);
+            var other = t as TypeBuilder;
+            if (other != null)
+                return other._created ?? throw new NotSupportedException("TypeBuilder: create '" + other.FullName + "' before '" + FullName + "' uses it.");
+            return t;
+        }
+
+        private Type[] Sigs(Type[]? ts)
+        {
+            if (ts == null) return Type.EmptyTypes;
+            var r = new Type[ts.Length];
+            for (int k = 0; k < ts.Length; k++) r[k] = Sig(ts[k]);
+            return r;
+        }
+
+        // A token as the runtime takes it: members of this type by index.
+        private object Token(object o)
+        {
+            if (ReferenceEquals(o, this)) return new EmitOwn(0, 0);
+            var other = o as TypeBuilder;
+            if (other != null)
+                return other._created ?? throw new NotSupportedException("TypeBuilder: create '" + other.FullName + "' before '" + FullName + "' uses it.");
+            var f = o as FieldBuilder;
+            if (f != null && ReferenceEquals(f.Owner, this)) return new EmitOwn(1, f.Index);
+            var m = o as MethodBuilder;
+            if (m != null && ReferenceEquals(m.Owner, this)) return new EmitOwn(2, m.Index);
+            var c = o as ConstructorBuilder;
+            if (c != null && ReferenceEquals(c.Owner, this)) return new EmitOwn(2, c.Index);
+            return o;
+        }
+
+        // On RustCLR a Type is not a TypeInfo, so CreateTypeInfo is the cast of this.
+        public TypeInfo? CreateTypeInfo() => CreateType() as TypeInfo;
+
+        public Type? CreateType()
+        {
+            if (_created != null) return _created;
+            bool isInterface = (_attr & TypeAttributes.Interface) != 0;
+            bool hasCtor = false;
+            foreach (var m in Methods)
+            {
+                var cb = m as ConstructorBuilder;
+                if (cb != null && cb.Name == ".ctor") hasCtor = true;
+            }
+            bool isStaticClass = (_attr & (TypeAttributes.Abstract | TypeAttributes.Sealed)) == (TypeAttributes.Abstract | TypeAttributes.Sealed);
+            if (!isInterface && !hasCtor && !isStaticClass)
+                DefineDefaultConstructor(MethodAttributes.Public);
+            for (int k = 0; k < _overrideBodies.Count; k++)
+            {
+                string name = _overrideDeclarations[k].Name;
+                bool taken = false;
+                foreach (var m in Methods)
+                {
+                    var mb = m as MethodBuilder;
+                    if (mb != null && mb.Name == name) taken = true;
+                }
+                if (!taken) Methods.Add(_overrideBodies[k].CopyAs(name, Methods.Count));
+            }
+
+            int nf = Fields.Count;
+            var fieldNames = new string[nf];
+            var fieldTypes = new Type[nf];
+            var fieldFlags = new int[nf];
+            for (int k = 0; k < nf; k++)
+            {
+                fieldNames[k] = Fields[k].Name;
+                fieldTypes[k] = Sig(Fields[k].DeclaredType);
+                fieldFlags[k] = (int)Fields[k].Attributes;
+            }
+
+            int nm = Methods.Count;
+            var names = new string[nm];
+            var flags = new int[nm];
+            var rets = new Type?[nm];
+            var pars = new object[nm];
+            var ils = new object[nm];
+            var lens = new int[nm];
+            var locals = new object[nm];
+            var stacks = new int[nm];
+            var inits = new int[nm];
+            var clauses = new object[nm];
+            var clauseCounts = new int[nm];
+            for (int k = 0; k < nm; k++)
+            {
+                ILGenerator? il;
+                Type[] ps;
+                var mb = Methods[k] as MethodBuilder;
+                if (mb != null)
+                {
+                    names[k] = mb.Name;
+                    flags[k] = (int)mb.Attributes;
+                    rets[k] = Sig(mb.DeclaredReturnType);
+                    ps = mb.ParameterTypes;
+                    il = mb.Generator;
+                    inits[k] = mb.InitLocals ? 1 : 0;
+                }
+                else
+                {
+                    var cb = (ConstructorBuilder)Methods[k];
+                    names[k] = cb.Name;
+                    flags[k] = (int)cb.Attributes;
+                    rets[k] = typeof(void);
+                    ps = cb.ParameterTypes;
+                    il = cb.Generator;
+                    inits[k] = cb.InitLocals ? 1 : 0;
+                }
+                pars[k] = Sigs(ps);
+                bool isAbstract = (flags[k] & (int)MethodAttributes.Abstract) != 0;
+                if (il == null && !isAbstract)
+                    throw new InvalidOperationException("Method '" + names[k] + "' on type '" + FullName + "' does not have a method body.");
+                if (il != null)
+                {
+                    il.Bake();
+                    ils[k] = il.Bytes;
+                    lens[k] = il.Length;
+                    locals[k] = Sigs(il.LocalTypes);
+                    stacks[k] = il.MaxStack;
+                    clauses[k] = il.Clauses;
+                    clauseCounts[k] = il.ClauseCount;
+                }
+                else
+                {
+                    ils[k] = new byte[0];
+                    locals[k] = Type.EmptyTypes;
+                    clauses[k] = new int[0];
+                    stacks[k] = 8;
+                }
+            }
+
+            var tokens = new object[Tokens.Count];
+            for (int k = 0; k < Tokens.Count; k++) tokens[k] = Token(Tokens.Items[k]);
+
+            int np = _properties.Count;
+            var propNames = new string[np];
+            var getters = new int[np];
+            var setters = new int[np];
+            for (int k = 0; k < np; k++)
+            {
+                propNames[k] = _properties[k].Name;
+                getters[k] = _properties[k].Getter != null ? _properties[k].Getter!.Index : -1;
+                setters[k] = _properties[k].Setter != null ? _properties[k].Setter!.Index : -1;
+            }
+
+            var ifaces = new Type[_interfaces.Count];
+            for (int k = 0; k < ifaces.Length; k++) ifaces[k] = Sig(_interfaces[k]);
+            Type? parent = isInterface ? null : Sig(_parent ?? typeof(object));
+
+            var t = EmitPal.DefineType(this, _name, _ns, parent, ifaces, (int)_attr,
+                fieldNames, fieldTypes, fieldFlags,
+                names, flags, rets, pars, ils, lens, locals, stacks, inits, clauses, clauseCounts,
+                tokens, Tokens.Count, propNames, getters, setters);
+            _created = t;
+            foreach (var f in Fields) EmitPal.Bind(f, t, 1, f.Index);
+            foreach (var m in Methods)
+            {
+                var mb = m as MethodBuilder;
+                if (mb != null) EmitPal.Bind(mb, t, 2, mb.Index);
+                else { var cb = (ConstructorBuilder)m; EmitPal.Bind(cb, t, 2, cb.Index); }
+            }
+            return t;
+        }
+    }
+
+    public sealed class FieldBuilder : FieldInfo
+    {
+        internal readonly TypeBuilder Owner;
+        internal readonly int Index;
+        internal readonly Type DeclaredType;
+        private readonly string _name;
+        private readonly FieldAttributes _attributes;
+
+        internal FieldBuilder(TypeBuilder owner, string name, Type type, FieldAttributes attributes, int index)
+        {
+            Owner = owner; _name = name; DeclaredType = type; _attributes = attributes; Index = index;
+        }
+
+        private FieldInfo Made()
+        {
+            if (!Owner.IsCreated()) throw new NotSupportedException("The invoked member is not supported before the type is created.");
+            return Owner.CreateType()!.GetField(_name, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static)!;
+        }
+
+        public override string Name => _name;
+        public override FieldAttributes Attributes => _attributes;
+        public override Type FieldType => DeclaredType;
+        public override Type? DeclaringType => Owner;
+        public override Type? ReflectedType => Owner;
+        public override RuntimeFieldHandle FieldHandle => throw new NotSupportedException();
+        public override object? GetValue(object? obj) => Made().GetValue(obj);
+        public override void SetValue(object? obj, object? value, BindingFlags invokeAttr, Binder? binder, CultureInfo? culture) => Made().SetValue(obj, value);
+        public override object[] GetCustomAttributes(bool inherit) => new object[0];
+        public override object[] GetCustomAttributes(Type attributeType, bool inherit) => new object[0];
+        public override bool IsDefined(Type attributeType, bool inherit) => false;
+        public void SetConstant(object? defaultValue) { }
+        public override string ToString() => DeclaredType.Name + " " + _name;
+    }
+
+    public sealed class MethodBuilder : MethodInfo
+    {
+        internal readonly TypeBuilder Owner;
+        internal readonly int Index;
+        private readonly string _name;
+        private readonly MethodAttributes _attributes;
+        internal Type? DeclaredReturnType;
+        internal Type[] ParameterTypes;
+        internal ILGenerator? Generator;
+        private bool _initLocals = true;
+
+        internal MethodBuilder(TypeBuilder owner, string name, MethodAttributes attributes, Type? returnType, Type[]? parameterTypes, int index)
+        {
+            Owner = owner; _name = name; _attributes = attributes; DeclaredReturnType = returnType; ParameterTypes = parameterTypes ?? Type.EmptyTypes; Index = index;
+        }
+
+        internal MethodBuilder CopyAs(string name, int index)
+        {
+            var m = new MethodBuilder(Owner, name, (_attributes & ~MethodAttributes.MemberAccessMask) | MethodAttributes.Public | MethodAttributes.Virtual, DeclaredReturnType, ParameterTypes, index);
+            m.Generator = Generator;
+            m._initLocals = _initLocals;
+            return m;
+        }
+
+        public ILGenerator GetILGenerator() => Generator ??= new ILGenerator(this, Owner.Tokens);
+        public ILGenerator GetILGenerator(int size) => GetILGenerator();
+        public bool InitLocals { get => _initLocals; set => _initLocals = value; }
+        public void SetReturnType(Type? returnType) => DeclaredReturnType = returnType;
+        public void SetParameters(params Type[] parameterTypes) => ParameterTypes = parameterTypes ?? Type.EmptyTypes;
+        public void SetSignature(Type? returnType, Type[]? returnTypeRequiredCustomModifiers, Type[]? returnTypeOptionalCustomModifiers, Type[]? parameterTypes, Type[][]? parameterTypeRequiredCustomModifiers, Type[][]? parameterTypeOptionalCustomModifiers)
+        {
+            DeclaredReturnType = returnType;
+            ParameterTypes = parameterTypes ?? Type.EmptyTypes;
+        }
+        public ParameterBuilder? DefineParameter(int position, ParameterAttributes attributes, string? strParamName) => null;
+        public void SetImplementationFlags(MethodImplAttributes attributes) { }
+
+        public override string Name => _name;
+        public override Type ReturnType => DeclaredReturnType ?? typeof(void);
+        public override Type? DeclaringType => Owner;
+        public override Type? ReflectedType => Owner;
+        public override MethodAttributes Attributes => _attributes;
+        public override CallingConventions CallingConvention => (_attributes & MethodAttributes.Static) != 0 ? CallingConventions.Standard : CallingConventions.HasThis;
+        public override RuntimeMethodHandle MethodHandle => throw new NotSupportedException();
+        public override ICustomAttributeProvider ReturnTypeCustomAttributes => throw new NotSupportedException();
+        public override MethodInfo GetBaseDefinition() => this;
+        public override MethodImplAttributes GetMethodImplementationFlags() => MethodImplAttributes.IL;
+        public override ParameterInfo[] GetParameters() => throw new NotSupportedException("Type has not been created.");
+        public override object[] GetCustomAttributes(bool inherit) => new object[0];
+        public override object[] GetCustomAttributes(Type attributeType, bool inherit) => new object[0];
+        public override bool IsDefined(Type attributeType, bool inherit) => false;
+        public override string ToString() => ReturnType.Name + " " + _name;
+
+        private void Made()
+        {
+            if (!Owner.IsCreated()) throw new NotSupportedException("The invoked member is not supported before the type is created.");
+        }
+        public override Delegate CreateDelegate(Type delegateType) { Made(); return base.CreateDelegate(delegateType); }
+        public override Delegate CreateDelegate(Type delegateType, object? target) { Made(); return base.CreateDelegate(delegateType, target); }
+        public override object? Invoke(object? obj, BindingFlags invokeAttr, Binder? binder, object?[]? parameters, CultureInfo? culture)
+        {
+            Made();
+            return base.Invoke(obj, parameters);
+        }
+    }
+
+    public sealed class ConstructorBuilder : ConstructorInfo
+    {
+        internal readonly TypeBuilder Owner;
+        internal readonly int Index;
+        private readonly string _name;
+        private readonly MethodAttributes _attributes;
+        internal readonly Type[] ParameterTypes;
+        internal ILGenerator? Generator;
+        private bool _initLocals = true;
+
+        internal ConstructorBuilder(TypeBuilder owner, string name, MethodAttributes attributes, Type[]? parameterTypes, int index)
+        {
+            Owner = owner; _name = name; _attributes = attributes; ParameterTypes = parameterTypes ?? Type.EmptyTypes; Index = index;
+        }
+
+        public ILGenerator GetILGenerator() => Generator ??= new ILGenerator(null, Owner.Tokens);
+        public ILGenerator GetILGenerator(int streamSize) => GetILGenerator();
+        public bool InitLocals { get => _initLocals; set => _initLocals = value; }
+        public ParameterBuilder? DefineParameter(int iSequence, ParameterAttributes attributes, string? strParamName) => null;
+        public void SetImplementationFlags(MethodImplAttributes attributes) { }
+
+        public override string Name => _name;
+        public override MethodAttributes Attributes => _attributes;
+        public override Type? DeclaringType => Owner;
+        public override Type? ReflectedType => Owner;
+        public override RuntimeMethodHandle MethodHandle => throw new NotSupportedException();
+        public override MethodImplAttributes GetMethodImplementationFlags() => MethodImplAttributes.IL;
+        public override ParameterInfo[] GetParameters() => throw new NotSupportedException("Type has not been created.");
+        public override object[] GetCustomAttributes(bool inherit) => new object[0];
+        public override object[] GetCustomAttributes(Type attributeType, bool inherit) => new object[0];
+        public override bool IsDefined(Type attributeType, bool inherit) => false;
+        public override object Invoke(BindingFlags invokeAttr, Binder? binder, object?[]? parameters, CultureInfo? culture)
+        {
+            if (!Owner.IsCreated()) throw new NotSupportedException("The invoked member is not supported before the type is created.");
+            return Activator.CreateInstance(Owner.CreateType()!, parameters)!;
+        }
+        public override object? Invoke(object? obj, BindingFlags invokeAttr, Binder? binder, object?[]? parameters, CultureInfo? culture)
+        {
+            if (!Owner.IsCreated()) throw new NotSupportedException("The invoked member is not supported before the type is created.");
+            return base.Invoke(obj, parameters);
+        }
+        public override string ToString() => "Void " + _name;
+    }
+
+    public sealed class PropertyBuilder
+    {
+        internal MethodBuilder? Getter;
+        internal MethodBuilder? Setter;
+        internal PropertyBuilder(string name, Type type) { Name = name; PropertyType = type; }
+        public string Name { get; }
+        public Type PropertyType { get; }
+        public void SetGetMethod(MethodBuilder mdBuilder) => Getter = mdBuilder;
+        public void SetSetMethod(MethodBuilder mdBuilder) => Setter = mdBuilder;
+        public void SetConstant(object? defaultValue) { }
+        public void AddOtherMethod(MethodBuilder mdBuilder) { }
     }
 }

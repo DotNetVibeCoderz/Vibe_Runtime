@@ -115,7 +115,7 @@ pub use interp::{IntrinsicFn,
     CompiledMethod, DevicePoll, ExecutionStats, Frame, Interpreter, Limits, NativeFn, NativeTier,
 };
 pub use loader::{
-    CoreTypes, CustomAttribute, DynamicMethodSpec, DynamicToken, LoadedAssembly, Loader, DEFAULT_COMPARER_FIELD,
+    CoreTypes, CustomAttribute, DynamicFieldSpec, DynamicMemberSpec, DynamicMethodSpec, DynamicToken, DynamicTypeSpec, LoadedAssembly, Loader, DEFAULT_COMPARER_FIELD,
 };
 pub use objects::{
     ArrayStorage, ClrArray, ClrBox, ClrDelegate, ClrException, ClrObject, ClrString, DelegateTarget,

@@ -384,27 +384,28 @@ fn register_type(interp: &mut Interpreter) {
     interp.register_native(key(TYPE, "GetConstructor/1"), |i, a| {
         let id = described(i, a, 0)?;
         let handle = arg(i, a, 1)?.as_handle().filter(|h| !h.is_null()).ok_or_else(ExecutionError::null_reference)?;
-        let mut wanted = Vec::new();
-        for element in array_values(i, handle) {
-            match element.as_handle().filter(|h| !h.is_null()).and_then(|h| i.type_from_object(h)) {
-                Some(t) => wanted.push(t),
-                None => return Err(ExecutionError::exception(ClrExceptionKind::ArgumentNull, "Value cannot be null. (Parameter 'types')")),
-            }
-        }
-        let closed = i.loader.registry.ty(id).generic_args.clone();
-        for m in declared_methods(i, id, true) {
-            let info = i.loader.registry.method(m);
-            if info.is_static() || info.flags & 0x7 != 6 || info.name != ".ctor" || info.signature.params.len() != wanted.len() {
-                continue;
-            }
-            let (assembly, params) = (info.assembly, info.signature.params.clone());
-            let same = params.iter().zip(&wanted).all(|(sig, w)| i.loader.reflect_type_sig_in(assembly, sig, &closed) == Some(*w));
-            if same {
-                return Ok(Some(new_member(i, "ConstructorInfo", m.0, id)));
-            }
-        }
-        Ok(Some(Value::Null))
+        constructor_lookup(i, id, handle, false)
     });
+    // `GetConstructor(BindingFlags, Binder, Type[], ParameterModifier[])` and
+    // the overload with a calling convention: the types are the last but one.
+    for (member, types_at) in [("GetConstructor/4", 3usize), ("GetConstructor/5", 4usize)] {
+        let f: rustclr_core::NativeFn = if types_at == 3 {
+            |i, a| {
+                let id = described(i, a, 0)?;
+                let flags = arg(i, a, 1)?.as_i32().unwrap_or(0);
+                let handle = arg(i, a, 3)?.as_handle().filter(|h| !h.is_null()).ok_or_else(ExecutionError::null_reference)?;
+                constructor_lookup(i, id, handle, flags & 32 != 0)
+            }
+        } else {
+            |i, a| {
+                let id = described(i, a, 0)?;
+                let flags = arg(i, a, 1)?.as_i32().unwrap_or(0);
+                let handle = arg(i, a, 4)?.as_handle().filter(|h| !h.is_null()).ok_or_else(ExecutionError::null_reference)?;
+                constructor_lookup(i, id, handle, flags & 32 != 0)
+            }
+        };
+        interp.register_native(key(TYPE, member), f);
+    }
     interp.register_native(key(TYPE, "GetMethod(string)"), |i, a| {
         let id = described(i, a, 0)?;
         let name = arg_string_or_empty(i, a, 1)?;
@@ -2041,11 +2042,50 @@ fn register_assembly(interp: &mut Interpreter) {
         }))
     });
 
+    // `new AssemblyName("Dyn")` (an AssemblyBuilder's name): only the text.
+    interp.register_native(key(name_type, ".ctor(string)"), |i, a| {
+        let me = arg(i, a, 0)?.as_handle().filter(|h| !h.is_null()).ok_or_else(ExecutionError::null_reference)?;
+        let text = arg(i, a, 1)?;
+        set_field(i, me, 0, Value::I32(-1));
+        set_field(i, me, 1, text);
+        Ok(None)
+    });
+    interp.register_native(key(name_type, ".ctor()"), |i, a| {
+        let me = arg(i, a, 0)?.as_handle().filter(|h| !h.is_null()).ok_or_else(ExecutionError::null_reference)?;
+        set_field(i, me, 0, Value::I32(-1));
+        Ok(None)
+    });
+    interp.register_native(key(name_type, "set_Name(string)"), |i, a| {
+        let me = arg(i, a, 0)?.as_handle().filter(|h| !h.is_null()).ok_or_else(ExecutionError::null_reference)?;
+        let text = arg(i, a, 1)?;
+        set_field(i, me, 0, Value::I32(-1));
+        set_field(i, me, 1, text);
+        Ok(None)
+    });
+    for member in ["get_FullName()", "ToString()"] {
+        interp.register_native(key(name_type, member), |i, a| {
+            let me = arg(i, a, 0)?.as_handle().filter(|h| !h.is_null()).ok_or_else(ExecutionError::null_reference)?;
+            if field(i, me, 0).as_i32() == Some(-1) {
+                return Ok(Some(field(i, me, 1)));
+            }
+            let id = assembly_of(i, a)?;
+            let assembly = i.loader.assembly(id);
+            let text = format!("{}, Version={}", assembly.name, assembly.version);
+            Ok(Some(string_value(i, &text)))
+        });
+    }
+    interp.register_native(key(name_type, "get_Name()"), |i, a| {
+        let me = arg(i, a, 0)?.as_handle().filter(|h| !h.is_null()).ok_or_else(ExecutionError::null_reference)?;
+        if field(i, me, 0).as_i32() == Some(-1) {
+            return Ok(Some(field(i, me, 1)));
+        }
+        let id = assembly_of(i, a)?;
+        let name = i.loader.assembly(id).name.clone();
+        Ok(Some(string_value(i, &name)))
+    });
     for (type_name, member) in [
         (assembly_type, "get_FullName()"),
         (assembly_type, "ToString()"),
-        (name_type, "get_FullName()"),
-        (name_type, "ToString()"),
     ] {
         interp.register_native(key(type_name, member), |i, a| {
             let id = assembly_of(i, a)?;
@@ -2054,7 +2094,7 @@ fn register_assembly(interp: &mut Interpreter) {
             Ok(Some(string_value(i, &text)))
         });
     }
-    for (type_name, member) in [(assembly_type, "get_Name()"), (name_type, "get_Name()")] {
+    for (type_name, member) in [(assembly_type, "get_Name()")] {
         interp.register_native(key(type_name, member), |i, a| {
             let id = assembly_of(i, a)?;
             let name = i.loader.assembly(id).name.clone();
@@ -2215,6 +2255,47 @@ pub(crate) fn memory_stream(i: &mut Interpreter, bytes: &[u8]) -> ExecResult<Val
     let obj = i.alloc_object(ty);
     i.invoke(ctor, vec![Value::Obj(obj), Value::Obj(array)])?;
     Ok(Value::Obj(obj))
+}
+
+/// The instance constructor of `id` whose parameters are exactly the types in
+/// `types` (a `Type[]`), or null. Public only unless `non_public`.
+///
+/// A framework type's constructor has no metadata on the type, only the stub
+/// made when some IL called it (`System.Object::.ctor`, called by every
+/// constructor): the registry is searched for one when the type has none.
+fn constructor_lookup(i: &mut Interpreter, id: TypeId, types: Handle, non_public: bool) -> ExecResult<Option<Value>> {
+    let mut wanted = Vec::new();
+    for element in array_values(i, types) {
+        match element.as_handle().filter(|h| !h.is_null()).and_then(|h| i.type_from_object(h)) {
+            Some(t) => wanted.push(t),
+            None => return Err(ExecutionError::exception(ClrExceptionKind::ArgumentNull, "Value cannot be null. (Parameter 'types')")),
+        }
+    }
+    let closed = i.loader.registry.ty(id).generic_args.clone();
+    let mut candidates = declared_methods(i, id, true);
+    if !candidates.iter().any(|m| i.loader.registry.method(*m).name == ".ctor") {
+        let count = i.loader.registry.method_count();
+        for k in 0..count {
+            let m = MethodId(k as u32);
+            let info = i.loader.registry.method(m);
+            if info.declaring_type == id && info.name == ".ctor" {
+                candidates.push(m);
+            }
+        }
+    }
+    for m in candidates {
+        let info = i.loader.registry.method(m);
+        let public = info.flags & 0x7 == 6 || info.flags & 0x7 == 0;
+        if info.is_static() || (!public && !non_public) || info.name != ".ctor" || info.signature.params.len() != wanted.len() {
+            continue;
+        }
+        let (assembly, params) = (info.assembly, info.signature.params.clone());
+        let same = params.iter().zip(&wanted).all(|(sig, w)| i.loader.reflect_type_sig_in(assembly, sig, &closed) == Some(*w));
+        if same {
+            return Ok(Some(new_member(i, "ConstructorInfo", m.0, id)));
+        }
+    }
+    Ok(Some(Value::Null))
 }
 
 /// An `Assembly`, `Module` or `AssemblyName` handle over an assembly id.

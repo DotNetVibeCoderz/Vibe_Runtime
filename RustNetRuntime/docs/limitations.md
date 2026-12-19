@@ -984,11 +984,28 @@ tables resolve those numbers, registered as loader growth so every thread
 sees it. A dynamic method may call itself or another dynamic method. On a
 framework type without metadata (`string`, `Console`, `Math`),
 `GetMethod(name, Type[])` returns an internal-call stub, static unless the
-flags ask for instance methods; `callvirt` takes the instance form. Not here:
-`AssemblyBuilder`/`TypeBuilder` (whole types), `calli` signatures,
-`DefineParameter`, `GetParameters` on a `DynamicMethod`, and `call` (not
-`callvirt`) of an instance method on a framework type. Conformance
-`EmitChecks.cs`.
+flags ask for instance methods; `callvirt` takes the instance form.
+
+**`AssemblyBuilder` / `ModuleBuilder` / `TypeBuilder`** build whole classes
+(and interfaces): fields (instance and static), constructors (a default one
+when none is defined), a type initializer, methods with IL, properties, a base
+class (a real abstract or ordinary class: `abstract`/`virtual` members are
+overridden by name and signature like a class read from a file, `newslot`
+starts a new slot), interfaces, `DefineMethodOverride` (the body is also
+defined under the interface method's name, since interface calls bind by
+name). The builders of one type share a token table, and `CreateType` hands
+everything to the runtime in one step (`EmitPal.DefineType` -> the loader's
+`DynamicType` growth); the type itself, its fields and its methods travel as
+markers, so a method may return or `newobj` its own type. After `CreateType`
+each `FieldBuilder`/`MethodBuilder`/`ConstructorBuilder` is a reflection handle
+of what it defined. `new AssemblyName(text)` holds only the text. Not here:
+generic types and methods, nested types, value types and enums, events,
+custom attributes, `Save`, and two types that refer to each other before
+either is created; `CreateTypeInfo` is null (a `Type` is not a `TypeInfo`).
+
+Not here for either: `calli` signatures, `DefineParameter`, `GetParameters` on a
+`DynamicMethod`, and `call` (not `callvirt`) of an instance method on a
+framework type. Conformance `EmitChecks.cs`, `EmitTypeChecks.cs`.
 
 **What works.** `System.Type` is a real object, interned one per runtime type,
 so `typeof(T) == typeof(T)` is reference equality as .NET guarantees.
