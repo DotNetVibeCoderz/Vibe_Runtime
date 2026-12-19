@@ -293,8 +293,11 @@ impl NativeTier for JitTier {
         // And one past that, the recursion depth. Compiled recursion runs on
         // the machine stack, which cannot be grown or unwound the way the
         // interpreter's frame budget can, so compiled code counts its own
-        // depth and refuses rather than overrunning it.
-        marshalled.push(0);
+        // depth and refuses rather than overrunning it. The count starts
+        // where only the embedder's budget is left before the code's own
+        // limit (see [`crate::set_stack_budget`]).
+        let budget = crate::stack_budget().min(crate::x64::MAX_COMPILED_STACK_BYTES as usize) as i64;
+        marshalled.push(crate::x64::MAX_COMPILED_STACK_BYTES as i64 - budget);
 
         // Then the safepoint flag, and the sink to park through.
         //

@@ -746,6 +746,12 @@ code let `int.MaxValue + 1` stay positive and killed the process on a division
 by zero (`idiv` faults); AArch64 and RISC-V answered 0 and -1. Conformance
 `JitArithmeticChecks.cs`.
 
+**The x86-64 tier's recursion budget is the embedder's.** Compiled code counts
+the stack its frames use and raises `StackOverflowException` past 16 MiB per
+entry from the interpreter -- right for a desktop thread, too much for a
+smaller stack, where deep recursion ran off the end instead.
+`rustclr_jit::set_stack_budget(bytes)` lowers it (Buitenzorg: 1 MiB).
+
 **Code memory is write-xor-execute.** A page is mapped readable and writable,
 filled, and only then flipped to readable and executable. It is never both at
 once. In an environment that forbids executable mappings outright, compilation

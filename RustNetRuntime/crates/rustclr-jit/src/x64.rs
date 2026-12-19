@@ -1194,7 +1194,7 @@ const CC_NE: u8 = 0x5;
 /// This budget is deliberately a fraction of the smallest stack this runtime
 /// expects to run on, leaving the interpreter beneath and the helpers above
 /// their own room.
-const MAX_COMPILED_STACK_BYTES: i32 = 16 * 1024 * 1024;
+pub(crate) const MAX_COMPILED_STACK_BYTES: i32 = 16 * 1024 * 1024;
 const CC_L: u8 = 0xC;
 const CC_GE: u8 = 0xD;
 const CC_LE: u8 = 0xE;

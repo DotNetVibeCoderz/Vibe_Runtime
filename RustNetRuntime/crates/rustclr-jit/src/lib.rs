@@ -62,6 +62,22 @@ pub mod tier;
 pub mod translate;
 pub mod verify;
 pub mod widths;
+
+static STACK_BUDGET: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// How many bytes of machine stack compiled recursion on x86-64 may use
+/// below each entry from the interpreter before it raises
+/// `StackOverflowException`. The default (16 MiB) suits a desktop thread; an
+/// embedder whose threads have less stack than that must lower it, or deep
+/// recursion runs off the stack instead (Buitenzorg's clrhost: a 16 MiB
+/// interpreter stack, 2 MiB per worker thread).
+pub fn set_stack_budget(bytes: usize) {
+    STACK_BUDGET.store(bytes, core::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn stack_budget() -> usize {
+    STACK_BUDGET.load(core::sync::atomic::Ordering::Relaxed)
+}
 pub mod x64;
 
 pub use codepage::{CodePage, CodePageError};
