@@ -35,7 +35,11 @@ namespace SkiaSharp
     /// mask where the page is not opaque): the PDF looks like what was drawn,
     /// but its text is not selectable and it does not scale like vectors.
     /// The raster resolution is twice <see cref="SKDocumentPdfMetadata.RasterDpi"/>
-    /// (144 dpi by default). XPS is not available (CreateXps returns null).
+    /// (144 dpi by default).
+    /// XPS documents are the same idea in XPS's own form: an OPC package
+    /// (a ZIP) whose fixed pages each fill their area with one PNG of what
+    /// was drawn, rendered at twice the given dpi. Page sizes are in points,
+    /// as for PDF, and become XPS's 1/96-inch units.
     /// </summary>
     public class SKDocument : SKObject
     {
@@ -44,15 +48,18 @@ namespace SkiaSharp
         readonly float scale;
         readonly List<byte[]> objects = new List<byte[]>();
         readonly List<int> pageIds = new List<int>();
+        readonly bool xps;
+        readonly List<(byte[] png, int w, int h, float pw, float ph)> xpsPages = new List<(byte[], int, int, float, float)>();
         SKBitmap page;
         SKCanvas canvas;
         float pageW, pageH;
         bool closed;
 
-        SKDocument(SKWStream output, SKDocumentPdfMetadata meta)
+        SKDocument(SKWStream output, SKDocumentPdfMetadata meta, bool xps = false)
         {
             this.output = output;
             this.meta = meta;
+            this.xps = xps;
             float dpi = meta.RasterDpi > 0 ? meta.RasterDpi : SKDocumentPdfMetadata.DefaultRasterDpi;
             scale = Math.Max(1f, Math.Min(8f, 2f * dpi / 72f));
         }
@@ -70,12 +77,17 @@ namespace SkiaSharp
         public static SKDocument CreatePdf(string path) => CreatePdf(new SKFileWStream(path));
         public static SKDocument CreatePdf(string path, float dpi) => CreatePdf(new SKFileWStream(path), dpi);
         public static SKDocument CreatePdf(string path, SKDocumentPdfMetadata metadata) => CreatePdf(new SKFileWStream(path), metadata);
-        public static SKDocument CreateXps(SKWStream stream) => null;
-        public static SKDocument CreateXps(SKWStream stream, float dpi) => null;
-        public static SKDocument CreateXps(Stream stream) => null;
-        public static SKDocument CreateXps(Stream stream, float dpi) => null;
-        public static SKDocument CreateXps(string path) => null;
-        public static SKDocument CreateXps(string path, float dpi) => null;
+        public const float DefaultRasterDpi = SKDocumentPdfMetadata.DefaultRasterDpi;
+        public static SKDocument CreateXps(SKWStream stream) => CreateXps(stream, DefaultRasterDpi);
+        public static SKDocument CreateXps(SKWStream stream, float dpi)
+        {
+            if (stream == null) throw new ArgumentNullException(nameof(stream));
+            return new SKDocument(stream, new SKDocumentPdfMetadata(dpi), xps: true);
+        }
+        public static SKDocument CreateXps(Stream stream) => CreateXps(new SKManagedWStream(stream));
+        public static SKDocument CreateXps(Stream stream, float dpi) => CreateXps(new SKManagedWStream(stream), dpi);
+        public static SKDocument CreateXps(string path) => CreateXps(new SKFileWStream(path));
+        public static SKDocument CreateXps(string path, float dpi) => CreateXps(new SKFileWStream(path), dpi);
 
         public SKCanvas BeginPage(float width, float height) => BeginPage(width, height, SKRect.Create(width, height));
         public SKCanvas BeginPage(float width, float height, SKRect content)
@@ -113,6 +125,14 @@ namespace SkiaSharp
         {
             if (canvas == null) return;
             int w = page.Width, h = page.Height;
+            if (xps)
+            {
+                canvas.Dispose();
+                byte[] png = page.Encode(SKEncodedImageFormat.Png, 100).ToArray();
+                xpsPages.Add((png, w, h, pageW, pageH));
+                canvas = null; page = null;
+                return;
+            }
             byte[] rgb = new byte[w * h * 3];
             byte[] alpha = new byte[w * h];
             bool opaque = true;
@@ -156,6 +176,13 @@ namespace SkiaSharp
             if (closed) return;
             EndPage();
             closed = true;
+            if (xps)
+            {
+                byte[] package = XpsPackage();
+                output.WriteBytes(package, 0, package.Length);
+                output.Flush();
+                return;
+            }
             int pages = Reserve();
             StringBuilder kids = new StringBuilder();
             foreach (int p in pageIds) kids.Append(p).Append(" 0 R ");
@@ -191,6 +218,98 @@ namespace SkiaSharp
             byte[] all = ms.ToArray();
             output.WriteBytes(all, 0, all.Length);
             output.Flush();
+        }
+
+        const string XpsNs = "http://schemas.microsoft.com/xps/2005/06";
+        const string RelNs = "http://schemas.openxmlformats.org/package/2006/relationships";
+
+        static string Dip(float points) => (points * 96f / 72f).ToString("0.###", CultureInfo.InvariantCulture);
+
+        /// The OPC package: content types, the root relationship to the fixed
+        /// document sequence, one fixed document, and per page a FixedPage
+        /// whose rectangle is filled by an ImageBrush of its PNG (with the
+        /// required-resource relationship XPS viewers look for).
+        byte[] XpsPackage()
+        {
+            var parts = new List<(string name, byte[] data)>();
+            void Xml(string name, string text) => parts.Add((name, Encoding.UTF8.GetBytes("<?xml version=\"1.0\" encoding=\"utf-8\"?>" + text)));
+            Xml("[Content_Types].xml",
+                "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">" +
+                "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>" +
+                "<Default Extension=\"fdseq\" ContentType=\"application/vnd.ms-package.xps-fixeddocumentsequence+xml\"/>" +
+                "<Default Extension=\"fdoc\" ContentType=\"application/vnd.ms-package.xps-fixeddocument+xml\"/>" +
+                "<Default Extension=\"fpage\" ContentType=\"application/vnd.ms-package.xps-fixedpage+xml\"/>" +
+                "<Default Extension=\"png\" ContentType=\"image/png\"/></Types>");
+            Xml("_rels/.rels",
+                "<Relationships xmlns=\"" + RelNs + "\"><Relationship Id=\"R0\" Type=\"http://schemas.microsoft.com/xps/2005/06/fixedrepresentation\" Target=\"/FixedDocumentSequence.fdseq\"/></Relationships>");
+            Xml("FixedDocumentSequence.fdseq",
+                "<FixedDocumentSequence xmlns=\"" + XpsNs + "\"><DocumentReference Source=\"/Documents/1/FixedDocument.fdoc\"/></FixedDocumentSequence>");
+            StringBuilder doc = new StringBuilder("<FixedDocument xmlns=\"" + XpsNs + "\">");
+            for (int i = 0; i < xpsPages.Count; i++)
+            {
+                var (png, w, h, pw, ph) = xpsPages[i];
+                int n = i + 1;
+                string W = Dip(pw), H = Dip(ph);
+                string image = "/Documents/1/Resources/Images/" + n + ".png";
+                doc.Append("<PageContent Source=\"/Documents/1/Pages/" + n + ".fpage\" Width=\"" + W + "\" Height=\"" + H + "\"/>");
+                // A PNG without a pHYs chunk counts as 96 dpi: its Viewbox is its pixels.
+                Xml("Documents/1/Pages/" + n + ".fpage",
+                    "<FixedPage xmlns=\"" + XpsNs + "\" Width=\"" + W + "\" Height=\"" + H + "\" xml:lang=\"und\">" +
+                    "<Path Data=\"M 0,0 L " + W + ",0 " + W + "," + H + " 0," + H + " Z\"><Path.Fill>" +
+                    "<ImageBrush ImageSource=\"" + image + "\" Viewbox=\"0,0," + w + "," + h + "\" ViewboxUnits=\"Absolute\" Viewport=\"0,0," + W + "," + H + "\" ViewportUnits=\"Absolute\"/>" +
+                    "</Path.Fill></Path></FixedPage>");
+                Xml("Documents/1/Pages/_rels/" + n + ".fpage.rels",
+                    "<Relationships xmlns=\"" + RelNs + "\"><Relationship Id=\"I" + n + "\" Type=\"http://schemas.microsoft.com/xps/2005/06/required-resource\" Target=\"" + image + "\"/></Relationships>");
+                parts.Add(("Documents/1/Resources/Images/" + n + ".png", png));
+            }
+            Xml("Documents/1/FixedDocument.fdoc", doc.Append("</FixedDocument>").ToString());
+            return StoredZip(parts);
+        }
+
+        /// A ZIP of stored (uncompressed) entries: the pages are PNGs already,
+        /// and the XML is small.
+        static byte[] StoredZip(List<(string name, byte[] data)> parts)
+        {
+            MemoryStream ms = new MemoryStream();
+            void U16(int v) { ms.WriteByte((byte)v); ms.WriteByte((byte)(v >> 8)); }
+            void U32(uint v) { U16((int)(v & 0xFFFF)); U16((int)(v >> 16)); }
+            var central = new List<(byte[] name, uint crc, int size, uint offset)>();
+            foreach (var (name, data) in parts)
+            {
+                byte[] n = Encoding.UTF8.GetBytes(name);
+                uint crc = Crc32(data);
+                uint offset = (uint)ms.Position;
+                U32(0x04034b50); U16(20); U16(0x0800); U16(0); U16(0); U16(0x21);
+                U32(crc); U32((uint)data.Length); U32((uint)data.Length);
+                U16(n.Length); U16(0);
+                ms.Write(n, 0, n.Length);
+                ms.Write(data, 0, data.Length);
+                central.Add((n, crc, data.Length, offset));
+            }
+            uint dir = (uint)ms.Position;
+            foreach (var (n, crc, size, offset) in central)
+            {
+                U32(0x02014b50); U16(20); U16(20); U16(0x0800); U16(0); U16(0); U16(0x21);
+                U32(crc); U32((uint)size); U32((uint)size);
+                U16(n.Length); U16(0); U16(0); U16(0); U16(0); U32(0); U32(offset);
+                ms.Write(n, 0, n.Length);
+            }
+            uint dirSize = (uint)ms.Position - dir;
+            U32(0x06054b50); U16(0); U16(0); U16(central.Count); U16(central.Count);
+            U32(dirSize); U32(dir); U16(0);
+            return ms.ToArray();
+        }
+
+        static uint Crc32(byte[] data)
+        {
+            uint crc = 0xFFFFFFFF;
+            foreach (byte b in data)
+            {
+                crc ^= b;
+                for (int k = 0; k < 8; k++)
+                    crc = (crc >> 1) ^ (0xEDB88320u & (uint)-(int)(crc & 1));
+            }
+            return ~crc;
         }
 
         public void Abort() { closed = true; canvas = null; page = null; }

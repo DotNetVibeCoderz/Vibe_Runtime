@@ -235,6 +235,50 @@ half4 main(float2 p) {
         string text = System.Text.Encoding.ASCII.GetString(bytes);
         Check(text.StartsWith("%PDF-") && text.TrimEnd().EndsWith("%%EOF") && text.Contains("/Count 2"), "PDF of two pages (" + bytes.Length + " bytes)");
 
+        // ---- XPS -----------------------------------------------------------
+        // Real SkiaSharp makes XPS only on Windows (null elsewhere). The
+        // part names in a ZIP's headers are never compressed, so they are
+        // checked on either; RustBCL stores its pages as PNGs, one decoded.
+        var xpsStream = new MemoryStream();
+        var xpsDoc = SKDocument.CreateXps(xpsStream);
+        if (xpsDoc == null)
+            Check(!OperatingSystem.IsWindows(), "CreateXps is null only off Windows");
+        else
+        {
+            using (xpsDoc)
+            {
+                for (int page = 0; page < 2; page++)
+                {
+                    var c = xpsDoc.BeginPage(200, 100);
+                    using var p = new SKPaint { Color = page == 0 ? SKColors.Blue : SKColors.Red };
+                    c.DrawRect(10, 10, 50, 50, p);
+                    xpsDoc.EndPage();
+                }
+                xpsDoc.Close();
+            }
+            byte[] xps = xpsStream.ToArray();
+            string latin = System.Text.Encoding.Latin1.GetString(xps);
+            Check(xps.Length > 4 && xps[0] == (byte)'P' && xps[1] == (byte)'K'
+                && latin.Contains("[Content_Types].xml") && latin.Contains("FixedDocumentSequence.fdseq")
+                && latin.Contains("Pages/1.fpage") && latin.Contains("Pages/2.fpage"), "XPS package of two pages (" + xps.Length + " bytes)");
+            // the first stored PNG part, if any: page 1, blue at (35, 35) points
+            for (int at = latin.IndexOf("PK\u0003\u0004"); at >= 0; at = latin.IndexOf("PK\u0003\u0004", at + 4))
+            {
+                int method = xps[at + 8] | xps[at + 9] << 8;
+                int size = BitConverter.ToInt32(xps, at + 18);
+                int nameLen = xps[at + 26] | xps[at + 27] << 8, extra = xps[at + 28] | xps[at + 29] << 8;
+                string name = latin.Substring(at + 30, nameLen);
+                if (method != 0 || !name.EndsWith("1.png")) continue;
+                byte[] png = new byte[size];
+                Array.Copy(xps, at + 30 + nameLen + extra, png, 0, size);
+                using var pic = SKBitmap.Decode(png);
+                var px = pic.GetPixel(pic.Width * 35 / 200, pic.Height * 35 / 100);
+                var bg = pic.GetPixel(pic.Width - 2, pic.Height - 2);
+                Check(px.Blue > 200 && px.Red < 50 && bg.Alpha == 0, "XPS page 1 picture " + pic.Width + "x" + pic.Height + " " + px);
+                break;
+            }
+        }
+
         // ---- System.Drawing LockBits ----------------------------------------
         if (OperatingSystem.IsWindows() || !OperatingSystem.IsLinux())
         {
