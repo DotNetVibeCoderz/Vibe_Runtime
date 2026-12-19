@@ -223,7 +223,9 @@ enum OpenType {
 #[derive(Clone)]
 pub struct Loader {
     pub registry: TypeRegistry,
-    assemblies: Vec<LoadedAssembly>,
+    /// Shared with the loader copies of the program's threads, like the
+    /// registry's entries; an assembly does not change once loaded.
+    assemblies: Vec<Arc<LoadedAssembly>>,
     by_name: HashMap<String, AssemblyId>,
     /// Assemblies a program's `.deps.json` says came from a *package*, not
     /// the framework: `Microsoft.Extensions.Hosting`,
@@ -463,8 +465,8 @@ impl Loader {
         )))
     }
 
-    pub fn assemblies(&self) -> &[LoadedAssembly] {
-        &self.assemblies
+    pub fn assemblies(&self) -> impl Iterator<Item = &LoadedAssembly> + '_ {
+        self.assemblies.iter().map(|a| &**a)
     }
 
     pub fn assembly(&self, id: AssemblyId) -> &LoadedAssembly {
@@ -479,7 +481,7 @@ impl Loader {
     /// to resolve a *token* has to cope with that, because a native method has
     /// no tokens to resolve.
     pub fn assembly_opt(&self, id: AssemblyId) -> Option<&LoadedAssembly> {
-        self.assemblies.get(id.index())
+        self.assemblies.get(id.index()).map(|a| &**a)
     }
 
     pub fn find_assembly(&self, name: &str) -> Option<AssemblyId> {
@@ -602,7 +604,7 @@ impl Loader {
     fn install_core_types(&mut self) {
         let bcl = AssemblyId(0);
         self.bcl = bcl;
-        self.assemblies.push(LoadedAssembly {
+        self.assemblies.push(Arc::new(LoadedAssembly {
             id: bcl,
             name: "RustBCL".into(),
             version: "0.1.0.0".into(),
@@ -640,7 +642,7 @@ impl Loader {
             field_data: HashMap::new(),
             entry_point: None,
             references: Vec::new(),
-        });
+        }));
         self.by_name.insert("RustBCL".into(), bcl);
 
         // Synthetic tokens keep the (assembly, token) key unique.
@@ -2708,7 +2710,7 @@ impl Loader {
         }
 
         self.by_name.insert(name, id);
-        self.assemblies.push(assembly);
+        self.assemblies.push(Arc::new(assembly));
 
         // Vtables need every type in the assembly present, so build them last.
         self.build_vtables(id);
@@ -5044,7 +5046,7 @@ impl Loader {
                 param_names: Vec::new(),
             });
         }
-        self.assemblies.push(asm);
+        self.assemblies.push(Arc::new(asm));
         for info in infos {
             let id = self.registry.add_method(info);
             let name_is_cctor = self.registry.method(id).name == ".cctor";
@@ -5164,7 +5166,7 @@ impl Loader {
             sentinel_at: None,
         };
         let qualified_name = format!("{}::{}", self.registry.ty(declaring).full_name(), spec.name);
-        self.assemblies.push(asm);
+        self.assemblies.push(Arc::new(asm));
         let added = self.registry.add_method(MethodInfo {
             id: MethodId(0),
             name: spec.name.clone(),

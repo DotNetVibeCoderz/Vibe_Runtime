@@ -727,7 +727,6 @@ fn register_environment(interp: &mut Interpreter) {
             let dir = i
                 .loader
                 .assemblies()
-                .iter()
                 .find(|a| a.entry_point.is_some())
                 .and_then(|a| a.path.as_ref())
                 .and_then(|p| std::fs::canonicalize(p).ok().or_else(|| Some(p.clone())))

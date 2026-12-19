@@ -246,7 +246,6 @@ fn a_breakpoint_can_be_set_by_source_line() {
     let assembly = interp
         .loader
         .assemblies()
-        .iter()
         .find(|a| a.name.contains("Conformance"))
         .map(|a| a.id)
         .expect("the fixture is loaded");
@@ -304,7 +303,6 @@ fn a_line_with_no_code_places_no_breakpoint() {
     let assembly = interp
         .loader
         .assemblies()
-        .iter()
         .find(|a| a.name.contains("Conformance"))
         .map(|a| a.id)
         .expect("the fixture is loaded");
@@ -329,7 +327,6 @@ fn locals_are_named_from_the_pdb() {
     let assembly = interp
         .loader
         .assemblies()
-        .iter()
         .find(|a| a.name.contains("Conformance"))
         .map(|a| a.id)
         .expect("the fixture is loaded");

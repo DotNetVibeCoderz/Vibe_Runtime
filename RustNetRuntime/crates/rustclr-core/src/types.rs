@@ -387,10 +387,15 @@ impl RuntimeType {
 #[derive(Debug, Default)]
 #[derive(Clone)]
 pub struct TypeRegistry {
-    types: Vec<RuntimeType>,
-    methods: Vec<MethodInfo>,
-    fields: Vec<FieldInfo>,
-    properties: Vec<PropertyInfo>,
+    // Each entry is shared between the registry copies of a program's threads
+    // (`Interpreter::worker` clones the loader): a clone copies pointers, and
+    // a copy that changes an entry gets its own (`make_mut`). Owning the
+    // entries cost every pool worker a full copy -- ~8 MiB at load for
+    // Conformance, ~25 MiB once it ran, sixteen workers on a 512 MiB machine.
+    types: Vec<Arc<RuntimeType>>,
+    methods: Vec<Arc<MethodInfo>>,
+    fields: Vec<Arc<FieldInfo>>,
+    properties: Vec<Arc<PropertyInfo>>,
     /// `full_name` to id, for the current load set.
     by_name: HashMap<String, TypeId>,
     /// `(assembly, metadata token)` to id, the authoritative key.
@@ -436,8 +441,8 @@ impl TypeRegistry {
         setter: Option<MethodId>,
     ) -> PropertyId {
         let id = PropertyId(self.properties.len() as u32);
-        self.properties.push(PropertyInfo { id, name, declaring_type, getter, setter });
-        self.types[declaring_type.index()].properties.push(id);
+        self.properties.push(Arc::new(PropertyInfo { id, name, declaring_type, getter, setter }));
+        Arc::make_mut(&mut self.types[declaring_type.index()]).properties.push(id);
         id
     }
 
@@ -480,7 +485,7 @@ impl TypeRegistry {
         ty.id = id;
         let full = ty.full_name();
         let key = (ty.assembly, ty.token.raw());
-        self.types.push(ty);
+        self.types.push(Arc::new(ty));
         self.by_name.entry(full).or_insert(id);
         self.by_token.insert(key, id);
         id
@@ -500,7 +505,7 @@ impl TypeRegistry {
     pub fn add_constructed_type(&mut self, mut ty: RuntimeType) -> TypeId {
         let id = TypeId(self.types.len() as u32);
         ty.id = id;
-        self.types.push(ty);
+        self.types.push(Arc::new(ty));
         id
     }
 
@@ -508,7 +513,7 @@ impl TypeRegistry {
         let id = MethodId(self.methods.len() as u32);
         m.id = id;
         let key = (m.assembly, m.token.raw());
-        self.methods.push(m);
+        self.methods.push(Arc::new(m));
         self.method_by_token.insert(key, id);
         id
     }
@@ -517,7 +522,7 @@ impl TypeRegistry {
         let id = FieldId(self.fields.len() as u32);
         f.id = id;
         let key = (assembly, f.token.raw());
-        self.fields.push(f);
+        self.fields.push(Arc::new(f));
         self.field_by_token.insert(key, id);
         id
     }
@@ -530,7 +535,7 @@ impl TypeRegistry {
     pub fn add_constructed_field(&mut self, mut f: FieldInfo) -> FieldId {
         let id = FieldId(self.fields.len() as u32);
         f.id = id;
-        self.fields.push(f);
+        self.fields.push(Arc::new(f));
         id
     }
 
@@ -541,7 +546,7 @@ impl TypeRegistry {
 
     #[inline]
     pub fn ty_mut(&mut self, id: TypeId) -> &mut RuntimeType {
-        &mut self.types[id.index()]
+        Arc::make_mut(&mut self.types[id.index()])
     }
 
     #[inline]
@@ -551,7 +556,7 @@ impl TypeRegistry {
 
     #[inline]
     pub fn method_mut(&mut self, id: MethodId) -> &mut MethodInfo {
-        &mut self.methods[id.index()]
+        Arc::make_mut(&mut self.methods[id.index()])
     }
 
     #[inline]
@@ -561,7 +566,7 @@ impl TypeRegistry {
 
     #[inline]
     pub fn field_mut(&mut self, id: FieldId) -> &mut FieldInfo {
-        &mut self.fields[id.index()]
+        Arc::make_mut(&mut self.fields[id.index()])
     }
 
     /// Registers a second name for a type already added, without displacing
@@ -607,11 +612,11 @@ impl TypeRegistry {
     }
 
     pub fn iter_types(&self) -> impl Iterator<Item = &RuntimeType> {
-        self.types.iter()
+        self.types.iter().map(|t| &**t)
     }
 
     pub fn iter_methods(&self) -> impl Iterator<Item = &MethodInfo> {
-        self.methods.iter()
+        self.methods.iter().map(|m| &**m)
     }
 
     /// The open definition of a closed *framework* generic such as `List<int>`.

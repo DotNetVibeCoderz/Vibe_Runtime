@@ -70,7 +70,7 @@ fn a_referenced_assembly_is_loaded_from_beside_the_program() {
     // Security and Graphics, and every one has to be found beside it.
     for expected in ["RustNet.Hal", "RustNet.IO", "RustNet.Security", "RustNet.Graphics"] {
         assert!(
-            interp.loader.assemblies().iter().any(|a| a.name == expected),
+            interp.loader.assemblies().any(|a| a.name == expected),
             "{expected} was never loaded"
         );
     }

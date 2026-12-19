@@ -2056,7 +2056,7 @@ fn register_assembly(interp: &mut Interpreter) {
     interp.register_native(key(assembly_type, "GetEntryAssembly()"), |i, _a| {
         // The one with an entry point — not assembly 0, which is RustBCL's
         // synthetic assembly and was the first thing this returned.
-        let id = i.loader.assemblies().iter().find(|a| a.entry_point.is_some()).map(|a| a.id);
+        let id = i.loader.assemblies().find(|a| a.entry_point.is_some()).map(|a| a.id);
         Ok(Some(match id {
             Some(id) => new_assembly(i, "Assembly", id),
             None => Value::Null,
