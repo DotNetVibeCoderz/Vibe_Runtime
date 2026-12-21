@@ -781,6 +781,18 @@ pub fn scalarisation_possible(
 /// not a root, and the array behind it is kept alive by a pin taken for the
 /// duration of the call instead. Reading a descriptor address as a handle
 /// would hand the collector a garbage slot index.
+/// What a compiled method may return: one integer register, or a class
+/// reference as its handle's bits.
+///
+/// A reference result was refused while everything a compiled call allocated
+/// died with the call. It no longer does: the tier turns the returned bits back
+/// into a `Value::Obj` before the interpreter can collect, and inside compiled
+/// code a returned handle sits in a frame a safe point scans (see
+/// `alloc::safepoint`).
+fn returns_ok(sig: &rustclr_metadata::TypeSig) -> bool {
+    integer_shaped(sig) || is_reference_sig(sig)
+}
+
 pub fn is_reference_sig(sig: &rustclr_metadata::TypeSig) -> bool {
     matches!(
         sig.unwrap_modifiers(),
@@ -945,7 +957,7 @@ pub fn shape_might_compile_after_inlining(
     if !body.exception_clauses.is_empty() || info.signature.has_this {
         return false;
     }
-    if !integer_shaped(&info.signature.return_type) && !info.returns_void() {
+    if !returns_ok(&info.signature.return_type) && !info.returns_void() {
         return false;
     }
     // Arrays in either place. `compile` makes the real decision once it can
@@ -1154,11 +1166,12 @@ pub fn newobj_shapes(
     Some(out)
 }
 
-/// The classes one compiled body refers to, numbered as its code numbers them.
+/// The classes compiled code refers to, numbered as the code numbers them.
 ///
-/// Interned rather than looked up globally, because the index is baked into the
-/// emitted instructions and means nothing outside that body.
-#[derive(Default)]
+/// The index is baked into the emitted instructions, and it is the backend's
+/// numbering rather than one body's: a compiled callee allocates through its
+/// caller's sink, so caller and callee must mean the same class by index 3.
+#[derive(Default, Clone)]
 pub struct ShapeTable {
     pub entries: Vec<(rustclr_core::TypeId, usize, rustclr_core::TypeId)>,
 }
@@ -1232,7 +1245,9 @@ pub fn float_shape_possible(
         ok(t) || is_integer_array(t) || is_double_array(t) || is_ref_array(t) || is_reference_sig(t)
     };
     any_float
-        && (ok(&info.signature.return_type) || info.returns_void())
+        && (ok(&info.signature.return_type)
+            || is_reference_sig(&info.signature.return_type)
+            || info.returns_void())
         && info.signature.params.iter().all(slot_ok)
         && body.locals.iter().all(|l| slot_ok(l) || is_integer_byref(l))
 }
@@ -1276,7 +1291,10 @@ pub fn float_shape(
     let slot_ok = |t: &rustclr_metadata::TypeSig| {
         ok(t) || is_integer_array(t) || is_double_array(t) || is_ref_array(t) || is_reference_sig(t)
     };
-    if !ok(&info.signature.return_type) && !info.returns_void() {
+    if !ok(&info.signature.return_type)
+        && !is_reference_sig(&info.signature.return_type)
+        && !info.returns_void()
+    {
         return None;
     }
     if !info.signature.params.iter().all(slot_ok)
@@ -1311,7 +1329,10 @@ pub fn shape_is_compilable_after_inlining(
     if !body.exception_clauses.is_empty() || info.signature.has_this {
         return false;
     }
-    if !integer_shaped(&info.signature.return_type) && !info.returns_void() {
+    if !(integer_shaped(&info.signature.return_type)
+        || (arrays && is_reference_sig(&info.signature.return_type)))
+        && !info.returns_void()
+    {
         return false;
     }
     // An array is fine as a parameter *or* a local. Locals were excluded while

@@ -16,9 +16,18 @@
 //!    never underneath an allocation, so an allocation cannot pull the ground
 //!    out from under the code that asked for it.
 //!
-//! 2. **A compiled method cannot return a reference.** Its return type must be
-//!    an integer or a float, so everything it allocates is unreachable the
-//!    moment the call ends: the sink owns it for the call and drops it after.
+//! 2. **Every compiled frame is described at a safe point.** A compiled method
+//!    may return a reference (since the tree benchmark: `Make` returns the node
+//!    it built), so what it allocates can outlive it -- inside compiled code on
+//!    some caller's evaluation stack, outside it as the `Value::Obj` the tier
+//!    hands the interpreter. Declared reference locals are read precisely, and
+//!    the rest of each frame -- spill slots, outgoing arguments, the
+//!    callee-saved registers it pushed for its caller -- is scanned
+//!    conservatively: a word that is a valid handle is a root, and any word may
+//!    keep one of this call's allocations alive. Retaining an object because an
+//!    integer happens to look like its handle costs memory, never correctness.
+//!    When the outermost call returns, the tier turns its result into a value
+//!    before the interpreter can collect, and the sink lets go of the rest.
 //!
 //! 3. **Allocation is bounded — by pruning, not by refusal.** A `newarr` inside
 //!    a loop was once declined outright, because compiled code never collected
@@ -126,7 +135,11 @@ pub struct ArrayTypes {
     /// Baked into the code as a small index rather than looked up by the
     /// helper, so the helper needs no access to the registry and cannot
     /// disagree with what the compiler decided.
-    pub objects: Vec<(TypeId, usize, TypeId)>,
+    ///
+    /// The numbering belongs to the *backend*, not the method: a compiled
+    /// callee allocates through its caller's sink, so both must agree on what
+    /// index 3 means. Shared (`Arc`) because it is the same for every call.
+    pub objects: Arc<Vec<(TypeId, usize, TypeId)>>,
     /// The starting value of each field of each class in `objects`.
     ///
     /// `ClrObject::new` fills with `Value::Null`, which is right for a
@@ -135,7 +148,7 @@ pub struct ArrayTypes {
     /// see a shape it was not expecting. The interpreter computes these once
     /// per type for the same reason; this is the same values, resolved when the
     /// method was compiled.
-    pub object_fields: Vec<Vec<rustclr_core::Value>>,
+    pub object_fields: Arc<Vec<Vec<rustclr_core::Value>>>,
 }
 
 /// Arrays a compiled method allocated, alive for exactly one call.
@@ -223,6 +236,10 @@ pub struct FrameMap {
     /// allocation that produced it.
     pub array_slots: *const i32,
     pub array_len: usize,
+    /// Bytes below the frame pointer the frame occupies (callee-saved pushes,
+    /// locals, spill slots, outgoing arguments, the record). A safe point
+    /// scans all of them conservatively; zero means "nothing to scan".
+    pub scan_bytes: usize,
 }
 
 // SAFETY: the pointers are into buffers the owning `NativeMethod` keeps alive
@@ -298,7 +315,15 @@ impl<'a> AllocSink<'a> {
     ///
     /// Returns the handles that survived, which are the roots the frame
     /// contributes.
+    ///
+    /// `live` is sorted here: with conservatively scanned frames it can hold
+    /// thousands of words, and a linear search per allocation would turn a
+    /// safe point quadratic.
     pub fn prune(&mut self, live: &[i64]) -> Vec<Handle> {
+        let mut live = live.to_vec();
+        live.sort_unstable();
+        live.dedup();
+        let live = &live[..];
         let mut kept_handles = Vec::new();
         let mut kept_descriptors = Vec::new();
         let mut kept_extents = Vec::new();
@@ -318,9 +343,14 @@ impl<'a> AllocSink<'a> {
             // correctness.
             let data = descriptor[0];
             let inside = |v: &i64| extent > 0 && *v >= data && *v < data + extent;
-            let reachable = live.contains(&address)
-                || live.contains(&(handle.to_bits() as i64))
-                || live.iter().any(inside);
+            let reachable = live.binary_search(&address).is_ok()
+                || live.binary_search(&(handle.to_bits() as i64)).is_ok()
+                || {
+                    // The first live value at or above `data`; inside if it is
+                    // below the end.
+                    let at = live.partition_point(|v| *v < data);
+                    live.get(at).is_some_and(inside)
+                };
             if reachable {
                 survivors.push(handle);
                 kept_handles.push(handle);
@@ -433,13 +463,13 @@ impl Drop for AllocSink<'_> {
     /// Releases every pin this call took.
     ///
     /// The sink lives for exactly one compiled call, so this is where "for the
-    /// duration of the call" is actually enforced. Anything it allocated is
-    /// unreachable once the call returns — a compiled method cannot return a
-    /// reference — and anything it borrowed is the caller's to keep.
+    /// duration of the call" is actually enforced. What it allocated is either
+    /// unreachable or reachable from the result, which the tier hands the
+    /// interpreter before anything can collect; anything it borrowed is the
+    /// caller's to keep.
     fn drop(&mut self) {
-        // Only the borrowed handles were pinned; what this call allocated is
-        // unreachable the moment it returns, because a compiled method cannot
-        // return a reference.
+        // Only the borrowed handles were pinned; nothing this call allocated
+        // was.
         for handle in &self.borrowed {
             self.heap.unpin(*handle);
         }
@@ -583,6 +613,20 @@ pub extern "C" fn safepoint(sink: *mut AllocSink<'_>, record: *const FrameRecord
                     .map(|o| Handle::from_bits(read(*o) as u64))
                     .filter(|h| !h.is_null()),
             );
+        }
+        // Everything else in the frame, conservatively: a handle on the
+        // evaluation stack across a call, an argument in the outgoing array,
+        // a caller's register this frame saved. Each word may keep one of
+        // this call's allocations (prune), and a word that is a valid handle
+        // right now is a root. Validity cannot change before the collection
+        // below: freeing needs this thread parked.
+        for word in 0..map.scan_bytes / 8 {
+            let value = read(-(8 * (word as i32 + 1)));
+            live.push(value);
+            let handle = Handle::from_bits(value as u64);
+            if !handle.is_null() && sink.heap.is_valid(handle) {
+                handles.push(handle);
+            }
         }
         current = frame.parent;
     }

@@ -46,7 +46,15 @@ pub struct JitTier {
     /// into a buffer whose addresses compiled code is still holding.
     scratch_marshalled: Vec<i64>,
     scratch_descriptors: Vec<[i64; 2]>,
+    /// The backend's class numbering and each class's starting field values,
+    /// rebuilt only when a compilation added a class. Shared with every sink.
+    shape_cache: Option<ShapeCache>,
 }
+
+type ShapeCache = (
+    Arc<Vec<(rustclr_core::TypeId, usize, rustclr_core::TypeId)>>,
+    Arc<Vec<Vec<Value>>>,
+);
 
 impl Default for JitTier {
     fn default() -> Self {
@@ -74,7 +82,27 @@ impl JitTier {
             resolved: HashSet::new(),
             scratch_marshalled: Vec::new(),
             scratch_descriptors: Vec::new(),
+            shape_cache: None,
         }
+    }
+
+    /// The class table every sink of this tier allocates from.
+    ///
+    /// One table for the whole tier, because a compiled callee allocates
+    /// through its caller's sink: when each method numbered its own classes, a
+    /// callee building class B through a caller that knew only class A read
+    /// A's slot -- or nothing -- for B.
+    fn shapes(&mut self, loader: &Loader) -> ShapeCache {
+        let entries = self.backend.object_shapes();
+        if let Some(cache) = &self.shape_cache {
+            if cache.0.len() == entries.len() {
+                return cache.clone();
+            }
+        }
+        let fields = entries.iter().map(|(ty, _, _)| loader.default_instance_fields(*ty)).collect();
+        let cache = (Arc::new(entries.to_vec()), Arc::new(fields));
+        self.shape_cache = Some(cache.clone());
+        cache
     }
 
     /// Whether the backend inlines small callees. See [`X64Backend::inline`].
@@ -193,6 +221,8 @@ impl NativeTier for JitTier {
             return None;
         }
 
+        let shapes = self.shapes(loader);
+        let params = &loader.registry.method(method).signature.params;
         let native = self.compiled.get(&method)?;
 
         // An `int[]` argument becomes a two-word descriptor — data pointer and
@@ -218,9 +248,14 @@ impl NativeTier for JitTier {
         // reached from inside the method would sweep the storage the pointer
         // names. They are pinned for the duration of the call instead.
         let mut argument_handles: Vec<rustclr_core::gc::Handle> = Vec::new();
+        // A class-typed parameter is a handle, passed as its bits and pinned
+        // like an array; only an array parameter becomes a descriptor.
+        let is_reference = |i: usize| params.get(i).is_some_and(crate::translate::is_reference_sig);
         for i in 0..native.arg_count {
             if let Value::Obj(handle) = args.get(i)? {
-                descriptors.push(int_array_descriptor(heap, *handle)?);
+                if !is_reference(i) {
+                    descriptors.push(int_array_descriptor(heap, *handle)?);
+                }
                 argument_handles.push(*handle);
             }
         }
@@ -231,6 +266,8 @@ impl NativeTier for JitTier {
         let mut next = 0usize;
         for i in 0..native.arg_count {
             match args.get(i)? {
+                Value::Obj(handle) if is_reference(i) => marshalled.push(handle.to_bits() as i64),
+                Value::Null if is_reference(i) => marshalled.push(0),
                 Value::Obj(_) => {
                     let address = descriptors[next].as_ptr() as i64;
                     next += 1;
@@ -248,10 +285,9 @@ impl NativeTier for JitTier {
         // prologue still dereferences.
         marshalled.push(0);
 
-        // And one past *that* is the allocation context. The sink owns every
-        // array the call allocates and drops them when it returns, which is
-        // sound because a compiled method cannot return a reference — so
-        // nothing it allocated can outlive the call.
+        // And one past *that* is the allocation context. The sink roots what
+        // the call allocates at its safe points and lets go when it returns;
+        // whatever the result reaches is the interpreter's from then on.
         // Only a body that can allocate gets an allocation context. Building
         // one resolves three types by name and searches for three array
         // constructions, and a method that never allocates has no use for the
@@ -269,15 +305,10 @@ impl NativeTier for JitTier {
                 // The classes this body names, in its own numbering. Copied per
                 // call rather than shared, because the indices the emitted code
                 // uses belong to this method and no other.
-                types.objects = native.object_shapes.clone();
-                // The starting field values for each of those classes,
-                // resolved through the loader because that is where a
-                // signature becomes a value.
-                types.object_fields = native
-                    .object_shapes
-                    .iter()
-                    .map(|(ty, _, _)| loader.default_instance_fields(*ty))
-                    .collect();
+                // The tier's numbering, not this method's: callees allocate
+                // through this sink too. See `shapes`.
+                types.objects = shapes.0.clone();
+                types.object_fields = shapes.1.clone();
                 let mut sink = crate::alloc::AllocSink::new(heap.clone(), types);
                 for handle in &argument_handles {
                     sink.borrow(*handle);
@@ -341,8 +372,10 @@ impl NativeTier for JitTier {
         let raw = unsafe { native.call(&marshalled) };
 
         // Read the trap and hand the buffers back before anything can return.
-        // The sink is dropped here too, releasing whatever the call allocated
-        // — nothing it allocated can outlive the call, so nothing is lost.
+        // The sink is dropped here too. A reference result is still only bits
+        // in `raw`; nothing collects before `widen` turns it into a value the
+        // interpreter roots, because collections happen between interpreted
+        // instructions and at safe points, and this thread is at neither.
         let trap = marshalled[native.arg_count];
         let returns_value = native.returns_value;
         // A field access reports through the sink rather than the trap slot: a
@@ -591,10 +624,9 @@ impl JitTier {
                     Some((*kind, array, element))
                 })
                 .collect(),
-            // Filled in per call from the method about to run: the numbering is
-            // that method's own.
-            objects: Vec::new(),
-            object_fields: Vec::new(),
+            // Filled in per call from the tier's shared table.
+            objects: Arc::new(Vec::new()),
+            object_fields: Arc::new(Vec::new()),
         })
     }
 }
@@ -644,6 +676,14 @@ pub(crate) fn widen(return_type: &TypeSig, raw: i64) -> Value {
         TypeSig::R8 => Value::F(f64::from_bits(raw as u64)),
         // `conv.r4` rounds through `f32`; the stack type stays `F`.
         TypeSig::R4 => Value::F(f64::from_bits(raw as u64) as f32 as f64),
+        // A reference comes back as its handle's bits.
+        TypeSig::Class(_) | TypeSig::Object => {
+            if raw == 0 {
+                Value::Null
+            } else {
+                Value::Obj(rustclr_core::gc::Handle::from_bits(raw as u64))
+            }
+        }
         _ => Value::I64(raw),
     }
 }

@@ -1550,6 +1550,7 @@ static partial class Program
         CompressionChecks();
         JitArithmeticChecks();
         JitUnsignedChecks();
+        JitObjectChecks();
         ComparerInterfaceChecks();
         CompilerGapChecks();
         SafePointChecks();

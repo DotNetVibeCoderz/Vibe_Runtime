@@ -469,8 +469,11 @@ fn describe_decline(interp: &Interpreter, method: rustclr_core::MethodId) -> Str
     if info.signature.has_this {
         return "is an instance method".into();
     }
-    if !info.returns_void() && !is_integer_sig(&info.signature.return_type) {
-        return "returns a non-integer type".into();
+    if !info.returns_void()
+        && !is_integer_sig(&info.signature.return_type)
+        && !rustclr_jit::translate::is_reference_sig(&info.signature.return_type)
+    {
+        return "returns a type that is neither a number nor a class reference".into();
     }
     // An `int[]` parameter is accepted — the backend takes arrays that arrive
     // as arguments. This explanation used to test integers only and reported

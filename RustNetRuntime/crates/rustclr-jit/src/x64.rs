@@ -286,6 +286,11 @@ pub struct X64Backend {
     /// optimisation whose output is identical either way is indistinguishable
     /// from one that never ran unless a test can turn it off.
     pub devirtualise: bool,
+    /// Every class compiled code may instantiate, numbered once for all the
+    /// methods this backend compiles. Per-method numbering broke a compiled
+    /// callee that allocated: it allocates through its caller's sink, whose
+    /// table was the caller's.
+    shapes: crate::translate::ShapeTable,
 }
 
 impl Default for X64Backend {
@@ -297,6 +302,7 @@ impl Default for X64Backend {
             scalarise: true,
             objects_scalarised: 0,
             devirtualise: true,
+            shapes: Default::default(),
         }
     }
 }
@@ -304,6 +310,11 @@ impl Default for X64Backend {
 impl X64Backend {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The shared class numbering; see the field.
+    pub fn object_shapes(&self) -> &[(rustclr_core::TypeId, usize, rustclr_core::TypeId)] {
+        &self.shapes.entries
     }
 
     /// Compiles a method and maps it executable.
@@ -496,7 +507,9 @@ impl Compiler for X64Backend {
             ));
         };
         let polls = !safepoints.is_empty();
-        let mut shapes = crate::translate::ShapeTable::default();
+        // Interned into a copy that is kept only if the method compiles, so a
+        // declined method leaves no numbering behind.
+        let mut shapes = self.shapes.clone();
         let Some(newarr_kinds) =
             crate::translate::newarr_kinds(loader, assembly, &instructions, &mut shapes, polls)
         else {
@@ -567,7 +580,7 @@ impl Compiler for X64Backend {
         } else {
             Default::default()
         };
-        let object_shapes = shapes.entries;
+        let object_shapes = shapes.entries.clone();
 
         // The slots a collection reaching into this frame must read. Declared
         // types decide it; nothing is inferred.
@@ -640,11 +653,14 @@ impl Compiler for X64Backend {
         // move what it points at, so the addresses stay good.
         let reference_slots = if polls { reference_slots } else { Vec::new() };
         let array_slots = if polls { array_slots } else { Vec::new() };
-        let frame_map = Box::new(crate::alloc::FrameMap {
+        let mut frame_map = Box::new(crate::alloc::FrameMap {
             reference_slots: reference_slots.as_ptr(),
             reference_len: reference_slots.len(),
             array_slots: array_slots.as_ptr(),
             array_len: array_slots.len(),
+            // Known once the prologue is emitted; written below. The box's
+            // address, which the code bakes in, does not change.
+            scan_bytes: 0,
         });
         let frame_map_address = frame_map.as_ref() as *const crate::alloc::FrameMap as i64;
 
@@ -680,7 +696,7 @@ impl Compiler for X64Backend {
         // spill slots land beyond its own end — over the outgoing argument
         // array and the frame record, which is a jump to a wild address rather
         // than a wrong answer.
-        let bytes = emit(
+        let (bytes, frame_bytes) = emit(
             &instructions,
             &analysis,
             locals,
@@ -697,6 +713,8 @@ impl Compiler for X64Backend {
                 reference_pinnables.clone()
             },
         )?;
+        frame_map.scan_bytes = (SAVED_BYTES + frame_bytes) as usize;
+        self.shapes = shapes;
         self.methods_compiled += 1;
         self.bytes_emitted += bytes.len();
         Ok(CompiledCode {
@@ -2394,7 +2412,7 @@ fn emit(
     frame_map: i64,
     widest_callee: usize,
     reference_slots: &[Pinnable],
-) -> Result<Vec<u8>, CompileError> {
+) -> Result<(Vec<u8>, i32), CompileError> {
     let mut e = X64Emitter::new(trap_slot);
     e.frame_map = frame_map;
     e.widest_callee = widest_callee;
@@ -2410,7 +2428,8 @@ fn emit(
         returns_value,
         plan,
     )?;
-    e.finish()
+    let frame = e.frame;
+    Ok((e.finish()?, frame))
 }
 
 #[cfg(test)]
@@ -2486,7 +2505,8 @@ mod machine_tests {
             0,
             &[],
         )
-        .expect("emit");
+        .expect("emit")
+        .0;
         let page = CodePage::commit(&code).expect("commit");
         // Arguments, then the trap slot and the six context words the tier
         // supplies. All zero: no allocation context, no safe point, no parent.

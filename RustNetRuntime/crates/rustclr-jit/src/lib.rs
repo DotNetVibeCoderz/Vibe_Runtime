@@ -38,6 +38,7 @@ pub(crate) mod prelude {
         collections::{BTreeMap, BTreeSet},
         format,
         string::{String, ToString},
+        sync::Arc,
         vec,
         vec::Vec,
     };

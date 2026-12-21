@@ -469,7 +469,7 @@ locals are then in a state nothing has reasoned about.
 **What happens:** the x86-64 backend takes a good deal now — `int`, `uint`,
 `long`, `ulong` and `double` arithmetic, element access to arrays of every
 integer element and `double[]`, `ref` locals into array elements, allocation of
-both arrays and objects, field access, guarded devirtualisation, recursion, and
+both arrays and objects, methods that *return* an object, field access, guarded devirtualisation, recursion, and
 calls between compiled methods. Every benchmark row in this repository compiles
 or is native.
 
@@ -549,6 +549,26 @@ value alone; `conv.i1/u1/i2/u2` narrow with a shift pair or a mask. Both rules
 need the operand width, and an operand `widths` could not follow declines the
 method instead of guessing. The AArch64 and RISC-V backends take the scalar
 part (`udiv`, `divu`/`remu`); their arrays are still declined.
+
+**A method may return an object** — `static Node Make(int d)` building a tree
+compiles, and so does the loop calling it. The tier turns the returned handle
+bits back into an object reference before the interpreter can collect. Inside
+compiled code a returned object can sit somewhere no declared local names: on
+the evaluation stack of `new Node { L = Make(d - 1), R = Make(d - 1) }` while
+the second call runs, or in a callee's argument array. So a safe point now
+describes every compiled frame in two ways: declared reference locals
+precisely, and the rest of the frame — spill slots, outgoing arguments, the
+callee-saved registers it pushed for its caller — **conservatively**. A word that
+is a valid handle at that moment is a root, and any word keeps the call's own
+allocations alive. An integer that happens to look like a handle only delays
+that object's collection. The Conformance check that holds an object on a
+compiled stack while the callee collects fails without the scan, which is how
+the scan is known to be needed.
+
+Classes compiled code allocates are numbered once per tier rather than per
+method: a compiled callee allocates through its caller's sink, and with
+per-method numbers a callee building a class its caller never named read the
+wrong entry.
 
 **One compiled method can call another.** The call is indirect, through a table
 of entry addresses the runtime fills in before the caller first runs. It has to
