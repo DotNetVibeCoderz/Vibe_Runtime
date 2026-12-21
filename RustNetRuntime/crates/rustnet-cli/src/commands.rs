@@ -1299,8 +1299,8 @@ Collections and LINQ");
 
 /// Whether the backend takes an array of this type in a slot.
 fn is_supported_array(sig: &rustclr_core::metadata::TypeSig) -> bool {
-    rustclr_jit::translate::is_int_array(sig)
-        || rustclr_jit::translate::is_bool_array(sig)
+    rustclr_jit::translate::is_integer_array(sig)
+        || rustclr_jit::translate::is_integer_byref(sig)
         || rustclr_jit::translate::is_double_array(sig)
 }
 

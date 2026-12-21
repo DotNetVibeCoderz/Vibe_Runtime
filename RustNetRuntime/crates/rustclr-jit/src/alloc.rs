@@ -52,6 +52,61 @@ pub const ELEMENT_U1: i64 = 2;
 /// generation check rather than reading freed memory.
 pub const ELEMENT_REF: i64 = 3;
 
+/// The other integer elements, negative so they never collide with
+/// `ELEMENT_REF + class index`.
+pub const ELEMENT_SBYTE: i64 = -1;
+pub const ELEMENT_BYTE: i64 = -2;
+pub const ELEMENT_INT16: i64 = -3;
+pub const ELEMENT_UINT16: i64 = -4;
+pub const ELEMENT_CHAR: i64 = -5;
+pub const ELEMENT_UINT32: i64 = -6;
+pub const ELEMENT_INT64: i64 = -7;
+pub const ELEMENT_UINT64: i64 = -8;
+
+/// The kind `newarr` passes for an element type among the negative ones, with
+/// the element type's full name for resolving it.
+pub(crate) const EXTRA_ELEMENTS: [(i64, rustclr_core::Primitive); 8] = [
+    (ELEMENT_SBYTE, rustclr_core::Primitive::SByte),
+    (ELEMENT_BYTE, rustclr_core::Primitive::Byte),
+    (ELEMENT_INT16, rustclr_core::Primitive::Int16),
+    (ELEMENT_UINT16, rustclr_core::Primitive::UInt16),
+    (ELEMENT_CHAR, rustclr_core::Primitive::Char),
+    (ELEMENT_UINT32, rustclr_core::Primitive::UInt32),
+    (ELEMENT_INT64, rustclr_core::Primitive::Int64),
+    (ELEMENT_UINT64, rustclr_core::Primitive::UInt64),
+];
+
+/// The allocation kind for an integer primitive other than `int` and `bool`.
+pub fn element_kind_of(primitive: rustclr_core::Primitive) -> Option<i64> {
+    EXTRA_ELEMENTS.iter().find(|(_, p)| *p == primitive).map(|(k, _)| *k)
+}
+
+/// The `{ data pointer, length }` descriptor of flat storage compiled code can
+/// address: every integer width, `double`, and references.
+///
+/// `None` for `float` and boxed values, whose elements are not something any
+/// compiled access reads. Shared by the sink and the tier, so an array that
+/// arrives as an argument and one allocated in compiled code look the same.
+pub fn storage_descriptor(storage: &ArrayStorage) -> Option<[i64; 2]> {
+    fn of<T>(v: &[T]) -> Option<[i64; 2]> {
+        Some([v.as_ptr() as i64, v.len() as i64])
+    }
+    match storage {
+        ArrayStorage::Bool(v) => of(v),
+        ArrayStorage::I8(v) => of(v),
+        ArrayStorage::U8(v) => of(v),
+        ArrayStorage::I16(v) => of(v),
+        ArrayStorage::U16(v) | ArrayStorage::Char(v) => of(v),
+        ArrayStorage::I32(v) => of(v),
+        ArrayStorage::U32(v) => of(v),
+        ArrayStorage::I64(v) => of(v),
+        ArrayStorage::U64(v) => of(v),
+        ArrayStorage::F64(v) => of(v),
+        // `Handle` is `repr(transparent)` over `u64`.
+        ArrayStorage::Refs(v) => of(v),
+        ArrayStorage::F32(_) | ArrayStorage::Values(_) => None,
+    }
+}
 /// The array types a compiled method may allocate, resolved once per call.
 #[derive(Clone)]
 pub struct ArrayTypes {
@@ -61,6 +116,9 @@ pub struct ArrayTypes {
     pub double_element: TypeId,
     pub bool_array: TypeId,
     pub bool_element: TypeId,
+    /// `(kind, array type, element type)` for the kinds in [`EXTRA_ELEMENTS`]
+    /// this runtime has types for.
+    pub extra: Vec<(i64, TypeId, TypeId)>,
     /// Classes this method may instantiate, in the order the emitter numbered
     /// them: the type, its instance-field count, and the array type for a
     /// `T[]` of it.
@@ -102,6 +160,9 @@ pub struct AllocSink<'a> {
     allocated: Vec<Handle>,
     /// Descriptors, each at a stable address.
     descriptors: Vec<Box<[i64; 2]>>,
+    /// Bytes of storage behind each descriptor, index-aligned with it: an
+    /// `ldelema` address anywhere inside keeps the array alive.
+    extents: Vec<i64>,
     /// Handles pinned on this call's behalf that the sink did not allocate —
     /// the array arguments the tier marshalled.
     borrowed: Vec<Handle>,
@@ -194,6 +255,7 @@ impl<'a> AllocSink<'a> {
             types,
             allocated: Vec::new(),
             descriptors: Vec::new(),
+            extents: Vec::new(),
             borrowed: Vec::new(),
             fault: 0,
             collect_wanted: Box::new(0),
@@ -239,21 +301,36 @@ impl<'a> AllocSink<'a> {
     pub fn prune(&mut self, live: &[i64]) -> Vec<Handle> {
         let mut kept_handles = Vec::new();
         let mut kept_descriptors = Vec::new();
+        let mut kept_extents = Vec::new();
         let mut survivors = Vec::new();
-        for (handle, descriptor) in
-            core::mem::take(&mut self.allocated).into_iter().zip(core::mem::take(&mut self.descriptors))
+        let extents = core::mem::take(&mut self.extents);
+        for ((handle, descriptor), extent) in core::mem::take(&mut self.allocated)
+            .into_iter()
+            .zip(core::mem::take(&mut self.descriptors))
+            .zip(extents)
         {
             let address = descriptor.as_ref().as_ptr() as i64;
-            let reachable =
-                live.contains(&address) || live.contains(&(handle.to_bits() as i64));
+            // An element address (`ldelema`, held in a `ref` local) points
+            // *into* the storage rather than at the descriptor, and is as much
+            // a reference to the array as the descriptor is. Conservative on
+            // purpose: a value that merely happens to fall inside keeps an
+            // array alive for one more loop trip, which costs memory, never
+            // correctness.
+            let data = descriptor[0];
+            let inside = |v: &i64| extent > 0 && *v >= data && *v < data + extent;
+            let reachable = live.contains(&address)
+                || live.contains(&(handle.to_bits() as i64))
+                || live.iter().any(inside);
             if reachable {
                 survivors.push(handle);
                 kept_handles.push(handle);
                 kept_descriptors.push(descriptor);
+                kept_extents.push(extent);
             }
         }
         self.allocated = kept_handles;
         self.descriptors = kept_descriptors;
+        self.extents = kept_extents;
         survivors.extend(self.borrowed.iter().copied());
         survivors
     }
@@ -277,9 +354,10 @@ impl<'a> AllocSink<'a> {
             .heap
             .try_alloc(rustclr_core::ClrObject { type_id, fields, monitor: None })?;
         self.allocated.push(handle);
-        // An object has no descriptor, but the two lists stay index-aligned so
+        // An object has no descriptor, but the lists stay index-aligned so
         // pruning can walk them together.
         self.descriptors.push(Box::new([0, 0]));
+        self.extents.push(0);
         self.note_pressure();
         Some(handle.to_bits() as i64)
     }
@@ -301,6 +379,11 @@ impl<'a> AllocSink<'a> {
                 self.types.bool_element,
                 ArrayStorage::Bool(vec![false; length]),
             ),
+            k if k < 0 => {
+                let (_, array, element) = *self.types.extra.iter().find(|(e, _, _)| *e == k)?;
+                let primitive = EXTRA_ELEMENTS.iter().find(|(e, _)| *e == k)?.1;
+                (array, element, ArrayStorage::zeroed(Some(primitive), false, length))
+            }
             // A reference array. `kind` above `ELEMENT_REF` names which class
             // the elements are, by the same index `alloc_object` takes.
             k if k >= ELEMENT_REF => {
@@ -319,27 +402,28 @@ impl<'a> AllocSink<'a> {
             storage,
             dimensions: vec![length as u32],
         })?;
-        self.allocated.push(handle);
 
-        // The descriptor compiled code reads: data pointer, then length.
-        let descriptor = self
+        // The descriptor compiled code reads, and how many bytes it spans.
+        // `Vec<bool>` is one byte per element with the layout a byte buffer
+        // has, which is exactly what compiled code reads.
+        let (descriptor, extent) = self
             .heap
-            .with::<ClrArray, _>(handle, |array| match &array.storage {
-                ArrayStorage::I32(v) => [v.as_ptr() as i64, v.len() as i64],
-                ArrayStorage::F64(v) => [v.as_ptr() as i64, v.len() as i64],
-                // `Vec<bool>` is one byte per element with the same layout a
-                // byte buffer has, which is exactly what compiled code reads.
-                ArrayStorage::Bool(v) => [v.as_ptr() as i64, v.len() as i64],
-                // `Handle` is `repr(transparent)` over `u64`, so this buffer is
-                // exactly a run of 64-bit tokens — which is what compiled code
-                // reads and writes.
-                ArrayStorage::Refs(v) => [v.as_ptr() as i64, v.len() as i64],
-                _ => [0, 0],
-            })?;
+            .with::<ClrArray, _>(handle, |array| {
+                let width = array.storage.element_width().unwrap_or(8) as i64;
+                storage_descriptor(&array.storage).map(|d| (d, d[1] * width))
+            })
+            .flatten()
+            .unwrap_or(([0, 0], 0));
+        // An empty `Vec` has a dangling but non-null pointer, so zero here
+        // means the storage kind is one compiled code cannot address.
+        // Pushed only now, so the three lists stay index-aligned when this
+        // refuses: the unrooted array is simply garbage.
         if descriptor[0] == 0 {
             return None;
         }
+        self.allocated.push(handle);
         self.descriptors.push(Box::new(descriptor));
+        self.extents.push(extent);
         self.note_pressure();
         Some(self.descriptors.last()?.as_ref().as_ptr() as i64)
     }

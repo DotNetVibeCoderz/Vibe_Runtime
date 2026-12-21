@@ -466,9 +466,10 @@ locals are then in a state nothing has reasoned about.
 
 ## What the native code generator takes
 
-**What happens:** the x86-64 backend takes a good deal now — `int` and `double`
-arithmetic, `int[]`/`double[]`/`bool[]` element access, allocation of both
-arrays and objects, field access, guarded devirtualisation, recursion, and
+**What happens:** the x86-64 backend takes a good deal now — `int`, `uint`,
+`long`, `ulong` and `double` arithmetic, element access to arrays of every
+integer element and `double[]`, `ref` locals into array elements, allocation of
+both arrays and objects, field access, guarded devirtualisation, recursion, and
 calls between compiled methods. Every benchmark row in this repository compiles
 or is native.
 
@@ -519,11 +520,35 @@ The `inlined` benchmark is the same arithmetic factored into small helpers:
 1629 ms interpreted, 400 ms compiled, **4.1×** — of which **2.9× is the inliner
 alone**, since with `--no-inline` the same run takes 1148 ms.
 
-**Arrays compile**, as a parameter or as a local. An `int[]`, `double[]` or
-`bool[]` is handed to compiled code as a two-word descriptor — a data pointer
-and a length — so `a[i]` becomes a bounds check and a scaled-index load rather
-than a handle lookup. The `arrays` benchmark runs **89.8× faster** compiled than
-interpreted, the largest gap in the suite.
+**Arrays compile**, as a parameter or as a local. An array of `bool`, `char`,
+`sbyte`, `byte`, `short`, `ushort`, `int`, `uint`, `long`, `ulong` or `double`
+is handed to compiled code as a two-word descriptor — a data pointer and a
+length — so `a[i]` becomes a bounds check and a scaled-index load rather than a
+handle lookup. The *opcode* says how wide an element is and how it extends
+(`ldelem.i1` sign-extends a byte, `ldelem.u1` zero-extends it), so one
+descriptor shape serves every width. The `arrays` benchmark runs **89.8×
+faster** compiled than interpreted, the largest gap in the suite.
+
+**`ldelema` compiles too** — what Roslyn emits for a tuple swap
+`(a[i], a[j]) = (a[j], a[i])` and for `a[i] += x`. The element's address is
+bounds-checked like a load and held in a `ref` local as a raw pointer into the
+array's storage, which this collector never moves. A safe point treats any
+value that falls inside an allocation's storage as a reference to it, so the
+array stays alive while only the `ref` holds it (conservative: a number that
+merely happens to look like such an address keeps an array one loop trip
+longer). A `ref` *parameter* is still declined — an interpreted caller's
+managed pointer is not an address.
+
+**Unsigned arithmetic compiles.** A `uint` is held sign-extended like every
+`int32` in compiled code, which already makes unsigned compares, `>>>` and
+wrapping arithmetic right. The operations that see the difference are the ones
+handled specially: `div.un`/`rem.un` zero-extend `uint` operands, divide as
+64-bit unsigned and narrow back (a zero divisor throws
+`DivideByZeroException`); `conv.u8` zero-extends an `int32` and leaves a 64-bit
+value alone; `conv.i1/u1/i2/u2` narrow with a shift pair or a mask. Both rules
+need the operand width, and an operand `widths` could not follow declines the
+method instead of guessing. The AArch64 and RISC-V backends take the scalar
+part (`udiv`, `divu`/`remu`); their arrays are still declined.
 
 **One compiled method can call another.** The call is indirect, through a table
 of entry addresses the runtime fills in before the caller first runs. It has to

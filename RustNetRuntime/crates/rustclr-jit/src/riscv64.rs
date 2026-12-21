@@ -426,6 +426,8 @@ impl Backend for RiscVEmitter {
             BinOp::Shl => (0, 0b001),
             BinOp::Shr => (0x20, 0b101),
             BinOp::ShrUn => (0, 0b101),
+            BinOp::DivUn => (1, 0b101),
+            BinOp::RemUn => (1, 0b111),
         };
         self.asm.word(r_type(funct7, m, n, funct3, d, 0x33));
     }
@@ -444,6 +446,13 @@ impl Backend for RiscVEmitter {
 
     fn call_self(&mut self, dst: u8) {
         self.call_through(dst, self.trap_slot, None);
+    }
+
+    fn check_divisor_nonzero(&mut self, rhs: u8) {
+        // `divu` by zero answers all ones; .NET throws.
+        let nonzero = self.forward_bne(rhs as u32, ZERO);
+        self.trap_and_leave(crate::translate::TRAP_DIVIDE_BY_ZERO);
+        self.land(nonzero);
     }
 
     fn check_divisor(&mut self, lhs: u8, rhs: u8, int32: bool) {

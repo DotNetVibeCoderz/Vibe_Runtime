@@ -41,6 +41,39 @@ pub enum BinOp {
     Shr,
     /// Logical right shift.
     ShrUn,
+    /// Unsigned 64-bit division. The walk zero-extends `uint` operands first
+    /// and narrows the result back, so a backend only ever divides 64 bits.
+    DivUn,
+    /// Unsigned 64-bit remainder, under the same rule as [`BinOp::DivUn`].
+    RemUn,
+}
+
+/// The element width and extension of an array or pointer access.
+///
+/// The opcode names it, not the array: `ldelem.u1` reads one byte and
+/// zero-extends whatever the array was declared as, which is how the CLR
+/// itself treats it. A `uint` is read as [`Elem::I4`] -- the evaluation stack
+/// holds an `int32`, and compiled code keeps every `int32` sign-extended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Elem {
+    I1,
+    U1,
+    I2,
+    U2,
+    I4,
+    I8,
+}
+
+impl Elem {
+    /// Bytes per element.
+    pub fn width(self) -> u8 {
+        match self {
+            Elem::I1 | Elem::U1 => 1,
+            Elem::I2 | Elem::U2 => 2,
+            Elem::I4 => 4,
+            Elem::I8 => 8,
+        }
+    }
 }
 
 /// A one-operand integer operation.
@@ -261,6 +294,53 @@ pub trait Backend {
         unreachable!("this backend declines array access");
     }
 
+    /// `dst = descriptor.data[index]` for any integer element, bounds-checked
+    /// and extended to 64 bits as `elem` says.
+    ///
+    /// The default reaches the per-width operations above, which is all a
+    /// backend without the wider set ever needed.
+    fn array_load(&mut self, dst: u8, descriptor: u8, index: u8, elem: Elem) {
+        match elem {
+            Elem::I4 => self.array_load_i32(dst, descriptor, index),
+            Elem::U1 => self.array_load_u8(dst, descriptor, index),
+            Elem::I8 => self.array_load_f64(dst, descriptor, index),
+            _ => unreachable!("this backend declines {elem:?} array elements"),
+        }
+    }
+
+    /// `descriptor.data[index] = value`, storing the low `elem.width()` bytes.
+    fn array_store(&mut self, descriptor: u8, index: u8, value: u8, elem: Elem) {
+        match elem {
+            Elem::I4 => self.array_store_i32(descriptor, index, value),
+            Elem::I1 | Elem::U1 => self.array_store_u8(descriptor, index, value),
+            Elem::I8 => self.array_store_f64(descriptor, index, value),
+            _ => unreachable!("this backend declines {elem:?} array elements"),
+        }
+    }
+
+    /// `dst = &descriptor.data[index]`, bounds-checked: `ldelema`.
+    ///
+    /// The address points into the array's storage, which this collector
+    /// never moves. What keeps the array *alive* while the address is held is
+    /// the safe point, which treats an address inside an allocation as a
+    /// reference to it -- see `AllocSink::prune`.
+    fn array_address(&mut self, dst: u8, descriptor: u8, index: u8, width: u8) {
+        let _ = (dst, descriptor, index, width);
+        unreachable!("this backend declines element addresses");
+    }
+
+    /// `dst = *address`, extended as `elem` says: `ldind.*`.
+    fn load_indirect(&mut self, dst: u8, address: u8, elem: Elem) {
+        let _ = (dst, address, elem);
+        unreachable!("this backend declines indirect loads");
+    }
+
+    /// `*address = value`, the low `elem.width()` bytes: `stind.*`.
+    fn store_indirect(&mut self, address: u8, value: u8, elem: Elem) {
+        let _ = (address, value, elem);
+        unreachable!("this backend declines indirect stores");
+    }
+
     /// `dst = receiver.field[slot]`, converted according to `kind`.
     ///
     /// A call rather than a load: the heap's value representation is not part
@@ -295,6 +375,13 @@ pub trait Backend {
     /// `rhs` unchanged. May use temp 2.
     fn check_divisor(&mut self, _lhs: u8, _rhs: u8, _int32: bool) {
         unreachable!("this backend declines division");
+    }
+
+    /// Before a `div.un`/`rem.un`: a zero divisor raises
+    /// `DivideByZeroException`. Unsigned division cannot overflow, so this is
+    /// the first half of [`Self::check_divisor`] only. Leaves `rhs` unchanged.
+    fn check_divisor_nonzero(&mut self, _rhs: u8) {
+        unreachable!("this backend declines unsigned division");
     }
 
     /// Whether this backend can call itself recursively.
@@ -389,10 +476,65 @@ pub fn is_array_op(op: Op) -> bool {
             | Op::StelemR8
             | Op::LdelemU1
             | Op::StelemI1
+            | Op::LdelemI1
+            | Op::LdelemI2
+            | Op::LdelemU2
+            | Op::LdelemU4
+            | Op::LdelemI8
+            | Op::StelemI2
+            | Op::StelemI8
+            | Op::Ldelema
+            | Op::LdindI1
+            | Op::LdindU1
+            | Op::LdindI2
+            | Op::LdindU2
+            | Op::LdindI4
+            | Op::LdindU4
+            | Op::LdindI8
+            | Op::StindI1
+            | Op::StindI2
+            | Op::StindI4
+            | Op::StindI8
             | Op::Newarr
             | Op::LdelemRef
             | Op::StelemRef
     )
+}
+
+/// The element access an array or pointer opcode performs.
+///
+/// `None` for an opcode that is not one. `ldelem.u4` and `ldind.u4` read as
+/// [`Elem::I4`]: the result is an `int32` either way, and compiled code holds
+/// every `int32` sign-extended.
+pub fn element_of(op: Op) -> Option<Elem> {
+    Some(match op {
+        Op::LdelemI1 | Op::LdindI1 => Elem::I1,
+        Op::LdelemU1 | Op::LdindU1 | Op::StelemI1 | Op::StindI1 => Elem::U1,
+        Op::LdelemI2 | Op::LdindI2 => Elem::I2,
+        Op::LdelemU2 | Op::LdindU2 | Op::StelemI2 | Op::StindI2 => Elem::U2,
+        Op::LdelemI4 | Op::LdelemU4 | Op::LdindI4 | Op::LdindU4 | Op::StelemI4 | Op::StindI4 => {
+            Elem::I4
+        }
+        Op::LdelemI8 | Op::LdindI8 | Op::StelemI8 | Op::StindI8 => Elem::I8,
+        _ => return None,
+    })
+}
+
+/// Bytes per element of a primitive the backend can address, by its type.
+///
+/// What `ldelema` needs: the token names the element type, and the address is
+/// `data + index * width`. `None` for anything else -- a struct, a reference,
+/// a float -- whose element address would lead somewhere compiled code has no
+/// operations for.
+pub fn primitive_width(primitive: rustclr_core::Primitive) -> Option<u8> {
+    use rustclr_core::Primitive as P;
+    Some(match primitive {
+        P::Boolean | P::SByte | P::Byte => 1,
+        P::Int16 | P::UInt16 | P::Char => 2,
+        P::Int32 | P::UInt32 => 4,
+        P::Int64 | P::UInt64 => 8,
+        _ => return None,
+    })
 }
 
 /// Opcodes that only compile when the backend can create and dispatch on
@@ -552,6 +694,22 @@ pub fn is_supported(op: Op) -> bool {
             | ConvI4
             | ConvI8
             | ConvI
+            // The unsigned side. Every one of them is built from operations
+            // the backends already had -- a mask, a shift pair, a
+            // sign-extension -- except division, which is a new instruction
+            // per architecture. See the walk for the rules, and `widths` for
+            // why `conv.u8` and `div.un` need to know their operand width.
+            | ConvI1
+            | ConvI2
+            | ConvU1
+            | ConvU2
+            | ConvU4
+            | ConvU8
+            | ConvU
+            | ConvOvfI
+            | ConvOvfI8
+            | DivUn
+            | RemUn
             | Ret
     )
 }
@@ -592,7 +750,7 @@ pub fn scalarisation_possible(
     if !integer_shaped(&info.signature.return_type) && !info.returns_void() {
         return false;
     }
-    if !info.signature.params.iter().all(|p| integer_shaped(p) || is_int_array(p)) {
+    if !info.signature.params.iter().all(|p| integer_shaped(p) || is_integer_array(p)) {
         return false;
     }
     // Every local is either something the backend already takes, or a class
@@ -601,9 +759,9 @@ pub fn scalarisation_possible(
     let plausible = |t: &rustclr_metadata::TypeSig| {
         integer_shaped(t)
             || crate::floats::is_float_sig(t)
-            || is_int_array(t)
+            || is_integer_array(t)
+            || is_integer_byref(t)
             || is_double_array(t)
-            || is_bool_array(t)
             || matches!(t.unwrap_modifiers(), rustclr_metadata::TypeSig::Class(_))
     };
     if !body.locals.iter().all(plausible) {
@@ -656,6 +814,32 @@ pub fn is_int_array(sig: &rustclr_metadata::TypeSig) -> bool {
         if matches!(inner.unwrap_modifiers(), rustclr_metadata::TypeSig::I4))
 }
 
+/// Whether a signature is an array of any integer element: `bool`, `char`,
+/// `sbyte`, `byte`, `short`, `ushort`, `int`, `uint`, `long` or `ulong`.
+///
+/// One descriptor shape covers them all -- `{ data pointer, length }` -- and
+/// the element opcode says how wide each element is, so the only thing the
+/// signature has to tell the gate is that its elements are plain integers in
+/// flat storage. `int[]` alone used to pass, and `byte[]`, `uint[]` and
+/// `long[]` sent ordinary loops back to the interpreter.
+pub fn is_integer_array(sig: &rustclr_metadata::TypeSig) -> bool {
+    matches!(sig.unwrap_modifiers(), rustclr_metadata::TypeSig::SzArray(inner)
+        if integer_shaped(inner))
+}
+
+/// Whether a signature is a managed pointer to an integer: `ref int` and the
+/// like, as a *local*.
+///
+/// Roslyn makes one for a tuple swap `(a[i], a[j]) = (a[j], a[i])` and for a
+/// compound assignment to an element, both through `ldelema`. In compiled code
+/// it is a raw address into an array's storage. Never accepted as a parameter:
+/// an interpreted caller's managed pointer is not an address compiled code
+/// could use.
+pub fn is_integer_byref(sig: &rustclr_metadata::TypeSig) -> bool {
+    matches!(sig.unwrap_modifiers(), rustclr_metadata::TypeSig::ByRef(inner)
+        if integer_shaped(inner))
+}
+
 /// Whether a signature is `bool[]`.
 ///
 /// `byte[]` and `sbyte[]` have the same element width and are deliberately
@@ -696,7 +880,7 @@ pub fn shape_is_compilable_with(
         return false;
     }
     let param_ok = |p: &rustclr_metadata::TypeSig| {
-        integer_shaped(p) || (arrays && is_int_array(p))
+        integer_shaped(p) || (arrays && is_integer_array(p))
     };
     if !info.signature.params.iter().all(param_ok) {
         return false;
@@ -768,12 +952,12 @@ pub fn shape_might_compile_after_inlining(
     // see the rewritten body; this only has to avoid rejecting something that
     // would have compiled.
     let slot_ok = |p: &rustclr_metadata::TypeSig| {
-        integer_shaped(p) || is_int_array(p) || is_bool_array(p) || is_ref_array(p) || is_reference_sig(p)
+        integer_shaped(p) || is_integer_array(p) || is_ref_array(p) || is_reference_sig(p)
     };
     if !info.signature.params.iter().all(slot_ok) {
         return false;
     }
-    if !body.locals.iter().all(slot_ok) {
+    if !body.locals.iter().all(|l| slot_ok(l) || is_integer_byref(l)) {
         return false;
     }
     let Ok(instructions) = rustclr_core::opcode::decode_all(&body.il) else { return false };
@@ -914,7 +1098,12 @@ pub fn newarr_kinds(
             Some(rustclr_core::Primitive::Int32) => crate::alloc::ELEMENT_I4,
             Some(rustclr_core::Primitive::Double) => crate::alloc::ELEMENT_R8,
             Some(rustclr_core::Primitive::Boolean) => crate::alloc::ELEMENT_U1,
-            Some(_) => return None,
+            // The other integer elements. Each has storage of its own width,
+            // which the element opcodes read and write directly.
+            Some(p) => match crate::alloc::element_kind_of(p) {
+                Some(kind) => kind,
+                None => return None,
+            },
             // A reference array. Its elements are handles, and the shape table
             // says which class — `ELEMENT_REF` plus that index.
             None => {
@@ -1040,12 +1229,12 @@ pub fn float_shape_possible(
         || info.signature.params.iter().any(is_double_array)
         || body.locals.iter().any(is_double_array);
     let slot_ok = |t: &rustclr_metadata::TypeSig| {
-        ok(t) || is_int_array(t) || is_double_array(t) || is_bool_array(t) || is_ref_array(t) || is_reference_sig(t)
+        ok(t) || is_integer_array(t) || is_double_array(t) || is_ref_array(t) || is_reference_sig(t)
     };
     any_float
         && (ok(&info.signature.return_type) || info.returns_void())
         && info.signature.params.iter().all(slot_ok)
-        && body.locals.iter().all(slot_ok)
+        && body.locals.iter().all(|l| slot_ok(l) || is_integer_byref(l))
 }
 
 /// The float map for a method, when its shape is compilable with floats.
@@ -1085,12 +1274,14 @@ pub fn float_shape(
     // the backend could not emit, and the signature does not say which. Both
     // are descriptor addresses now, so the distinction stopped mattering.
     let slot_ok = |t: &rustclr_metadata::TypeSig| {
-        ok(t) || is_int_array(t) || is_double_array(t) || is_bool_array(t) || is_ref_array(t) || is_reference_sig(t)
+        ok(t) || is_integer_array(t) || is_double_array(t) || is_ref_array(t) || is_reference_sig(t)
     };
     if !ok(&info.signature.return_type) && !info.returns_void() {
         return None;
     }
-    if !info.signature.params.iter().all(slot_ok) || !locals.iter().all(slot_ok) {
+    if !info.signature.params.iter().all(slot_ok)
+        || !locals.iter().all(|l| slot_ok(l) || is_integer_byref(l))
+    {
         return None;
     }
 
@@ -1129,12 +1320,12 @@ pub fn shape_is_compilable_after_inlining(
     // backend could not emit, and the signature does not say which. Both are
     // descriptor addresses now, so the distinction stopped mattering.
     let slot_ok = |p: &rustclr_metadata::TypeSig| {
-        integer_shaped(p) || (arrays && (is_int_array(p) || is_bool_array(p) || is_ref_array(p) || is_reference_sig(p)))
+        integer_shaped(p) || (arrays && (is_integer_array(p) || is_ref_array(p) || is_reference_sig(p)))
     };
     if !info.signature.params.iter().all(slot_ok) {
         return false;
     }
-    if !locals.iter().all(slot_ok) {
+    if !locals.iter().all(|l| slot_ok(l) || (arrays && is_integer_byref(l))) {
         return false;
     }
     // `call` passes here and is checked properly in `compile`, which is the
@@ -1224,6 +1415,28 @@ pub struct Plan {
     /// The integer arithmetic on `int`s, whose results are narrowed back to a
     /// sign-extended 32-bit value; see [`crate::widths`].
     pub widths: crate::widths::Widths,
+    /// Element width for the `ldelema` at each IL offset, from its type token.
+    pub elema_widths: BTreeMap<u32, u8>,
+}
+
+/// The element width of every `ldelema` in a body, or `None` if one of them
+/// names an element type the backend cannot address.
+pub fn elema_widths(
+    loader: &rustclr_core::Loader,
+    assembly: rustclr_core::AssemblyId,
+    instructions: &[Instruction],
+) -> Option<BTreeMap<u32, u8>> {
+    let mut out = BTreeMap::new();
+    for ins in instructions {
+        if ins.op != Op::Ldelema {
+            continue;
+        }
+        let token = ins.operand.as_token()?;
+        let element = loader.resolve_type_token(loader.assembly(assembly), token)?;
+        let width = primitive_width(loader.registry.ty(element).primitive?)?;
+        out.insert(ins.offset, width);
+    }
+    Some(out)
 }
 
 /// [`translate`], told which instructions are floating-point.
@@ -1396,6 +1609,103 @@ fn one<B: Backend>(
                 }
             }
             write_slot(b, depth - 2, t0);
+        }
+
+        // Unsigned division. A backend divides 64-bit unsigned values only, so
+        // a `uint` is zero-extended first and the quotient narrowed back to
+        // the sign-extended `int32` everything else here expects. The width
+        // has to be *known*: dividing a sign-extended `uint` as 64 bits gives
+        // a different answer, so an operand `widths` could not follow
+        // declines the method rather than guessing.
+        DivUn | RemUn => {
+            if floats.is_float_op(ins.offset) {
+                return Err(CompileError::Unsupported("unsigned division of a float".into()));
+            }
+            let int32 = plan.widths.is_int32(ins.offset);
+            if !int32 && !plan.widths.is_int64(ins.offset) {
+                return Err(CompileError::Unsupported(
+                    "an unsigned division whose operand width is not known".into(),
+                ));
+            }
+            read_slot(b, t0, depth - 2);
+            read_slot(b, t1, depth - 1);
+            if int32 {
+                b.load_imm(t2, 0xFFFF_FFFF);
+                b.binop(BinOp::And, t0, t0, t2);
+                b.binop(BinOp::And, t1, t1, t2);
+            }
+            b.check_divisor_nonzero(t1);
+            let op = if ins.op == DivUn { BinOp::DivUn } else { BinOp::RemUn };
+            b.binop(op, t0, t0, t1);
+            if int32 {
+                b.unop(UnOp::SignExtend32, t0, t0);
+            }
+            write_slot(b, depth - 2, t0);
+        }
+
+        // `conv.u8` / `conv.u`: from an `int32` this zero-extends -- `(ulong)x`
+        // of a `uint` -- and from a 64-bit value it changes nothing. The two
+        // are different instructions for the same opcode, so the operand width
+        // must be known here too.
+        ConvU8 | ConvU => {
+            if floats.is_float_op(ins.offset) {
+                return Err(CompileError::Unsupported("an unsigned conversion of a float".into()));
+            }
+            if plan.widths.is_int32(ins.offset) {
+                read_slot(b, t0, depth - 1);
+                b.load_imm(t2, 0xFFFF_FFFF);
+                b.binop(BinOp::And, t0, t0, t2);
+                write_slot(b, depth - 1, t0);
+            } else if !plan.widths.is_int64(ins.offset) {
+                return Err(CompileError::Unsupported(
+                    "an unsigned widening whose operand width is not known".into(),
+                ));
+            }
+        }
+
+        // `conv.u4` leaves the same 32 bits `conv.i4` does; only the overflow
+        // forms tell them apart. From a double it converts through 64 bits,
+        // because `(uint)3e9` is out of range for a 32-bit conversion.
+        ConvU4 => {
+            read_slot(b, t0, depth - 1);
+            if floats.is_float_op(ins.offset) {
+                b.float_to_int(t0, t0, true);
+            }
+            b.unop(UnOp::SignExtend32, t0, t0);
+            write_slot(b, depth - 1, t0);
+        }
+
+        // Narrowing to 8 or 16 bits: a mask for the unsigned forms, a shift
+        // up and an arithmetic shift down for the signed ones. Either way the
+        // result is a valid sign-extended `int32`.
+        ConvI1 | ConvI2 | ConvU1 | ConvU2 => {
+            read_slot(b, t0, depth - 1);
+            if floats.is_float_op(ins.offset) {
+                b.float_to_int(t0, t0, false);
+            }
+            match ins.op {
+                ConvU1 | ConvU2 => {
+                    b.load_imm(t2, if ins.op == ConvU1 { 0xFF } else { 0xFFFF });
+                    b.binop(BinOp::And, t0, t0, t2);
+                }
+                _ => {
+                    let bits = if ins.op == ConvI1 { 56 } else { 48 };
+                    b.load_imm(t1, bits);
+                    b.binop(BinOp::Shl, t0, t0, t1);
+                    b.load_imm(t1, bits);
+                    b.binop(BinOp::Shr, t0, t0, t1);
+                }
+            }
+            write_slot(b, depth - 1, t0);
+        }
+
+        // `conv.ovf.i` / `conv.ovf.i8` of an integer cannot overflow on a
+        // 64-bit machine: an `int32` sign-extends, an `int64` is already one.
+        // Roslyn emits it for an array index of type `long`.
+        ConvOvfI | ConvOvfI8 => {
+            if floats.is_float_op(ins.offset) {
+                return Err(CompileError::Unsupported("a checked conversion of a float".into()));
+            }
         }
 
         Neg | Not | ConvI4 => {
@@ -1582,19 +1892,50 @@ fn one<B: Backend>(
             write_slot(b, depth - 1, t0);
         }
 
-        // `bool[]` element access — one byte, zero-extended on the way in.
-        LdelemU1 => {
+        // Integer element access, every width. The opcode names the width and
+        // the extension; see [`element_of`].
+        LdelemI1 | LdelemU1 | LdelemI2 | LdelemU2 | LdelemI4 | LdelemU4 | LdelemI8 => {
+            let elem = element_of(ins.op).expect("an element load");
             read_slot(b, t0, depth - 2);
             read_slot(b, t1, depth - 1);
-            b.array_load_u8(t0, t0, t1);
+            b.array_load(t0, t0, t1, elem);
             write_slot(b, depth - 2, t0);
         }
 
-        StelemI1 => {
+        StelemI1 | StelemI2 | StelemI4 | StelemI8 => {
+            let elem = element_of(ins.op).expect("an element store");
             read_slot(b, t0, depth - 3);
             read_slot(b, t1, depth - 2);
             read_slot(b, t2, depth - 1);
-            b.array_store_u8(t0, t1, t2);
+            b.array_store(t0, t1, t2, elem);
+        }
+
+        // The address of an element: bounds-checked like a load, and then a
+        // plain pointer for `ldind` / `stind` to go through.
+        Ldelema => {
+            let Some(width) = plan.elema_widths.get(&ins.offset).copied() else {
+                return Err(CompileError::Unsupported(
+                    "ldelema of an element type this backend cannot address".into(),
+                ));
+            };
+            read_slot(b, t0, depth - 2);
+            read_slot(b, t1, depth - 1);
+            b.array_address(t0, t0, t1, width);
+            write_slot(b, depth - 2, t0);
+        }
+
+        LdindI1 | LdindU1 | LdindI2 | LdindU2 | LdindI4 | LdindU4 | LdindI8 => {
+            let elem = element_of(ins.op).expect("an indirect load");
+            read_slot(b, t0, depth - 1);
+            b.load_indirect(t0, t0, elem);
+            write_slot(b, depth - 1, t0);
+        }
+
+        StindI1 | StindI2 | StindI4 | StindI8 => {
+            let elem = element_of(ins.op).expect("an indirect store");
+            read_slot(b, t0, depth - 2);
+            read_slot(b, t1, depth - 1);
+            b.store_indirect(t0, t1, elem);
         }
 
         // `double[]` element access. The index is bounds-checked exactly as the
@@ -1695,20 +2036,6 @@ fn one<B: Backend>(
             read_slot(b, t0, depth - 1);
             b.array_length(t0, t0);
             write_slot(b, depth - 1, t0);
-        }
-
-        LdelemI4 => {
-            read_slot(b, t0, depth - 2);
-            read_slot(b, t1, depth - 1);
-            b.array_load_i32(t0, t0, t1);
-            write_slot(b, depth - 2, t0);
-        }
-
-        StelemI4 => {
-            read_slot(b, t0, depth - 3);
-            read_slot(b, t1, depth - 2);
-            read_slot(b, t2, depth - 1);
-            b.array_store_i32(t0, t1, t2);
         }
 
         Ret => {

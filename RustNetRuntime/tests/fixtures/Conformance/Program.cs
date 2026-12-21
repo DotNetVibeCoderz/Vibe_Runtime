@@ -1549,6 +1549,7 @@ static partial class Program
         EmitMetadataChecks();
         CompressionChecks();
         JitArithmeticChecks();
+        JitUnsignedChecks();
         ComparerInterfaceChecks();
         CompilerGapChecks();
         SafePointChecks();

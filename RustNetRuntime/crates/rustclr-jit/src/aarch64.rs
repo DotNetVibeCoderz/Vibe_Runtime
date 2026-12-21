@@ -413,7 +413,21 @@ impl Backend for Arm64Emitter {
             BinOp::Shl => self.rrr(0x9AC0_2000, d, n, m),
             BinOp::Shr => self.rrr(0x9AC0_2800, d, n, m),
             BinOp::ShrUn => self.rrr(0x9AC0_2400, d, n, m),
+            BinOp::DivUn => self.rrr(0x9AC0_0800, d, n, m),
+            BinOp::RemUn => {
+                // udiv into x11, then msub, as for the signed remainder.
+                let q = X11;
+                self.asm.word(0x9AC0_0800 | (m << 16) | (n << 5) | q);
+                self.asm.word(0x9B00_8000 | (m << 16) | (n << 10) | (q << 5) | d);
+            }
         }
+    }
+
+    fn check_divisor_nonzero(&mut self, rhs: u8) {
+        // `udiv` by zero answers 0; .NET throws.
+        let nonzero = self.forward(0xB500_0000 | rhs as u32); // cbnz rhs
+        self.trap_and_leave(crate::translate::TRAP_DIVIDE_BY_ZERO);
+        self.land(nonzero);
     }
 
     fn supports_self_calls(&self) -> bool {

@@ -197,6 +197,14 @@ pub fn infer(
                 stack.push(Kind::Float);
                 map.any = true;
             }
+            // A checked conversion of a float is not emitted; of an integer it
+            // is a no-op on a 64-bit machine.
+            ConvOvfI | ConvOvfI8 => {
+                if pop(1, &mut stack)?.contains(&Kind::Float) {
+                    return None;
+                }
+                stack.push(Kind::Int);
+            }
             ConvI1 | ConvI2 | ConvI4 | ConvI8 | ConvU1 | ConvU2 | ConvU4 | ConvU8 | ConvI
             | ConvU => {
                 let from = pop(1, &mut stack)?;
@@ -262,13 +270,25 @@ pub fn infer(
             StelemI4 => {
                 pop(3, &mut stack)?;
             }
-            // A `bool[]` element is an integer on the evaluation stack.
-            LdelemU1 => {
+            // Every integer element is an integer on the evaluation stack,
+            // and an element address is a machine word.
+            LdelemU1 | LdelemI1 | LdelemI2 | LdelemU2 | LdelemU4 | LdelemI8 | Ldelema => {
                 pop(2, &mut stack)?;
                 stack.push(Kind::Int);
             }
-            StelemI1 => {
-                pop(3, &mut stack)?;
+            StelemI1 | StelemI2 | StelemI8 => {
+                if pop(3, &mut stack)?[2] == Kind::Float {
+                    return None;
+                }
+            }
+            LdindI1 | LdindU1 | LdindI2 | LdindU2 | LdindI4 | LdindU4 | LdindI8 => {
+                pop(1, &mut stack)?;
+                stack.push(Kind::Int);
+            }
+            StindI1 | StindI2 | StindI4 | StindI8 => {
+                if pop(2, &mut stack)?[1] == Kind::Float {
+                    return None;
+                }
             }
             // A `double[]` element is a double, whatever the array reference
             // itself was — the opcode names the width.

@@ -43,7 +43,7 @@
 #[allow(unused_imports)]
 use crate::prelude::*;
 use crate::codepage::{CodePage, CodePageError};
-use crate::translate::{Backend, BinOp, Cond, UnOp};
+use crate::translate::{Backend, BinOp, Cond, Elem, UnOp};
 use crate::verify::MethodAnalysis;
 use crate::{analyse, CompileError, CompiledCode, Compiler, Tier};
 use rustclr_core::opcode::{decode_all, Instruction};
@@ -505,6 +505,12 @@ impl Compiler for X64Backend {
                     .into(),
             ));
         };
+        let Some(elema_widths) = crate::translate::elema_widths(loader, assembly, &instructions)
+        else {
+            return Err(CompileError::Unsupported(
+                "ldelema of an element type the backend cannot address".into(),
+            ));
+        };
         // Which calls target this method itself, and where the rest go.
         let Some(self_calls) =
             crate::translate::self_calls(loader, assembly, method, &instructions)
@@ -587,9 +593,12 @@ impl Compiler for X64Backend {
             .iter()
             .enumerate()
             .filter(|(_, sig)| {
-                crate::translate::is_int_array(sig)
+                // A `ref int` into an array keeps that array alive the same
+                // way: the sink's prune treats an address inside an
+                // allocation as a reference to it.
+                crate::translate::is_integer_array(sig)
+                    || crate::translate::is_integer_byref(sig)
                     || crate::translate::is_double_array(sig)
-                    || crate::translate::is_bool_array(sig)
                     || crate::translate::is_ref_array(sig)
             })
             .map(|(i, _)| Pinnable::Local(i))
@@ -661,6 +670,7 @@ impl Compiler for X64Backend {
                 all.extend(params.iter().cloned());
                 crate::widths::infer(&instructions, &analysis, &all, &effective_locals)
             },
+            elema_widths,
         };
 
         // The frame is sized from the depth the verifier *measured*, not from
@@ -1132,6 +1142,59 @@ impl Assembler {
         self.byte((0b10 << 6) | ((index & 7) << 3) | (base & 7));
     }
 
+    /// `op reg, [base + index << scale]` for any operand width.
+    ///
+    /// `prefix66` selects 16-bit operands, `w` 64-bit ones, and `force_rex`
+    /// makes a byte operand name the low byte of `reg` rather than `ah`..`bh`.
+    /// The base is never rbp/r13 (mod 00 would then mean disp32): the walk
+    /// only passes its scratch registers, which are rax, rcx and rdx.
+    #[allow(clippy::too_many_arguments)]
+    fn indexed(
+        &mut self,
+        prefix66: bool,
+        w: bool,
+        force_rex: bool,
+        opcode: &[u8],
+        reg: u8,
+        base: u8,
+        index: u8,
+        scale: u8,
+    ) {
+        debug_assert!(base & 7 != 5 && index & 7 != 4, "no rbp/r13 base, no rsp index");
+        if prefix66 {
+            self.byte(0x66);
+        }
+        if force_rex {
+            self.rex_index_forced(w, reg, base, index);
+        } else {
+            self.rex_index(w, reg, base, index);
+        }
+        for b in opcode {
+            self.byte(*b);
+        }
+        self.modrm(0b00, reg, RSP);
+        self.byte((scale << 6) | ((index & 7) << 3) | (base & 7));
+    }
+
+    /// `op reg, [base]` for any operand width, as `disp8 0` so an rbp or r13
+    /// base needs no special case. rsp/r12 would need a SIB and are refused.
+    fn indirect(&mut self, prefix66: bool, w: bool, force_rex: bool, opcode: &[u8], reg: u8, base: u8) {
+        debug_assert!(base & 7 != 4, "no rsp/r12 base");
+        if prefix66 {
+            self.byte(0x66);
+        }
+        if force_rex {
+            self.rex_forced(w, reg, base);
+        } else {
+            self.rex(w, reg, base);
+        }
+        for b in opcode {
+            self.byte(*b);
+        }
+        self.modrm(0b01, reg, base);
+        self.byte(0);
+    }
+
     /// REX for an instruction with a base *and* an index register.
     /// [`Self::rex_index`] that always emits, for a byte-register operand.
     fn rex_index_forced(&mut self, w: bool, reg: u8, base: u8, index: u8) {
@@ -1530,6 +1593,18 @@ impl Backend for X64Emitter {
                 let result = if op == BinOp::Rem { RDX } else { RAX };
                 self.asm.mov_rr(dst, result);
             }
+            BinOp::DivUn | BinOp::RemUn => {
+                debug_assert!(rhs != RAX && rhs != RDX, "div reads rdx:rax");
+                self.asm.mov_rr(RAX, dst);
+                // xor edx, edx -- the high half of an unsigned dividend.
+                self.asm.alu_rr(0x31, RDX, RDX);
+                // div rhs
+                self.asm.rex(true, 0, rhs);
+                self.asm.byte(0xF7);
+                self.asm.modrm(0b11, 6, rhs);
+                let result = if op == BinOp::RemUn { RDX } else { RAX };
+                self.asm.mov_rr(dst, result);
+            }
             BinOp::Shl | BinOp::Shr | BinOp::ShrUn => {
                 // A variable shift takes its count in cl and nowhere else.
                 self.asm.mov_rr(RCX, rhs);
@@ -1543,6 +1618,15 @@ impl Backend for X64Emitter {
                 self.asm.modrm(0b11, extension, dst);
             }
         }
+    }
+
+    fn check_divisor_nonzero(&mut self, rhs: u8) {
+        // `div` by zero raises #DE; trap instead.
+        self.asm.mov_ri(RDX, 0);
+        self.asm.cmp_rr(rhs, RDX);
+        let nonzero = self.asm.jcc_short_forward(CC_NE);
+        self.trap_and_leave(crate::translate::TRAP_DIVIDE_BY_ZERO);
+        self.asm.patch_short(nonzero);
     }
 
     fn check_divisor(&mut self, lhs: u8, rhs: u8, int32: bool) {
@@ -2203,6 +2287,48 @@ impl Backend for X64Emitter {
         self.asm.mov_mem_index_r(descriptor, index, 3, limit);
     }
 
+    fn array_load(&mut self, dst: u8, descriptor: u8, index: u8, elem: Elem) {
+        let limit = if dst == descriptor { RDX } else { dst };
+        self.asm.mov_r_mem(limit, descriptor, 8);
+        self.bounds_check(index, limit);
+        self.asm.mov_r_mem(descriptor, descriptor, 0);
+        let (opcode, scale) = load_encoding(elem);
+        self.asm.indexed(false, true, false, opcode, dst, descriptor, index, scale);
+    }
+
+    fn array_store(&mut self, descriptor: u8, index: u8, value: u8, elem: Elem) {
+        // The same shape as `array_store_i32`: the value waits in the frame
+        // while its register holds the length.
+        self.asm.mov_mem_r(RBP, self.frame_scratch(), value);
+        let limit = value;
+        self.asm.mov_r_mem(limit, descriptor, 8);
+        self.bounds_check(index, limit);
+        self.asm.mov_r_mem(descriptor, descriptor, 0);
+        self.asm.mov_r_mem(limit, RBP, self.frame_scratch());
+        let (p66, w, force, opcode, scale) = store_encoding(elem);
+        self.asm.indexed(p66, w, force, opcode, limit, descriptor, index, scale);
+    }
+
+    fn array_address(&mut self, dst: u8, descriptor: u8, index: u8, width: u8) {
+        let limit = if dst == descriptor { RDX } else { dst };
+        self.asm.mov_r_mem(limit, descriptor, 8);
+        self.bounds_check(index, limit);
+        self.asm.mov_r_mem(descriptor, descriptor, 0);
+        let scale = width.trailing_zeros() as u8;
+        // lea dst, [data + index << scale]
+        self.asm.indexed(false, true, false, &[0x8D], dst, descriptor, index, scale);
+    }
+
+    fn load_indirect(&mut self, dst: u8, address: u8, elem: Elem) {
+        let (opcode, _) = load_encoding(elem);
+        self.asm.indirect(false, true, false, opcode, dst, address);
+    }
+
+    fn store_indirect(&mut self, address: u8, value: u8, elem: Elem) {
+        let (p66, w, force, opcode, _) = store_encoding(elem);
+        self.asm.indirect(p66, w, force, opcode, value, address);
+    }
+
     fn array_store_i32(&mut self, descriptor: u8, index: u8, value: u8) {
         // Every scratch register is live here — descriptor, index and value —
         // so the length is compared against a frame slot rather than a fourth
@@ -2214,6 +2340,30 @@ impl Backend for X64Emitter {
         self.asm.mov_r_mem(descriptor, descriptor, 0);
         self.asm.mov_r_mem(limit, RBP, self.frame_scratch());
         self.asm.mov_mem_index_r32(descriptor, index, limit);
+    }
+}
+
+/// The opcode that loads one element into a 64-bit register, extended as the
+/// element says, and its SIB scale.
+fn load_encoding(elem: Elem) -> (&'static [u8], u8) {
+    match elem {
+        Elem::I1 => (&[0x0F, 0xBE], 0), // movsx r64, byte
+        Elem::U1 => (&[0x0F, 0xB6], 0), // movzx r64, byte
+        Elem::I2 => (&[0x0F, 0xBF], 1), // movsx r64, word
+        Elem::U2 => (&[0x0F, 0xB7], 1), // movzx r64, word
+        Elem::I4 => (&[0x63], 2),       // movsxd r64, dword
+        Elem::I8 => (&[0x8B], 3),       // mov r64, qword
+    }
+}
+
+/// `(0x66 prefix, REX.W, forced REX, opcode, scale)` of the store of one
+/// element's low bytes.
+fn store_encoding(elem: Elem) -> (bool, bool, bool, &'static [u8], u8) {
+    match elem {
+        Elem::I1 | Elem::U1 => (false, false, true, &[0x88], 0),
+        Elem::I2 | Elem::U2 => (true, false, false, &[0x89], 1),
+        Elem::I4 => (false, false, false, &[0x89], 2),
+        Elem::I8 => (false, true, false, &[0x89], 3),
     }
 }
 

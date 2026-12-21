@@ -583,6 +583,14 @@ impl JitTier {
             double_element,
             bool_array: loader.registry.find_sz_array(bool_element).unwrap_or(fallback),
             bool_element,
+            extra: crate::alloc::EXTRA_ELEMENTS
+                .iter()
+                .filter_map(|(kind, primitive)| {
+                    let element = loader.registry.find_type_by_name(primitive.full_name())?;
+                    let array = loader.registry.find_sz_array(element).unwrap_or(fallback);
+                    Some((*kind, array, element))
+                })
+                .collect(),
             // Filled in per call from the method about to run: the numbering is
             // that method's own.
             objects: Vec::new(),
@@ -695,13 +703,12 @@ fn int_array_descriptor(heap: &SharedHeap, handle: Handle) -> Option<[i64; 2]> {
     if handle.is_null() {
         return None;
     }
+    // Every integer width and `double[]` share the descriptor shape; the
+    // compiled code knows how wide an element is because the *opcode* says
+    // so. A reference array is still not marshalled from the interpreter.
     heap.with::<ClrArray, _>(handle, |array| match &array.storage {
-        ArrayStorage::I32(values) => Some([values.as_ptr() as i64, values.len() as i64]),
-        // A `double[]` has the same descriptor shape; the compiled code knows
-        // the element is eight bytes because the *opcode* said so.
-        ArrayStorage::F64(values) => Some([values.as_ptr() as i64, values.len() as i64]),
-        ArrayStorage::Bool(values) => Some([values.as_ptr() as i64, values.len() as i64]),
-        _ => None,
+        ArrayStorage::Refs(_) => None,
+        storage => crate::alloc::storage_descriptor(storage),
     })
     .flatten()
 }
