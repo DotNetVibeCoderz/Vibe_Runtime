@@ -36,11 +36,30 @@ pub fn shape(registry: &rustclr_core::TypeRegistry, method: MethodId) -> bool {
     if !crate::translate::integer_sig(&info.signature.return_type) && !info.returns_void() {
         return false;
     }
-    if !info.signature.params.iter().all(crate::translate::integer_sig) || !body.locals.iter().all(crate::translate::integer_sig) {
+    // An integer array is fine as a parameter or a local: compiled code gets
+    // a `[data, length]` descriptor the tier made. Nothing here allocates one,
+    // so a local can only ever hold an array that came in as an argument.
+    let slot_ok = |t: &rustclr_metadata::TypeSig| crate::translate::integer_sig(t) || crate::translate::is_integer_array(t);
+    if !info.signature.params.iter().all(slot_ok) || !body.locals.iter().all(slot_ok) {
         return false;
     }
     let Ok(instructions) = rustclr_core::opcode::decode_all(&body.il) else { return false };
-    instructions.iter().all(|i| crate::translate::is_supported(i.op) || i.op == rustclr_core::opcode::Op::Call)
+    instructions.iter().all(|i| {
+        crate::translate::is_supported(i.op)
+            || i.op == rustclr_core::opcode::Op::Call
+            || i.op == rustclr_core::opcode::Op::Ldlen
+            || (crate::translate::element_of(i.op).is_some() && is_element_access(i.op))
+    })
+}
+
+/// `ldelem.*` / `stelem.*` of an integer width -- not the `ldind`/`stind`
+/// forms, which need `ldelema`, which this tier does not emit.
+fn is_element_access(op: rustclr_core::opcode::Op) -> bool {
+    use rustclr_core::opcode::Op::*;
+    matches!(
+        op,
+        LdelemI1 | LdelemU1 | LdelemI2 | LdelemU2 | LdelemI4 | LdelemU4 | LdelemI8 | StelemI1 | StelemI2 | StelemI4 | StelemI8
+    )
 }
 
 /// Everything a backend needs to emit `method`: the decoded body, its
@@ -97,6 +116,7 @@ pub(crate) fn prepare(loader: &Loader, method: MethodId) -> Result<Prepared, cra
         arg_count,
         returns_value,
         call_sites: targets.sites,
+        nop_calls: targets.nops,
         call_returns,
         widths,
         ..Default::default()
@@ -272,7 +292,7 @@ impl NativeTier for LeafTier {
     fn try_execute(
         &mut self,
         loader: &Loader,
-        _heap: &SharedHeap,
+        heap: &SharedHeap,
         method: MethodId,
         args: &[Value],
         _mutators: &rustclr_core::gc::safepoint::Mutators,
@@ -309,8 +329,25 @@ impl NativeTier for LeafTier {
             heap_slots = vec![0i64; args.len() + 1];
             &mut heap_slots
         };
+        // An array argument becomes a descriptor, kept alive past the call.
+        // Nothing can collect while compiled code runs here -- this tier has
+        // no safe points, so a collection waits for the call to return -- so
+        // the storage stays where the descriptor says.
+        let mut descriptors: Vec<[i64; 2]> = Vec::new();
+        for a in args {
+            if let rustclr_core::Value::Obj(handle) = a {
+                descriptors.push(crate::tier::int_array_descriptor(heap, *handle)?);
+            }
+        }
+        let mut next = 0;
         for (s, a) in slots.iter_mut().zip(args) {
-            *s = crate::tier::as_i64(a)?;
+            *s = match a {
+                rustclr_core::Value::Obj(_) => {
+                    next += 1;
+                    descriptors[next - 1].as_ptr() as i64
+                }
+                _ => crate::tier::as_i64(a)?,
+            };
         }
         let here = 0u8;
         let limit = (&here as *const u8 as usize).saturating_sub(STACK_BUDGET);
@@ -325,6 +362,12 @@ impl NativeTier for LeafTier {
         let raw = f(slots.as_mut_ptr(), leaf.table.as_ptr(), limit);
         match slots[leaf.arg_count] {
             0 => {}
+            1 => {
+                return Some(Err(rustclr_core::ExecutionError::exception(
+                    rustclr_core::ClrExceptionKind::IndexOutOfRange,
+                    "Index was outside the bounds of the array.",
+                )))
+            }
             crate::translate::TRAP_DIVIDE_BY_ZERO => return Some(Err(crate::tier::divide_by_zero())),
             crate::translate::TRAP_OVERFLOW => return Some(Err(crate::tier::arithmetic_overflow())),
             TRAP_STACK_OVERFLOW => {

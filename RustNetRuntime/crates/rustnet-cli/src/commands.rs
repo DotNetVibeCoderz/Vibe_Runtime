@@ -466,8 +466,8 @@ fn describe_decline(interp: &Interpreter, method: rustclr_core::MethodId) -> Str
     if !body.exception_clauses.is_empty() {
         return "has exception handling".into();
     }
-    if info.signature.has_this {
-        return "is an instance method".into();
+    if !rustclr_jit::translate::receiver_ok(&interp.loader.registry, info) {
+        return "is an instance method of a struct".into();
     }
     if !info.returns_void()
         && !is_integer_sig(&info.signature.return_type)

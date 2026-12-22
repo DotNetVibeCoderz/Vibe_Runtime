@@ -548,7 +548,8 @@ handled specially: `div.un`/`rem.un` zero-extend `uint` operands, divide as
 value alone; `conv.i1/u1/i2/u2` narrow with a shift pair or a mask. Both rules
 need the operand width, and an operand `widths` could not follow declines the
 method instead of guessing. The AArch64 and RISC-V backends take the scalar
-part (`udiv`, `divu`/`remu`); their arrays are still declined.
+part (`udiv`, `divu`/`remu`), and integer arrays a caller passes in (see
+`LeafTier` below).
 
 **A method may return an object** — `static Node Make(int d)` building a tree
 compiles, and so does the loop calling it. The tier turns the returned handle
@@ -598,10 +599,38 @@ Windows default, is less than the interpreter's own 4096-frame budget needs, and
 a program that ran interpreted must not fail compiled. An embedder calling the
 interpreter directly is responsible for the same thing.
 
-What is still refused: an **instance** method as the callee, which this
-convention does not carry a receiver for, and any callee the backend would not
-compile — settled by shape when the caller is compiled, since compiling the
-callee to find out would not terminate when two methods call each other.
+**Instance methods of classes compile** (x86-64). `this` is argument 0, a
+handle like any class-typed argument, so the convention needed nothing new. A
+`call` to an instance method goes through the callee table; a `callvirt` does
+too when only one implementation can answer (the method is not virtual, is
+`sealed`, or its class is), after a null check that raises
+`NullReferenceException`; `newobj` of a class whose constructor does something
+allocates, then calls the constructor with the new object as `this` -- the
+object waits in the first argument's evaluation-stack slot, where a collection
+inside the constructor finds it. A base-constructor call that does nothing
+(`Object::.ctor` ends every chain, and it is not IL) is dropped. Instance
+methods of structs stay interpreted: their `this` is a managed pointer, which
+compiled code has no representation for. So does a truly virtual call whose
+answers are not all constants.
+
+What is still refused: any callee the backend would not compile — settled by
+shape when the caller is compiled, since compiling the callee to find out would
+not terminate when two methods call each other.
+
+**A `double` field declines the method.** A field crosses as one 64-bit word,
+and the float inference (`floats::infer`) does not model `ldfld`/`stfld`. A
+body that read a `double` field therefore went through the *integer* gate, and
+`(int)obj.D` converted the bit pattern: 41.9 became 858993460 (found when
+lambdas -- instance methods of a closure class -- started compiling). Until the
+inference follows fields, such a body runs interpreted. A negative `newarr`
+length raises `OverflowException`, as interpreted; compiled code raised
+`InvalidOperationException` (the allocation helper answers 0 for both).
+
+**Pinned registers are saved at a safe point.** A local the frame keeps in
+R12/R13 is not in the frame, and a local the inliner made for a spliced
+callee's argument is typed `long` even when it holds a handle. The safe point
+stores both registers into two reserved frame words before calling the helper,
+so the conservative scan sees them.
 
 **A field of a heap object is reached by a helper call.** This is the one place
 the design was decided by what could go *wrong* rather than by what would be
@@ -767,7 +796,13 @@ must be identical either way.
 **The AArch64 and RISC-V backends have a tier, `LeafTier`.** Both compile
 integer methods: integer arguments, locals and result, no objects or exception
 clauses, and calls only to static methods of the same shape -- recursion,
-mutual recursion and calls between helpers included. Compiled code is
+mutual recursion and calls between helpers included. Integer arrays may be
+parameters and locals: the tier passes each as the same `[data, length]`
+descriptor x86-64 uses, and `ldlen`, every integer `ldelem`/`stelem` width and
+the bounds check (`IndexOutOfRangeException`) are compiled. Nothing in this
+tier allocates -- `newarr`, `ldelema` and objects are still declined -- and
+because its code has no safe points, no collection can run while it holds an
+array's storage. Compiled code is
 `fn(args, table, stack_limit)`: the argument slots plus a trap slot, a table
 of (code, table) pairs for the callees, and the lowest stack address recursion
 may reach (256 KiB below where the tier entered; past it the code raises

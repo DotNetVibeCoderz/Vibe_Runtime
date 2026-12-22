@@ -29,7 +29,7 @@
 
 #[allow(unused_imports)]
 use crate::prelude::*;
-use crate::translate::{translate, Backend, BinOp, Cond, UnOp};
+use crate::translate::{translate, Backend, BinOp, Cond, Elem, UnOp};
 use crate::verify::MethodAnalysis;
 #[allow(unused_imports)]
 use crate::{analyse, CompileError, CompiledCode, Compiler, Tier};
@@ -45,6 +45,9 @@ const SP: u32 = 2;
 const T0: u32 = 5;
 const T1: u32 = 6;
 const T2: u32 = 7;
+/// More scratch (`t3`, `t4`), used only inside one array access.
+const T3: u32 = 28;
+const T4: u32 = 29;
 const FP: u32 = 8;
 /// The argument pointer, callee-saved so it survives the body.
 const ARGS: u32 = 9;
@@ -263,6 +266,20 @@ impl RiscVEmitter {
         self.asm.word(s_type(offset, rs2, rs1, 0b011, 0x23));
     }
 
+    /// Traps with IndexOutOfRange unless `index` is below the descriptor's
+    /// length (unsigned, so a negative index fails too), then leaves the
+    /// element's address in t3.
+    fn element_address(&mut self, descriptor: u32, index: u32, shift: u32) {
+        self.ld(T3, descriptor, 8);
+        let inside = self.forward_b(0b110, index, T3); // bltu
+        self.trap_and_leave(1);
+        self.land(inside);
+        self.ld(T3, descriptor, 0);
+        // slli t4, index, shift; add t3, t3, t4
+        self.asm.word(i_type(shift as i32, index, 0b001, T4, 0x13));
+        self.asm.word(r_type(0, T4, T3, 0b000, T3, 0x33));
+    }
+
     /// `addi rd, rs1, imm`.
     fn addi(&mut self, rd: u32, rs1: u32, imm: i32) {
         self.asm.word(i_type(imm, rs1, 0b000, rd, 0x13));
@@ -446,6 +463,36 @@ impl Backend for RiscVEmitter {
 
     fn call_self(&mut self, dst: u8) {
         self.call_through(dst, self.trap_slot, None);
+    }
+
+    // Arrays a caller handed in: descriptor `[data, length]`, element width
+    // from the opcode.
+    fn array_length(&mut self, dst: u8, descriptor: u8) {
+        self.ld(dst as u32, descriptor as u32, 8);
+    }
+
+    fn array_load(&mut self, dst: u8, descriptor: u8, index: u8, elem: Elem) {
+        let (shift, funct3) = match elem {
+            Elem::I1 => (0, 0b000), // lb
+            Elem::U1 => (0, 0b100), // lbu
+            Elem::I2 => (1, 0b001), // lh
+            Elem::U2 => (1, 0b101), // lhu
+            Elem::I4 => (2, 0b010), // lw
+            Elem::I8 => (3, 0b011), // ld
+        };
+        self.element_address(descriptor as u32, index as u32, shift);
+        self.asm.word(i_type(0, T3, funct3, dst as u32, 0x03));
+    }
+
+    fn array_store(&mut self, descriptor: u8, index: u8, value: u8, elem: Elem) {
+        let (shift, funct3) = match elem {
+            Elem::I1 | Elem::U1 => (0, 0b000), // sb
+            Elem::I2 | Elem::U2 => (1, 0b001), // sh
+            Elem::I4 => (2, 0b010),            // sw
+            Elem::I8 => (3, 0b011),            // sd
+        };
+        self.element_address(descriptor as u32, index as u32, shift);
+        self.asm.word(s_type(0, value as u32, T3, funct3, 0x23));
     }
 
     fn check_divisor_nonzero(&mut self, rhs: u8) {
@@ -642,6 +689,32 @@ pub fn emit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn last_words(build: impl FnOnce(&mut RiscVEmitter), n: usize) -> Vec<u32> {
+        let mut e = RiscVEmitter::new(0);
+        build(&mut e);
+        let code = e.finish().expect("encodes");
+        code[code.len() - 4 * n..].chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+    }
+
+    /// Checked with llvm-objdump: `slli t4, t1, 3; add t3, t3, t4; ld t0, 0(t3)`
+    /// and the other widths.
+    #[test]
+    fn array_elements_encode_correctly() {
+        let (d, i) = (T2 as u8, T1 as u8);
+        assert_eq!(
+            last_words(|e| e.array_load(T0 as u8, d, i, Elem::I8), 3),
+            vec![0x0033_1e93, 0x01de_0e33, 0x000e_3283]
+        );
+        let loads = [(Elem::I1, 0x000e_0283), (Elem::U1, 0x000e_4283), (Elem::I2, 0x000e_1283), (Elem::U2, 0x000e_5283), (Elem::I4, 0x000e_2283)];
+        for (elem, word) in loads {
+            assert_eq!(last_words(|e| e.array_load(T0 as u8, d, i, elem), 1), vec![word], "{elem:?}");
+        }
+        let stores = [(Elem::U1, 0x007e_0023), (Elem::U2, 0x007e_1023), (Elem::I4, 0x007e_2023), (Elem::I8, 0x007e_3023)];
+        for (elem, word) in stores {
+            assert_eq!(last_words(|e| e.array_store(T0 as u8, i, T2 as u8, elem), 1), vec![word], "{elem:?}");
+        }
+    }
 
     fn word_of(build: impl FnOnce(&mut RiscVEmitter)) -> u32 {
         let mut e = RiscVEmitter::new(0);

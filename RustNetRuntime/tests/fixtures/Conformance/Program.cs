@@ -1551,6 +1551,7 @@ static partial class Program
         JitArithmeticChecks();
         JitUnsignedChecks();
         JitObjectChecks();
+        JitInstanceChecks();
         ComparerInterfaceChecks();
         CompilerGapChecks();
         SafePointChecks();

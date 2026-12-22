@@ -122,7 +122,10 @@ fn could_compile(loader: &Loader, callee: MethodId) -> bool {
     let info = loader.registry.method(callee);
     // A runtime-async callee returns a task to its caller, which only the
     // interpreter's frame knows how to make.
-    if info.signature.has_this || !matches!(info.kind, MethodKind::Il(_)) || info.is_runtime_async() {
+    if !crate::translate::receiver_ok(&loader.registry, info)
+        || !matches!(info.kind, MethodKind::Il(_))
+        || info.is_runtime_async()
+    {
         return false;
     }
     crate::translate::shape_might_compile_after_inlining(&loader.registry, callee)
@@ -565,9 +568,14 @@ impl Compiler for X64Backend {
         let call_table = targets.table;
         let widest_callee = targets.widest;
         // Objects this body creates, and the classes it names to do so.
-        let Some(newobj_shapes) =
-            crate::translate::newobj_shapes(loader, assembly, &instructions, &mut shapes, polls)
-        else {
+        let Some(newobj_shapes) = crate::translate::newobj_shapes_with(
+            loader,
+            assembly,
+            &instructions,
+            &mut shapes,
+            polls,
+            &targets.constructs,
+        ) else {
             return Err(CompileError::Unsupported(
                 "newobj of a class with a real constructor, or inside a loop".into(),
             ));
@@ -584,7 +592,9 @@ impl Compiler for X64Backend {
 
         // The slots a collection reaching into this frame must read. Declared
         // types decide it; nothing is inferred.
-        let params: Vec<rustclr_metadata::TypeSig> = info.signature.params.to_vec();
+        // In argument order, so `this` -- argument 0 of an instance method,
+        // and a class reference -- is counted like any other.
+        let params: Vec<rustclr_metadata::TypeSig> = crate::translate::arg_sigs(info);
         let reference_pinnables: Vec<Pinnable> = params
             .iter()
             .enumerate()
@@ -646,6 +656,15 @@ impl Compiler for X64Backend {
                 "a field whose type this backend cannot carry".into(),
             ));
         };
+        // A `double` field crosses as its bits, and nothing here types what
+        // happens to them next: the float inference does not model `ldfld`,
+        // so a body that reads one went through the *integer* gate, and
+        // `(int)obj.D` truncated the bit pattern (41.9 -> 858993460).
+        if fields.values().any(|(_, kind)| *kind == crate::alloc::FIELD_R8) {
+            return Err(CompileError::Unsupported(
+                "a double field, which the float inference does not follow".into(),
+            ));
+        }
 
         // Built before emitting: the prologue writes a frame record naming
         // this map, so its address has to exist first. Boxed, and the backing
@@ -667,6 +686,9 @@ impl Compiler for X64Backend {
         let plan = crate::translate::Plan {
             fields,
             call_sites: targets.sites,
+            nop_calls: targets.nops,
+            null_checked: targets.null_checked,
+            constructs: targets.constructs,
             call_returns,
             floats,
             newarr_kinds,
@@ -676,16 +698,8 @@ impl Compiler for X64Backend {
             newobj_shapes,
             devirt,
             safepoints,
-            widths: {
-                // Argument 0 of an instance method is `this`, which the
-                // signature does not list.
-                let mut all = Vec::with_capacity(params.len() + 1);
-                if info.signature.has_this {
-                    all.push(rustclr_metadata::TypeSig::Object);
-                }
-                all.extend(params.iter().cloned());
-                crate::widths::infer(&instructions, &analysis, &all, &effective_locals)
-            },
+            // `params` already starts with `this` for an instance method.
+            widths: crate::widths::infer(&instructions, &analysis, &params, &effective_locals),
             elema_widths,
         };
 
@@ -1318,6 +1332,8 @@ pub struct X64Emitter {
     frame_map: i64,
     /// Frame offset of this frame's record: parent, base pointer, map.
     record: i32,
+    /// Where a safe point parks R12/R13; see the prologue.
+    pin_save: i32,
     /// Arguments the widest callee takes, which is what the outgoing frame has
     /// to be big enough for — a callee's trap and context slots sit past *its*
     /// argument count, not this method's.
@@ -1353,6 +1369,7 @@ impl X64Emitter {
             polls: false,
             frame_map: 0,
             record: 0,
+            pin_save: 0,
             widest_callee: 0,
         }
     }
@@ -1460,13 +1477,19 @@ impl Backend for X64Emitter {
         // Three words for this frame's record. Below the outgoing frame so a
         // call cannot overwrite the description of the frame making it.
         self.record = self.outgoing - 24;
+        // Two words where a safe point parks the pinned registers before it
+        // calls the helper. A local pinned to R12/R13 is not in the frame, and
+        // a local the inliner made for a spliced callee's argument is typed
+        // `long` even when it holds a handle -- so without this the conservative
+        // scan could not see it, and the collector would free a live object.
+        self.pin_save = self.record - 16;
 
         // Reserve locals and spill slots, keeping rsp 16-byte aligned. The
         // return address plus `push rbp` and five more pushes leave the stack
         // misaligned by 8, so an odd number of reserved words restores it.
         // Five pushes rather than three changes the offset but not the parity:
         // 40 bytes and 24 bytes are both 8 mod 16.
-        let words = locals + max_stack + 2 + outgoing_words + 3 + 1;
+        let words = locals + max_stack + 2 + outgoing_words + 3 + 2 + 1;
         let words = if words % 2 == 0 { words + 1 } else { words };
         self.frame = (words * 8) as i32;
         // sub rsp, imm32
@@ -1636,6 +1659,14 @@ impl Backend for X64Emitter {
                 self.asm.modrm(0b11, extension, dst);
             }
         }
+    }
+
+    fn check_not_null(&mut self, reg: u8) {
+        self.asm.cmp_ri(reg, 0);
+        let present = self.asm.jcc_short_forward(CC_NE);
+        // 6 = NullReferenceException, as `devirt_dispatch` raises it.
+        self.trap_and_leave(6);
+        self.asm.patch_short(present);
     }
 
     fn check_divisor_nonzero(&mut self, rhs: u8) {
@@ -2025,6 +2056,13 @@ impl Backend for X64Emitter {
     }
 
     fn alloc_array(&mut self, dst: u8, kind: i64, length: u8) {
+        // A negative length is the program's error, OverflowException, not
+        // the heap's: told apart before the helper, which answers 0 for both.
+        self.asm.cmp_ri(length, 0);
+        let non_negative = self.asm.jcc_short_forward(CC_GE);
+        self.trap_and_leave(crate::translate::TRAP_OVERFLOW);
+        self.asm.patch_short(non_negative);
+
         // The length has to survive being marshalled into an argument
         // register, and `length` may *be* one of those registers, so it is
         // parked in the frame first.
@@ -2151,6 +2189,10 @@ impl Backend for X64Emitter {
         // it needs: the offsets of the slots holding handles were worked out
         // when this method was compiled and travel in the context.
         let (a0, a1) = if cfg!(windows) { (RCX, RDX) } else { (RDI, RSI) };
+        // Into the frame, where the scan finds them; see `pin_save`. The
+        // helper does not move objects, so nothing has to be read back.
+        self.asm.mov_mem_r(RBP, self.pin_save, R12);
+        self.asm.mov_mem_r(RBP, self.pin_save + 8, R13);
         self.asm.mov_r_mem(a0, ARGS, ((self.trap_slot + 4) * 8) as i32);
         self.asm.lea(a1, RBP, self.record);
         self.asm.sub_rsp(32);

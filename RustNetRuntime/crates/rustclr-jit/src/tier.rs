@@ -222,7 +222,8 @@ impl NativeTier for JitTier {
         }
 
         let shapes = self.shapes(loader);
-        let params = &loader.registry.method(method).signature.params;
+        // In argument order: an instance method's `this` is argument 0.
+        let params = crate::translate::arg_sigs(loader.registry.method(method));
         let native = self.compiled.get(&method)?;
 
         // An `int[]` argument becomes a two-word descriptor — data pointer and
@@ -739,7 +740,7 @@ mod tests {
 /// `None` when the handle is not an `int[]` — a null reference, or an array of
 /// something else. The caller treats that as "cannot marshal", which sends the
 /// call back to the interpreter rather than guessing at a layout.
-fn int_array_descriptor(heap: &SharedHeap, handle: Handle) -> Option<[i64; 2]> {
+pub(crate) fn int_array_descriptor(heap: &SharedHeap, handle: Handle) -> Option<[i64; 2]> {
     if handle.is_null() {
         return None;
     }

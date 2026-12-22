@@ -404,6 +404,12 @@ pub trait Backend {
 
     /// Calls the method being compiled, recursively, leaving any result in
     /// `dst`. A trap raised inside the callee propagates to this frame.
+    /// Raises `NullReferenceException` when `reg` holds the null handle --
+    /// what a `callvirt` owes before it calls. Leaves `reg` unchanged.
+    fn check_not_null(&mut self, _reg: u8) {
+        unreachable!("this backend declines instance calls");
+    }
+
     fn call_self(&mut self, _dst: u8) {
         unreachable!("this backend declines calls");
     }
@@ -781,6 +787,44 @@ pub fn scalarisation_possible(
 /// not a root, and the array behind it is kept alive by a pin taken for the
 /// duration of the call instead. Reading a descriptor address as a handle
 /// would hand the collector a garbage slot index.
+/// `System.Object`, whose constructor is where every constructor chain ends
+/// and which does nothing.
+fn is_object_root(loader: &rustclr_core::Loader, ty: rustclr_core::TypeId) -> bool {
+    let t = loader.registry.ty(ty);
+    t.namespace == "System" && t.name == "Object"
+}
+
+/// Whether the method's receiver, if it has one, is a class reference.
+///
+/// An instance method of a class gets `this` as argument 0, a handle like any
+/// other class-typed argument. A struct's `this` is a managed pointer into
+/// wherever the struct lives, which compiled code has no representation for.
+pub fn receiver_ok(registry: &rustclr_core::TypeRegistry, info: &rustclr_core::MethodInfo) -> bool {
+    !info.signature.has_this
+        || registry.ty(info.declaring_type).kind == rustclr_core::TypeKind::Class
+}
+
+/// Every argument's type in argument order: `this` first for an instance
+/// method (the signature does not list it), then the declared parameters.
+pub fn arg_sigs(info: &rustclr_core::MethodInfo) -> Vec<rustclr_metadata::TypeSig> {
+    let mut all = Vec::with_capacity(info.signature.params.len() + 1);
+    if info.signature.has_this {
+        all.push(rustclr_metadata::TypeSig::Object);
+    }
+    all.extend(info.signature.params.iter().cloned());
+    all
+}
+
+/// Whether a `callvirt` to `info` can only reach `info` itself: the method is
+/// not virtual, is `sealed`, or belongs to a sealed class. Such a call is an
+/// ordinary call plus the null check `callvirt` owes.
+pub fn statically_bound(registry: &rustclr_core::TypeRegistry, info: &rustclr_core::MethodInfo) -> bool {
+    const FINAL: u16 = 0x0020;
+    info.vtable_slot.is_none()
+        || info.flags & FINAL != 0
+        || registry.ty(info.declaring_type).is_sealed
+}
+
 /// What a compiled method may return: one integer register, or a class
 /// reference as its handle's bits.
 ///
@@ -954,7 +998,7 @@ pub fn shape_might_compile_after_inlining(
 ) -> bool {
     let info = registry.method(method);
     let rustclr_core::MethodKind::Il(body) = &info.kind else { return false };
-    if !body.exception_clauses.is_empty() || info.signature.has_this {
+    if !body.exception_clauses.is_empty() || !receiver_ok(registry, info) {
         return false;
     }
     if !returns_ok(&info.signature.return_type) && !info.returns_void() {
@@ -977,6 +1021,7 @@ pub fn shape_might_compile_after_inlining(
         .iter()
         .all(|i| is_supported(i.op) || is_array_op(i.op) || is_object_op(i.op) || i.op == Op::Call)
 }
+
 
 /// The shape check, judged against an already-rewritten instruction stream.
 ///
@@ -1030,6 +1075,12 @@ pub struct CallTargets {
     pub table: Vec<rustclr_core::MethodId>,
     /// Arguments the widest callee takes, for sizing the outgoing frame.
     pub widest: usize,
+    /// `call`s of a base constructor that does nothing: popped, never run.
+    pub nops: BTreeSet<u32>,
+    /// `callvirt` sites in `sites`, whose receiver must be checked for null.
+    pub null_checked: BTreeSet<u32>,
+    /// `newobj` sites in `sites`: allocate, then call the constructor.
+    pub constructs: BTreeSet<u32>,
 }
 
 pub fn call_targets(
@@ -1042,22 +1093,50 @@ pub fn call_targets(
     let mut sites = BTreeMap::new();
     let mut table: Vec<rustclr_core::MethodId> = Vec::new();
     let mut widest = 0usize;
+    let mut nops = BTreeSet::new();
+    let mut null_checked = BTreeSet::new();
+    let mut constructs = BTreeSet::new();
     for ins in instructions {
-        if ins.op != Op::Call {
+        if !matches!(ins.op, Op::Call | Op::Callvirt | Op::Newobj) {
             continue;
         }
         let token = ins.operand.as_token()?;
         let target = loader.resolve_method_token(loader.assembly(assembly), token)?;
-        if target == method {
-            continue;
-        }
-        if !eligible(target) {
-            return None;
-        }
         let info = loader.registry.method(target);
-        // An instance method has a receiver this convention does not carry, and
-        // a void one leaves nothing where the caller expects a result.
-        if info.signature.has_this {
+        match ins.op {
+            // A self-call is `self_calls`' business.
+            Op::Call if target == method => continue,
+            // A base constructor that does nothing -- `Object::.ctor` at the
+            // root of every chain -- is dropped: its receiver is popped and
+            // nothing runs. Asking whether it *compiles* would decline every
+            // constructor, because `Object::.ctor` is not IL at all.
+            Op::Call if info.signature.has_this
+                && info.name == ".ctor"
+                && (is_object_root(loader, info.declaring_type)
+                    || crate::escape::constructor_does_nothing(loader, target)) =>
+            {
+                nops.insert(ins.offset);
+                continue;
+            }
+            // A virtual call is handled by `devirt` or not at all.
+            Op::Callvirt if !statically_bound(&loader.registry, info) => continue,
+            Op::Callvirt => {
+                null_checked.insert(ins.offset);
+            }
+            // `newobj` of a class whose constructor does nothing allocates and
+            // stops (`newobj_shapes`); one whose constructor does something
+            // allocates and then calls it here.
+            Op::Newobj => {
+                if crate::escape::constructor_does_nothing(loader, target)
+                    || loader.registry.ty(info.declaring_type).kind != rustclr_core::TypeKind::Class
+                {
+                    continue;
+                }
+                constructs.insert(ins.offset);
+            }
+            _ => {}
+        }
+        if !eligible(target) || !receiver_ok(&loader.registry, info) {
             return None;
         }
         let arg_count = info.arg_count();
@@ -1071,7 +1150,7 @@ pub fn call_targets(
         };
         sites.insert(ins.offset, (index, arg_count));
     }
-    Some(CallTargets { sites, table, widest })
+    Some(CallTargets { sites, table, widest, nops, null_checked, constructs })
 }
 
 /// The element kind each `newarr` allocates, when every one of them is
@@ -1141,6 +1220,19 @@ pub fn newobj_shapes(
     shapes: &mut ShapeTable,
     polls: bool,
 ) -> Option<BTreeMap<u32, i64>> {
+    newobj_shapes_with(loader, assembly, instructions, shapes, polls, &BTreeSet::new())
+}
+
+/// [`newobj_shapes`], also taking the `newobj` sites in `constructs`, whose
+/// constructor the compiled code calls after allocating.
+pub fn newobj_shapes_with(
+    loader: &rustclr_core::Loader,
+    assembly: rustclr_core::AssemblyId,
+    instructions: &[Instruction],
+    shapes: &mut ShapeTable,
+    polls: bool,
+    constructs: &BTreeSet<u32>,
+) -> Option<BTreeMap<u32, i64>> {
     let mut out = BTreeMap::new();
     for ins in instructions {
         if ins.op != Op::Newobj {
@@ -1154,7 +1246,7 @@ pub fn newobj_shapes(
         }
         let token = ins.operand.as_token()?;
         let ctor = loader.resolve_method_token(loader.assembly(assembly), token)?;
-        if !crate::escape::constructor_does_nothing(loader, ctor) {
+        if !constructs.contains(&ins.offset) && !crate::escape::constructor_does_nothing(loader, ctor) {
             return None;
         }
         let declaring = loader.registry.method(ctor).declaring_type;
@@ -1228,7 +1320,7 @@ pub fn float_shape_possible(
 ) -> bool {
     let info = registry.method(method);
     let rustclr_core::MethodKind::Il(body) = &info.kind else { return false };
-    if !body.exception_clauses.is_empty() || info.signature.has_this {
+    if !body.exception_clauses.is_empty() || !receiver_ok(registry, info) {
         return false;
     }
     let ok = |t: &rustclr_metadata::TypeSig| {
@@ -1275,7 +1367,7 @@ pub fn float_shape(
 ) -> Option<crate::floats::FloatMap> {
     let info = registry.method(method);
     let rustclr_core::MethodKind::Il(body) = &info.kind else { return None };
-    if !body.exception_clauses.is_empty() || info.signature.has_this {
+    if !body.exception_clauses.is_empty() || !receiver_ok(registry, info) {
         return None;
     }
     // Every argument, local and the result must be an integer *or* a float;
@@ -1303,7 +1395,8 @@ pub fn float_shape(
         return None;
     }
 
-    let params: Vec<_> = info.signature.params.iter().map(|p| p.clone()).collect();
+    // `ldarg.0` of an instance method is `this`, so the receiver goes first.
+    let params = arg_sigs(info);
     let map = crate::floats::infer(
         instructions,
         &params,
@@ -1326,7 +1419,7 @@ pub fn shape_is_compilable_after_inlining(
 ) -> bool {
     let info = registry.method(method);
     let rustclr_core::MethodKind::Il(body) = &info.kind else { return false };
-    if !body.exception_clauses.is_empty() || info.signature.has_this {
+    if !body.exception_clauses.is_empty() || (!arrays && info.signature.has_this) || !receiver_ok(registry, info) {
         return false;
     }
     if !(integer_shaped(&info.signature.return_type)
@@ -1425,6 +1518,12 @@ pub struct Plan {
     pub fields: BTreeMap<u32, (usize, i64)>,
     /// Table index and argument count for each call to another method.
     pub call_sites: BTreeMap<u32, (usize, usize)>,
+    /// See [`CallTargets::nops`].
+    pub nop_calls: BTreeSet<u32>,
+    /// See [`CallTargets::null_checked`].
+    pub null_checked: BTreeSet<u32>,
+    /// See [`CallTargets::constructs`].
+    pub constructs: BTreeSet<u32>,
     /// Whether a call to another method leaves a value on the stack, by site.
     pub call_returns: BTreeMap<u32, bool>,
     /// IL offsets that begin a loop body and must poll for a collection.
@@ -1784,12 +1883,50 @@ fn one<B: Backend>(
         // filled in, because the callee's address did not exist when this was
         // emitted — it may not have been compiled yet, and two methods may call
         // each other.
-        Call if plan.call_sites.contains_key(&ins.offset) => {
+        // A base constructor that does nothing. Its receiver was pushed for it
+        // and is simply not used; the stack depth after this instruction is
+        // the verifier's, so there is nothing to emit.
+        Call | Callvirt if plan.nop_calls.contains(&ins.offset) => {}
+
+        // `newobj` of a class whose constructor does something: allocate, then
+        // call the constructor with the new object as `this`. The arguments go
+        // to the outgoing array first; the object then takes the first
+        // argument's stack slot, which is where `newobj` leaves it -- and
+        // which keeps it in this frame, where a collection inside the
+        // constructor finds it.
+        Newobj if plan.constructs.contains(&ins.offset) => {
+            let (index, arg_count) = plan.call_sites[&ins.offset];
+            let Some(shape) = plan.newobj_shapes.get(&ins.offset).copied() else {
+                return Err(CompileError::Unsupported(
+                    "newobj of a class this backend does not allocate".into(),
+                ));
+            };
+            let n = arg_count - 1;
+            if depth < n {
+                return Err(CompileError::Unsupported(
+                    "a newobj with fewer arguments on the stack than it takes".into(),
+                ));
+            }
+            for i in 0..n {
+                read_slot(b, t0, depth - n + i);
+                b.outgoing_arg(i + 1, t0);
+            }
+            b.alloc_object(t0, shape);
+            b.outgoing_arg(0, t0);
+            write_slot(b, depth - n, t0);
+            b.call_other(t0, index, arg_count);
+        }
+
+        Call | Callvirt if plan.call_sites.contains_key(&ins.offset) => {
             let (index, arg_count) = plan.call_sites[&ins.offset];
             if depth < arg_count {
                 return Err(CompileError::Unsupported(
                     "a call with fewer arguments on the stack than it takes".into(),
                 ));
+            }
+            if plan.null_checked.contains(&ins.offset) {
+                read_slot(b, t0, depth - arg_count);
+                b.check_not_null(t0);
             }
             for i in 0..arg_count {
                 read_slot(b, t0, depth - arg_count + i);

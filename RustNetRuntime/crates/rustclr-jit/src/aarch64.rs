@@ -22,7 +22,7 @@
 
 #[allow(unused_imports)]
 use crate::prelude::*;
-use crate::translate::{translate, Backend, BinOp, Cond, UnOp};
+use crate::translate::{translate, Backend, BinOp, Cond, Elem, UnOp};
 use crate::verify::MethodAnalysis;
 #[allow(unused_imports)]
 use crate::{analyse, CompileError, CompiledCode, Compiler, Tier};
@@ -36,6 +36,8 @@ const X0: u32 = 0;
 const X9: u32 = 9;
 const X10: u32 = 10;
 const X11: u32 = 11;
+/// More scratch, used only inside one array access.
+const X12: u32 = 12;
 /// The argument pointer, callee-saved so it survives the body.
 const ARGS: u32 = 19;
 /// Evaluation-stack slots kept in registers, shallowest first. Callee-saved.
@@ -255,6 +257,18 @@ impl Arm64Emitter {
         self.asm.word(0xEB00_0000 | (rm << 16) | (rn << 5) | ZR);
     }
 
+    /// Traps with IndexOutOfRange unless `index` is below the descriptor's
+    /// length. Unsigned, so a negative index fails too. Leaves the data
+    /// pointer in x12.
+    fn element_base(&mut self, descriptor: u32, index: u32) {
+        self.ldr(X12, descriptor, 8);
+        self.cmp(index, X12);
+        let inside = self.forward(0x5400_0000 | LO); // b.lo
+        self.trap_and_leave(1);
+        self.land(inside);
+        self.ldr(X12, descriptor, 0);
+    }
+
     /// A three-register data-processing instruction.
     fn rrr(&mut self, base: u32, rd: u32, rn: u32, rm: u32) {
         self.asm.word(base | (rm << 16) | (rn << 5) | rd);
@@ -421,6 +435,37 @@ impl Backend for Arm64Emitter {
                 self.asm.word(0x9B00_8000 | (m << 16) | (n << 10) | (q << 5) | d);
             }
         }
+    }
+
+    // Arrays a caller handed in. The descriptor is `[data, length]`, as on
+    // x86-64; the element opcode says how wide an element is. Loads use the
+    // register-offset forms scaled by the element size.
+    fn array_length(&mut self, dst: u8, descriptor: u8) {
+        self.ldr(dst as u32, descriptor as u32, 8);
+    }
+
+    fn array_load(&mut self, dst: u8, descriptor: u8, index: u8, elem: Elem) {
+        self.element_base(descriptor as u32, index as u32);
+        let base = match elem {
+            Elem::I1 => 0x38A0_6800, // ldrsb x
+            Elem::U1 => 0x3860_6800, // ldrb w
+            Elem::I2 => 0x78A0_7800, // ldrsh x, lsl #1
+            Elem::U2 => 0x7860_7800, // ldrh w, lsl #1
+            Elem::I4 => 0xB8A0_7800, // ldrsw x, lsl #2
+            Elem::I8 => 0xF860_7800, // ldr x, lsl #3
+        };
+        self.asm.word(base | ((index as u32) << 16) | (X12 << 5) | dst as u32);
+    }
+
+    fn array_store(&mut self, descriptor: u8, index: u8, value: u8, elem: Elem) {
+        self.element_base(descriptor as u32, index as u32);
+        let base = match elem {
+            Elem::I1 | Elem::U1 => 0x3820_6800, // strb
+            Elem::I2 | Elem::U2 => 0x7820_7800, // strh, lsl #1
+            Elem::I4 => 0xB820_7800,            // str w, lsl #2
+            Elem::I8 => 0xF820_7800,            // str x, lsl #3
+        };
+        self.asm.word(base | ((index as u32) << 16) | (X12 << 5) | value as u32);
     }
 
     fn check_divisor_nonzero(&mut self, rhs: u8) {
@@ -593,6 +638,38 @@ mod tests {
     use super::*;
 
     /// Emits one instruction through the backend and returns its word.
+    /// The last instruction `build` emitted: the access itself, after the
+    /// bounds check and the data-pointer load.
+    fn last_word(build: impl FnOnce(&mut Arm64Emitter)) -> u32 {
+        let mut e = Arm64Emitter::new(0);
+        build(&mut e);
+        let code = e.finish().expect("encodes");
+        let n = code.len();
+        u32::from_le_bytes([code[n - 4], code[n - 3], code[n - 2], code[n - 1]])
+    }
+
+    /// Each word was checked with llvm-objdump: `ldrsb x9, [x12, x10]`,
+    /// `ldrsh x9, [x12, x10, lsl #1]`, ..., `str x9, [x12, x10, lsl #3]`.
+    #[test]
+    fn array_elements_encode_correctly() {
+        let (d, i, v) = (X11 as u8, X10 as u8, X9 as u8);
+        let loads = [
+            (Elem::I1, 0x38aa_6989),
+            (Elem::U1, 0x386a_6989),
+            (Elem::I2, 0x78aa_7989),
+            (Elem::U2, 0x786a_7989),
+            (Elem::I4, 0xb8aa_7989),
+            (Elem::I8, 0xf86a_7989),
+        ];
+        for (elem, word) in loads {
+            assert_eq!(last_word(|e| e.array_load(v, d, i, elem)), word, "{elem:?}");
+        }
+        let stores = [(Elem::U1, 0x382a_6989), (Elem::U2, 0x782a_7989), (Elem::I4, 0xb82a_7989), (Elem::I8, 0xf82a_7989)];
+        for (elem, word) in stores {
+            assert_eq!(last_word(|e| e.array_store(d, i, v, elem)), word, "{elem:?}");
+        }
+    }
+
     fn word_of(build: impl FnOnce(&mut Arm64Emitter)) -> u32 {
         let mut e = Arm64Emitter::new(0);
         build(&mut e);
