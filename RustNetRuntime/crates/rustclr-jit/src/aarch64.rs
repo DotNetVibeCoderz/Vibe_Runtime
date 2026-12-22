@@ -468,6 +468,35 @@ impl Backend for Arm64Emitter {
         self.asm.word(base | ((index as u32) << 16) | (X12 << 5) | value as u32);
     }
 
+    fn array_address(&mut self, dst: u8, descriptor: u8, index: u8, width: u8) {
+        self.element_base(descriptor as u32, index as u32);
+        // add dst, x12, index, lsl #log2(width)
+        let shift = width.trailing_zeros();
+        self.asm.word(0x8B00_0000 | ((index as u32) << 16) | (shift << 10) | (X12 << 5) | dst as u32);
+    }
+
+    fn load_indirect(&mut self, dst: u8, address: u8, elem: Elem) {
+        let base = match elem {
+            Elem::I1 => 0x3980_0000, // ldrsb x, [addr]
+            Elem::U1 => 0x3940_0000, // ldrb w
+            Elem::I2 => 0x7980_0000, // ldrsh x
+            Elem::U2 => 0x7940_0000, // ldrh w
+            Elem::I4 => 0xB980_0000, // ldrsw x
+            Elem::I8 => 0xF940_0000, // ldr x
+        };
+        self.asm.word(base | ((address as u32) << 5) | dst as u32);
+    }
+
+    fn store_indirect(&mut self, address: u8, value: u8, elem: Elem) {
+        let base = match elem {
+            Elem::I1 | Elem::U1 => 0x3900_0000, // strb
+            Elem::I2 | Elem::U2 => 0x7900_0000, // strh
+            Elem::I4 => 0xB900_0000,            // str w
+            Elem::I8 => 0xF900_0000,            // str x
+        };
+        self.asm.word(base | ((address as u32) << 5) | value as u32);
+    }
+
     fn check_divisor_nonzero(&mut self, rhs: u8) {
         // `udiv` by zero answers 0; .NET throws.
         let nonzero = self.forward(0xB500_0000 | rhs as u32); // cbnz rhs
@@ -667,6 +696,16 @@ mod tests {
         let stores = [(Elem::U1, 0x382a_6989), (Elem::U2, 0x782a_7989), (Elem::I4, 0xb82a_7989), (Elem::I8, 0xf82a_7989)];
         for (elem, word) in stores {
             assert_eq!(last_word(|e| e.array_store(d, i, v, elem)), word, "{elem:?}");
+        }
+        // `add x9, x12, x10, lsl #2`, then the indirect forms through x11.
+        assert_eq!(last_word(|e| e.array_address(v, d, i, 4)), 0x8b0a_0989);
+        let indirect = [(Elem::I1, 0x3980_0169), (Elem::U1, 0x3940_0169), (Elem::I2, 0x7980_0169), (Elem::U2, 0x7940_0169), (Elem::I4, 0xb980_0169), (Elem::I8, 0xf940_0169)];
+        for (elem, word) in indirect {
+            assert_eq!(last_word(|e| e.load_indirect(v, d, elem)), word, "{elem:?}");
+        }
+        let indirect_stores = [(Elem::U1, 0x3900_0169), (Elem::U2, 0x7900_0169), (Elem::I4, 0xb900_0169), (Elem::I8, 0xf900_0169)];
+        for (elem, word) in indirect_stores {
+            assert_eq!(last_word(|e| e.store_indirect(d, v, elem)), word, "{elem:?}");
         }
     }
 

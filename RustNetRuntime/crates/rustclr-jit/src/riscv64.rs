@@ -495,6 +495,33 @@ impl Backend for RiscVEmitter {
         self.asm.word(s_type(0, value as u32, T3, funct3, 0x23));
     }
 
+    fn array_address(&mut self, dst: u8, descriptor: u8, index: u8, width: u8) {
+        self.element_address(descriptor as u32, index as u32, width.trailing_zeros());
+        self.addi(dst as u32, T3, 0);
+    }
+
+    fn load_indirect(&mut self, dst: u8, address: u8, elem: Elem) {
+        let funct3 = match elem {
+            Elem::I1 => 0b000,
+            Elem::U1 => 0b100,
+            Elem::I2 => 0b001,
+            Elem::U2 => 0b101,
+            Elem::I4 => 0b010,
+            Elem::I8 => 0b011,
+        };
+        self.asm.word(i_type(0, address as u32, funct3, dst as u32, 0x03));
+    }
+
+    fn store_indirect(&mut self, address: u8, value: u8, elem: Elem) {
+        let funct3 = match elem {
+            Elem::I1 | Elem::U1 => 0b000,
+            Elem::I2 | Elem::U2 => 0b001,
+            Elem::I4 => 0b010,
+            Elem::I8 => 0b011,
+        };
+        self.asm.word(s_type(0, value as u32, address as u32, funct3, 0x23));
+    }
+
     fn check_divisor_nonzero(&mut self, rhs: u8) {
         // `divu` by zero answers all ones; .NET throws.
         let nonzero = self.forward_bne(rhs as u32, ZERO);

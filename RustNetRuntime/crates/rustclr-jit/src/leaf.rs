@@ -40,7 +40,11 @@ pub fn shape(registry: &rustclr_core::TypeRegistry, method: MethodId) -> bool {
     // a `[data, length]` descriptor the tier made. Nothing here allocates one,
     // so a local can only ever hold an array that came in as an argument.
     let slot_ok = |t: &rustclr_metadata::TypeSig| crate::translate::integer_sig(t) || crate::translate::is_integer_array(t);
-    if !info.signature.params.iter().all(slot_ok) || !body.locals.iter().all(slot_ok) {
+    // A `ref int` local holds an element address (`ldelema`), which stays
+    // good for the call: nothing can collect while this tier's code runs.
+    if !info.signature.params.iter().all(slot_ok)
+        || !body.locals.iter().all(|l| slot_ok(l) || crate::translate::is_integer_byref(l))
+    {
         return false;
     }
     let Ok(instructions) = rustclr_core::opcode::decode_all(&body.il) else { return false };
@@ -48,19 +52,12 @@ pub fn shape(registry: &rustclr_core::TypeRegistry, method: MethodId) -> bool {
         crate::translate::is_supported(i.op)
             || i.op == rustclr_core::opcode::Op::Call
             || i.op == rustclr_core::opcode::Op::Ldlen
-            || (crate::translate::element_of(i.op).is_some() && is_element_access(i.op))
+            || i.op == rustclr_core::opcode::Op::Ldelema
+            || crate::translate::element_of(i.op).is_some()
     })
 }
 
-/// `ldelem.*` / `stelem.*` of an integer width -- not the `ldind`/`stind`
-/// forms, which need `ldelema`, which this tier does not emit.
-fn is_element_access(op: rustclr_core::opcode::Op) -> bool {
-    use rustclr_core::opcode::Op::*;
-    matches!(
-        op,
-        LdelemI1 | LdelemU1 | LdelemI2 | LdelemU2 | LdelemI4 | LdelemU4 | LdelemI8 | StelemI1 | StelemI2 | StelemI4 | StelemI8
-    )
-}
+
 
 /// Everything a backend needs to emit `method`: the decoded body, its
 /// analysis, the walk's plan (self-calls, calls through the table, `int`
@@ -109,6 +106,8 @@ pub(crate) fn prepare(loader: &Loader, method: MethodId) -> Result<Prepared, cra
         })
         .collect();
     let widths = crate::widths::infer(&instructions, &analysis, &info.signature.params, &body.locals);
+    let elema_widths = crate::translate::elema_widths(loader, assembly, &instructions)
+        .ok_or_else(|| CompileError::Unsupported("ldelema of an element type this tier cannot address".into()))?;
     let arg_count = info.arg_count();
     let widest = targets.widest.max(if self_calls.is_empty() { 0 } else { arg_count });
     let plan = crate::translate::Plan {
@@ -119,6 +118,7 @@ pub(crate) fn prepare(loader: &Loader, method: MethodId) -> Result<Prepared, cra
         nop_calls: targets.nops,
         call_returns,
         widths,
+        elema_widths,
         ..Default::default()
     };
     Ok(Prepared { instructions, analysis, plan, callees: targets.table, locals: body.locals.len(), arg_count, returns_value, widest })

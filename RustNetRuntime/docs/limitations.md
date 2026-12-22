@@ -799,8 +799,10 @@ clauses, and calls only to static methods of the same shape -- recursion,
 mutual recursion and calls between helpers included. Integer arrays may be
 parameters and locals: the tier passes each as the same `[data, length]`
 descriptor x86-64 uses, and `ldlen`, every integer `ldelem`/`stelem` width and
-the bounds check (`IndexOutOfRangeException`) are compiled. Nothing in this
-tier allocates -- `newarr`, `ldelema` and objects are still declined -- and
+the bounds check (`IndexOutOfRangeException`) are compiled, and so are element
+addresses (`ldelema`, then `ldind`/`stind`: a tuple swap, `a[i] += x`, a
+`ref int` local). Nothing in this tier allocates -- `newarr` and objects are
+still declined -- and
 because its code has no safe points, no collection can run while it holds an
 array's storage. Compiled code is
 `fn(args, table, stack_limit)`: the argument slots plus a trap slot, a table
