@@ -53,6 +53,8 @@ namespace System.Collections.Generic
             return ~lo;
         }
 
+        internal virtual bool AddIfNotPresent(T item) => Add(item);
+
         public bool Add(T item)
         {
             // most are added in order
@@ -287,7 +289,9 @@ namespace System.Collections.Generic
 
         void ICollection.CopyTo(Array array, int index)
         {
-            for (int i = 0; i < _keys.Count; i++) array.SetValue(new KeyValuePair<TKey, TValue>(_keys[i], _values[i]), index + i);
+            if (array == null) throw new ArgumentNullException(nameof(array));
+            for (int i = 0; i < _keys.Count; i++)
+                array.SetValue(array is DictionaryEntry[] ? new DictionaryEntry(_keys[i], _values[i]) : new KeyValuePair<TKey, TValue>(_keys[i], _values[i]), index + i);
         }
 
         void ICollection<KeyValuePair<TKey, TValue>>.Add(KeyValuePair<TKey, TValue> item) => Add(item.Key, item.Value);
@@ -299,28 +303,29 @@ namespace System.Collections.Generic
         object IDictionary.this[object key]
         {
             get => key is TKey k && TryGetValue(k, out TValue v) ? v : null;
-            set => this[(TKey)key] = (TValue)value;
+            set => this[Untyped.Of<TKey>(key, nameof(key))] = Untyped.Of<TValue>(value, nameof(value));
         }
-        void IDictionary.Add(object key, object value) => Add((TKey)key, (TValue)value);
+        void IDictionary.Add(object key, object value) => Add(Untyped.Of<TKey>(key, nameof(key)), Untyped.Of<TValue>(value, nameof(value)));
         bool IDictionary.Contains(object key) => key is TKey k && ContainsKey(k);
         void IDictionary.Remove(object key) { if (key is TKey k) Remove(k); }
 
         public Enumerator GetEnumerator() => new Enumerator(this);
         IEnumerator<KeyValuePair<TKey, TValue>> IEnumerable<KeyValuePair<TKey, TValue>>.GetEnumerator() => new Enumerator(this);
         IEnumerator IEnumerable.GetEnumerator() => new Enumerator(this);
-        IDictionaryEnumerator IDictionary.GetEnumerator() => new Enumerator(this);
+        IDictionaryEnumerator IDictionary.GetEnumerator() => new Enumerator(this, true);
 
         public struct Enumerator : IEnumerator<KeyValuePair<TKey, TValue>>, IDictionaryEnumerator
         {
             readonly SortedDictionary<TKey, TValue> _map;
             readonly int _at;
+            readonly bool _entries;
             int _index;
             KeyValuePair<TKey, TValue> _current;
 
-            internal Enumerator(SortedDictionary<TKey, TValue> map) { _map = map; _at = map._version; _index = 0; _current = default; }
+            internal Enumerator(SortedDictionary<TKey, TValue> map, bool entries = false) { _map = map; _at = map._version; _entries = entries; _index = 0; _current = default; }
 
             public KeyValuePair<TKey, TValue> Current => _current;
-            object IEnumerator.Current => _current;
+            object IEnumerator.Current => _entries ? new DictionaryEntry(_current.Key, _current.Value) : _current;
             DictionaryEntry IDictionaryEnumerator.Entry => new DictionaryEntry(_current.Key, _current.Value);
             object IDictionaryEnumerator.Key => _current.Key;
             object IDictionaryEnumerator.Value => _current.Value;

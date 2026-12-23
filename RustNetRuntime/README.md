@@ -353,6 +353,11 @@ LINQ is lazy, as on .NET: elements are pulled one at a time when the result is
 read. Ordering compares numbers, strings, tuples and any type with a
 `CompareTo`, and refuses any other key type rather than sorting it arbitrarily.
 
+**XML, data and JSON.** `System.Xml`, `System.Data`, `System.Text.Json`, PLINQ,
+Dataflow and Pipelines are .NET's own library in IL (MIT licensed), which RustCLR
+runs as it is:
+[docs/limitations.md](docs/limitations.md#systemxml-systemdata-systemtextjson-nets-own-library).
+
 **async and await.** `Task`, `Task<T>`, `TaskCompletionSource`, `Task.Run`,
 `Task.WhenAll` and the awaiter pattern are implemented, so `async` methods run —
 including an exception thrown across an `await` and caught by the caller.
@@ -368,9 +373,8 @@ static async Task<int> Chain(int n)
 
 An `async` method is not special to the runtime: Roslyn lowers it to an ordinary
 struct plus calls into a *builder*, and implementing that builder is the whole of
-`await`. The caveat is the same one `Thread` carries — **there is no overlap**. A
-task runs to completion where it is created, so results and ordering are correct
-but nothing runs in parallel.
+`await`. `Task.Run` and `Parallel.*` run on a pool of one worker per core, so two
+tasks that are started and then awaited do overlap.
 
 **Reflection works on real `Type` objects.** `typeof(T)`, `GetType()`, base
 types, `IsAssignableFrom`, member enumeration, `MethodInfo.Invoke`, `FieldInfo`

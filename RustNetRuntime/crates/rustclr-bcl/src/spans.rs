@@ -28,7 +28,7 @@ use alloc::vec::Vec;
 
 use rustclr_core::{
     ByRef, ClrArray, ClrExceptionKind, ClrString, ExecResult, ExecutionError, Interpreter, RawPtr,
-    Value,
+    TypeId, Value,
 };
 use rustclr_gc::Handle;
 
@@ -46,10 +46,17 @@ const SOURCE: usize = 0;
 /// source is raw memory.
 const START: usize = 1;
 const LENGTH: usize = 2;
-/// Bytes per element, and zero when the source is a typed array whose own
-/// element width already says it. Non-zero means `stackalloc` memory, where the
-/// buffer is bytes and only `T` knows how many make an element.
+/// Bytes per element, and zero when the source is a typed array read as what
+/// it is. Non-zero means memory read as something else than its buffer holds
+/// (`stackalloc`, `MemoryMarshal.Cast`), where only `T` knows how many bytes
+/// make an element: the low half is their number, the high half `T`.
 const WIDTH: usize = 3;
+
+fn width_of(slot: &Value) -> Option<(i32, TypeId)> {
+    let n = slot.as_i64()?;
+    let of = (n >> 32) as u32;
+    Some((n as u32 as i32, if of == 0 { TypeId::INVALID } else { TypeId(of - 1) }))
+}
 
 pub fn register(interp: &mut Interpreter) {
     for name in [SPAN, READONLY_SPAN, MEMORY, READONLY_MEMORY] {
@@ -113,6 +120,7 @@ pub fn register(interp: &mut Interpreter) {
             Ok(Some(match source {
                 Source::Array(array) => Value::Ref(ByRef::ArrayElement { array, index: start as u32 }),
                 Source::Raw { buffer, .. } => Value::Ptr(RawPtr { buffer, offset: start as i64 }),
+                Source::Place { first, of } => Value::Ref(nth(i, &first, of, start)?),
                 Source::Text(units) => {
                     let text = String::from_utf16_lossy(&units[start as usize..(start + length) as usize]);
                     let chars = crate::support::char_array(i, &text);
@@ -148,10 +156,11 @@ pub fn register(interp: &mut Interpreter) {
                 // A `ref T` into raw memory is a pointer. The caller does its
                 // own `ldind`/`stind` on it, and those already know the width
                 // from the instruction — which is why nothing here has to.
-                Source::Raw { buffer, width } => Ok(Some(Value::Ptr(RawPtr {
+                Source::Raw { buffer, width, .. } => Ok(Some(Value::Ptr(RawPtr {
                     buffer,
                     offset: (start + index * width) as i64,
                 }))),
+                Source::Place { first, of } => nth(i, &first, of, start + index).map(|r| Some(Value::Ref(r))),
                 // A span over a string is read-only and has no element to
                 // point at, so the character comes back by value. Only a
                 // writer would notice, and a `ReadOnlySpan` has none.
@@ -176,13 +185,15 @@ pub fn register(interp: &mut Interpreter) {
                     Source::Array(array) => {
                         Ok(Some(Value::Obj(new_window(i, array, start + offset, taken)?)))
                     }
-                    Source::Raw { buffer, width } => Ok(Some(Value::Obj(new_raw_window(
+                    Source::Raw { buffer, width, of } => Ok(Some(Value::Obj(new_raw_window(
                         i,
                         buffer,
                         start + offset * width,
                         taken,
                         width,
+                        of,
                     )?))),
+                    Source::Place { first, of } => Ok(Some(Value::Obj(new_place_window(i, first, start + offset, taken, of)?))),
                     Source::Text(units) => {
                         let from = (start + offset) as usize;
                         let part = String::from_utf16_lossy(&units[from..from + taken as usize]);
@@ -207,6 +218,8 @@ pub fn register(interp: &mut Interpreter) {
             let element_type = match &source {
                 Source::Array(h) if !h.is_null() => i.heap.with::<ClrArray, _>(*h, |x| x.element_type),
                 Source::Array(_) => None,
+                Source::Raw { of, .. } | Source::Place { of, .. } if of.is_valid() => Some(*of),
+                Source::Place { .. } => None,
                 Source::Raw { .. } => Some(i.loader.primitive_type(rustclr_core::Primitive::Byte)),
                 Source::Text(_) => Some(i.loader.primitive_type(rustclr_core::Primitive::Char)),
             };
@@ -236,14 +249,33 @@ pub fn register(interp: &mut Interpreter) {
         interp.register_native(key("System.Runtime.CompilerServices.Unsafe", member), |i, a| {
             // Identity: the path is unchanged, only the type it is read at.
             let given = args_raw(a, 0).unwrap_or(Value::Null);
-            // Except for a buffer kept in a field, as where an `await` stands
-            // among the arguments: the reference is then to its first element,
-            // or stepping on from it would walk through the fields around it.
-            if let Value::Ref(r @ ByRef::StructField { .. }) = &given {
-                if let Value::Struct(s) = i.load_indirect_public(r.clone())? {
-                    if i.loader.registry.ty(s.type_id).name.contains("InlineArray") {
-                        return Ok(Some(Value::Ref(ByRef::StructField { base: alloc::boxed::Box::new(r.clone()), slot: 0 })));
+            // Unless that is another number of bytes: then the reference is to
+            // the bytes of the array it points into.
+            if let (Value::Ref(ByRef::ArrayElement { .. }), Some(from), Some(to)) = (&given, crate::extras::type_arg(i, 0), crate::extras::type_arg(i, 1)) {
+                if from != to && i.image_size(from).zip(i.image_size(to)).is_some_and(|(x, y)| x != y) {
+                    if let Some(p) = i.as_raw_pointer(&given) {
+                        return Ok(Some(Value::Ptr(p)));
                     }
+                }
+            }
+            // Except for a buffer inside a struct: the reference is then to
+            // its first element, or stepping on from it would walk through
+            // whatever lies around it.
+            if let Value::Ref(r) = &given {
+                let (from, to) = (crate::extras::type_arg(i, 0), crate::extras::type_arg(i, 1));
+                if from.is_none() || from != to {
+                    if let Ok(Value::Struct(s)) = i.load_indirect_public(r.clone()) {
+                        let ty = i.loader.registry.ty(s.type_id);
+                        if ty.inline_length.is_some() || ty.name.contains("InlineArray") {
+                            return Ok(Some(Value::Ref(ByRef::StructField { base: alloc::boxed::Box::new(r.clone()), slot: 0 })));
+                        }
+                    }
+                }
+            }
+            // Seen as another type, it is a reference to the variable's bytes.
+            if let (Value::Ref(r), Some(from), Some(to)) = (&given, crate::extras::type_arg(i, 0), crate::extras::type_arg(i, 1)) {
+                if seen_differently(i, from, to) {
+                    return Ok(Some(Value::Ref(i.as_bytes(r.clone()))));
                 }
             }
             Ok(Some(given))
@@ -254,6 +286,14 @@ pub fn register(interp: &mut Interpreter) {
         interp.register_native(key("System.Runtime.CompilerServices.Unsafe", member), |i, a| {
             let step = arg(i, a, 1)?.as_i32().unwrap_or(0);
             let base = args_raw(a, 0).unwrap_or(Value::Null);
+            if let Value::Ptr(p) = base {
+                let size = crate::extras::type_arg(i, 0).map_or(1, |t| i.size_of_public(t));
+                return Ok(Some(Value::Ptr(p.offset_by(step as i64 * size as i64))));
+            }
+            if let Value::Ref(r @ ByRef::Bytes { .. }) = &base {
+                let size = crate::extras::type_arg(i, 0).map_or(1, |t| i.size_of_public(t));
+                return Ok(Some(Value::Ref(i.moved(r, step as i64 * size as i64))));
+            }
             Ok(Some(advance(base, step)?))
         });
     }
@@ -262,6 +302,20 @@ pub fn register(interp: &mut Interpreter) {
         interp.register_native(key("System.Runtime.InteropServices.MemoryMarshal", member), |i, a| {
             let length = arg(i, a, 1)?.as_i32().unwrap_or(0).max(0);
             let base = args_raw(a, 0).unwrap_or(Value::Null);
+            match (&base, crate::extras::type_arg(i, 0)) {
+                (Value::Ref(ByRef::ArrayElement { array, index }), _) if array_length(i, *array)? >= *index as i32 + length => {
+                    return Ok(Some(Value::Obj(new_window(i, *array, *index as i32, length)?)));
+                }
+                (Value::Ptr(p), Some(t)) => {
+                    let width = i.size_of_public(t).max(1) as i32;
+                    return Ok(Some(Value::Obj(new_raw_window(i, p.buffer, p.offset as i32, length, width, t)?)));
+                }
+                (Value::Ref(first), of) if length == 1 || matches!(first, ByRef::Bytes { .. }) || declared_buffer(i, first) => {
+                    let first = first.clone();
+                    return Ok(Some(Value::Obj(new_place_window(i, first, 0, length, of.unwrap_or(TypeId::INVALID))?)));
+                }
+                _ => {}
+            }
             span_over_reference(i, base, length)
         });
     }
@@ -277,6 +331,7 @@ pub fn register(interp: &mut Interpreter) {
                     (Source::Array(x), Source::Array(y)) => x == y,
                     (Source::Raw { buffer: x, .. }, Source::Raw { buffer: y, .. }) => x == y,
                     (Source::Text(x), Source::Text(y)) => x == y,
+                    (Source::Place { first: x, .. }, Source::Place { first: y, .. }) => x == y,
                     _ => false,
                 };
                 Ok(Some(Value::I32((same && st1 == st2 && l1 == l2) as i32)))
@@ -418,7 +473,14 @@ fn search_scalar(i: &mut Interpreter, a: &[Value], what: Search) -> ExecResult<O
             let end = (s + n).min(units.len());
             Some(answer(&units[s.min(end)..end], needle as u16, what))
         }
-        Source::Array(h) | Source::Raw { buffer: h, width: 1 } if !h.is_null() => i
+        Source::Raw { buffer, width: 2, of } if Some(of) == Some(i.loader.primitive_type(rustclr_core::Primitive::Char)) => {
+            raw_bytes(i, buffer, start, length * 2).map(|b| {
+                let units: Vec<u16> = b.chunks_exact(2).map(|u| u16::from_le_bytes([u[0], u[1]])).collect();
+                answer(&units, needle as u16, what)
+            })
+        }
+        Source::Raw { buffer, width: 1, .. } => raw_bytes(i, buffer, start, length).map(|b| answer(&b, needle as u8, what)),
+        Source::Array(h) if !h.is_null() => i
             .heap
             .with::<ClrArray, _>(h, |arr| {
                 let range = |len: usize| s.min(len)..(s + n).min(len);
@@ -515,10 +577,20 @@ fn search(i: &mut Interpreter, a: &[Value], what: Search) -> ExecResult<Option<V
 /// element. The width comes from the call site's `TypeSpec`, which is the only
 /// place it is written down once framework generics are erased.
 pub(crate) fn raw_span(interp: &mut Interpreter, args: &[Value]) -> ExecResult<Option<Value>> {
-    let Some(Value::Ptr(pointer)) = args.get(1).cloned() else {
+    let length = arg(interp, args, 2)?.as_i32().unwrap_or(0);
+    let Some(pointer) = args.get(1).and_then(|p| interp.as_raw_pointer(p)) else {
+        if let Some(Value::Ref(first)) = args.get(1) {
+            let of = interp.current_type_arguments().first().copied().unwrap_or(TypeId::INVALID);
+            let window = new_place_window(interp, first.clone(), 0, length, of)?;
+            return write_this(interp, args, window);
+        }
+        if length == 0 {
+            // `new Span<T>(null, 0)` is an empty one.
+            let window = new_window(interp, Handle::NULL, 0, 0)?;
+            return write_this(interp, args, window);
+        }
         return Err(ExecutionError::null_reference());
     };
-    let length = arg(interp, args, 2)?.as_i32().unwrap_or(0);
 
     let Some(element) = interp.current_type_arguments().first().copied() else {
         return Err(ExecutionError::Unsupported(
@@ -527,7 +599,7 @@ pub(crate) fn raw_span(interp: &mut Interpreter, args: &[Value]) -> ExecResult<O
     };
     let width = interp.size_of_public(element).max(1) as i32;
 
-    let window = new_raw_window(interp, pointer.buffer, pointer.offset as i32, length, width)?;
+    let window = new_raw_window(interp, pointer.buffer, pointer.offset as i32, length, width, element)?;
     write_this(interp, args, window)
 }
 
@@ -549,9 +621,9 @@ pub(crate) fn span_to_string(i: &mut Interpreter, a: &[Value]) -> ExecResult<Opt
             let is_char = i.heap.with::<ClrArray, _>(array, |x| x.element_type == char_type).unwrap_or(false);
             is_char.then(|| (0..length).map(|n| element(i, array, (start + n) as i32).as_i32().unwrap_or(0) as u16).collect())
         }
-        // `stackalloc char[n]`: the bytes do not say what they are, and two at
-        // a time they are characters far more often than shorts.
-        Source::Raw { width: 2, .. } => Some(char_units(i, a, 0)?),
+        Source::Raw { of, .. } | Source::Place { of, .. } if of == i.loader.primitive_type(rustclr_core::Primitive::Char) => {
+            Some(char_units(i, a, 0)?)
+        }
         _ => None,
     };
     let text = match chars {
@@ -571,8 +643,11 @@ pub(crate) fn values(interp: &mut Interpreter, span: &Value) -> Option<Vec<Value
     let handle = span.as_handle().filter(|h| !h.is_null())?;
     // Only a window object is a span here; an array or a string reaching this
     // is something else's argument, and the caller has its own way to read it.
-    let width = field(interp, handle, WIDTH).as_i32().unwrap_or(-1);
-    if width < 0 || interp.heap.with::<ClrArray, _>(handle, |_| ()).is_some() {
+    let window = interp.type_of(handle).is_some_and(|t| {
+        let ty = interp.loader.registry.ty(t);
+        ty.namespace == "System" && matches!(ty.name.as_str(), "Span`1" | "ReadOnlySpan`1" | "Memory`1" | "ReadOnlyMemory`1")
+    });
+    if !window || interp.heap.with::<ClrArray, _>(handle, |_| ()).is_some() {
         return None;
     }
     let (source, start, length) = window_of(interp, &[span.clone()], 0).ok()?;
@@ -603,6 +678,7 @@ fn advance(base: Value, step: i32) -> ExecResult<Value> {
             base,
             slot: (slot as i32 + step).max(0) as u32,
         }),
+        Value::Ref(other) if step == 0 => Value::Ref(other),
         Value::Ref(other) => Value::Ref(ByRef::StructField {
             base: alloc::boxed::Box::new(other),
             slot: step.max(0) as u32,
@@ -616,16 +692,43 @@ fn advance(base: Value, step: i32) -> ExecResult<Value> {
     })
 }
 
+/// The `n`th element from the one `first` refers to.
+pub(crate) fn nth(i: &mut Interpreter, first: &ByRef, of: TypeId, n: i32) -> ExecResult<ByRef> {
+    if let ByRef::Bytes { .. } = first {
+        let size = i.image_size(of).ok_or_else(out_of_range)?;
+        return Ok(i.moved(first, n as i64 * size as i64));
+    }
+    match advance(Value::Ref(first.clone()), n)? {
+        Value::Ref(r) => Ok(r),
+        _ => Err(out_of_range()),
+    }
+}
+
+/// Whether the same bytes read as a `to` are something else than as a `from`.
+fn seen_differently(i: &Interpreter, from: TypeId, to: TypeId) -> bool {
+    use rustclr_core::Primitive as P;
+    if from == to {
+        return false;
+    }
+    let (Some(x), Some(y)) = (i.image_size(from), i.image_size(to)) else { return false };
+    match (i.image_primitive(from), i.image_primitive(to)) {
+        (Some(p), Some(q)) => {
+            p != q && (x != y || x < 4 || matches!(p, P::Single | P::Double) || matches!(q, P::Single | P::Double))
+        }
+        // The same struct in another construction, or of the same name.
+        (None, None) => i.loader.registry.ty(from).name != i.loader.registry.ty(to).name,
+        _ => true,
+    }
+}
+
 /// `MemoryMarshal.CreateReadOnlySpan(ref first, length)`.
 ///
 /// **A copy, not a view.** .NET makes a window onto the caller's storage; this
 /// reads `length` elements out and makes a window onto an array of them. The
 /// two differ only if the source changes while the span is alive, and the
 /// callers that reach this — `params` lowering and `Task.WaitAll(a, b)` — build
-/// the buffer immediately before and never touch it again. A `ReadOnlySpan`
-/// cannot be written through, so the copy cannot be observed from that side
-/// either. Anything that needs a genuine view over a struct's fields is not
-/// served by this.
+/// the buffer immediately before and never touch it again. A view of a buffer
+/// the program declared is a [`Source::Place`].
 fn span_over_reference(
     interp: &mut Interpreter,
     base: Value,
@@ -652,11 +755,23 @@ fn span_over_reference(
 pub(crate) enum Source {
     /// A typed array; `start` counts elements.
     Array(Handle),
-    /// Raw `stackalloc` bytes; `start` counts bytes and `width` gives the
-    /// element size, because the buffer itself only knows about bytes.
-    Raw { buffer: Handle, width: i32 },
+    /// The bytes of `stackalloc` memory or of an array of something else;
+    /// `start` counts bytes, `width` gives the element size and `of` its type.
+    Raw { buffer: Handle, width: i32, of: TypeId },
     /// UTF-16 code units, which is what a span over a string indexes.
     Text(Vec<u16>),
+    /// A variable, or the elements of a buffer inside a struct, by a reference
+    /// to the first; `start` counts elements.
+    Place { first: ByRef, of: TypeId },
+}
+
+/// Whether a reference is to an element of a buffer the program declared,
+/// `fixed` or `[InlineArray]`. One the compiler makes for a list of arguments
+/// nobody can name: a copy of it serves.
+fn declared_buffer(i: &mut Interpreter, first: &ByRef) -> bool {
+    i.inline_place(first).is_some_and(|(buffer, ..)| !i.loader.registry.ty(buffer).name.starts_with('<') || {
+        i.loader.registry.ty(buffer).name.ends_with("e__FixedBuffer")
+    })
 }
 
 pub(crate) fn element(interp: &mut Interpreter, array: Handle, index: i32) -> Value {
@@ -667,19 +782,50 @@ pub(crate) fn element(interp: &mut Interpreter, array: Handle, index: i32) -> Va
         .unwrap_or(Value::Null)
 }
 
-/// The elements a span shows. `stackalloc` memory knows only bytes, so wider
-/// elements are refused: the same four could be an `int` or a `float`.
+/// `count` bytes from byte `start` of an array of numbers.
+pub(crate) fn raw_bytes(interp: &Interpreter, buffer: Handle, start: i32, count: i32) -> Option<Vec<u8>> {
+    let mut bytes = vec![0; count.max(0) as usize];
+    interp.heap.with::<ClrArray, _>(buffer, |a| a.storage.read_raw(start as usize, &mut bytes)).filter(|read| *read).map(|_| bytes)
+}
+
+/// Writes bytes from byte `start` of an array of numbers on.
+pub(crate) fn write_raw(interp: &mut Interpreter, buffer: Handle, start: i32, bytes: &[u8]) -> ExecResult<()> {
+    match interp.heap.with_mut::<ClrArray, _>(buffer, |a| a.storage.write_raw(start as usize, bytes)) {
+        Some(true) => Ok(()),
+        _ if bytes.is_empty() => Ok(()),
+        _ => Err(out_of_range()),
+    }
+}
+
+/// The elements a span shows.
 pub(crate) fn contents(interp: &mut Interpreter, source: Source, start: i32, length: i32) -> ExecResult<Vec<Value>> {
     match source {
-        Source::Array(array) | Source::Raw { buffer: array, width: 1 } => {
-            Ok((0..length).map(|n| element(interp, array, start + n)).collect())
-        }
+        Source::Array(array) => Ok((0..length).map(|n| element(interp, array, start + n)).collect()),
         Source::Text(units) => {
             Ok(units.iter().skip(start as usize).take(length as usize).map(|u| Value::I32(*u as i32)).collect())
         }
-        Source::Raw { .. } => Err(ExecutionError::MissingImplementation(
-            "reading a span over stackalloc memory wider than a byte as values".into(),
-        )),
+        Source::Raw { buffer, width, of } => {
+            let bytes = raw_bytes(interp, buffer, start, length * width).ok_or_else(out_of_range)?;
+            if !of.is_valid() && width == 1 {
+                return Ok(bytes.into_iter().map(|b| Value::I32(b as i32)).collect());
+            }
+            interp
+                .values_of_bytes(of, &bytes)
+                .ok_or_else(|| ExecutionError::Unsupported("reading memory as a type whose byte layout is unknown".into()))
+        }
+        Source::Place { first: ByRef::StructField { base, slot }, .. } => {
+            let Value::Struct(s) = interp.load_indirect_public(*base)? else { return Err(out_of_range()) };
+            let from = slot as usize + start as usize;
+            s.fields.get(from..from + length as usize).map(|v| v.to_vec()).ok_or_else(out_of_range)
+        }
+        Source::Place { first, of } => {
+            let mut values = Vec::with_capacity(length.max(0) as usize);
+            for n in start..start + length {
+                let r = nth(interp, &first, of, n)?;
+                values.push(interp.load_as(r, of)?);
+            }
+            Ok(values)
+        }
     }
 }
 
@@ -691,49 +837,44 @@ fn copy_window(i: &mut Interpreter, a: &[Value]) -> ExecResult<bool> {
     if length > room {
         return Ok(false);
     }
-    // Read before writing: the two may overlap.
-    let values = match (&from, &to) {
-        (Source::Raw { buffer, width }, Source::Raw { buffer: to, width: same }) if width == same => {
-            let bytes: Vec<Value> = (0..length * width).map(|n| element(i, *buffer, from_start + n)).collect();
-            return write_window(i, &Source::Raw { buffer: *to, width: 1 }, to_start, &bytes).map(|()| true);
+    // Memory laid out in the same bytes is copied as bytes. Read before
+    // writing: the two may overlap.
+    if let (Some((buffer, at, width)), Some((target, into, same))) = (laid_out(i, &from, from_start), laid_out(i, &to, to_start)) {
+        if width == same {
+            if let Some(bytes) = raw_bytes(i, buffer, at, length * width) {
+                return write_raw(i, target, into, &bytes).map(|()| true);
+            }
         }
-        (Source::Raw { buffer, width }, Source::Array(array)) if *width > 1 => {
-            // The bytes are what the array's elements are.
-            let array = *array;
-            let of = i.heap.with::<ClrArray, _>(array, |a| a.element_type).and_then(|t| i.loader.registry.ty(t).primitive);
-            let (buffer, width) = (*buffer, *width);
-            (0..length)
-                .map(|n| {
-                    let mut raw = [0u8; 8];
-                    for k in 0..width.min(8) {
-                        raw[k as usize] = element(i, buffer, from_start + n * width + k).as_i32().unwrap_or(0) as u8;
-                    }
-                    raw_value(of, width, u64::from_le_bytes(raw))
-                })
-                .collect()
-        }
-        _ => contents(i, from.clone(), from_start, length)?,
-    };
+    }
+    let values = contents(i, from, from_start, length)?;
     write_window(i, &to, to_start, &values).map(|()| true)
 }
 
-/// What `width` bytes are as a value of a primitive type.
-fn raw_value(of: Option<rustclr_core::Primitive>, width: i32, bits: u64) -> Value {
-    use rustclr_core::Primitive as P;
-    match (of, width) {
-        (Some(P::Single), _) => Value::F(f32::from_bits(bits as u32) as f64),
-        (Some(P::Double), _) => Value::F(f64::from_bits(bits)),
-        (Some(P::Int16), _) => Value::I32(bits as i16 as i32),
-        (_, 8) => Value::I64(bits as i64),
-        _ => Value::I32(bits as i32),
+/// Where a window's bytes are: the buffer, the first byte and the width of an
+/// element. None for references and structs.
+pub(crate) fn laid_out(i: &Interpreter, source: &Source, start: i32) -> Option<(Handle, i32, i32)> {
+    match *source {
+        Source::Array(array) => {
+            let width = i.heap.with::<ClrArray, _>(array, |a| a.storage.element_width()).flatten()? as i32;
+            Some((array, start * width, width))
+        }
+        Source::Raw { buffer, width, .. } => Some((buffer, start, width)),
+        Source::Text(_) | Source::Place { .. } => None,
     }
 }
 
 /// Writes `values` into the window `(source, start)`.
 pub(crate) fn write_window(i: &mut Interpreter, source: &Source, start: i32, values: &[Value]) -> ExecResult<()> {
-    let start = start as usize;
     match *source {
-        Source::Array(array) | Source::Raw { buffer: array, width: 1 } => {
+        Source::Place { ref first, of } => {
+            for (n, v) in values.iter().enumerate() {
+                let r = nth(i, first, of, start + n as i32)?;
+                i.store_as(r, of, v.clone())?;
+            }
+            Ok(())
+        }
+        Source::Array(array) => {
+            let start = start as usize;
             i.heap.with_mut::<ClrArray, _>(array, |arr| {
                 for (n, v) in values.iter().enumerate() {
                     arr.storage.set(start + n, v);
@@ -741,21 +882,12 @@ pub(crate) fn write_window(i: &mut Interpreter, source: &Source, start: i32, val
             });
             Ok(())
         }
-        // `stackalloc int[]`: the value says whether its bytes are a float's.
-        Source::Raw { buffer, width } => {
-            i.heap.with_mut::<ClrArray, _>(buffer, |arr| {
-                for (n, v) in values.iter().enumerate() {
-                    let bits = match v {
-                        Value::F(f) if width == 4 => (*f as f32).to_bits() as u64,
-                        Value::F(f) => f.to_bits(),
-                        v => v.as_i64().unwrap_or(0) as u64,
-                    };
-                    for (k, b) in bits.to_le_bytes().iter().take(width as usize).enumerate() {
-                        arr.storage.set(start + n * width as usize + k, &Value::I32(*b as i32));
-                    }
-                }
-            });
-            Ok(())
+        Source::Raw { buffer, of, .. } => {
+            let of = if of.is_valid() { of } else { i.loader.primitive_type(rustclr_core::Primitive::Byte) };
+            let bytes = i
+                .bytes_of_values(of, values)
+                .ok_or_else(|| ExecutionError::Unsupported("writing memory as a type whose byte layout is unknown".into()))?;
+            write_raw(i, buffer, start, &bytes)
         }
         Source::Text(_) => Err(ExecutionError::MissingImplementation("writing through a span over a string".into())),
     }
@@ -764,13 +896,9 @@ pub(crate) fn write_window(i: &mut Interpreter, source: &Source, start: i32, val
 /// The characters a span or memory shows, `stackalloc char[]` included.
 pub(crate) fn char_units(interp: &mut Interpreter, args: &[Value], index: usize) -> ExecResult<Vec<u16>> {
     let (source, start, length) = window_of(interp, args, index)?;
-    if let Source::Raw { buffer, width: 2 } = source {
-        return Ok((0..length)
-            .map(|n| {
-                let byte = |i: &mut Interpreter, at: i32| element(i, buffer, at).as_i32().unwrap_or(0) as u8;
-                u16::from_le_bytes([byte(interp, start + 2 * n), byte(interp, start + 2 * n + 1)])
-            })
-            .collect());
+    if let Source::Raw { buffer, width: 2, .. } = source {
+        let bytes = raw_bytes(interp, buffer, start, length * 2).ok_or_else(out_of_range)?;
+        return Ok(bytes.chunks_exact(2).map(|u| u16::from_le_bytes([u[0], u[1]])).collect());
     }
     Ok(contents(interp, source, start, length)?.iter().map(|v| v.as_i32().unwrap_or(0) as u16).collect())
 }
@@ -782,6 +910,10 @@ pub(crate) fn units_at(interp: &mut Interpreter, pointer: &Value, start: i32, co
         let v = match pointer {
             Value::Ptr(p) => interp.read_pointer(p.offset_by(2 * n as i64), 2)?,
             Value::NativeInt(0) | Value::I32(0) | Value::I64(0) | Value::Null => break,
+            Value::Ref(r @ ByRef::Bytes { .. }) => {
+                let at = interp.moved(r, 2 * n as i64);
+                interp.load_as(at, interp.loader.primitive_type(rustclr_core::Primitive::Char))?
+            }
             other => match advance(other.clone(), n)? {
                 Value::Ref(r) => interp.load_indirect_public(r)?,
                 v => v,
@@ -798,21 +930,26 @@ pub(crate) fn write_units(interp: &mut Interpreter, args: &[Value], index: usize
     if units.len() > length.max(0) as usize {
         return Err(ExecutionError::exception(ClrExceptionKind::Argument, "Destination is too short."));
     }
-    let start = start as usize;
     match source {
-        Source::Raw { buffer, width: 2 } => {
-            interp.heap.with_mut::<ClrArray, _>(buffer, |arr| {
-                for (n, b) in units.iter().flat_map(|u| u.to_le_bytes()).enumerate() {
-                    arr.storage.set(start + n, &Value::I32(b as i32));
-                }
-            });
+        Source::Raw { buffer, width: 2, .. } => {
+            let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+            write_raw(interp, buffer, start, &bytes)?;
         }
-        Source::Array(to) | Source::Raw { buffer: to, width: 1 } => {
+        Source::Raw { buffer, width: 1, .. } => {
+            let bytes: Vec<u8> = units.iter().map(|u| *u as u8).collect();
+            write_raw(interp, buffer, start, &bytes)?;
+        }
+        Source::Array(to) => {
+            let start = start as usize;
             interp.heap.with_mut::<ClrArray, _>(to, |arr| {
                 for (n, u) in units.iter().enumerate() {
                     arr.storage.set(start + n, &Value::I32(*u as i32));
                 }
             });
+        }
+        place @ Source::Place { .. } => {
+            let values: Vec<Value> = units.iter().map(|u| Value::I32(*u as i32)).collect();
+            write_window(interp, &place, start, &values)?;
         }
         _ => return Err(ExecutionError::MissingImplementation("writing characters to this span".into())),
     }
@@ -849,10 +986,14 @@ pub(crate) fn window_of(
     // A window object.
     let start = field(interp, handle, START).as_i32().unwrap_or(0);
     let length = field(interp, handle, LENGTH).as_i32().unwrap_or(0);
-    let source = field(interp, handle, SOURCE).as_handle().unwrap_or(Handle::NULL);
-    let width = field(interp, handle, WIDTH).as_i32().unwrap_or(0);
+    let source = field(interp, handle, SOURCE);
+    let (width, of) = width_of(&field(interp, handle, WIDTH)).unwrap_or((0, TypeId::INVALID));
+    if let Value::Ref(first) = source {
+        return Ok((Source::Place { first, of }, start, length));
+    }
+    let source = source.as_handle().unwrap_or(Handle::NULL);
     let source = if width > 0 {
-        Source::Raw { buffer: source, width }
+        Source::Raw { buffer: source, width, of }
     } else {
         Source::Array(source)
     };
@@ -870,6 +1011,7 @@ fn same_stretch(i: &mut Interpreter, a: &[Value]) -> ExecResult<bool> {
             // A string's span is the string itself here, so where it began is
             // not kept: its characters answer.
             (Source::Text(x), Source::Text(y)) => x == y,
+            (Source::Place { first: x, .. }, Source::Place { first: y, .. }) => x == y && from_x == from_y,
             _ => false,
         })
 }
@@ -900,22 +1042,76 @@ pub(crate) fn new_window(
     Ok(window)
 }
 
-/// Marks a window as one over raw memory with elements `width` bytes wide.
-pub(crate) fn set_window_width(interp: &mut Interpreter, window: Handle, width: i32) {
-    set_field(interp, window, WIDTH, Value::I32(width));
-}
-
-/// A window onto raw memory: start is in bytes and `width` is the element size.
-fn new_raw_window(
+/// A window onto raw memory: start is in bytes, `width` is the element size
+/// and `of` the type of an element.
+pub(crate) fn new_raw_window(
     interp: &mut Interpreter,
     buffer: Handle,
     start: i32,
     length: i32,
     width: i32,
+    of: TypeId,
 ) -> ExecResult<Handle> {
     let window = new_window(interp, buffer, start, length)?;
-    set_field(interp, window, WIDTH, Value::I32(width));
+    let of = if of.is_valid() { of.0 as i64 + 1 } else { 0 };
+    set_field(interp, window, WIDTH, Value::I64(of << 32 | width as i64));
     Ok(window)
+}
+
+/// A window onto variables by a reference to the first of them.
+fn new_place_window(interp: &mut Interpreter, first: ByRef, start: i32, length: i32, of: TypeId) -> ExecResult<Handle> {
+    let window = new_window(interp, Handle::NULL, start, length)?;
+    let of = if of.is_valid() { of.0 as i64 + 1 } else { 0 };
+    set_field(interp, window, SOURCE, Value::Ref(first));
+    set_field(interp, window, WIDTH, Value::I64(of << 32));
+    Ok(window)
+}
+
+/// `MemoryMarshal.Cast<TFrom, TTo>(span)`: the same memory as elements of
+/// another type. A string's characters have no such memory: they are copied,
+/// which is seen only by who writes through the span.
+pub(crate) fn cast_window(interp: &mut Interpreter, args: &[Value], from: Option<TypeId>, to: TypeId) -> ExecResult<Option<Value>> {
+    let (source, start, length) = window_of(interp, args, 0)?;
+    let size = interp
+        .image_size(to)
+        .ok_or_else(|| ExecutionError::exception(ClrExceptionKind::Argument, "Cannot use this type: it is a reference or contains references."))? as i32;
+    // Structs in an array have a byte image each.
+    let place = match &source {
+        Source::Place { first, of } => Some((first.clone(), *of)),
+        Source::Array(array) if !array.is_null() && laid_out(interp, &source, start).is_none() => {
+            from.map(|of| (ByRef::ArrayElement { array: *array, index: 0 }, of))
+        }
+        _ => None,
+    };
+    if let Some((first, of)) = place {
+        if let Some(width) = interp.image_size(of) {
+            let first = nth(interp, &first, of, start)?;
+            let first = interp.as_bytes(first);
+            let count = length * width as i32 / size;
+            return Ok(Some(Value::Obj(new_place_window(interp, first, 0, count, to)?)));
+        }
+    }
+    let (buffer, at, bytes) = match laid_out(interp, &source, start) {
+        Some((buffer, at, width)) => (buffer, at, length * width),
+        None => {
+            let held = match source {
+                Source::Array(h) if h.is_null() => Vec::new(),
+                Source::Text(units) => units[start as usize..(start + length) as usize].iter().flat_map(|u| u.to_le_bytes()).collect(),
+                other => {
+                    let values = contents(interp, other, start, length)?;
+                    from.and_then(|t| interp.bytes_of_values(t, &values))
+                        .ok_or_else(|| ExecutionError::exception(ClrExceptionKind::Argument, "Cannot use this type: it is a reference or contains references."))?
+                }
+            };
+            (crate::support::byte_array(interp, &held), 0, held.len() as i32)
+        }
+    };
+    // Back to what the array holds: a window on its elements.
+    let own = interp.heap.with::<ClrArray, _>(buffer, |a| a.element_type);
+    if own == Some(to) && at % size == 0 {
+        return Ok(Some(Value::Obj(new_window(interp, buffer, at / size, bytes / size)?)));
+    }
+    Ok(Some(Value::Obj(new_raw_window(interp, buffer, at, bytes / size, size, to)?)))
 }
 
 /// Writes a constructed span through `this`, which is a managed pointer.
@@ -1041,23 +1237,13 @@ pub(crate) fn literal_span(
 }
 
 /// A span over the one value a reference points at. An array element is
-/// windowed in place; anything else is copied, so a write through the span
-/// does not reach the variable. None for characters, which the caller makes
-/// into text.
+/// windowed in place, and so is any other variable.
 pub(crate) fn single_span(interp: &mut Interpreter, args: &[Value]) -> ExecResult<Option<Option<Value>>> {
     let Some(Value::Ref(target)) = args.get(1).cloned() else { return Ok(None) };
     let Some(element) = interp.current_type_arguments().first().copied() else { return Ok(None) };
-    if interp.loader.registry.ty(element).primitive == Some(rustclr_core::types::Primitive::Char) {
-        return Ok(None);
-    }
     let window = match target {
         rustclr_core::ByRef::ArrayElement { array, index } => new_window(interp, array, index as i32, 1)?,
-        target => {
-            let value = interp.load_indirect_public(target)?;
-            let array = interp.alloc_array(element, 1);
-            interp.heap.with_mut::<ClrArray, _>(array, |a| a.storage.set(0, &value));
-            new_window(interp, array, 0, 1)?
-        }
+        target => new_place_window(interp, target, 0, 1, element)?,
     };
     Ok(Some(write_this(interp, args, window)?))
 }
@@ -1120,11 +1306,13 @@ pub fn window_values(interp: &mut Interpreter, window: Value) -> Option<Vec<Valu
     if fields.len() <= WIDTH {
         return None;
     }
-    let source = fields[SOURCE].as_handle()?;
-    let start = fields[START].as_i32().unwrap_or(0);
+    let nothing = match &fields[SOURCE] {
+        Value::Ref(_) => false,
+        source => source.as_handle()?.is_null(),
+    };
     let length = fields[LENGTH].as_i32().unwrap_or(0);
-    if source.is_null() || length < 0 {
+    if nothing || length < 0 {
         return None;
     }
-    Some((0..length).map(|n| element(interp, source, start + n)).collect())
+    values(interp, &Value::Obj(handle))
 }

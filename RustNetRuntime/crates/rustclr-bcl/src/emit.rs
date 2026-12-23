@@ -20,7 +20,7 @@ const PAL: &str = "System.Reflection.Emit.EmitPal::";
 
 pub(crate) fn register(interp: &mut Interpreter) {
     interp.register_native(
-        Box::leak(format!("{PAL}Define/14").into_boxed_str()),
+        Box::leak(format!("{PAL}Define/15").into_boxed_str()),
         define,
     );
     interp.register_native(Box::leak(format!("{PAL}DefineType/25").into_boxed_str()), define_type);
@@ -53,11 +53,20 @@ pub(crate) fn is_dynamic_handle(i: &Interpreter, h: Handle) -> bool {
     !h.is_null() && is_dynamic(i, h).is_some()
 }
 
-/// The method id of a `DynamicMethod`, defining it on first use: reflection
+/// The method id of a `DynamicMethod`, declaring it on first use: reflection
 /// natives that read a `MethodInfo`'s id call this first.
 pub(crate) fn dynamic_method_id(i: &mut Interpreter, h: Handle) -> Option<ExecResult<u32>> {
+    ask(i, h, "__Id")
+}
+
+/// The same, for who is about to run it: it is given its body.
+pub(crate) fn finished_method_id(i: &mut Interpreter, h: Handle) -> Option<ExecResult<u32>> {
+    ask(i, h, "__Ready")
+}
+
+fn ask(i: &mut Interpreter, h: Handle, what: &str) -> Option<ExecResult<u32>> {
     let ty = is_dynamic(i, h)?;
-    let finish = i.loader.registry.ty(ty).methods.iter().copied().find(|m| i.loader.registry.method(*m).name == "__Id")?;
+    let finish = i.loader.registry.ty(ty).methods.iter().copied().find(|m| i.loader.registry.method(*m).name == what)?;
     Some(i.invoke(finish, vec![Value::Obj(h)]).map(|v| v.and_then(|v| v.as_i32()).unwrap_or(-1) as u32))
 }
 
@@ -154,7 +163,8 @@ fn define(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
     let clause_ints: Vec<i32> = { let h = arg_handle(i, a, 11)?; int_array(i, h) };
     let clauses = clauses_of(&clause_ints, arg_i32(i, a, 12)?.max(0) as usize);
     let owner = { let v = arg(i, a, 13)?; v.as_handle().filter(|h| !h.is_null()).and_then(|h| i.type_from_object(h)) };
-    let spec = DynamicMethodSpec { name, return_type: ret, params, il, max_stack, locals, init_locals, clauses, tokens, owner };
+    let declared = { let id = arg_i32(i, a, 14)?; (id >= 0).then_some(MethodId(id as u32)) };
+    let spec = DynamicMethodSpec { name, return_type: ret, params, il, max_stack, locals, init_locals, clauses, tokens, owner, declared };
     let id = i.loader.define_dynamic_method(spec);
     // The DynamicMethod is a MethodInfo: its first field is the method id
     // every reflection native reads.
@@ -198,7 +208,7 @@ fn patch_callvirt(i: &mut Interpreter, il: &mut [u8], tokens: &mut Vec<DynamicTo
             let (ty, name, mut sig, q) = (info.declaring_type, info.name.clone(), info.signature.clone(), info.qualified_name.clone());
             sig.has_this = true;
             sig.calling_convention |= 0x20;
-            let inst = i.loader.intern_internal_call(ty, &name, sig, q);
+            let inst = i.loader.intern_internal_call(ty, &name, sig, q, rustclr_core::AssemblyId(0));
             tokens.push(match of {
                 Some(of) => DynamicToken::MethodOf(inst, of),
                 None => DynamicToken::Method(inst),

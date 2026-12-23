@@ -109,6 +109,102 @@ impl ArrayStorage {
         })
     }
 
+    /// Copies the bytes from byte offset `at` on into `out`, as little-endian
+    /// memory would hold the elements. False when there are not that many, or
+    /// the elements are not laid out in bytes.
+    pub fn read_raw(&self, at: usize, out: &mut [u8]) -> bool {
+        macro_rules! wide {
+            ($v:expr, $w:literal) => {{
+                if at + out.len() > $v.len() * $w {
+                    return false;
+                }
+                let mut done = 0;
+                while done < out.len() {
+                    let (n, skip) = ((at + done) / $w, (at + done) % $w);
+                    let bytes = $v[n].to_le_bytes();
+                    let take = ($w - skip).min(out.len() - done);
+                    out[done..done + take].copy_from_slice(&bytes[skip..skip + take]);
+                    done += take;
+                }
+                true
+            }};
+        }
+        match self {
+            Self::U8(v) => match v.get(at..at + out.len()) {
+                Some(bytes) => {
+                    out.copy_from_slice(bytes);
+                    true
+                }
+                None => false,
+            },
+            Self::I8(v) => wide!(v, 1),
+            Self::Bool(v) => match v.get(at..at + out.len()) {
+                Some(bytes) => {
+                    out.iter_mut().zip(bytes).for_each(|(o, b)| *o = *b as u8);
+                    true
+                }
+                None => false,
+            },
+            Self::I16(v) => wide!(v, 2),
+            Self::U16(v) | Self::Char(v) => wide!(v, 2),
+            Self::I32(v) => wide!(v, 4),
+            Self::U32(v) => wide!(v, 4),
+            Self::F32(v) => wide!(v, 4),
+            Self::I64(v) => wide!(v, 8),
+            Self::U64(v) => wide!(v, 8),
+            Self::F64(v) => wide!(v, 8),
+            Self::Refs(_) | Self::Values(_) => false,
+        }
+    }
+
+    /// Writes `bytes` from byte offset `at` on: [`Self::read_raw`] the other
+    /// way round.
+    pub fn write_raw(&mut self, at: usize, bytes: &[u8]) -> bool {
+        macro_rules! wide {
+            ($v:expr, $t:ty, $w:literal) => {{
+                if at + bytes.len() > $v.len() * $w {
+                    return false;
+                }
+                let mut done = 0;
+                while done < bytes.len() {
+                    let (n, skip) = ((at + done) / $w, (at + done) % $w);
+                    let mut held = $v[n].to_le_bytes();
+                    let take = ($w - skip).min(bytes.len() - done);
+                    held[skip..skip + take].copy_from_slice(&bytes[done..done + take]);
+                    $v[n] = <$t>::from_le_bytes(held);
+                    done += take;
+                }
+                true
+            }};
+        }
+        match self {
+            Self::U8(v) => match v.get_mut(at..at + bytes.len()) {
+                Some(to) => {
+                    to.copy_from_slice(bytes);
+                    true
+                }
+                None => false,
+            },
+            Self::I8(v) => wide!(v, i8, 1),
+            Self::Bool(v) => match v.get_mut(at..at + bytes.len()) {
+                Some(to) => {
+                    to.iter_mut().zip(bytes).for_each(|(o, b)| *o = *b != 0);
+                    true
+                }
+                None => false,
+            },
+            Self::I16(v) => wide!(v, i16, 2),
+            Self::U16(v) | Self::Char(v) => wide!(v, u16, 2),
+            Self::I32(v) => wide!(v, i32, 4),
+            Self::U32(v) => wide!(v, u32, 4),
+            Self::F32(v) => wide!(v, f32, 4),
+            Self::I64(v) => wide!(v, i64, 8),
+            Self::U64(v) => wide!(v, u64, 8),
+            Self::F64(v) => wide!(v, f64, 8),
+            Self::Refs(_) | Self::Values(_) => false,
+        }
+    }
+
     /// Allocates zero-initialised storage of `len` elements.
     pub fn zeroed(primitive: Option<Primitive>, is_reference: bool, len: usize) -> Self {
         match primitive {
@@ -426,6 +522,8 @@ pub struct DelegateTarget {
     /// `null` for a static method.
     pub receiver: Handle,
     pub method: MethodId,
+    /// The generic construction a static method belongs to: `Cache<int>`.
+    pub construction: Option<TypeId>,
 }
 
 impl GcObject for ClrDelegate {
@@ -434,7 +532,7 @@ impl GcObject for ClrDelegate {
     }
 
     fn size_hint(&self) -> usize {
-        32 + self.targets.len() * 16
+        32 + self.targets.len() * 24
     }
 
     fn type_name(&self) -> &str {
@@ -457,11 +555,14 @@ pub struct ClrException {
     pub inner: Handle,
     /// Where it has been since it was thrown.
     pub stack_trace: crate::trace::StackTrace,
+    /// What the C# side keeps with it: `Data`, `Source` and the like.
+    pub more: Handle,
 }
 
 impl GcObject for ClrException {
     fn trace(&self, tracer: &mut Tracer) {
         tracer.edge(self.inner);
+        tracer.edge(self.more);
     }
 
     fn size_hint(&self) -> usize {

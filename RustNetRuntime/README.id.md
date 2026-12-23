@@ -338,8 +338,8 @@ constructor statis, P/Invoke, dan garbage collector yang menangani siklus.
 
 **C# modern juga jalan.** Interpolasi string, tuple dan dekonstruksi, range dan
 index (`a[^1]`, `a[1..4]`), nullable value type, property `init`-only, record,
-pattern matching, switch expression, `new` bertipe-target, local function, dan
-variabel `out`. `tests/fixtures/ModernSyntax/` menguji 35 di antaranya dan
+pattern matching, switch expression, `new` bertipe-target, local function,
+variabel `out`, dan `dynamic`. `tests/fixtures/ModernSyntax/` menguji 35 di antaranya dan
 melaporkan `failures=0` di kedua runtime.
 
 **Koleksi dan LINQ.** `List<T>`, `Dictionary<K,V>`, `HashSet<T>`, `Queue<T>`,
@@ -358,10 +358,15 @@ Itu jalan, byte demi byte sama dengan .NET. Begitu pula `foreach` atas
 `IEnumerable<T>`, atas iterator `yield return`, dan atas tipe apa pun yang
 mengikuti pola enumerator.
 
-Dua catatan, keduanya disebutkan `rustnet capabilities`: **LINQ bersifat eager**,
-bukan lazy, sehingga efek samping di dalam predikat terjadi saat pemanggilan,
-bukan saat konsumsi; dan pengurutan membandingkan angka dan string, serta
-menolak tipe kunci lain alih-alih mengurutkannya secara sembarang.
+LINQ bersifat lazy, seperti di .NET: elemen diambil satu per satu saat hasilnya
+dibaca. Pengurutan membandingkan angka, string, tuple, dan tipe apa pun yang
+punya `CompareTo`, serta menolak tipe kunci lain alih-alih mengurutkannya
+sembarangan.
+
+**XML, data, dan JSON.** `System.Xml`, `System.Data`, `System.Text.Json`, PLINQ,
+Dataflow, dan Pipelines adalah pustaka .NET sendiri dalam bentuk IL (berlisensi
+MIT), dijalankan apa adanya oleh RustCLR:
+[docs/limitations.md](docs/limitations.md#systemxml-systemdata-systemtextjson-nets-own-library).
 
 **async dan await.** `Task`, `Task<T>`, `TaskCompletionSource`, `Task.Run`,
 `Task.WhenAll`, dan pola awaiter sudah diimplementasikan, sehingga metode
@@ -379,19 +384,16 @@ static async Task<int> Chain(int n)
 
 Metode `async` bukan sesuatu yang istimewa bagi runtime: Roslyn menurunkannya
 menjadi struct biasa ditambah panggilan ke sebuah *builder*, dan
-mengimplementasikan builder itulah keseluruhan dukungan `await`. Catatannya sama
-dengan yang dibawa `Thread` — **tidak ada tumpang tindih**. Sebuah task berjalan
-sampai selesai di titik ia dibuat, jadi hasil dan urutannya benar, tetapi tidak
-ada yang berjalan paralel.
+mengimplementasikan builder itulah keseluruhan dukungan `await`. `Task.Run` dan
+`Parallel.*` berjalan di pool dengan satu worker per core, jadi dua task yang
+dimulai lalu di-`await` benar-benar tumpang tindih.
 
 **Reflection bekerja di atas objek `Type` yang sungguhan.** `typeof(T)`,
 `GetType()`, base type, `IsAssignableFrom`, enumerasi anggota,
 `MethodInfo.Invoke`, get dan set `FieldInfo`, serta `Activator.CreateInstance`.
 Objek Type di-*intern* satu per tipe runtime, jadi `typeof(int) == typeof(int)`
 adalah kesetaraan referensi. Custom attribute juga sudah didekode — argumen
-konstruktor, named field, dan named property. `typeof(T)` atas parameter
-generic yang sudah di-*erase* melempar exception alih-alih menjawab
-`System.Object`.
+konstruktor, named field, dan named property.
 
 **Metode dikompilasi menjadi kode mesin, apa pun isinya.** `rustclr-jit` adalah
 satu penghasil kode untuk x86-64, AArch64 dan RISC-V. Bilangan bulat, `float`
@@ -438,33 +440,20 @@ di [docs/limitations.md](docs/limitations.md#what-the-native-code-generator-take
 
 **Fitur lanjutan C#.** 21 dari 21 fitur yang diuji menghasilkan keluaran identik
 di kedua runtime: garbage collection, `IDisposable`/`using`, `async`/`await`,
-threading dengan `lock` dan `Interlocked` (keduanya diserialkan — lihat
-dokumennya), primary constructor, collection expression atas array, extension
-members, P/Invoke, pattern matching, record, LINQ, source generator, dan
-interceptor.
+threading sungguhan dengan `lock` dan `Interlocked`, primary constructor,
+collection expression atas array, extension members, P/Invoke, pattern matching,
+record, LINQ, source generator, dan interceptor.
 
-Celah yang tersisa adalah `Span<T>` dan marshalling struct, yang membutuhkan
-argumen tipe generic yang sudah di-*erase*; TPL dan `await using`, yang memang
-belum diimplementasikan; serta pointer unsafe, yang tidak bisa diekspresikan
-referensi terkelola yang struktural. Union types dan closed hierarchies belum
-ada di .NET 10 sama sekali — compiler mengurainya, tetapi tipe BCL yang
-dibutuhkannya belum ada.
+Union types dan closed hierarchies belum ada di .NET 10 sama sekali — compiler
+mengurainya, tetapi tipe BCL yang dibutuhkannya belum ada.
 
 Matriks lengkapnya, beserta alasan tiap baris:
 [docs/id/fitur-lanjutan.md](docs/id/fitur-lanjutan.md).
 
 
-**Belum jalan.** Generic milik framework sengaja tetap di-*erase*: `List<int>`
-dan `List<string>` adalah satu tipe runtime, karena setiap binding native
-dikunci oleh nama tipe pendeklarasinya — memberi `List<int>` nama sendiri akan
-membuat ``List`1::Add`` tak terjangkau. Generic buatan pengguna tidak di-erase:
-`Cell<int>` dan `Cell<string>` adalah dua tipe dengan static slot
-masing-masing. Call site yang menyebut definisi *terbuka* tetap ditolak: tidak
-ada apa pun di sana yang tahu argumennya, jadi runtime mengatakannya alih-alih
-menebak.
+**Yang berbeda dari .NET**, masing-masing diukur di kedua runtime, ada di
+[docs/limitations.md](docs/limitations.md).
 
-Penghasil kode native bukan on-stack replacement: metode yang sedang berjalan
-tidak bisa ditukar. Frame terkompilasi tidak muncul di `Exception.StackTrace`.
 Kode AArch64 dan RISC-V berjalan di QEMU (Buitenzorg) dan di emulator milik tes;
 belum ada papan fisik yang menjalankannya.
 
@@ -584,76 +573,7 @@ melakukan build yang dioptimalkan untuk ukuran.
 ## Berkontribusi
 
 Test adalah kontraknya. `cargo test --workspace` harus tetap hijau, dan fixture
-konformans harus terus melaporkan `failures=0` di kedua runtime.
-
-**Koleksi dan LINQ.** `List<T>`, `Dictionary<K,V>`, `HashSet<T>`, `Queue<T>`,
-dan `Stack<T>` diimplementasikan secara native, begitu pula LINQ — sekitar empat
-puluh operator `Enumerable`, termasuk `GroupBy` dan `OrderBy`/`ThenBy`.
-
-```csharp
-var totals = orders
-    .Where(o => o.Paid)
-    .GroupBy(o => o.Region)
-    .OrderBy(g => g.Key)
-    .ToDictionary(g => g.Key, g => g.Sum(o => o.Amount));
-```
-
-Itu jalan, byte demi byte sama dengan .NET. Begitu pula `foreach` atas
-`IEnumerable<T>`, atas iterator `yield return`, dan atas tipe apa pun yang
-mengikuti pola enumerator.
-
-Dua catatan, keduanya disebutkan `rustnet capabilities`: **LINQ bersifat eager**,
-bukan lazy, sehingga efek samping di dalam predikat terjadi saat pemanggilan,
-bukan saat konsumsi; dan pengurutan membandingkan angka dan string, serta
-menolak tipe kunci lain alih-alih mengurutkannya secara sembarang.
-
-**async dan await.** `Task`, `Task<T>`, `TaskCompletionSource`, `Task.Run`,
-`Task.WhenAll`, dan pola awaiter sudah diimplementasikan, sehingga metode
-`async` berjalan — termasuk exception yang dilempar melintasi `await` lalu
-ditangkap pemanggilnya.
-
-```csharp
-static async Task<int> Chain(int n)
-{
-    int a = await Doubled(n);
-    int b = await Doubled(a);
-    return a + b;
-}
-```
-
-Metode `async` bukan sesuatu yang istimewa bagi runtime: Roslyn menurunkannya
-menjadi struct biasa ditambah panggilan ke sebuah *builder*, dan
-mengimplementasikan builder itulah keseluruhan dukungan `await`. Catatannya sama
-dengan yang dibawa `Thread` — **tidak ada tumpang tindih**. Sebuah task berjalan
-sampai selesai di titik ia dibuat, jadi hasil dan urutannya benar, tetapi tidak
-ada yang berjalan paralel.
-
-**Reflection bekerja di atas objek `Type` yang sungguhan.** `typeof(T)`,
-`GetType()`, base type, `IsAssignableFrom`, enumerasi anggota,
-`MethodInfo.Invoke`, get dan set `FieldInfo`, serta `Activator.CreateInstance`.
-Objek Type di-*intern* satu per tipe runtime, jadi `typeof(int) == typeof(int)`
-adalah kesetaraan referensi. Custom attribute juga sudah didekode — argumen
-konstruktor, named field, dan named property. `typeof(T)` atas parameter
-generic yang sudah di-*erase* melempar exception alih-alih menjawab
-`System.Object`.
-
-**Fitur lanjutan C#.** 21 dari 21 fitur yang diuji menghasilkan keluaran identik
-di kedua runtime: garbage collection, `IDisposable`/`using`, `async`/`await`,
-threading dengan `lock` dan `Interlocked` (keduanya diserialkan — lihat
-dokumennya), primary constructor, collection expression atas array, extension
-members, P/Invoke, pattern matching, record, LINQ, source generator, dan
-interceptor.
-
-Celah yang tersisa adalah `Span<T>` dan marshalling struct, yang membutuhkan
-argumen tipe generic yang sudah di-*erase*; TPL dan `await using`, yang memang
-belum diimplementasikan; serta pointer unsafe, yang tidak bisa diekspresikan
-referensi terkelola yang struktural. Union types dan closed hierarchies belum
-ada di .NET 10 sama sekali — compiler mengurainya, tetapi tipe BCL yang
-dibutuhkannya belum ada.
-
-Matriks lengkapnya, beserta alasan tiap baris:
-[docs/id/fitur-lanjutan.md](docs/id/fitur-lanjutan.md).
- Ketika Anda
+konformans harus terus melaporkan `failures=0` di kedua runtime. Ketika Anda
 menambah kemampuan runtime, tambahkan pemeriksaan di
 `tests/fixtures/Conformance/Program.cs` yang gagal tanpa kemampuan itu.
 

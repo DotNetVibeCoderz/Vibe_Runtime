@@ -5,6 +5,7 @@ namespace System.Drawing
     /// <summary>An ARGB colour, optionally named, with the .NET semantics: two
     /// colours are equal only when value, name and known-ness agree
     /// (Color.Red != Color.FromArgb(255, 255, 0, 0)).</summary>
+    [System.ComponentModel.TypeConverter("System.Drawing.ColorConverter, System.ComponentModel.TypeConverter")]
     public readonly partial struct Color : IEquatable<Color>
     {
         public static readonly Color Empty = default;
@@ -210,6 +211,7 @@ namespace System.Drawing
         }
     }
 
+    [System.ComponentModel.TypeConverter("System.Drawing.PointConverter, System.ComponentModel.TypeConverter")]
     public struct Point : IEquatable<Point>
     {
         public static readonly Point Empty = default;
@@ -269,6 +271,7 @@ namespace System.Drawing
         public override readonly string ToString() => "{X=" + x + ", Y=" + y + "}";
     }
 
+    [System.ComponentModel.TypeConverter("System.Drawing.SizeConverter, System.ComponentModel.TypeConverter")]
     public struct Size : IEquatable<Size>
     {
         public static readonly Size Empty = default;
@@ -304,6 +307,7 @@ namespace System.Drawing
         public override readonly string ToString() => "{Width=" + width + ", Height=" + height + "}";
     }
 
+    [System.ComponentModel.TypeConverter("System.Drawing.SizeFConverter, System.ComponentModel.TypeConverter")]
     public struct SizeF : IEquatable<SizeF>
     {
         public static readonly SizeF Empty = default;
@@ -335,6 +339,7 @@ namespace System.Drawing
         public override readonly string ToString() => "{Width=" + width + ", Height=" + height + "}";
     }
 
+    [System.ComponentModel.TypeConverter("System.Drawing.RectangleConverter, System.ComponentModel.TypeConverter")]
     public struct Rectangle : IEquatable<Rectangle>
     {
         public static readonly Rectangle Empty = default;

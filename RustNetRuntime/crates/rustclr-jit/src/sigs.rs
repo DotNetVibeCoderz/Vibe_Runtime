@@ -180,6 +180,8 @@ impl Types {
             || info.generic_param_count != 0
             || !info.generic_args.is_empty()
             || info.explicit_size.is_some()
+            || info.instance_fields.iter().any(|f| loader.registry.field(*f).offset.is_some())
+            || info.inline_length.is_some()
             || info.instance_fields.is_empty()
             // The runtime's own types: it registers them there itself.
             || info.assembly == AssemblyId(0)

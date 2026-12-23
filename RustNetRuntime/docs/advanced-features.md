@@ -82,6 +82,7 @@ this number.
 | Pattern matching, switch expressions | ✅ | Type, relational, logical and property patterns |
 | Records | ✅ | Needed `EqualityComparer<T>.Default`, which now exists |
 | Source generators | ✅ | Compile-time; the runtime sees ordinary IL |
+| `System.Xml`, `System.Data`, `System.Text.Json`, PLINQ, Dataflow | ✅ | .NET's own IL, run as it is |
 
 ---
 
@@ -105,25 +106,6 @@ from, and a query sees what its source holds when it is read. An iterator's
 Ordering compares numbers, strings, tuples and any type with a `CompareTo`, or
 by the `IComparer<T>` it is given. Any other key type is **refused** with a clear
 error rather than sorted arbitrarily.
-
----
-
-## async is synchronous
-
-`await` works, and an async method's results, ordering and exception
-propagation match .NET exactly — including an exception thrown across an
-`await` and caught by the caller. What does not happen is *overlap*: a task runs
-to completion at the point it is created, because there is one interpreter
-thread. `Task.Run` invokes its delegate immediately; `Task.Delay` sleeps.
-
-The suspend-and-resume path is real, not bypassed: a `TaskCompletionSource`
-completed after its awaiter has suspended genuinely parks the state machine on
-the heap and resumes it on completion. That is what the conformance check
-`resumed continuation` exercises.
-
-What this costs is any program that depends on two tasks progressing together,
-and any wall-clock speedup from parallelism. It arrives with a re-entrant
-interpreter — see the note on threads below, which has the same cause.
 
 ---
 

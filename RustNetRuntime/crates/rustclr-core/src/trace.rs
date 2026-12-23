@@ -58,6 +58,26 @@ impl GcObject for StackTrace {
 }
 
 impl Interpreter {
+    /// The object the C# side keeps with an exception; `set` puts one there.
+    pub fn exception_more(&mut self, exception: Handle, set: Option<Handle>) -> Handle {
+        let kept = self.heap.with_mut::<ClrException, _>(exception, |e| {
+            e.more = set.unwrap_or(e.more);
+            e.more
+        });
+        kept.unwrap_or_else(|| {
+            let kept = self.heap.with_mut::<ClrObject, _>(exception, |o| {
+                if let Some(h) = set {
+                    if o.fields.len() <= SLOT + 1 {
+                        o.fields.resize(SLOT + 2, Value::Null);
+                    }
+                    o.fields[SLOT + 1] = Value::Obj(h);
+                }
+                o.fields.get(SLOT + 1).and_then(|v| v.as_handle())
+            });
+            kept.flatten().unwrap_or(Handle::NULL)
+        })
+    }
+
     /// Every managed call in progress, innermost first.
     pub fn steps(&self) -> Vec<Step> {
         let mut out = Vec::new();
@@ -89,6 +109,13 @@ impl Interpreter {
     pub fn exception_trace(&self, exception: Handle, offsets: bool) -> Vec<String> {
         let steps = self.with_trace(exception, |t| t.steps.clone()).unwrap_or_default();
         steps.into_iter().map(|s| self.describe_step(s, offsets)).collect()
+    }
+
+    /// The steps an exception has come, innermost first. One that is not a
+    /// step but the seam between two stacks has no method.
+    pub fn exception_steps(&self, exception: Handle) -> Vec<(Option<MethodId>, u32)> {
+        let steps = self.with_trace(exception, |t| t.steps.clone()).unwrap_or_default();
+        steps.into_iter().map(|s| (Some(s.0).filter(|_| s != ELSEWHERE), s.1)).collect()
     }
 
     fn with_trace<R>(&self, exception: Handle, look: impl Fn(&StackTrace) -> R) -> Option<R> {

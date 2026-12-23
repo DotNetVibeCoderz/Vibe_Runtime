@@ -47,9 +47,13 @@ fn ty(i: &Interpreter, name: &str) -> TypeId {
     i.loader.registry.find_type_by_name(&format!("{NS}.{name}")).unwrap_or(i.loader.core().object)
 }
 
-fn units_of(i: &Interpreter, v: &Value) -> Option<Vec<u16>> {
+fn units_of(i: &mut Interpreter, v: &Value) -> Option<Vec<u16>> {
     match v {
-        Value::Obj(h) if !h.is_null() => i.heap.with::<ClrString, _>(*h, |s| s.units.clone()),
+        Value::Obj(h) if !h.is_null() => i.heap.with::<ClrString, _>(*h, |s| s.units.clone()).or_else(|| {
+            // `IsMatch(ReadOnlySpan<char>)` and its like.
+            let units = crate::spans::values(i, v)?;
+            Some(units.iter().map(|u| u.as_i32().unwrap_or(0) as u16).collect())
+        }),
         _ => None,
     }
 }
@@ -98,7 +102,10 @@ fn regex_of(i: &mut Interpreter, this: Handle) -> ExecResult<engine::Regex> {
 fn new_regex_object(i: &mut Interpreter, pattern: &str, options: i32) -> ExecResult<Handle> {
     compile(i, pattern, options)?;
     let p = i.alloc_string(pattern);
-    let obj = ClrObject { type_id: ty(i, "Regex"), fields: vec![Value::Obj(p), Value::I32(options)], shown: rustclr_core::types::TypeId::INVALID, monitor: None };
+    let mut fields = vec![Value::Null; rustclr_core::loader::REGEX_FIELDS.len()];
+    fields[0] = Value::Obj(p);
+    fields[1] = Value::I32(options);
+    let obj = ClrObject { type_id: ty(i, "Regex"), fields, shown: rustclr_core::types::TypeId::INVALID, monitor: None };
     Ok(i.alloc_clr_object(obj))
 }
 
@@ -230,6 +237,11 @@ pub fn register(interp: &mut Interpreter) {
             set_field(i, this, 1, Value::I32(options));
             Ok(None)
         });
+    }
+    // A regex the source generator wrote sets its pattern and options itself;
+    // the matcher it brings along is not used.
+    for name in [".ctor()", "ValidateMatchTimeout/1", "set_CapNames/1", "set_Caps/1"] {
+        interp.register_native(key("Regex", name), |_, _| Ok(None));
     }
     interp.register_native(key("Regex", "get_Options()"), |i, a| {
         let this = arg_handle(i, a, 0)?;

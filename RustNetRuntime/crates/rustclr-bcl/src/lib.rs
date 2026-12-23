@@ -89,6 +89,29 @@ pub(crate) mod fmath {
     #[cfg(not(feature = "std"))]
     pub use libm::{fabs as abs, log as ln};
 
+    #[cfg(feature = "std")]
+    unary!(sinh, cosh, tanh);
+    #[cfg(feature = "std")]
+    #[inline]
+    pub fn fma(x: f64, y: f64, z: f64) -> f64 { f64::mul_add(x, y, z) }
+    // `std` has formulas of its own for these; .NET asks the C library.
+    #[cfg(feature = "std")]
+    mod c {
+        unsafe extern "C" {
+            pub fn asinh(x: f64) -> f64;
+            pub fn acosh(x: f64) -> f64;
+            pub fn atanh(x: f64) -> f64;
+        }
+    }
+    #[cfg(feature = "std")]
+    pub fn asinh(x: f64) -> f64 { unsafe { c::asinh(x) } }
+    #[cfg(feature = "std")]
+    pub fn acosh(x: f64) -> f64 { unsafe { c::acosh(x) } }
+    #[cfg(feature = "std")]
+    pub fn atanh(x: f64) -> f64 { unsafe { c::atanh(x) } }
+    #[cfg(not(feature = "std"))]
+    pub use libm::{acosh, asinh, atanh, cosh, fma, sinh, tanh};
+
     /// The fractional part, which `libm` spells `modf` and returns as a pair.
     #[inline]
     pub fn fract(x: f64) -> f64 {
@@ -116,6 +139,7 @@ pub(crate) mod fmath {
     }
 }
 
+mod codes;
 pub mod collections;
 #[cfg_attr(not(feature = "cultures"), path = "culture_none.rs")]
 pub mod culture;
@@ -132,7 +156,11 @@ mod net11;
 mod generic_math;
 pub mod format;
 pub mod extras;
-mod members;
+#[doc(hidden)]
+pub mod members;
+mod stand_ins;
+#[cfg(feature = "managed")]
+pub mod library;
 pub mod graphics;
 pub mod media;
 pub mod net;
@@ -171,8 +199,12 @@ pub mod support;
 mod builder;
 mod compat;
 mod events;
+#[cfg(managed_types)]
+mod types;
 mod gaps;
+mod html;
 mod compiler;
+mod memory;
 mod emit;
 mod emit_image;
 #[cfg(feature = "managed")]
@@ -227,7 +259,11 @@ pub fn install(interp: &mut Interpreter) {
     builder::register(interp);
     compat::register(interp);
     events::register(interp);
+    stand_ins::register(interp);
+    #[cfg(managed_types)]
+    types::register(interp);
     compiler::register(interp);
+    memory::register(interp);
     emit::register(interp);
     emit_image::register(interp);
     #[cfg(feature = "managed")]
@@ -294,6 +330,16 @@ pub static DRAWING: &[u8] = include_bytes!(env!("RUSTBCL_DRAWING_DLL"));
 /// `managed/RustBCL.Skia`.
 #[cfg(managed_skia)]
 pub static SKIA: &[u8] = include_bytes!(env!("RUSTBCL_SKIA_DLL"));
+
+/// `RustBCL.Members.dll`: members of the framework's own types that have no
+/// native.
+#[cfg(managed_members)]
+pub static MEMBERS: &[u8] = include_bytes!(env!("RUSTBCL_MEMBERS_DLL"));
+
+/// `RustBCL.Types.dll`: Int128, Half, SearchValues, Parallel and the
+/// framework's smaller enums, delegates and exceptions.
+#[cfg(managed_types)]
+pub static TYPES: &[u8] = include_bytes!(env!("RUSTBCL_TYPES_DLL"));
 
 /// `RustBCL.Extras.dll`: BigInteger, TimeZoneInfo and what else NuGet packages
 /// name.
@@ -386,6 +432,14 @@ pub fn offer_managed(interp: &mut Interpreter) {
     if let Err(e) = interp.loader.offer_framework_assembly(FRAMEWORK) {
         panic!("RustBCL.Framework cannot be offered: {e}");
     }
+    #[cfg(managed_members)]
+    if let Err(e) = interp.loader.offer_framework_assembly(MEMBERS) {
+        panic!("RustBCL.Members cannot be offered: {e}");
+    }
+    #[cfg(managed_types)]
+    if let Err(e) = interp.loader.offer_framework_assembly(TYPES) {
+        panic!("RustBCL.Types cannot be offered: {e}");
+    }
     #[cfg(managed_extras)]
     if let Err(e) = interp.loader.offer_framework_assembly(EXTRAS) {
         panic!("RustBCL.Extras cannot be offered: {e}");
@@ -406,7 +460,9 @@ pub fn offer_managed(interp: &mut Interpreter) {
     if let Err(e) = interp.loader.offer_framework_assembly(OBJECT_MODEL) {
         panic!("RustBCL.ObjectModel cannot be offered: {e}");
     }
-    #[cfg(not(any(managed_bcl, managed_immutable, managed_io, managed_objectmodel, managed_annotations, managed_core, managed_net, managed_security, managed_drawing, managed_skia, managed_framework, managed_extras, managed_expressions, managed_reflection)))]
+    #[cfg(managed_library)]
+    library::offer(interp);
+    #[cfg(not(any(managed_bcl, managed_immutable, managed_io, managed_objectmodel, managed_annotations, managed_core, managed_net, managed_security, managed_drawing, managed_skia, managed_framework, managed_extras, managed_expressions, managed_reflection, managed_members, managed_types)))]
     let _ = interp;
 }
 

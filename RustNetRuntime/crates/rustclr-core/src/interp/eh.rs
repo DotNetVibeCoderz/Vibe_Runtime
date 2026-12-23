@@ -59,9 +59,17 @@ impl Interpreter {
             message: message.clone(),
             inner: Handle::NULL,
             stack_trace: Default::default(),
+            more: Handle::NULL,
         });
         *object = handle;
         self.begin_trace(handle);
+        #[cfg(feature = "std")]
+        if super::trace_throw_from_environment() {
+            std::eprintln!("[raised] {error}");
+            for line in self.stack_trace() {
+                std::eprintln!("{line}");
+            }
+        }
         handle
     }
 

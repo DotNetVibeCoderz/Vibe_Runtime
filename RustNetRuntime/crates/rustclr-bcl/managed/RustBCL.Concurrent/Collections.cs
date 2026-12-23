@@ -321,7 +321,7 @@ namespace System.Collections.Concurrent
     /// lock, as on .NET: they may run more than once under contention, and
     /// only one result is stored.
     /// </remarks>
-    public class ConcurrentDictionary<TKey, TValue> : IDictionary<TKey, TValue>, IReadOnlyDictionary<TKey, TValue>
+    public class ConcurrentDictionary<TKey, TValue> : IDictionary<TKey, TValue>, IReadOnlyDictionary<TKey, TValue>, IDictionary
     {
         private readonly object _sync = new object();
         private readonly Dictionary<TKey, TValue> _map;
@@ -582,6 +582,57 @@ namespace System.Collections.Concurrent
 
         public IEnumerator<KeyValuePair<TKey, TValue>> GetEnumerator() => ((IEnumerable<KeyValuePair<TKey, TValue>>)ToArray()).GetEnumerator();
         IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+
+        bool IDictionary.IsFixedSize => false;
+        bool IDictionary.IsReadOnly => false;
+        bool ICollection.IsSynchronized => false;
+        object ICollection.SyncRoot => throw new NotSupportedException("The SyncRoot property may not be used for the synchronization of concurrent collections.");
+        ICollection IDictionary.Keys => (ICollection)Keys;
+        ICollection IDictionary.Values => (ICollection)Values;
+        bool IDictionary.Contains(object key) => key is TKey k && ContainsKey(k);
+        IDictionaryEnumerator IDictionary.GetEnumerator() => new Entries(GetEnumerator());
+
+        object IDictionary.this[object key]
+        {
+            get => key is TKey k && TryGetValue(k, out TValue value) ? value : null;
+            set => this[Key(key)] = Value(value);
+        }
+
+        void IDictionary.Add(object key, object value) => ((IDictionary<TKey, TValue>)this).Add(Key(key), Value(value));
+
+        void IDictionary.Remove(object key)
+        {
+            if (key is TKey k) TryRemove(k, out _);
+        }
+
+        void ICollection.CopyTo(Array array, int index)
+        {
+            if (array == null) throw new ArgumentNullException(nameof(array));
+            foreach (var pair in this)
+                array.SetValue(array is DictionaryEntry[] ? new DictionaryEntry(pair.Key, pair.Value) : pair, index++);
+        }
+
+        static TKey Key(object key)
+        {
+            if (key == null) throw new ArgumentNullException(nameof(key));
+            return key is TKey k ? k : throw new ArgumentException("The key was of an incorrect type for this dictionary.");
+        }
+
+        static TValue Value(object value) => value is TValue || value == null && default(TValue) == null
+            ? (TValue)value
+            : throw new ArgumentException("The value was of an incorrect type for this dictionary.");
+
+        sealed class Entries : IDictionaryEnumerator
+        {
+            readonly IEnumerator<KeyValuePair<TKey, TValue>> _pairs;
+            public Entries(IEnumerator<KeyValuePair<TKey, TValue>> pairs) { _pairs = pairs; }
+            public DictionaryEntry Entry => new DictionaryEntry(_pairs.Current.Key, _pairs.Current.Value);
+            public object Key => _pairs.Current.Key;
+            public object Value => _pairs.Current.Value;
+            public object Current => Entry;
+            public bool MoveNext() => _pairs.MoveNext();
+            public void Reset() => _pairs.Reset();
+        }
 
         void IDictionary<TKey, TValue>.Add(TKey key, TValue value)
         {

@@ -62,7 +62,7 @@ fn call(i: &mut Interpreter, delegate: &Value, state: &Value) -> ExecResult<()> 
         if !i.loader.registry.method(target.method).signature.params.is_empty() {
             args.push(state.clone());
         }
-        i.invoke(target.method, args)?;
+        i.invoke_in_construction(target.method, args, target.construction)?;
     }
     Ok(())
 }
@@ -416,6 +416,12 @@ pub fn register(interp: &mut Interpreter) {
         let registration = arg(i, a, 0)?;
         unregister(i, &registration);
         Ok(None)
+    });
+    interp.register_native("System.Threading.CancellationTokenRegistration::get_Token()", |i, a| {
+        // A token is its source; a registration is the source and a slot.
+        let registration = arg(i, a, 0)?;
+        let source = registration.as_handle().filter(|h| !h.is_null()).map(|h| crate::collections::elements(i, h));
+        Ok(Some(source.and_then(|parts| parts.first().cloned()).unwrap_or(Value::Null)))
     });
     interp.register_native("System.Threading.CancellationTokenRegistration::Unregister()", |i, a| {
         let registration = arg(i, a, 0)?;

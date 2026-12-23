@@ -155,7 +155,7 @@ pub fn run(
     let exit_code = match outcome {
         Ok(code) => code,
         Err(e) => {
-            report_failure(&interp, &e);
+            report_failure(&mut interp, &e);
             if show_stats {
                 print_stats(&interp, elapsed);
             }
@@ -170,7 +170,14 @@ pub fn run(
 }
 
 /// Prints an unhandled runtime failure the way a .NET host would.
-fn report_failure(interp: &Interpreter, error: &ExecutionError) {
+fn report_failure(interp: &mut Interpreter, error: &ExecutionError) {
+    if let ExecutionError::Exception { object, .. } = error {
+        // One behind it is the one that says what went wrong.
+        if !object.is_null() && !rustclr_bcl::extras::inner_exception(interp, *object).is_null() {
+            eprintln!("\nUnhandled exception. {}", rustclr_bcl::runtime::exception_text(interp, *object));
+            return;
+        }
+    }
     eprintln!("\nUnhandled exception. {error}");
 
     if let ExecutionError::Exception { object, .. } = error {
@@ -182,7 +189,8 @@ fn report_failure(interp: &Interpreter, error: &ExecutionError) {
             return;
         }
     }
-    for frame in interp.stack_trace() {
+    let calls = if interp.missing_trace.is_empty() { interp.stack_trace() } else { core::mem::take(&mut interp.missing_trace) };
+    for frame in calls {
         eprintln!("{frame}");
     }
 }
@@ -508,8 +516,16 @@ pub fn verify(assembly: &str) -> Result<i32> {
 
     println!("Verifying {}", interp.loader.assembly(id).name);
 
-    // 1. IL verification.
-    let failures = rustclr_jit::verify_all(&interp.loader);
+    // What the program uses of the .NET library assemblies and of RustBCL's
+    // own is loaded when a method that uses it runs. Here that is now.
+    let own: Vec<_> = interp.loader.registry.iter_methods().filter(|m| m.assembly == id).map(|m| m.id).collect();
+    for method in own {
+        interp.loader.bind_before_running(method)?;
+    }
+
+    // 1. IL verification, of this assembly.
+    let mut failures = rustclr_jit::verify_all(&interp.loader);
+    failures.retain(|(method, _)| interp.loader.registry.method(*method).assembly == id);
     for (method, error) in &failures {
         let info = interp.loader.registry.method(*method);
         println!("  IL   {}: {error}", info.qualified_name);
@@ -549,7 +565,12 @@ pub fn verify(assembly: &str) -> Result<i32> {
                 continue;
             }
             let full = format!("{}.{}", t.namespace, t.name);
-            if interp.loader.registry.find_type_by_name(&full).is_none() {
+            // Named by the compiler alone: an `init` accessor's mark, and the
+            // data an array is made of.
+            if matches!(full.as_str(), "System.Runtime.CompilerServices.IsExternalInit" | "System.RuntimeFieldHandle") {
+                continue;
+            }
+            if interp.loader.type_or_offer(&full)?.is_none() {
                 types.push(full);
             }
         }
@@ -560,9 +581,14 @@ pub fn verify(assembly: &str) -> Result<i32> {
         println!("  TYPE cannot find {name}");
     }
 
-    // 3. Members that resolved but have no native implementation.
+    // 3. Members it calls that resolved, but that have no native
+    //    implementation and no C# one standing in for it.
     let mut missing: Vec<String> = Vec::new();
-    for m in interp.loader.registry.iter_methods() {
+    let mut suspects = Vec::new();
+    let program = interp.loader.assembly(id);
+    let called = reached.iter().filter_map(|row| program.member_ref_by_row.get(row)).chain(program.method_spec_by_row.values());
+    for method in called {
+        let m = interp.loader.registry.method(*method);
         if !matches!(m.kind, MethodKind::InternalCall) {
             continue;
         }
@@ -572,15 +598,22 @@ pub fn verify(assembly: &str) -> Result<i32> {
         if interp.loader.registry.ty(m.declaring_type).kind == TypeKind::Interface {
             continue;
         }
-        // Nor what the interpreter does itself: making and calling a delegate,
+        // Nor what the interpreter does itself: a `T[,]`, making and calling a delegate,
         // and an attribute's constructor, whose arguments are only kept.
         let of = |name: &str| interp.loader.registry.base_chain(m.declaring_type).any(|t| interp.loader.registry.ty(t).full_name() == name);
-        if matches!(m.name.as_str(), "Invoke" | ".ctor") && (of("System.Delegate") || of("System.MulticastDelegate")) || m.name == ".ctor" && of("System.Attribute") {
+        if matches!(m.name.as_str(), "Invoke" | ".ctor") && (of("System.Delegate") || of("System.MulticastDelegate")) || m.name == ".ctor" && of("System.Attribute")
+            || matches!(m.name.as_str(), "Get" | "Set" | "Address" | ".ctor") && interp.loader.registry.ty(m.declaring_type).is_named("System", "Array")
+        {
             continue;
         }
         let keys = interp.loader.native_keys(m.id);
         if !keys.iter().any(|k| interp.has_native(k)) {
-            missing.push(m.qualified_name.clone());
+            suspects.push((m.id, m.qualified_name.clone()));
+        }
+    }
+    for (method, name) in suspects {
+        if interp.loader.stand_in(method).is_none() {
+            missing.push(name);
         }
     }
     missing.sort();
@@ -607,6 +640,7 @@ fn member_refs_reached_by_il(
     use rustclr_core::metadata::TableId;
 
     let mut reached = std::collections::HashSet::new();
+    let generic = &interp.loader.assembly(assembly).unresolved_method_specs;
     for method in interp.loader.registry.iter_methods() {
         if method.assembly != assembly {
             continue;
@@ -616,8 +650,12 @@ fn member_refs_reached_by_il(
 
         for instruction in instructions {
             if let Operand::Token(token) = instruction.operand {
-                if token.table() == Some(TableId::MemberRef) {
-                    reached.insert(token.row());
+                match token.table() {
+                    Some(TableId::MemberRef) => {
+                        reached.insert(token.row());
+                    }
+                    Some(TableId::MethodSpec) => reached.extend(generic.get(&token.row()).map(|(row, _)| *row)),
+                    _ => {}
                 }
             }
         }
@@ -1025,9 +1063,8 @@ Collections and LINQ");
     println!("                               ones enumerate in .NET's order (by hash);");
     println!("                               two keys with EQUAL hashes keep insertion");
     println!("                               order where .NET's may reorder on Remove.");
-    println!("                               NOT: IReadOnlySet<T>, the non-generic");
-    println!("                               ICollection/IList/IDictionary views, and");
-    println!("                               IStructuralEquatable.");
+    println!("                               NOT: the non-generic ICollection/IList/");
+    println!("                               IDictionary views, IStructuralEquatable.");
 
     println!("\nMemory and resources");
     println!("  IDisposable, using           yes");
@@ -1576,7 +1613,7 @@ pub fn profile(
     let exit_code = match outcome {
         Ok(code) => code,
         Err(e) => {
-            report_failure(&interp, &e);
+            report_failure(&mut interp, &e);
             1
         }
     };

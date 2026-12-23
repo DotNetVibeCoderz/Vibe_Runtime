@@ -48,6 +48,26 @@ pub fn type_sig_name(sig: &TypeSig) -> String {
     }
 }
 
+/// The classes with the members of a framework type that are written in C#:
+/// one in RustBCL.Members, and one beside the types those members need. See
+/// `Loader::stand_in`.
+pub fn stand_in_types(full_name: &str) -> [String; 2] {
+    let flat: String = full_name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    [format!("RustBCL.Members.{flat}"), format!("RustBCL.Further.{flat}")]
+}
+
+/// The name of a type of RustBCL's C# that .NET nests in a type which is
+/// native here, and which C# cannot open again to put it there:
+/// `AlternateLookup__of__Dictionary_2`3` is `Dictionary`2+AlternateLookup`1`.
+pub fn nested_type_name(name: &str) -> Option<String> {
+    let (inner, outer) = name.split_once("__of__")?;
+    let (outer, all) = outer.split_once('`').unwrap_or((outer, "0"));
+    let (outer, held) = outer.rsplit_once('_').filter(|(_, n)| n.parse::<u32>().is_ok()).unwrap_or((outer, "0"));
+    let (all, held) = (all.parse::<u32>().ok()?, held.parse::<u32>().ok()?);
+    let suffix = |n: u32| if n == 0 { String::new() } else { format!("`{n}") };
+    Some(format!("{outer}{}+{inner}{}", suffix(held), suffix(all.checked_sub(held)?)))
+}
+
 /// The arity-and-shape suffix that distinguishes overloads.
 ///
 /// Types declared in other assemblies appear as `#token`, which is unstable

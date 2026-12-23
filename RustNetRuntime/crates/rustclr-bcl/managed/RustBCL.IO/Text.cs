@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -28,7 +29,34 @@ namespace System.IO
             return n;
         }
 
-        public virtual int ReadBlock(char[] buffer, int index, int count) => Read(buffer, index, count);
+        public virtual int Read(Span<char> buffer)
+        {
+            char[] some = new char[buffer.Length];
+            int n = Read(some, 0, some.Length);
+            if ((uint)n > (uint)buffer.Length) throw new IOException("The read operation returned an invalid length.");
+            new ReadOnlySpan<char>(some, 0, n).CopyTo(buffer);
+            return n;
+        }
+
+        public virtual int ReadBlock(char[] buffer, int index, int count)
+        {
+            int n, total = 0;
+            do
+            {
+                n = Read(buffer, index + total, count - total);
+                total += n;
+            }
+            while (n > 0 && total < count);
+            return total;
+        }
+
+        public virtual int ReadBlock(Span<char> buffer)
+        {
+            char[] some = new char[buffer.Length];
+            int n = ReadBlock(some, 0, some.Length);
+            new ReadOnlySpan<char>(some, 0, n).CopyTo(buffer);
+            return n;
+        }
 
         public virtual string ReadLine()
         {
@@ -48,27 +76,89 @@ namespace System.IO
 
         public virtual string ReadToEnd()
         {
+            char[] some = new char[4096];
             StringBuilder sb = new StringBuilder();
-            int c;
-            while ((c = Read()) >= 0) sb.Append((char)c);
+            int n;
+            while ((n = Read(some, 0, some.Length)) != 0) sb.Append(some, 0, n);
             return sb.ToString();
         }
 
         public virtual Task<string> ReadLineAsync() => Task.FromResult(ReadLine());
 
-        public virtual ValueTask<string> ReadLineAsync(CancellationToken cancellationToken) => new ValueTask<string>(ReadLineAsync());
+        public virtual ValueTask<string> ReadLineAsync(CancellationToken cancellationToken)
+            => cancellationToken.IsCancellationRequested ? ValueTask.FromCanceled<string>(cancellationToken) : new ValueTask<string>(ReadLineAsync());
 
-        public virtual Task<string> ReadToEndAsync() => Task.FromResult(ReadToEnd());
+        public virtual Task<string> ReadToEndAsync() => ReadToEndAsync(CancellationToken.None);
 
-        public virtual Task<string> ReadToEndAsync(CancellationToken cancellationToken) => ReadToEndAsync();
+        public virtual async Task<string> ReadToEndAsync(CancellationToken cancellationToken)
+        {
+            char[] some = new char[4096];
+            StringBuilder sb = new StringBuilder();
+            int n;
+            while ((n = await ReadAsync(new Memory<char>(some), cancellationToken)) != 0) sb.Append(some, 0, n);
+            return sb.ToString();
+        }
 
-        public virtual Task<int> ReadAsync(char[] buffer, int index, int count) => Task.FromResult(Read(buffer, index, count));
+        public virtual Task<int> ReadAsync(char[] buffer, int index, int count)
+        {
+            IoErrors.CheckRange(buffer, index, count);
+            return Task.FromResult(Read(buffer, index, count));
+        }
 
-        public virtual void Close() => Dispose(true);
+        public virtual async ValueTask<int> ReadAsync(Memory<char> buffer, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            char[] some = new char[buffer.Length];
+            int n = await ReadAsync(some, 0, some.Length);
+            new ReadOnlySpan<char>(some, 0, n).CopyTo(buffer.Span);
+            return n;
+        }
 
-        public void Dispose() => Dispose(true);
+        public virtual async Task<int> ReadBlockAsync(char[] buffer, int index, int count)
+        {
+            IoErrors.CheckRange(buffer, index, count);
+            return await ReadBlockAsync(new Memory<char>(buffer, index, count));
+        }
+
+        public virtual async ValueTask<int> ReadBlockAsync(Memory<char> buffer, CancellationToken cancellationToken = default)
+        {
+            int n, total = 0;
+            do
+            {
+                n = await ReadAsync(buffer.Slice(total), cancellationToken);
+                total += n;
+            }
+            while (n > 0 && total < buffer.Length);
+            return total;
+        }
+
+        public virtual void Close() { Dispose(true); GC.SuppressFinalize(this); }
+
+        public void Dispose() { Dispose(true); GC.SuppressFinalize(this); }
 
         protected virtual void Dispose(bool disposing) { }
+
+        public static TextReader Synchronized(TextReader reader)
+        {
+            if (reader == null) throw new ArgumentNullException("reader");
+            return reader as Shared ?? new Shared(reader);
+        }
+
+        /// <summary>One thread at a time.</summary>
+        private sealed class Shared : TextReader
+        {
+            private readonly TextReader _in;
+            internal Shared(TextReader reader) { _in = reader; }
+            public override void Close() { lock (this) _in.Close(); }
+            protected override void Dispose(bool disposing) { lock (this) if (disposing) _in.Dispose(); }
+            public override int Peek() { lock (this) return _in.Peek(); }
+            public override int Read() { lock (this) return _in.Read(); }
+            public override int Read(char[] buffer, int index, int count) { lock (this) return _in.Read(buffer, index, count); }
+            public override int ReadBlock(char[] buffer, int index, int count) { lock (this) return _in.ReadBlock(buffer, index, count); }
+            public override string ReadLine() { lock (this) return _in.ReadLine(); }
+            public override string ReadToEnd() { lock (this) return _in.ReadToEnd(); }
+            public override Task<string> ReadToEndAsync(CancellationToken cancellationToken) => Task.FromResult(ReadToEnd());
+        }
     }
 
     /// <summary>Writes characters. Subclasses supply <see cref="Write(char)"/>.</summary>
@@ -76,21 +166,27 @@ namespace System.IO
     {
         public static readonly TextWriter Null = new NullTextWriter();
 
-        protected char[] CoreNewLine = new char[] { '\n' };
+        protected char[] CoreNewLine = Environment.NewLine.ToCharArray();
+        private readonly IFormatProvider _provider;
 
         protected TextWriter() { }
 
-        protected TextWriter(IFormatProvider formatProvider) { FormatProvider = formatProvider; }
+        protected TextWriter(IFormatProvider formatProvider) { _provider = formatProvider; }
 
         public abstract Encoding Encoding { get; }
 
-        public virtual IFormatProvider FormatProvider { get; }
+        public virtual IFormatProvider FormatProvider => _provider ?? System.Globalization.CultureInfo.CurrentCulture;
 
         public virtual string NewLine
         {
             get => new string(CoreNewLine);
-            set => CoreNewLine = (value ?? "\n").ToCharArray();
+            set => CoreNewLine = (value ?? Environment.NewLine).ToCharArray();
         }
+
+        // What it was made with, so that nothing is asked for a culture that
+        // the plain conversions have already.
+        private protected string Said<T>(T value) where T : IFormattable => _provider == null ? value.ToString() : value.ToString(null, _provider);
+        private string Filled(string format, params object[] arg) => _provider == null ? string.Format(format, arg) : string.Format(_provider, format, arg);
 
         public virtual void Write(char value) { }
 
@@ -105,60 +201,57 @@ namespace System.IO
             for (int i = 0; i < count; i++) Write(buffer[index + i]);
         }
 
-        public virtual void Write(string value)
+        public virtual void Write(ReadOnlySpan<char> buffer)
         {
-            if (value == null) return;
-            for (int i = 0; i < value.Length; i++) Write(value[i]);
+            char[] some = buffer.ToArray();
+            Write(some, 0, some.Length);
         }
 
-        public virtual void Write(ReadOnlySpan<char> buffer) => Write(buffer.ToString());
-        public virtual void Write(StringBuilder value) => Write(value?.ToString());
-        public virtual void Write(bool value) => Write(value ? "True" : "False");
-        public virtual void Write(int value) => Write(value.ToString());
-        public virtual void Write(uint value) => Write(value.ToString());
-        public virtual void Write(long value) => Write(value.ToString());
-        public virtual void Write(ulong value) => Write(value.ToString());
-        public virtual void Write(float value) => Write(value.ToString());
-        public virtual void Write(double value) => Write(value.ToString());
-        public virtual void Write(decimal value) => Write(value.ToString());
-        public virtual void Write(object value)
+        public virtual void Write(string value)
+        {
+            if (value != null) Write(value.ToCharArray());
+        }
+
+        public virtual void Write(StringBuilder value)
         {
             if (value != null) Write(value.ToString());
         }
 
-        public virtual void Write(string format, object arg0) => Write(string.Format(format, arg0));
-        public virtual void Write(string format, object arg0, object arg1) => Write(string.Format(format, arg0, arg1));
-        public virtual void Write(string format, object arg0, object arg1, object arg2) => Write(string.Format(format, arg0, arg1, arg2));
-        public virtual void Write(string format, params object[] arg) => Write(string.Format(format, arg));
+        public virtual void Write(bool value) => Write(value ? "True" : "False");
+        public virtual void Write(int value) => Write(Said(value));
+        public virtual void Write(uint value) => Write(Said(value));
+        public virtual void Write(long value) => Write(Said(value));
+        public virtual void Write(ulong value) => Write(Said(value));
+        public virtual void Write(float value) => Write(Said(value));
+        public virtual void Write(double value) => Write(Said(value));
+        public virtual void Write(decimal value) => Write(Said(value));
+
+        public virtual void Write(object value)
+        {
+            if (value == null) return;
+            Write(value is IFormattable f ? f.ToString(null, FormatProvider) : value.ToString());
+        }
+
+        public virtual void Write(string format, object arg0) => Write(Filled(format, arg0));
+        public virtual void Write(string format, object arg0, object arg1) => Write(Filled(format, arg0, arg1));
+        public virtual void Write(string format, object arg0, object arg1, object arg2) => Write(Filled(format, arg0, arg1, arg2));
+        public virtual void Write(string format, params object[] arg) => Write(Filled(format, arg));
+        public virtual void Write(string format, params ReadOnlySpan<object> arg) => Write(Filled(format, arg.ToArray()));
 
         public virtual void WriteLine() => Write(CoreNewLine);
 
-        public virtual void WriteLine(char value)
-        {
-            Write(value);
-            WriteLine();
-        }
-
-        public virtual void WriteLine(char[] buffer)
-        {
-            Write(buffer);
-            WriteLine();
-        }
-
-        public virtual void WriteLine(char[] buffer, int index, int count)
-        {
-            Write(buffer, index, count);
-            WriteLine();
-        }
+        public virtual void WriteLine(char value) { Write(value); WriteLine(); }
+        public virtual void WriteLine(char[] buffer) { Write(buffer); WriteLine(); }
+        public virtual void WriteLine(char[] buffer, int index, int count) { Write(buffer, index, count); WriteLine(); }
+        public virtual void WriteLine(ReadOnlySpan<char> buffer) { Write(buffer); WriteLine(); }
 
         public virtual void WriteLine(string value)
         {
-            Write(value);
+            if (value != null) Write(value);
             WriteLine();
         }
 
-        public virtual void WriteLine(ReadOnlySpan<char> buffer) => WriteLine(buffer.ToString());
-        public virtual void WriteLine(StringBuilder value) => WriteLine(value?.ToString());
+        public virtual void WriteLine(StringBuilder value) { Write(value); WriteLine(); }
         public virtual void WriteLine(bool value) { Write(value); WriteLine(); }
         public virtual void WriteLine(int value) { Write(value); WriteLine(); }
         public virtual void WriteLine(uint value) { Write(value); WriteLine(); }
@@ -167,53 +260,145 @@ namespace System.IO
         public virtual void WriteLine(float value) { Write(value); WriteLine(); }
         public virtual void WriteLine(double value) { Write(value); WriteLine(); }
         public virtual void WriteLine(decimal value) { Write(value); WriteLine(); }
-        public virtual void WriteLine(object value) { Write(value); WriteLine(); }
 
-        public virtual void WriteLine(string format, object arg0) => WriteLine(string.Format(format, arg0));
-        public virtual void WriteLine(string format, object arg0, object arg1) => WriteLine(string.Format(format, arg0, arg1));
-        public virtual void WriteLine(string format, object arg0, object arg1, object arg2) => WriteLine(string.Format(format, arg0, arg1, arg2));
-        public virtual void WriteLine(string format, params object[] arg) => WriteLine(string.Format(format, arg));
-
-        public virtual Task WriteAsync(string value)
+        public virtual void WriteLine(object value)
         {
-            Write(value);
-            return Task.CompletedTask;
+            if (value == null) WriteLine();
+            else WriteLine(value is IFormattable f ? f.ToString(null, FormatProvider) : value.ToString());
         }
+
+        public virtual void WriteLine(string format, object arg0) => WriteLine(Filled(format, arg0));
+        public virtual void WriteLine(string format, object arg0, object arg1) => WriteLine(Filled(format, arg0, arg1));
+        public virtual void WriteLine(string format, object arg0, object arg1, object arg2) => WriteLine(Filled(format, arg0, arg1, arg2));
+        public virtual void WriteLine(string format, params object[] arg) => WriteLine(Filled(format, arg));
+        public virtual void WriteLine(string format, params ReadOnlySpan<object> arg) => WriteLine(Filled(format, arg.ToArray()));
 
         public virtual Task WriteAsync(char value) { Write(value); return Task.CompletedTask; }
-        public Task WriteAsync(char[] buffer) { Write(buffer); return Task.CompletedTask; }
+        public virtual Task WriteAsync(string value) { Write(value); return Task.CompletedTask; }
+        public Task WriteAsync(char[] buffer) => buffer == null ? Task.CompletedTask : WriteAsync(buffer, 0, buffer.Length);
         public virtual Task WriteAsync(char[] buffer, int index, int count) { Write(buffer, index, count); return Task.CompletedTask; }
-        public virtual Task WriteAsync(ReadOnlyMemory<char> buffer, System.Threading.CancellationToken cancellationToken = default) { Write(buffer.ToString()); return Task.CompletedTask; }
-        public virtual Task WriteLineAsync() { WriteLine(); return Task.CompletedTask; }
+
+        public virtual Task WriteAsync(ReadOnlyMemory<char> buffer, CancellationToken cancellationToken = default)
+        {
+            if (cancellationToken.IsCancellationRequested) return Task.FromCanceled(cancellationToken);
+            char[] some = buffer.ToArray();
+            return WriteAsync(some, 0, some.Length);
+        }
+
+        public virtual Task WriteAsync(StringBuilder value, CancellationToken cancellationToken = default)
+            => cancellationToken.IsCancellationRequested ? Task.FromCanceled(cancellationToken) : value == null ? Task.CompletedTask : WriteAsync(value.ToString());
+
+        public virtual Task WriteLineAsync() => WriteAsync(CoreNewLine);
         public virtual Task WriteLineAsync(char value) { WriteLine(value); return Task.CompletedTask; }
-        public virtual Task FlushAsync(System.Threading.CancellationToken cancellationToken) => FlushAsync();
-        public virtual ValueTask DisposeAsync() { Dispose(); return default; }
+        public virtual Task WriteLineAsync(string value) { WriteLine(value); return Task.CompletedTask; }
+        public Task WriteLineAsync(char[] buffer) => buffer == null ? WriteLineAsync() : WriteLineAsync(buffer, 0, buffer.Length);
+        public virtual Task WriteLineAsync(char[] buffer, int index, int count) { WriteLine(buffer, index, count); return Task.CompletedTask; }
 
-        public virtual Task WriteLineAsync(string value)
+        public virtual Task WriteLineAsync(ReadOnlyMemory<char> buffer, CancellationToken cancellationToken = default)
         {
-            WriteLine(value);
-            return Task.CompletedTask;
+            if (cancellationToken.IsCancellationRequested) return Task.FromCanceled(cancellationToken);
+            char[] some = buffer.ToArray();
+            return WriteLineAsync(some, 0, some.Length);
         }
 
-        public virtual Task FlushAsync()
-        {
-            Flush();
-            return Task.CompletedTask;
-        }
+        public virtual Task WriteLineAsync(StringBuilder value, CancellationToken cancellationToken = default)
+            => cancellationToken.IsCancellationRequested ? Task.FromCanceled(cancellationToken) : WriteLineAsync(value?.ToString());
 
         public virtual void Flush() { }
 
-        public virtual void Close() => Dispose(true);
+        public virtual Task FlushAsync() { Flush(); return Task.CompletedTask; }
 
-        public void Dispose() => Dispose(true);
+        public virtual Task FlushAsync(CancellationToken cancellationToken)
+            => cancellationToken.IsCancellationRequested ? Task.FromCanceled(cancellationToken) : FlushAsync();
+
+        public virtual ValueTask DisposeAsync() { Dispose(); return default; }
+
+        public virtual void Close() { Dispose(true); GC.SuppressFinalize(this); }
+
+        public void Dispose() { Dispose(true); GC.SuppressFinalize(this); }
 
         protected virtual void Dispose(bool disposing) { }
 
+        public static TextWriter Synchronized(TextWriter writer)
+        {
+            if (writer == null) throw new ArgumentNullException("writer");
+            return writer as Shared ?? new Shared(writer);
+        }
+
+        /// <summary>A writer that writes to each of these.</summary>
+        public static TextWriter CreateBroadcasting(params TextWriter[] writers)
+        {
+            if (writers == null) throw new ArgumentNullException("writers");
+            foreach (TextWriter w in writers) if (w == null) throw new ArgumentNullException("writers");
+            return writers.Length == 0 ? Null : new Many((TextWriter[])writers.Clone());
+        }
+
         private sealed class NullTextWriter : TextWriter
         {
-            public override Encoding Encoding => Encoding.UTF8;
+            internal NullTextWriter() : base(System.Globalization.CultureInfo.InvariantCulture) { }
+            public override Encoding Encoding => Encoding.Unicode;
             public override void Write(char value) { }
+            public override void Write(char[] buffer, int index, int count) { }
             public override void Write(string value) { }
+            public override void WriteLine() { }
+        }
+
+        /// <summary>One thread at a time.</summary>
+        private sealed class Shared : TextWriter
+        {
+            private readonly TextWriter _out;
+            internal Shared(TextWriter writer) { _out = writer; }
+            public override Encoding Encoding => _out.Encoding;
+            public override IFormatProvider FormatProvider => _out.FormatProvider;
+            public override string NewLine { get { lock (this) return _out.NewLine; } set { lock (this) _out.NewLine = value; } }
+            public override void Close() { lock (this) _out.Close(); }
+            protected override void Dispose(bool disposing) { lock (this) if (disposing) _out.Dispose(); }
+            public override void Flush() { lock (this) _out.Flush(); }
+            public override void Write(char value) { lock (this) _out.Write(value); }
+            public override void Write(char[] buffer, int index, int count) { lock (this) _out.Write(buffer, index, count); }
+            public override void Write(string value) { lock (this) _out.Write(value); }
+            public override void Write(object value) { lock (this) _out.Write(value); }
+            public override void WriteLine() { lock (this) _out.WriteLine(); }
+            public override void WriteLine(char value) { lock (this) _out.WriteLine(value); }
+            public override void WriteLine(char[] buffer) { lock (this) _out.WriteLine(buffer); }
+            public override void WriteLine(char[] buffer, int index, int count) { lock (this) _out.WriteLine(buffer, index, count); }
+            public override void WriteLine(ReadOnlySpan<char> buffer) { lock (this) _out.WriteLine(buffer); }
+            public override void WriteLine(string value) { lock (this) _out.WriteLine(value); }
+            public override void WriteLine(StringBuilder value) { lock (this) _out.WriteLine(value); }
+            public override void WriteLine(bool value) { lock (this) _out.WriteLine(value); }
+            public override void WriteLine(int value) { lock (this) _out.WriteLine(value); }
+            public override void WriteLine(uint value) { lock (this) _out.WriteLine(value); }
+            public override void WriteLine(long value) { lock (this) _out.WriteLine(value); }
+            public override void WriteLine(ulong value) { lock (this) _out.WriteLine(value); }
+            public override void WriteLine(float value) { lock (this) _out.WriteLine(value); }
+            public override void WriteLine(double value) { lock (this) _out.WriteLine(value); }
+            public override void WriteLine(decimal value) { lock (this) _out.WriteLine(value); }
+            public override void WriteLine(object value) { lock (this) _out.WriteLine(value); }
+        }
+
+        private sealed class Many : TextWriter
+        {
+            private readonly TextWriter[] _all;
+            internal Many(TextWriter[] writers) { _all = writers; }
+            public override Encoding Encoding => _all[0].Encoding;
+            public override IFormatProvider FormatProvider => _all[0].FormatProvider;
+            public override string NewLine
+            {
+                get => base.NewLine;
+                set { base.NewLine = value; foreach (TextWriter w in _all) w.NewLine = value; }
+            }
+            public override void Close() { foreach (TextWriter w in _all) w.Close(); }
+            protected override void Dispose(bool disposing) { if (disposing) foreach (TextWriter w in _all) w.Dispose(); }
+            public override async ValueTask DisposeAsync() { foreach (TextWriter w in _all) await w.DisposeAsync(); }
+            public override void Flush() { foreach (TextWriter w in _all) w.Flush(); }
+            public override async Task FlushAsync() { foreach (TextWriter w in _all) await w.FlushAsync(); }
+            public override void Write(char value) { foreach (TextWriter w in _all) w.Write(value); }
+            public override void Write(char[] buffer, int index, int count) { foreach (TextWriter w in _all) w.Write(buffer, index, count); }
+            public override void Write(string value) { foreach (TextWriter w in _all) w.Write(value); }
+            public override void WriteLine() { foreach (TextWriter w in _all) w.WriteLine(); }
+            public override void WriteLine(string value) { foreach (TextWriter w in _all) w.WriteLine(value); }
+            public override async Task WriteAsync(string value) { foreach (TextWriter w in _all) await w.WriteAsync(value); }
+            public override async Task WriteLineAsync(string value) { foreach (TextWriter w in _all) await w.WriteLineAsync(value); }
         }
     }
 
@@ -229,14 +414,7 @@ namespace System.IO
             _s = s;
         }
 
-        private string Text
-        {
-            get
-            {
-                if (_s == null) throw new ObjectDisposedException(null, "Cannot read from a closed TextReader.");
-                return _s;
-            }
-        }
+        private string Text => _s ?? throw new ObjectDisposedException(null, "Cannot read from a closed TextReader.");
 
         public override int Peek()
         {
@@ -254,32 +432,42 @@ namespace System.IO
         {
             IoErrors.CheckRange(buffer, index, count);
             string s = Text;
-            int n = s.Length - _pos;
-            if (n > count) n = count;
+            int n = Math.Min(s.Length - _pos, count);
             if (n <= 0) return 0;
             s.CopyTo(_pos, buffer, index, n);
             _pos += n;
             return n;
         }
 
+        // A class of the program's own may have changed the one over arrays.
+        public override int Read(Span<char> buffer)
+        {
+            if (GetType() != typeof(StringReader)) return base.Read(buffer);
+            string s = Text;
+            int n = Math.Min(s.Length - _pos, buffer.Length);
+            if (n <= 0) return 0;
+            s.AsSpan(_pos, n).CopyTo(buffer);
+            _pos += n;
+            return n;
+        }
+
+        public override int ReadBlock(Span<char> buffer) => Read(buffer);
+
         public override string ReadLine()
         {
             string s = Text;
             if (_pos >= s.Length) return null;
-            int start = _pos;
-            while (_pos < s.Length)
+            int n = s.AsSpan(_pos).IndexOfAny('\r', '\n');
+            if (n < 0)
             {
-                char c = s[_pos];
-                if (c == '\r' || c == '\n')
-                {
-                    string line = s.Substring(start, _pos - start);
-                    _pos++;
-                    if (c == '\r' && _pos < s.Length && s[_pos] == '\n') _pos++;
-                    return line;
-                }
-                _pos++;
+                string rest = s.Substring(_pos);
+                _pos = s.Length;
+                return rest;
             }
-            return s.Substring(start);
+            string line = s.Substring(_pos, n);
+            _pos += n + 1;
+            if (s[_pos - 1] == '\r' && _pos < s.Length && s[_pos] == '\n') _pos++;
+            return line;
         }
 
         public override string ReadToEnd()
@@ -290,9 +478,17 @@ namespace System.IO
             return rest;
         }
 
+        public override Task<string> ReadToEndAsync() => Task.FromResult(ReadToEnd());
+        public override Task<string> ReadToEndAsync(CancellationToken cancellationToken) => cancellationToken.IsCancellationRequested ? Task.FromCanceled<string>(cancellationToken) : Task.FromResult(ReadToEnd());
+        public override ValueTask<int> ReadAsync(Memory<char> buffer, CancellationToken cancellationToken = default) => cancellationToken.IsCancellationRequested ? ValueTask.FromCanceled<int>(cancellationToken) : new ValueTask<int>(Read(buffer.Span));
+
+        public override void Close() => Dispose(true);
+
         protected override void Dispose(bool disposing)
         {
             _s = null;
+            _pos = 0;
+            base.Dispose(disposing);
         }
     }
 
@@ -303,16 +499,14 @@ namespace System.IO
         private bool _open = true;
 
         public StringWriter() : this(new StringBuilder()) { }
+        public StringWriter(IFormatProvider formatProvider) : this(new StringBuilder(), formatProvider) { }
+        public StringWriter(StringBuilder sb) : this(sb, null) { }
 
-        public StringWriter(IFormatProvider formatProvider) : this(new StringBuilder()) { }
-
-        public StringWriter(StringBuilder sb)
+        public StringWriter(StringBuilder sb, IFormatProvider formatProvider) : base(formatProvider)
         {
             if (sb == null) throw new ArgumentNullException("sb");
             _sb = sb;
         }
-
-        public StringWriter(StringBuilder sb, IFormatProvider formatProvider) : this(sb) { }
 
         public override Encoding Encoding => Encoding.Unicode;
 
@@ -336,6 +530,13 @@ namespace System.IO
             _sb.Append(buffer, index, count);
         }
 
+        public override void Write(ReadOnlySpan<char> buffer)
+        {
+            if (GetType() != typeof(StringWriter)) { base.Write(buffer); return; }
+            EnsureOpen();
+            _sb.Append(buffer);
+        }
+
         public override void Write(string value)
         {
             EnsureOpen();
@@ -344,38 +545,40 @@ namespace System.IO
 
         public override string ToString() => _sb.ToString();
 
+        public override void Close() => Dispose(true);
+
         protected override void Dispose(bool disposing)
         {
             _open = false;
+            base.Dispose(disposing);
         }
     }
 
-    /// <summary>
-    /// Reads text from a stream. The stream is decoded on the first read, all
-    /// of it: a reader here sees the stream as it is at that moment.
-    /// </summary>
+    /// <summary>Reads text from a stream, a buffer at a time.</summary>
     public class StreamReader : TextReader
     {
         public static readonly new StreamReader Null = new StreamReader(Stream.Null);
 
         private Stream _stream;
         private Encoding _encoding;
+        private Decoder _decoder;
         private readonly bool _detect;
         private readonly bool _leaveOpen;
-        // What has been decoded, from _pos on not yet read. Reading
-        // synchronously decodes the whole stream at once; reading
-        // asynchronously takes what each read of the stream brings.
-        private string _text = string.Empty;
-        private int _pos;
-        private bool _started;
-        private bool _ended;
-        private byte[] _partial = new byte[0];
+        private readonly byte[] _bytes;
+        private int _held;      // bytes read while the start of the text is not settled
+        private bool _started;  // past any byte order mark
+        private bool _short;    // the last read brought less than there was room for
+        private char[] _chars = new char[0];
+        private int _pos, _len; // what is decoded and not yet read
+        private bool _closed;
 
         public StreamReader(string path) : this(path, Encoding.UTF8, true) { }
         public StreamReader(string path, bool detectEncodingFromByteOrderMarks) : this(path, Encoding.UTF8, detectEncodingFromByteOrderMarks) { }
         public StreamReader(string path, Encoding encoding) : this(path, encoding, true) { }
-        public StreamReader(string path, Encoding encoding, bool detectEncodingFromByteOrderMarks) : this(Opened(path, FileMode.Open, FileAccess.Read), encoding, detectEncodingFromByteOrderMarks, -1, false) { }
-        public StreamReader(string path, Encoding encoding, bool detectEncodingFromByteOrderMarks, int bufferSize) : this(path, encoding, detectEncodingFromByteOrderMarks) { }
+        public StreamReader(string path, Encoding encoding, bool detectEncodingFromByteOrderMarks) : this(path, encoding, detectEncodingFromByteOrderMarks, 4096) { }
+        public StreamReader(string path, Encoding encoding, bool detectEncodingFromByteOrderMarks, int bufferSize) : this(Opened(path, FileMode.Open, FileAccess.Read), encoding, detectEncodingFromByteOrderMarks, bufferSize, false) { }
+        public StreamReader(string path, FileStreamOptions options) : this(path, Encoding.UTF8, true, options) { }
+        public StreamReader(string path, Encoding encoding, bool detectEncodingFromByteOrderMarks, FileStreamOptions options) : this(Opened(path, options, FileAccess.Read), encoding, detectEncodingFromByteOrderMarks, 4096, false) { }
 
         /// <summary>The file, or the complaint .NET has about its name.</summary>
         internal static Stream Opened(string path, FileMode mode, FileAccess access)
@@ -385,7 +588,16 @@ namespace System.IO
             return new FileStream(path, mode, access);
         }
 
-        public StreamReader(Stream stream) : this(stream, Encoding.UTF8, true, -1, false) { }
+        internal static Stream Opened(string path, FileStreamOptions options, FileAccess needed)
+        {
+            if (path == null) throw new ArgumentNullException("path");
+            if (path.Length == 0) throw new ArgumentException("The value cannot be an empty string.", "path");
+            if (options == null) throw new ArgumentNullException("options");
+            if ((options.Access & needed) == 0) throw new ArgumentException(needed == FileAccess.Read ? "Stream was not readable." : "Stream was not writable.", "options");
+            return new FileStream(path, options);
+        }
+
+        public StreamReader(Stream stream) : this(stream, true) { }
         public StreamReader(Stream stream, bool detectEncodingFromByteOrderMarks) : this(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks, -1, false) { }
         public StreamReader(Stream stream, Encoding encoding) : this(stream, encoding, true, -1, false) { }
         public StreamReader(Stream stream, Encoding encoding, bool detectEncodingFromByteOrderMarks) : this(stream, encoding, detectEncodingFromByteOrderMarks, -1, false) { }
@@ -395,8 +607,12 @@ namespace System.IO
         {
             if (stream == null) throw new ArgumentNullException("stream");
             if (!stream.CanRead) throw new ArgumentException("Stream was not readable.");
+            if (bufferSize == -1) bufferSize = 1024;
+            else if (bufferSize <= 0) throw new ArgumentOutOfRangeException("bufferSize", "Positive number required.");
             _stream = stream;
             _encoding = encoding ?? Encoding.UTF8;
+            _decoder = (Decoder)(object)_encoding.GetDecoder();
+            _bytes = new byte[Math.Max(bufferSize, 128)];
             _detect = detectEncodingFromByteOrderMarks;
             _leaveOpen = leaveOpen;
         }
@@ -409,230 +625,261 @@ namespace System.IO
         {
             get
             {
-                Load();
-                return _pos >= _text.Length;
+                EnsureOpen();
+                return _pos >= _len && !Fill();
             }
         }
 
         public void DiscardBufferedData()
         {
-            _text = string.Empty;
-            _pos = 0;
-            _ended = false;
-            _partial = new byte[0];
+            _pos = _len = _held = 0;
+            _decoder = (Decoder)(object)_encoding.GetDecoder();
         }
 
         private void EnsureOpen()
         {
-            if (_stream == null) throw new ObjectDisposedException(null, "Cannot read from a closed TextReader.");
+            if (_closed) throw new ObjectDisposedException(null, "Cannot read from a closed TextReader.");
         }
 
-        private void Load()
+        private bool Fill()
         {
-            if (_ended) return;
-            EnsureOpen();
-            MemoryStream all = new MemoryStream();
-            _stream.CopyTo(all);
-            Decode(all.ToArray(), true);
+            while (!Take(_stream.Read(_bytes, _held, _bytes.Length - _held))) { }
+            return _len > 0;
         }
 
-        private async Task<bool> MoreAsync(CancellationToken cancellationToken)
+        private async Task<bool> FillAsync(CancellationToken cancellationToken)
         {
-            if (_ended) return false;
-            EnsureOpen();
-            byte[] buffer = new byte[4096];
-            int n = await _stream.ReadAsync(buffer, 0, buffer.Length, cancellationToken);
-            byte[] bytes = new byte[n];
-            Array.Copy(buffer, 0, bytes, 0, n);
-            Decode(bytes, n == 0);
-            return true;
+            while (!Take(await _stream.ReadAsync(new Memory<byte>(_bytes, _held, _bytes.Length - _held), cancellationToken))) { }
+            return _len > 0;
         }
 
-        private void Decode(byte[] read, bool last)
+        /// <summary>Decodes what a read brought. True when there is something to read, or no more will come.</summary>
+        private bool Take(int read)
         {
-            byte[] bytes = read;
-            if (_partial.Length > 0)
-            {
-                bytes = new byte[_partial.Length + read.Length];
-                Array.Copy(_partial, 0, bytes, 0, _partial.Length);
-                Array.Copy(read, 0, bytes, _partial.Length, read.Length);
-                _partial = new byte[0];
-            }
-            int skip = 0;
+            int have = _held + read, skip = 0;
+            _short = have < _bytes.Length;
             if (!_started)
             {
-                if (bytes.Length < 3 && !last)
-                {
-                    _partial = bytes;
-                    return;
-                }
+                skip = Mark(have, read == 0);
+                if (skip < 0) { _held = have; return false; }
                 _started = true;
-                if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF && (_detect || _encoding.CodePage == 65001))
-                {
-                    skip = 3;
-                    _encoding = Encoding.UTF8;
-                }
             }
-            int end = bytes.Length;
-            if (last) _ended = true;
-            else end -= Unfinished(bytes);
-            if (end < bytes.Length)
-            {
-                _partial = new byte[bytes.Length - end];
-                Array.Copy(bytes, end, _partial, 0, _partial.Length);
-            }
-            string text = end <= skip ? string.Empty : _encoding.GetString(bytes, skip, end - skip);
-            _text = _pos >= _text.Length ? text : _text.Substring(_pos) + text;
+            _held = 0;
+            // What is left of a character from before is at most three bytes.
+            int room = Math.Max(_bytes.Length + 4, _encoding.GetMaxCharCount(_bytes.Length));
+            if (_chars.Length < room) _chars = new char[room];
             _pos = 0;
+            _len = _decoder.GetChars(_bytes, skip, have - skip, _chars, 0, read == 0);
+            return _len > 0 || read == 0;
         }
 
-        // How many bytes at the end begin a character that is not all there.
-        private int Unfinished(byte[] bytes)
+        /// <summary>How many bytes of the text's first are its mark, or -1 when more are needed to say.</summary>
+        private int Mark(int have, bool last)
         {
-            if (_encoding.CodePage == 1200 || _encoding.CodePage == 1201) return bytes.Length % 2;
-            if (_encoding.CodePage != 65001) return 0;
-            for (int back = 1; back <= 3 && back <= bytes.Length; back++)
+            byte[] b = _bytes;
+            if (_detect && have >= 2)
             {
-                byte b = bytes[bytes.Length - back];
-                if (b < 0x80) return 0;
-                if (b < 0xC0) continue;
-                int wanted = b >= 0xF0 ? 4 : b >= 0xE0 ? 3 : 2;
-                return back < wanted ? back : 0;
+                if (b[0] == 0xFE && b[1] == 0xFF) return Found(Encoding.BigEndianUnicode, 2);
+                if (b[0] == 0xFF && b[1] == 0xFE) return have < 4 || b[2] != 0 || b[3] != 0 ? Found(Encoding.Unicode, 2) : Found(Encoding.UTF32, 4);
+                if (b[0] == 0xEF && b[1] == 0xBB)
+                {
+                    if (have >= 3 && b[2] == 0xBF) return Found(Encoding.UTF8, 3);
+                    if (have < 3 && !last) return -1;
+                }
+                if (have >= 4 && b[0] == 0 && b[1] == 0 && b[2] == 0xFE && b[3] == 0xFF) return Found(new UTF32Encoding(true, true), 4);
             }
-            return 0;
+            else if (_detect && have == 1 && !last && b[0] is 0xFE or 0xFF or 0xEF) return -1;
+            byte[] mark = _encoding.GetPreamble();
+            for (int i = 0; i < mark.Length; i++)
+            {
+                if (i >= have) return last ? 0 : -1;
+                if (b[i] != mark[i]) return 0;
+            }
+            return mark.Length;
         }
 
-        private string TakeLine()
+        private int Found(Encoding encoding, int skip)
         {
-            string s = _text;
-            int at = _pos;
-            while (at < s.Length && s[at] != '\r' && s[at] != '\n') at++;
-            // A \r at the very end may be half of a \r\n.
-            if (at >= s.Length || (s[at] == '\r' && at + 1 == s.Length && !_ended)) return null;
-            string line = s.Substring(_pos, at - _pos);
-            _pos = at + (s[at] == '\r' && at + 1 < s.Length && s[at + 1] == '\n' ? 2 : 1);
+            _encoding = encoding;
+            _decoder = (Decoder)(object)encoding.GetDecoder();
+            return skip;
+        }
+
+        public override int Peek()
+        {
+            EnsureOpen();
+            return _pos < _len || Fill() ? _chars[_pos] : -1;
+        }
+
+        public override int Read()
+        {
+            EnsureOpen();
+            return _pos < _len || Fill() ? _chars[_pos++] : -1;
+        }
+
+        public override int Read(char[] buffer, int index, int count)
+        {
+            IoErrors.CheckRange(buffer, index, count);
+            EnsureOpen();
+            int total = 0;
+            while (total < count)
+            {
+                if (_pos >= _len && !Fill()) break;
+                int n = Math.Min(_len - _pos, count - total);
+                Array.Copy(_chars, _pos, buffer, index + total, n);
+                _pos += n;
+                total += n;
+                // Waiting for the rest could take for ever.
+                if (_short) break;
+            }
+            return total;
+        }
+
+        /// <summary>The line up to its end in what is decoded, or null; what there is of it is then in <paramref name="before"/>.</summary>
+        private string Line(ref StringBuilder before, out bool half)
+        {
+            half = false;
+            int n = new ReadOnlySpan<char>(_chars, _pos, _len - _pos).IndexOfAny('\r', '\n');
+            if (n < 0)
+            {
+                before ??= new StringBuilder(_len - _pos + 80);
+                before.Append(_chars, _pos, _len - _pos);
+                _pos = _len;
+                return null;
+            }
+            string line = before == null ? new string(_chars, _pos, n) : before.Append(_chars, _pos, n).ToString();
+            _pos += n + 1;
+            if (_chars[_pos - 1] != '\r') return line;
+            if (_pos >= _len) half = true;
+            else if (_chars[_pos] == '\n') _pos++;
             return line;
         }
 
-        public override async Task<string> ReadLineAsync() => await ReadLineAsync(CancellationToken.None);
-
-        public override async ValueTask<string> ReadLineAsync(CancellationToken cancellationToken)
+        public override string ReadLine()
         {
-            while (true)
+            EnsureOpen();
+            if (_pos >= _len && !Fill()) return null;
+            StringBuilder before = null;
+            do
             {
-                string line = TakeLine();
+                string line = Line(ref before, out bool half);
+                if (half && Fill() && _chars[_pos] == '\n') _pos++;
                 if (line != null) return line;
-                if (await MoreAsync(cancellationToken)) continue;
-                if (_pos >= _text.Length) return null;
-                line = _text.Substring(_pos);
-                _pos = _text.Length;
-                return line;
             }
+            while (Fill());
+            return before.ToString();
+        }
+
+        public override Task<string> ReadLineAsync() => LineAsync(CancellationToken.None);
+
+        public override ValueTask<string> ReadLineAsync(CancellationToken cancellationToken) => new ValueTask<string>(LineAsync(cancellationToken));
+
+        private async Task<string> LineAsync(CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            EnsureOpen();
+            if (_pos >= _len && !await FillAsync(cancellationToken)) return null;
+            StringBuilder before = null;
+            do
+            {
+                string line = Line(ref before, out bool half);
+                if (half && await FillAsync(cancellationToken) && _chars[_pos] == '\n') _pos++;
+                if (line != null) return line;
+            }
+            while (await FillAsync(cancellationToken));
+            return before.ToString();
+        }
+
+        public override string ReadToEnd()
+        {
+            EnsureOpen();
+            StringBuilder all = new StringBuilder(_len - _pos);
+            do
+            {
+                all.Append(_chars, _pos, _len - _pos);
+                _pos = _len;
+            }
+            while (Fill());
+            return all.ToString();
         }
 
         public override Task<string> ReadToEndAsync() => ReadToEndAsync(CancellationToken.None);
 
         public override async Task<string> ReadToEndAsync(CancellationToken cancellationToken)
         {
-            StringBuilder all = new StringBuilder();
+            cancellationToken.ThrowIfCancellationRequested();
+            EnsureOpen();
+            StringBuilder all = new StringBuilder(_len - _pos);
             do
             {
-                all.Append(_text, _pos, _text.Length - _pos);
-                _pos = _text.Length;
+                all.Append(_chars, _pos, _len - _pos);
+                _pos = _len;
             }
-            while (await MoreAsync(cancellationToken));
+            while (await FillAsync(cancellationToken));
             return all.ToString();
         }
 
         public override async Task<int> ReadAsync(char[] buffer, int index, int count)
         {
             IoErrors.CheckRange(buffer, index, count);
-            while (_pos >= _text.Length && await MoreAsync(CancellationToken.None)) { }
-            int n = Math.Min(count, _text.Length - _pos);
-            if (n <= 0) return 0;
-            _text.CopyTo(_pos, buffer, index, n);
-            _pos += n;
-            return n;
+            return await ReadAsync(new Memory<char>(buffer, index, count));
         }
 
-        public override int Peek()
+        public override async ValueTask<int> ReadAsync(Memory<char> buffer, CancellationToken cancellationToken = default)
         {
-            Load();
-            return _pos < _text.Length ? _text[_pos] : -1;
-        }
-
-        public override int Read()
-        {
-            Load();
-            return _pos < _text.Length ? _text[_pos++] : -1;
-        }
-
-        public override int Read(char[] buffer, int index, int count)
-        {
-            IoErrors.CheckRange(buffer, index, count);
-            Load();
-            int n = _text.Length - _pos;
-            if (n > count) n = count;
-            if (n <= 0) return 0;
-            _text.CopyTo(_pos, buffer, index, n);
-            _pos += n;
-            return n;
-        }
-
-        public override string ReadLine()
-        {
-            Load();
-            string s = _text;
-            if (_pos >= s.Length) return null;
-            int start = _pos;
-            while (_pos < s.Length)
+            cancellationToken.ThrowIfCancellationRequested();
+            EnsureOpen();
+            int total = 0;
+            while (total < buffer.Length)
             {
-                char c = s[_pos];
-                if (c == '\r' || c == '\n')
-                {
-                    string line = s.Substring(start, _pos - start);
-                    _pos++;
-                    if (c == '\r' && _pos < s.Length && s[_pos] == '\n') _pos++;
-                    return line;
-                }
-                _pos++;
+                if (_pos >= _len && !await FillAsync(cancellationToken)) break;
+                int n = Math.Min(_len - _pos, buffer.Length - total);
+                new ReadOnlySpan<char>(_chars, _pos, n).CopyTo(buffer.Span.Slice(total));
+                _pos += n;
+                total += n;
+                if (_short) break;
             }
-            return s.Substring(start);
+            return total;
         }
 
-        public override string ReadToEnd()
-        {
-            Load();
-            string rest = _pos == 0 ? _text : _text.Substring(_pos);
-            _pos = _text.Length;
-            return rest;
-        }
+        public override void Close() => Dispose(true);
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing && _stream != null && !_leaveOpen) _stream.Close();
-            _stream = null;
+            if (_closed) return;
+            _closed = true;
+            if (disposing && !_leaveOpen) _stream.Close();
+            _pos = _len = 0;
+            base.Dispose(disposing);
         }
     }
 
     /// <summary>
-    /// Writes text to a stream, encoded on <see cref="Flush"/> (and on every
-    /// write when <see cref="AutoFlush"/> is set). No byte-order mark is
-    /// written.
+    /// Writes text to a stream, encoded when the buffer is full and on
+    /// <see cref="Flush"/> (and on every write when <see cref="AutoFlush"/> is
+    /// set). Text that starts a stream begins with the encoding's mark, which
+    /// the default UTF-8 has none of.
     /// </summary>
     public class StreamWriter : TextWriter
     {
-        public static readonly new StreamWriter Null = new StreamWriter(Stream.Null);
+        public static readonly new StreamWriter Null = new StreamWriter(Stream.Null, new UTF8Encoding(false, true), 128, true);
 
-        private Stream _stream;
+        private readonly Stream _stream;
         private readonly Encoding _encoding;
+        private readonly Encoder _encoder;
         private readonly bool _leaveOpen;
-        private readonly StringBuilder _pending = new StringBuilder();
+        private readonly char[] _chars;
+        private int _pos;
+        private bool _marked;
+        private bool _autoFlush;
+        private bool _closed;
 
-        public StreamWriter(string path) : this(path, false, null) { }
-        public StreamWriter(string path, bool append) : this(path, append, null) { }
-        public StreamWriter(string path, bool append, Encoding encoding) : this(StreamReader.Opened(path, append ? FileMode.Append : FileMode.Create, FileAccess.Write), encoding, -1, false) { }
-        public StreamWriter(string path, bool append, Encoding encoding, int bufferSize) : this(path, append, encoding) { }
+        public StreamWriter(string path) : this(path, false, null, 4096) { }
+        public StreamWriter(string path, bool append) : this(path, append, null, 4096) { }
+        public StreamWriter(string path, bool append, Encoding encoding) : this(path, append, encoding, 4096) { }
+        public StreamWriter(string path, bool append, Encoding encoding, int bufferSize) : this(StreamReader.Opened(path, append ? FileMode.Append : FileMode.Create, FileAccess.Write), encoding, bufferSize, false) { }
+        public StreamWriter(string path, FileStreamOptions options) : this(path, null, options) { }
+        public StreamWriter(string path, Encoding encoding, FileStreamOptions options) : this(StreamReader.Opened(path, options, FileAccess.Write), encoding, 4096, false) { }
 
         public StreamWriter(Stream stream) : this(stream, null, -1, false) { }
         public StreamWriter(Stream stream, Encoding encoding) : this(stream, encoding, -1, false) { }
@@ -642,12 +889,27 @@ namespace System.IO
         {
             if (stream == null) throw new ArgumentNullException("stream");
             if (!stream.CanWrite) throw new ArgumentException("Stream was not writable.");
+            if (bufferSize == -1) bufferSize = 1024;
+            else if (bufferSize <= 0) throw new ArgumentOutOfRangeException("bufferSize", "Positive number required.");
             _stream = stream;
-            _encoding = encoding ?? Encoding.UTF8;
+            _encoding = encoding ?? new UTF8Encoding(false, true);
+            _encoder = (Encoder)(object)_encoding.GetEncoder();
+            _chars = new char[Math.Max(bufferSize, 128)];
             _leaveOpen = leaveOpen;
+            // Only what starts a stream is marked.
+            _marked = stream.CanSeek && stream.Position > 0;
         }
 
-        public virtual bool AutoFlush { get; set; }
+        public virtual bool AutoFlush
+        {
+            get => _autoFlush;
+            set
+            {
+                EnsureOpen();
+                _autoFlush = value;
+                if (value) Out(true, false);
+            }
+        }
 
         public virtual Stream BaseStream => _stream;
 
@@ -655,52 +917,179 @@ namespace System.IO
 
         private void EnsureOpen()
         {
-            if (_stream == null) throw new ObjectDisposedException(null, "Cannot write to a closed TextWriter.");
+            if (_closed) throw new ObjectDisposedException(null, "Cannot write to a closed TextWriter.");
+        }
+
+        /// <summary>What is waiting, as bytes, after the mark if that is still to come.</summary>
+        private byte[] Encoded(bool last)
+        {
+            byte[] mark = _marked ? new byte[0] : _encoding.GetPreamble();
+            _marked = true;
+            byte[] bytes = new byte[mark.Length + _encoder.GetByteCount(_chars, 0, _pos, last)];
+            Array.Copy(mark, 0, bytes, 0, mark.Length);
+            _encoder.GetBytes(_chars, 0, _pos, bytes, mark.Length, last);
+            _pos = 0;
+            return bytes;
+        }
+
+        private void Out(bool stream, bool last)
+        {
+            if (_pos > 0 || stream || last)
+            {
+                byte[] bytes = Encoded(last);
+                if (bytes.Length > 0) _stream.Write(bytes, 0, bytes.Length);
+            }
+            if (stream) _stream.Flush();
+        }
+
+        private async Task OutAsync(bool stream, bool last, CancellationToken cancellationToken)
+        {
+            if (_pos > 0 || stream || last)
+            {
+                byte[] bytes = Encoded(last);
+                if (bytes.Length > 0) await _stream.WriteAsync(new ReadOnlyMemory<byte>(bytes), cancellationToken);
+            }
+            if (stream) await _stream.FlushAsync(cancellationToken);
         }
 
         public override void Write(char value)
         {
             EnsureOpen();
-            _pending.Append(value);
-            if (AutoFlush) Flush();
+            if (_pos == _chars.Length) Out(false, false);
+            _chars[_pos++] = value;
+            if (_autoFlush) Out(true, false);
+        }
+
+        public override void Write(char[] buffer)
+        {
+            if (buffer != null) Write(buffer, 0, buffer.Length);
         }
 
         public override void Write(char[] buffer, int index, int count)
         {
             IoErrors.CheckRange(buffer, index, count);
             EnsureOpen();
-            _pending.Append(buffer, index, count);
-            if (AutoFlush) Flush();
+            while (count > 0)
+            {
+                if (_pos == _chars.Length) Out(false, false);
+                int n = Math.Min(_chars.Length - _pos, count);
+                Array.Copy(buffer, index, _chars, _pos, n);
+                _pos += n;
+                index += n;
+                count -= n;
+            }
+            if (_autoFlush) Out(true, false);
+        }
+
+        public override void Write(ReadOnlySpan<char> buffer)
+        {
+            if (GetType() != typeof(StreamWriter)) { base.Write(buffer); return; }
+            Put(buffer);
+            if (_autoFlush) Out(true, false);
+        }
+
+        private void Put(ReadOnlySpan<char> text)
+        {
+            EnsureOpen();
+            while (text.Length > 0)
+            {
+                if (_pos == _chars.Length) Out(false, false);
+                int n = Math.Min(_chars.Length - _pos, text.Length);
+                text.Slice(0, n).CopyTo(new Span<char>(_chars, _pos, n));
+                _pos += n;
+                text = text.Slice(n);
+            }
         }
 
         public override void Write(string value)
         {
             EnsureOpen();
-            if (value != null) _pending.Append(value);
-            if (AutoFlush) Flush();
+            if (value != null) Put(value);
+            if (_autoFlush) Out(true, false);
+        }
+
+        public override void WriteLine(string value)
+        {
+            EnsureOpen();
+            if (value != null) Put(value);
+            Put(CoreNewLine);
+            if (_autoFlush) Out(true, false);
         }
 
         public override void Flush()
         {
             EnsureOpen();
-            if (_pending.Length > 0)
-            {
-                byte[] bytes = _encoding.GetBytes(_pending.ToString());
-                _pending.Clear();
-                _stream.Write(bytes, 0, bytes.Length);
-            }
-            _stream.Flush();
+            Out(true, true);
         }
+
+        public override Task FlushAsync() => FlushAsync(CancellationToken.None);
+
+        public override async Task FlushAsync(CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            EnsureOpen();
+            await OutAsync(true, true, cancellationToken);
+        }
+
+        private async Task PutAsync(ReadOnlyMemory<char> text, bool line, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            EnsureOpen();
+            for (int part = 0; part < (line ? 2 : 1); part++)
+            {
+                if (part == 1) text = new ReadOnlyMemory<char>(CoreNewLine);
+                while (text.Length > 0)
+                {
+                    if (_pos == _chars.Length) await OutAsync(false, false, cancellationToken);
+                    int n = Math.Min(_chars.Length - _pos, text.Length);
+                    text.Span.Slice(0, n).CopyTo(new Span<char>(_chars, _pos, n));
+                    _pos += n;
+                    text = text.Slice(n);
+                }
+            }
+            if (_autoFlush) await OutAsync(true, false, cancellationToken);
+        }
+
+        public override Task WriteAsync(char value) => PutAsync(new ReadOnlyMemory<char>(new[] { value }), false, CancellationToken.None);
+        public override Task WriteAsync(string value) => PutAsync(value.AsMemory(), false, CancellationToken.None);
+        public override Task WriteAsync(char[] buffer, int index, int count) { IoErrors.CheckRange(buffer, index, count); return PutAsync(new ReadOnlyMemory<char>(buffer, index, count), false, CancellationToken.None); }
+        public override Task WriteAsync(ReadOnlyMemory<char> buffer, CancellationToken cancellationToken = default) => PutAsync(buffer, false, cancellationToken);
+        public override Task WriteLineAsync() => PutAsync(default, true, CancellationToken.None);
+        public override Task WriteLineAsync(char value) => PutAsync(new ReadOnlyMemory<char>(new[] { value }), true, CancellationToken.None);
+        public override Task WriteLineAsync(string value) => PutAsync(value.AsMemory(), true, CancellationToken.None);
+        public override Task WriteLineAsync(char[] buffer, int index, int count) { IoErrors.CheckRange(buffer, index, count); return PutAsync(new ReadOnlyMemory<char>(buffer, index, count), true, CancellationToken.None); }
+        public override Task WriteLineAsync(ReadOnlyMemory<char> buffer, CancellationToken cancellationToken = default) => PutAsync(buffer, true, cancellationToken);
+
+        public override void Close() { Dispose(true); GC.SuppressFinalize(this); }
 
         protected override void Dispose(bool disposing)
         {
-            if (_stream == null) return;
-            if (disposing)
+            if (_closed) return;
+            try
             {
-                Flush();
-                if (!_leaveOpen) _stream.Close();
+                if (disposing) Out(true, true);
             }
-            _stream = null;
+            finally
+            {
+                _closed = true;
+                if (disposing && !_leaveOpen) _stream.Close();
+                base.Dispose(disposing);
+            }
+        }
+
+        public override async ValueTask DisposeAsync()
+        {
+            if (GetType() != typeof(StreamWriter)) { await base.DisposeAsync(); return; }
+            if (_closed) return;
+            try
+            {
+                await OutAsync(true, true, CancellationToken.None);
+            }
+            finally
+            {
+                _closed = true;
+                if (!_leaveOpen) await _stream.DisposeAsync();
+            }
         }
     }
 }

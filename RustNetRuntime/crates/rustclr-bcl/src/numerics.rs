@@ -89,6 +89,20 @@ fn register_math(interp: &mut Interpreter) {
     unary_f64!("System.Math::Ceiling(double)", crate::fmath::ceil);
     unary_f64!("System.Math::Truncate(double)", crate::fmath::trunc);
     unary_f64!("System.Math::Cbrt(double)", crate::fmath::cbrt);
+    unary_f64!("System.Math::Sinh(double)", crate::fmath::sinh);
+    unary_f64!("System.Math::Cosh(double)", crate::fmath::cosh);
+    unary_f64!("System.Math::Tanh(double)", crate::fmath::tanh);
+    unary_f64!("System.Math::Asinh(double)", crate::fmath::asinh);
+    unary_f64!("System.Math::Acosh(double)", crate::fmath::acosh);
+    unary_f64!("System.Math::Atanh(double)", crate::fmath::atanh);
+    interp.register_native("System.Math::FusedMultiplyAdd(double,double,double)", |i, a| {
+        Ok(Some(Value::F(crate::fmath::fma(arg_f64(i, a, 0)?, arg_f64(i, a, 1)?, arg_f64(i, a, 2)?))))
+    });
+    // The product of two floats is exact in a double.
+    interp.register_native("System.MathF::FusedMultiplyAdd(float,float,float)", |i, a| {
+        let product = arg_f64(i, a, 0)? as f32 as f64 * arg_f64(i, a, 1)? as f32 as f64;
+        Ok(Some(Value::F((product + arg_f64(i, a, 2)? as f32 as f64) as f32 as f64)))
+    });
 
     // `MathF`: the same functions on `float`. The evaluation stack holds every
     // float as an f64; each result is rounded through f32, as `conv.r4` would.
@@ -116,6 +130,12 @@ fn register_math(interp: &mut Interpreter) {
     unary_f32!("System.MathF::Ceiling(float)", crate::fmath::ceil);
     unary_f32!("System.MathF::Truncate(float)", crate::fmath::trunc);
     unary_f32!("System.MathF::Cbrt(float)", crate::fmath::cbrt);
+    unary_f32!("System.MathF::Sinh(float)", crate::fmath::sinh);
+    unary_f32!("System.MathF::Cosh(float)", crate::fmath::cosh);
+    unary_f32!("System.MathF::Tanh(float)", crate::fmath::tanh);
+    unary_f32!("System.MathF::Asinh(float)", crate::fmath::asinh);
+    unary_f32!("System.MathF::Acosh(float)", crate::fmath::acosh);
+    unary_f32!("System.MathF::Atanh(float)", crate::fmath::atanh);
     unary_f32!("System.MathF::Abs(float)", crate::fmath::abs);
     unary_f32!("System.Math::Abs(float)", crate::fmath::abs);
     interp.register_native("System.MathF::Round(float)", |i, a| {
@@ -349,13 +369,7 @@ fn register_primitives(interp: &mut Interpreter) {
     interp.register_native("System.Double::Equals(object)", equals_boxed::<2>);
     interp.register_native("System.Boolean::Equals(object)", equals_boxed::<3>);
     interp.register_native("System.Char::Equals(object)", equals_boxed::<4>);
-    for ty in ["Int32", "Int64", "Double", "Boolean", "Char"] {
-        let hash = Box::leak(format!("System.{ty}::GetHashCode()").into_boxed_str()) as &str;
-        interp.register_native(hash, |i, a| {
-            let x = arg(i, a, 0)?;
-            Ok(Some(Value::I32(x.as_i64().unwrap_or(0) as i32)))
-        });
-    }
+    crate::codes::register(interp);
     interp.register_native("System.Boolean::CompareTo(bool)", |i, a| {
         Ok(Some(Value::I32(arg_i32(i, a, 0)? - arg_i32(i, a, 1)?)))
     });

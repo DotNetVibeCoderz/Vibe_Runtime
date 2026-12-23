@@ -684,6 +684,12 @@ pub fn register(interp: &mut Interpreter) {
     for name in ["op_Explicit/1", "ToDouble/1", "ToSingle/1", "ToInt32/1", "ToInt64/1", "ToUInt32/1", "ToUInt64/1", "ToByte/1", "ToInt16/1"] {
         interp.register_native(key(name), |i, a| {
             let target = returns(i);
+            // `IConvertible.ToInt32(provider)` on a decimal, which rounds.
+            if let ([_, provider], Some(to)) = (a, target.strip_prefix("System.")) {
+                let (value, own) = (arg(i, a, 0)?, i.loader.registry.find_type_by_name("System.Decimal"));
+                let value = crate::collections::box_for_object(i, value, own);
+                return crate::gaps::forward_static(i, "System.ConvertObjects", &format!("To{to}"), vec![value, provider.clone()], false);
+            }
             let v = a.first().cloned().unwrap_or(Value::Null);
             if target == "System.Decimal" {
                 let from = param(i, 0);
@@ -779,10 +785,6 @@ pub fn register(interp: &mut Interpreter) {
     interp.register_native(key("Equals/2"), |i, a| {
         let (x, y) = (dec_arg(i, a, 0)?, dec_arg(i, a, 1)?);
         Ok(Some(Value::I32(x.cmp(&y).is_eq() as i32)))
-    });
-    interp.register_native(key("GetHashCode()"), |i, a| {
-        let x = dec_arg(i, a, 0)?;
-        Ok(Some(Value::I32(x.hash())))
     });
     interp.register_native(key("get_Scale()"), |i, a| {
         let x = dec_arg(i, a, 0)?;

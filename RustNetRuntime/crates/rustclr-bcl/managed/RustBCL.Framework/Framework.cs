@@ -351,10 +351,10 @@ namespace System.Collections.Generic
     {
         LinkedListNode<T> _first;
         LinkedListNode<T> _last;
-        int _count;
+        int _count, _version;
 
         public LinkedList() { }
-        public LinkedList(IEnumerable<T> collection) { foreach (T t in collection) AddLast(t); }
+        public LinkedList(IEnumerable<T> collection) { if (collection == null) throw new ArgumentNullException(nameof(collection)); foreach (T t in collection) AddLast(t); }
 
         public int Count => _count;
         public LinkedListNode<T> First => _first;
@@ -365,6 +365,7 @@ namespace System.Collections.Generic
 
         void Link(LinkedListNode<T> node, LinkedListNode<T> prev, LinkedListNode<T> next)
         {
+            if (node == null) throw new ArgumentNullException(nameof(node));
             if (node._list != null) throw new InvalidOperationException("The LinkedList node already belongs to a LinkedList.");
             node._list = this;
             node._prev = prev;
@@ -372,20 +373,28 @@ namespace System.Collections.Generic
             if (prev != null) prev._next = node; else _first = node;
             if (next != null) next._prev = node; else _last = node;
             _count++;
+            _version++;
+        }
+
+        void Mine(LinkedListNode<T> node)
+        {
+            if (node == null) throw new ArgumentNullException(nameof(node));
+            if (node._list != this) throw new InvalidOperationException("The LinkedList node does not belong to current LinkedList.");
         }
 
         public LinkedListNode<T> AddFirst(T value) { var n = new LinkedListNode<T>(value); Link(n, null, _first); return n; }
         public void AddFirst(LinkedListNode<T> node) => Link(node, null, _first);
         public LinkedListNode<T> AddLast(T value) { var n = new LinkedListNode<T>(value); Link(n, _last, null); return n; }
         public void AddLast(LinkedListNode<T> node) => Link(node, _last, null);
-        public LinkedListNode<T> AddBefore(LinkedListNode<T> node, T value) { var n = new LinkedListNode<T>(value); Link(n, node._prev, node); return n; }
-        public void AddBefore(LinkedListNode<T> node, LinkedListNode<T> newNode) => Link(newNode, node._prev, node);
-        public LinkedListNode<T> AddAfter(LinkedListNode<T> node, T value) { var n = new LinkedListNode<T>(value); Link(n, node, node._next); return n; }
-        public void AddAfter(LinkedListNode<T> node, LinkedListNode<T> newNode) => Link(newNode, node, node._next);
+        public LinkedListNode<T> AddBefore(LinkedListNode<T> node, T value) { Mine(node); var n = new LinkedListNode<T>(value); Link(n, node._prev, node); return n; }
+        public void AddBefore(LinkedListNode<T> node, LinkedListNode<T> newNode) { Mine(node); Link(newNode, node._prev, node); }
+        public LinkedListNode<T> AddAfter(LinkedListNode<T> node, T value) { Mine(node); var n = new LinkedListNode<T>(value); Link(n, node, node._next); return n; }
+        public void AddAfter(LinkedListNode<T> node, LinkedListNode<T> newNode) { Mine(node); Link(newNode, node, node._next); }
         void ICollection<T>.Add(T item) => AddLast(item);
 
         public void Remove(LinkedListNode<T> node)
         {
+            if (node == null) throw new ArgumentNullException(nameof(node));
             if (node._list != this) throw new InvalidOperationException("The LinkedList node does not belong to current LinkedList.");
             if (node._prev != null) node._prev._next = node._next; else _first = node._next;
             if (node._next != null) node._next._prev = node._prev; else _last = node._prev;
@@ -393,6 +402,7 @@ namespace System.Collections.Generic
             node._next = null;
             node._prev = null;
             _count--;
+            _version++;
         }
 
         public bool Remove(T value)
@@ -425,6 +435,7 @@ namespace System.Collections.Generic
                 n = next;
             }
             _first = null; _last = null; _count = 0;
+            _version++;
         }
 
         public LinkedListNode<T> Find(T value)
@@ -455,15 +466,65 @@ namespace System.Collections.Generic
             for (LinkedListNode<T> n = _first; n != null; n = n._next) array.SetValue(n.Value, index++);
         }
 
-        public IEnumerator<T> GetEnumerator()
-        {
-            for (LinkedListNode<T> n = _first; n != null; n = n._next) yield return n.Value;
-        }
-
+        public Enumerator GetEnumerator() => new Enumerator(this);
+        IEnumerator<T> IEnumerable<T>.GetEnumerator() => GetEnumerator();
         IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+
+        public struct Enumerator : IEnumerator<T>, IEnumerator
+        {
+            readonly LinkedList<T> _list;
+            LinkedListNode<T> _next;
+            readonly int _version;
+            T _current;
+            int _at; // 0 before the first, -1 past the last
+
+            internal Enumerator(LinkedList<T> list) { _list = list; _next = list._first; _version = list._version; _current = default; _at = 0; }
+
+            public T Current => _current;
+
+            object IEnumerator.Current
+            {
+                get
+                {
+                    if (_at <= 0) throw new InvalidOperationException("Enumeration has either not started or has already finished.");
+                    return _current;
+                }
+            }
+
+            public bool MoveNext()
+            {
+                if (_version != _list._version) throw new InvalidOperationException("Collection was modified; enumeration operation may not execute.");
+                if (_next == null) { _at = -1; return false; }
+                _at++;
+                _current = _next.Value;
+                _next = _next._next;
+                return true;
+            }
+
+            void IEnumerator.Reset()
+            {
+                if (_version != _list._version) throw new InvalidOperationException("Collection was modified; enumeration operation may not execute.");
+                _next = _list._first;
+                _current = default;
+                _at = 0;
+            }
+
+            public void Dispose() { }
+        }
     }
 
-    public class SortedList<TKey, TValue> : IDictionary<TKey, TValue>, IReadOnlyDictionary<TKey, TValue>
+    /// <summary>What an untyped member of a sorted collection is given, as its type.</summary>
+    static class Untyped
+    {
+        internal static T Of<T>(object value, string name)
+        {
+            if (value == null && default(T) != null) throw new ArgumentNullException(name);
+            return value is T || value == null ? (T)value
+                : throw new ArgumentException($"The value '{value}' is not of type '{typeof(T)}' and cannot be used in this generic collection.", name);
+        }
+    }
+
+    public class SortedList<TKey, TValue> : IDictionary<TKey, TValue>, IReadOnlyDictionary<TKey, TValue>, IDictionary
     {
         readonly List<TKey> _keys = new List<TKey>();
         readonly List<TValue> _values = new List<TValue>();
@@ -588,81 +649,52 @@ namespace System.Collections.Generic
         }
 
         IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+
+        bool IDictionary.IsFixedSize => false;
+        bool IDictionary.IsReadOnly => false;
+        bool ICollection.IsSynchronized => false;
+        object ICollection.SyncRoot => this;
+        ICollection IDictionary.Keys => (ICollection)Keys;
+        ICollection IDictionary.Values => (ICollection)Values;
+        bool IDictionary.Contains(object key) => key is TKey k && ContainsKey(k);
+        IDictionaryEnumerator IDictionary.GetEnumerator() => new Entries(GetEnumerator());
+
+        object IDictionary.this[object key]
+        {
+            get => key is TKey k && TryGetValue(k, out TValue value) ? value : null;
+            set => this[Untyped.Of<TKey>(key, nameof(key))] = Untyped.Of<TValue>(value, nameof(value));
+        }
+
+        void IDictionary.Add(object key, object value) => Add(Untyped.Of<TKey>(key, nameof(key)), Untyped.Of<TValue>(value, nameof(value)));
+
+        void IDictionary.Remove(object key)
+        {
+            if (key is TKey k) Remove(k);
+        }
+
+        void ICollection.CopyTo(Array array, int index)
+        {
+            if (array == null) throw new ArgumentNullException(nameof(array));
+            foreach (var pair in this)
+                array.SetValue(array is DictionaryEntry[] ? new DictionaryEntry(pair.Key, pair.Value) : pair, index++);
+        }
+
+        sealed class Entries : IDictionaryEnumerator
+        {
+            readonly IEnumerator<KeyValuePair<TKey, TValue>> _pairs;
+            public Entries(IEnumerator<KeyValuePair<TKey, TValue>> pairs) { _pairs = pairs; }
+            public DictionaryEntry Entry => new DictionaryEntry(_pairs.Current.Key, _pairs.Current.Value);
+            public object Key => _pairs.Current.Key;
+            public object Value => _pairs.Current.Value;
+            public object Current => Entry;
+            public bool MoveNext() => _pairs.MoveNext();
+            public void Reset() => _pairs.Reset();
+        }
     }
 }
 
 namespace System.Collections
 {
-    public class Hashtable : IDictionary
-    {
-        readonly Dictionary<object, object> _map;
-
-        /// <summary>The program's comparer, for the dictionary underneath.</summary>
-        sealed class ByComparer : IEqualityComparer<object>
-        {
-            readonly IEqualityComparer _by;
-            internal ByComparer(IEqualityComparer by) { _by = by; }
-            bool IEqualityComparer<object>.Equals(object x, object y) => _by.Equals(x, y);
-            int IEqualityComparer<object>.GetHashCode(object o) => _by.GetHashCode(o);
-        }
-
-        static Dictionary<object, object> By(IEqualityComparer c) => c == null ? new Dictionary<object, object>() : new Dictionary<object, object>(new ByComparer(c));
-
-        public Hashtable() { _map = By(null); }
-        public Hashtable(int capacity) : this() { }
-        public Hashtable(IEqualityComparer equalityComparer) { _map = By(equalityComparer); }
-        public Hashtable(int capacity, IEqualityComparer equalityComparer) { _map = By(equalityComparer); }
-        public Hashtable(IDictionary d, IEqualityComparer equalityComparer) { _map = By(equalityComparer); foreach (DictionaryEntry e in d) _map[e.Key] = e.Value; }
-        public Hashtable(IDictionary d) : this() { foreach (DictionaryEntry e in d) _map[e.Key] = e.Value; }
-
-        public object this[object key]
-        {
-            get { if (key == null) throw new ArgumentNullException(nameof(key)); return _map.TryGetValue(key, out object v) ? v : null; }
-            set { if (key == null) throw new ArgumentNullException(nameof(key)); _map[key] = value; }
-        }
-
-        public int Count => _map.Count;
-        public bool IsFixedSize => false;
-        public bool IsReadOnly => false;
-        public bool IsSynchronized => false;
-        public object SyncRoot => this;
-        public ICollection Keys => new List<object>(_map.Keys);
-        public ICollection Values => new List<object>(_map.Values);
-
-        public void Add(object key, object value)
-        {
-            if (key == null) throw new ArgumentNullException(nameof(key));
-            if (_map.ContainsKey(key)) throw new ArgumentException("Item has already been added.");
-            _map[key] = value;
-        }
-
-        public void Clear() => _map.Clear();
-        public bool Contains(object key) => key != null && _map.ContainsKey(key);
-        public bool ContainsKey(object key) => Contains(key);
-        public bool ContainsValue(object value) { foreach (var v in _map.Values) if (Equals(v, value)) return true; return false; }
-        public void Remove(object key) { if (key != null) _map.Remove(key); }
-
-        public void CopyTo(Array array, int index)
-        {
-            foreach (var kv in _map) array.SetValue(new DictionaryEntry(kv.Key, kv.Value), index++);
-        }
-
-        public IDictionaryEnumerator GetEnumerator() => new Enumerator(new List<KeyValuePair<object, object>>(_map));
-        IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
-
-        sealed class Enumerator : IDictionaryEnumerator
-        {
-            readonly List<KeyValuePair<object, object>> _items;
-            int _i = -1;
-            public Enumerator(List<KeyValuePair<object, object>> items) { _items = items; }
-            public bool MoveNext() => ++_i < _items.Count;
-            public void Reset() => _i = -1;
-            public DictionaryEntry Entry => new DictionaryEntry(_items[_i].Key, _items[_i].Value);
-            public object Key => _items[_i].Key;
-            public object Value => _items[_i].Value;
-            public object Current => Entry;
-        }
-    }
 }
 
 namespace System.Buffers
@@ -734,40 +766,6 @@ namespace System.Buffers
         public MemoryHandle(void* pointer) { _pointer = pointer; }
         public void* Pointer => _pointer;
         public void Dispose() { _pointer = null; }
-    }
-}
-
-namespace System.Buffers.Binary
-{
-    public static class BinaryPrimitives
-    {
-        public static short ReadInt16BigEndian(ReadOnlySpan<byte> s) => (short)((s[0] << 8) | s[1]);
-        public static ushort ReadUInt16BigEndian(ReadOnlySpan<byte> s) => (ushort)((s[0] << 8) | s[1]);
-        public static int ReadInt32BigEndian(ReadOnlySpan<byte> s) => (s[0] << 24) | (s[1] << 16) | (s[2] << 8) | s[3];
-        public static uint ReadUInt32BigEndian(ReadOnlySpan<byte> s) => (uint)ReadInt32BigEndian(s);
-        public static long ReadInt64BigEndian(ReadOnlySpan<byte> s) => ((long)ReadUInt32BigEndian(s) << 32) | ReadUInt32BigEndian(s.Slice(4));
-        public static ulong ReadUInt64BigEndian(ReadOnlySpan<byte> s) => (ulong)ReadInt64BigEndian(s);
-        public static short ReadInt16LittleEndian(ReadOnlySpan<byte> s) => (short)(s[0] | (s[1] << 8));
-        public static ushort ReadUInt16LittleEndian(ReadOnlySpan<byte> s) => (ushort)(s[0] | (s[1] << 8));
-        public static int ReadInt32LittleEndian(ReadOnlySpan<byte> s) => s[0] | (s[1] << 8) | (s[2] << 16) | (s[3] << 24);
-        public static uint ReadUInt32LittleEndian(ReadOnlySpan<byte> s) => (uint)ReadInt32LittleEndian(s);
-        public static long ReadInt64LittleEndian(ReadOnlySpan<byte> s) => ReadUInt32LittleEndian(s) | ((long)ReadUInt32LittleEndian(s.Slice(4)) << 32);
-        public static ulong ReadUInt64LittleEndian(ReadOnlySpan<byte> s) => (ulong)ReadInt64LittleEndian(s);
-
-        public static void WriteInt16BigEndian(Span<byte> d, short v) { d[0] = (byte)(v >> 8); d[1] = (byte)v; }
-        public static void WriteUInt16BigEndian(Span<byte> d, ushort v) { d[0] = (byte)(v >> 8); d[1] = (byte)v; }
-        public static void WriteInt32BigEndian(Span<byte> d, int v) { d[0] = (byte)(v >> 24); d[1] = (byte)(v >> 16); d[2] = (byte)(v >> 8); d[3] = (byte)v; }
-        public static void WriteUInt32BigEndian(Span<byte> d, uint v) => WriteInt32BigEndian(d, (int)v);
-        public static void WriteInt16LittleEndian(Span<byte> d, short v) { d[0] = (byte)v; d[1] = (byte)(v >> 8); }
-        public static void WriteUInt16LittleEndian(Span<byte> d, ushort v) { d[0] = (byte)v; d[1] = (byte)(v >> 8); }
-        public static void WriteInt32LittleEndian(Span<byte> d, int v) { d[0] = (byte)v; d[1] = (byte)(v >> 8); d[2] = (byte)(v >> 16); d[3] = (byte)(v >> 24); }
-        public static void WriteUInt32LittleEndian(Span<byte> d, uint v) => WriteInt32LittleEndian(d, (int)v);
-
-        public static short ReverseEndianness(short v) => (short)ReverseEndianness((ushort)v);
-        public static ushort ReverseEndianness(ushort v) => (ushort)((v >> 8) | (v << 8));
-        public static int ReverseEndianness(int v) => (int)ReverseEndianness((uint)v);
-        public static uint ReverseEndianness(uint v) => (v >> 24) | ((v >> 8) & 0xFF00) | ((v << 8) & 0xFF0000) | (v << 24);
-        public static ulong ReverseEndianness(ulong v) => ((ulong)ReverseEndianness((uint)v) << 32) | ReverseEndianness((uint)(v >> 32));
     }
 }
 
@@ -951,6 +949,148 @@ namespace System.Threading
     public sealed class ManualResetEvent : EventWaitHandle
     {
         public ManualResetEvent(bool initialState) : base(initialState, EventResetMode.ManualReset) { }
+    }
+
+    /// <summary>A lock its thread may take again. A name reaches no further than this process.</summary>
+    public sealed class Mutex : WaitHandle
+    {
+        sealed class State { public Thread Owner; public int Depth; }
+        static readonly System.Collections.Generic.Dictionary<string, State> s_named = new System.Collections.Generic.Dictionary<string, State>();
+        readonly State _state;
+
+        public Mutex() : this(false) { }
+        public Mutex(bool initiallyOwned) { _state = new State(); if (initiallyOwned) WaitOne(-1); }
+        public Mutex(bool initiallyOwned, string name) : this(initiallyOwned, name, out _) { }
+
+        public Mutex(bool initiallyOwned, string name, out bool createdNew)
+        {
+            createdNew = true;
+            if (string.IsNullOrEmpty(name)) _state = new State();
+            else lock (s_named)
+            {
+                createdNew = !s_named.TryGetValue(name, out _state);
+                if (createdNew) s_named[name] = _state = new State();
+            }
+            if (initiallyOwned && createdNew) WaitOne(-1);
+        }
+
+        Mutex(State state) { _state = state; }
+
+        public static bool TryOpenExisting(string name, out Mutex result)
+        {
+            lock (s_named)
+            {
+                bool found = s_named.TryGetValue(name, out State state);
+                result = found ? new Mutex(state) : null;
+                return found;
+            }
+        }
+
+        public static Mutex OpenExisting(string name)
+            => TryOpenExisting(name, out Mutex m) ? m : throw new ApplicationException("No handle of the given name exists.");
+
+        public override bool WaitOne(int millisecondsTimeout)
+        {
+            if (millisecondsTimeout < -1) throw new ArgumentOutOfRangeException(nameof(millisecondsTimeout));
+            lock (_state)
+            {
+                long end = Environment.TickCount64 + millisecondsTimeout;
+                while (_state.Owner != null && _state.Owner != Thread.CurrentThread)
+                {
+                    // Whoever holds it and is gone will not give it back.
+                    if (!_state.Owner.IsAlive) { _state.Owner = null; _state.Depth = 0; break; }
+                    long left = millisecondsTimeout < 0 ? 100 : Math.Min(100, end - Environment.TickCount64);
+                    if (left <= 0) return false;
+                    Monitor.Wait(_state, (int)left);
+                }
+                _state.Owner = Thread.CurrentThread;
+                _state.Depth++;
+                return true;
+            }
+        }
+
+        public void ReleaseMutex()
+        {
+            lock (_state)
+            {
+                if (_state.Owner != Thread.CurrentThread) throw new ApplicationException("Object synchronization method was called from an unsynchronized block of code.");
+                if (--_state.Depth > 0) return;
+                _state.Owner = null;
+                Monitor.Pulse(_state);
+            }
+        }
+    }
+
+    public sealed class Semaphore : WaitHandle
+    {
+        sealed class State { public int Count, Most; }
+        static readonly System.Collections.Generic.Dictionary<string, State> s_named = new System.Collections.Generic.Dictionary<string, State>();
+        readonly State _state;
+
+        public Semaphore(int initialCount, int maximumCount) : this(initialCount, maximumCount, null, out _) { }
+        public Semaphore(int initialCount, int maximumCount, string name) : this(initialCount, maximumCount, name, out _) { }
+
+        public Semaphore(int initialCount, int maximumCount, string name, out bool createdNew)
+        {
+            if (initialCount < 0) throw new ArgumentOutOfRangeException(nameof(initialCount), "Non-negative number required.");
+            if (maximumCount < 1) throw new ArgumentOutOfRangeException(nameof(maximumCount), "Positive number required.");
+            if (initialCount > maximumCount) throw new ArgumentException("The initial count for the semaphore must be greater than or equal to zero and less than the maximum count.");
+            createdNew = true;
+            _state = new State { Count = initialCount, Most = maximumCount };
+            if (string.IsNullOrEmpty(name)) return;
+            lock (s_named)
+            {
+                createdNew = !s_named.TryGetValue(name, out State known);
+                if (createdNew) s_named[name] = _state; else _state = known;
+            }
+        }
+
+        Semaphore(State state) { _state = state; }
+
+        public static bool TryOpenExisting(string name, out Semaphore result)
+        {
+            lock (s_named)
+            {
+                bool found = s_named.TryGetValue(name, out State state);
+                result = found ? new Semaphore(state) : null;
+                return found;
+            }
+        }
+
+        public static Semaphore OpenExisting(string name)
+            => TryOpenExisting(name, out Semaphore s) ? s : throw new ApplicationException("No handle of the given name exists.");
+
+        public override bool WaitOne(int millisecondsTimeout)
+        {
+            if (millisecondsTimeout < -1) throw new ArgumentOutOfRangeException(nameof(millisecondsTimeout));
+            lock (_state)
+            {
+                long end = Environment.TickCount64 + millisecondsTimeout;
+                while (_state.Count == 0)
+                {
+                    long left = millisecondsTimeout < 0 ? -1 : end - Environment.TickCount64;
+                    if (millisecondsTimeout >= 0 && left <= 0) return false;
+                    if (left < 0) Monitor.Wait(_state); else Monitor.Wait(_state, (int)left);
+                }
+                _state.Count--;
+                return true;
+            }
+        }
+
+        public int Release() => Release(1);
+
+        public int Release(int releaseCount)
+        {
+            if (releaseCount < 1) throw new ArgumentOutOfRangeException(nameof(releaseCount), "Non-negative number required.");
+            lock (_state)
+            {
+                if (_state.Most - _state.Count < releaseCount) throw new SemaphoreFullException();
+                int before = _state.Count;
+                _state.Count += releaseCount;
+                Monitor.PulseAll(_state);
+                return before;
+            }
+        }
     }
 
     public sealed class Timer : IDisposable
@@ -1274,80 +1414,6 @@ namespace System.ComponentModel
         public InvalidEnumArgumentException(string argumentName, int invalidValue, Type enumClass)
             : base("The value of argument '" + argumentName + "' (" + invalidValue + ") is invalid for Enum type '" + enumClass.Name + "'.") { }
     }
-
-    public interface ITypeDescriptorContext : IServiceProvider
-    {
-        object Instance { get; }
-    }
-
-    public class TypeConverter
-    {
-        public bool CanConvertFrom(Type sourceType) => CanConvertFrom(null, sourceType);
-        public virtual bool CanConvertFrom(ITypeDescriptorContext context, Type sourceType) => false;
-        public bool CanConvertTo(Type destinationType) => CanConvertTo(null, destinationType);
-        public virtual bool CanConvertTo(ITypeDescriptorContext context, Type destinationType) => destinationType == typeof(string);
-        public object ConvertFrom(object value) => ConvertFrom(null, System.Globalization.CultureInfo.CurrentCulture, value);
-
-        public virtual object ConvertFrom(ITypeDescriptorContext context, System.Globalization.CultureInfo culture, object value) =>
-            throw GetConvertFromException(value);
-
-        public object ConvertFromString(string text) => ConvertFrom(text);
-        public object ConvertFromInvariantString(string text) => ConvertFrom(null, System.Globalization.CultureInfo.InvariantCulture, text);
-        public object ConvertTo(object value, Type destinationType) => ConvertTo(null, null, value, destinationType);
-
-        public virtual object ConvertTo(ITypeDescriptorContext context, System.Globalization.CultureInfo culture, object value, Type destinationType)
-        {
-            if (destinationType == typeof(string)) return value == null ? "" : value.ToString();
-            throw GetConvertToException(value, destinationType);
-        }
-
-        public string ConvertToString(object value) => (string)ConvertTo(value, typeof(string));
-        public string ConvertToInvariantString(object value) => ConvertToString(value);
-
-        protected Exception GetConvertFromException(object value) =>
-            new NotSupportedException(GetType().Name + " cannot convert from " + (value == null ? "(null)" : value.GetType().FullName) + ".");
-
-        protected Exception GetConvertToException(object value, Type destinationType) =>
-            new NotSupportedException("'" + GetType().Name + "' is unable to convert '" + (value == null ? "(null)" : value.GetType().FullName) + "' to '" + destinationType.FullName + "'.");
-    }
-
-    public class TimeSpanConverter : TypeConverter
-    {
-        public override bool CanConvertFrom(ITypeDescriptorContext context, Type sourceType) => sourceType == typeof(string);
-
-        public override object ConvertFrom(ITypeDescriptorContext context, System.Globalization.CultureInfo culture, object value)
-        {
-            if (value is string s) return TimeSpan.Parse(s.Trim(), culture);
-            return base.ConvertFrom(context, culture, value);
-        }
-    }
-
-    [AttributeUsage(AttributeTargets.All)]
-    public sealed class TypeConverterAttribute : Attribute
-    {
-        public TypeConverterAttribute() { ConverterTypeName = ""; }
-        public TypeConverterAttribute(Type type) { ConverterTypeName = type.AssemblyQualifiedName; ConverterType = type; }
-        public TypeConverterAttribute(string typeName) { ConverterTypeName = typeName; }
-        public string ConverterTypeName { get; }
-        internal Type ConverterType { get; }
-    }
-
-    public static class TypeDescriptor
-    {
-        public static TypeConverter GetConverter(Type type)
-        {
-            if (type == typeof(TimeSpan)) return new TimeSpanConverter();
-            foreach (object a in type.GetCustomAttributes(typeof(TypeConverterAttribute), true))
-            {
-                var t = (TypeConverterAttribute)a;
-                Type ct = t.ConverterType ?? Type.GetType(t.ConverterTypeName);
-                if (ct != null) return (TypeConverter)Activator.CreateInstance(ct);
-            }
-            return new TypeConverter();
-        }
-
-        public static TypeConverter GetConverter(object component) => GetConverter(component.GetType());
-    }
 }
 
 // System.ComponentModel.DataAnnotations is RustBCL.Annotations: validation that
@@ -1355,19 +1421,6 @@ namespace System.ComponentModel
 
 namespace System.Diagnostics
 {
-    public static class Trace
-    {
-        public static void WriteLine(string message) => Debug.WriteLine(message);
-        public static void WriteLine(object value) => Debug.WriteLine(value == null ? "" : value.ToString());
-        public static void WriteLine(string message, string category) => Debug.WriteLine(category + ": " + message);
-        public static void Write(string message) => Debug.Write(message);
-        public static void TraceError(string message) => Debug.WriteLine(message);
-        public static void TraceWarning(string message) => Debug.WriteLine(message);
-        public static void TraceInformation(string message) => Debug.WriteLine(message);
-        public static void Assert(bool condition) => Debug.Assert(condition);
-        public static void Assert(bool condition, string message) => Debug.Assert(condition, message);
-    }
-
     public enum ActivityKind { Internal, Server, Client, Producer, Consumer }
 
     // Tracing is off: no listener can be attached, so StartActivity returns
@@ -1445,8 +1498,10 @@ namespace System.Threading.Tasks
 {
     public static class TaskExtensions
     {
-        public static Task Unwrap(this Task<Task> task) => task.ContinueWith(t => t.Result).Result;
-        public static Task<TResult> Unwrap<TResult>(this Task<Task<TResult>> task) => task.Result;
+        public static Task Unwrap(this Task<Task> task) => Inner(task ?? throw new ArgumentNullException(nameof(task)));
+        public static Task<TResult> Unwrap<TResult>(this Task<Task<TResult>> task) => Inner(task ?? throw new ArgumentNullException(nameof(task)));
+        static async Task Inner(Task<Task> task) => await (await task.ConfigureAwait(false)).ConfigureAwait(false);
+        static async Task<TResult> Inner<TResult>(Task<Task<TResult>> task) => await (await task.ConfigureAwait(false)).ConfigureAwait(false);
     }
 }
 
@@ -1455,10 +1510,29 @@ namespace System.Globalization
     public static class CharUnicodeInfo
     {
         public static UnicodeCategory GetUnicodeCategory(char ch) => char.GetUnicodeCategory(ch);
-        public static UnicodeCategory GetUnicodeCategory(int codePoint) =>
-            codePoint < 0x10000 ? char.GetUnicodeCategory((char)codePoint) : UnicodeCategory.OtherLetter;
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.InternalCall)]
+        public static extern UnicodeCategory GetUnicodeCategory(int codePoint);
         public static UnicodeCategory GetUnicodeCategory(string s, int index) => char.GetUnicodeCategory(s, index);
         public static double GetNumericValue(char ch) => char.GetNumericValue(ch);
+        public static double GetNumericValue(string s, int index) => char.GetNumericValue(s, index);
+        public static int GetDecimalDigitValue(char ch) => char.IsDigit(ch) ? (int)char.GetNumericValue(ch) : -1;
+        public static int GetDecimalDigitValue(string s, int index) => GetDecimalDigitValue(s[index]);
+
+        public static int GetDigitValue(char ch)
+        {
+            double value = char.GetNumericValue(ch);
+            return value is >= 0 and <= 9 && value == (int)value && GetUnicodeCategory(ch) is UnicodeCategory.DecimalDigitNumber or UnicodeCategory.OtherNumber ? (int)value : -1;
+        }
+        public static int GetDigitValue(string s, int index) => GetDigitValue(s[index]);
+
+        /// <summary>Which way a character is written: 0 to the right, 1 to the left, 2 with neither.</summary>
+        internal static int GetBidiCategory(int c)
+        {
+            if (c is >= 0x590 and <= 0x8FF or >= 0xFB1D and <= 0xFDFF or >= 0xFE70 and <= 0xFEFE or >= 0x10800 and <= 0x10FFF or >= 0x1E800 and <= 0x1EFFF) return 1;
+            return c < 0x10000 && !char.IsLetter((char)c) ? 2 : 0;
+        }
+        internal static int GetBidiCategory(string s, int index) => GetBidiCategory(char.ConvertToUtf32(s, index));
+        internal static int GetBidiCategory(System.Text.StringBuilder s, int index) => GetBidiCategory(s[index]);
     }
 }
 

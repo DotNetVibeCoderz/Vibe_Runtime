@@ -930,7 +930,7 @@ pub(crate) fn find_member(
         params: vec![rustclr_core::metadata::TypeSig::Object; params],
         sentinel_at: None,
     };
-    Some(interp.loader.intern_internal_call(type_id, name, signature, native))
+    Some(interp.loader.intern_internal_call(type_id, name, signature, native, rustclr_core::AssemblyId(0)))
 }
 
 /// Allocates a `List<T>` holding `values`.
@@ -1173,7 +1173,18 @@ fn table_comparer(interp: &mut Interpreter, args: &[Value]) -> ExecResult<Option
     let this = receiver(interp, args)?;
     let comparer = table::comparer(interp, this);
     let default = comparer.as_handle().is_none_or(|h| h.is_null());
-    Ok(Some(if default { default_comparer(interp, "EqualityComparer`1") } else { comparer }))
+    if !default {
+        return Ok(Some(comparer));
+    }
+    // A dictionary knows what its keys are, a set what it holds.
+    let made = interp.exact_type_of(this).unwrap_or(TypeId::INVALID);
+    let of = if made.is_valid() { interp.loader.registry.ty(made).generic_args.first().copied() } else { None };
+    let open = named_type(interp, "EqualityComparer`1");
+    if let (Some(of), Some(open)) = (of, open) {
+        let made = interp.loader.construct_generic(open, &[of]);
+        return Ok(Some(default_of(interp, made)));
+    }
+    Ok(Some(default_comparer(interp, "EqualityComparer`1")))
 }
 
 // -- HashSet<T> --------------------------------------------------------------
@@ -1413,9 +1424,22 @@ fn linear_enumerator(interp: &mut Interpreter, args: &[Value], enumerator_type: 
 
 fn register_key_value_pair(interp: &mut Interpreter) {
     interp.register_native(key("KeyValuePair`2", ".ctor(!0,!1)"), |i, a| {
+        let (k, v) = (arg(i, a, 1)?, arg(i, a, 2)?);
+        // `ldloca pair; call .ctor`: the variable holds no pair yet, and one
+        // that it holds may be held elsewhere too.
+        if let Some(Value::Ref(place)) = a.first().cloned() {
+            let pair = new_key_value_pair(i, k, v);
+            let of = i.current_type_arguments().to_vec();
+            if let (Some(h), 2, Some(open)) = (pair.as_handle(), of.len(), named_type(i, "KeyValuePair`2")) {
+                i.with_roots(&[pair.clone()], |i| {
+                    let made = i.loader.construct_generic(open, &of);
+                    i.show_as(h, made);
+                });
+            }
+            i.store_indirect_public(place, pair)?;
+            return Ok(None);
+        }
         let this = receiver(i, a)?;
-        let k = arg(i, a, 1)?;
-        let v = arg(i, a, 2)?;
         set_field(i, this, 0, k);
         set_field(i, this, 1, v);
         Ok(None)
@@ -1778,6 +1802,17 @@ fn default_comparer(interp: &mut Interpreter, type_name: &str) -> Value {
     let Some(type_id) = named_type(interp, type_name) else {
         return Value::Null;
     };
+    // Of what, where the call says so.
+    let of = interp.current_type_arguments().first().copied();
+    let type_id = match of {
+        Some(of) if of != interp.loader.core().object => interp.loader.construct_generic(type_id, &[of]),
+        _ => type_id,
+    };
+    default_of(interp, type_id)
+}
+
+/// The one `Default` of a comparer type, made on first use.
+fn default_of(interp: &mut Interpreter, type_id: TypeId) -> Value {
     let slot = interp
         .loader
         .registry

@@ -42,7 +42,7 @@ pub fn register(interp: &mut Interpreter) {
 /// The generic method argument this native was reached through (`T` of
 /// `Unsafe.SizeOf<T>()`), if the call site named one.
 fn generic_arg(i: &Interpreter, n: usize) -> Option<rustclr_core::types::TypeId> {
-    i.current_native_method().and_then(|m| i.loader.registry.method(m).generic_args.get(n).copied())
+    i.current_native_method().and_then(|m| i.loader.registry.method(m).generic_args.get(n).copied()).map(|t| crate::extras::exact_tuple(i, n, t))
 }
 
 fn primitive_size(p: Primitive) -> i32 {
@@ -190,7 +190,7 @@ fn register_runtime(interp: &mut Interpreter) {
             let t = generic_arg(i, 0);
             // The raw argument: `arg` would read through a `ref byte`.
             let raw = a.first().cloned().unwrap_or(Value::Null);
-            let target = match byte_ref_as_pointer(i, &raw) { Some(p) => p, None => arg(i, a, 0)? };
+            let target = match byte_ref_as_pointer(i, &raw) { Some(p) => p, None => raw };
             let value = arg(i, a, 1)?;
             write_image(i, target, t, value)?;
             Ok(None)
@@ -200,7 +200,7 @@ fn register_runtime(interp: &mut Interpreter) {
         interp.register_native(k(format!("{UNSAFE}::{name}")), |i, a| {
             let t = generic_arg(i, 0);
             let raw = a.first().cloned().unwrap_or(Value::Null);
-            let source = match byte_ref_as_pointer(i, &raw) { Some(p) => p, None => arg(i, a, 0)? };
+            let source = match byte_ref_as_pointer(i, &raw) { Some(p) => p, None => raw };
             Ok(Some(read_image(i, source, t)?))
         });
     }
@@ -217,7 +217,8 @@ fn register_runtime(interp: &mut Interpreter) {
             let answer = match generic_arg(i, 0) {
                 Some(t) => {
                     let ty = i.loader.registry.ty(t);
-                    !(ty.primitive.is_some() || ty.kind == TypeKind::Enum)
+                    let plain = !ty.instance_fields.is_empty() && i.image_size(t).is_some();
+                    !(ty.primitive.is_some() || ty.kind == TypeKind::Enum || plain)
                 }
                 None => true,
             };
@@ -317,7 +318,7 @@ pub(crate) fn invoke(i: &mut Interpreter, delegate: &Value, args: Vec<Value>) ->
                 method = i.resolve_virtual_target(h, method)?;
             }
         }
-        result = i.invoke(method, call)?;
+        result = i.invoke_in_construction(method, call, t.construction)?;
     }
     Ok(result)
 }
@@ -355,7 +356,7 @@ fn register_delegates(interp: &mut Interpreter) {
                 } else if !t.receiver.is_null() {
                     args.insert(0, Value::Obj(t.receiver));
                 }
-                result = crate::reflection::run_method(i, t.method, target, args, given, true)?;
+                result = crate::reflection::run_method_on(i, t.method, target, args, given, true, t.construction)?;
             }
             Ok(Some(result.unwrap_or(Value::Null)))
         });
@@ -370,26 +371,28 @@ fn register_delegates(interp: &mut Interpreter) {
                 v => (v, arg(i, a, 2)?),
             };
             let method = method_of(i, &method_arg)?;
-            make_delegate(i, ty, target, method)
+            make_delegate(i, ty, target, method, &method_arg)
         });
     }
     for member in ["System.Reflection.MethodInfo::CreateDelegate/1", "System.Reflection.MethodInfo::CreateDelegate/2"] {
         interp.register_native(member, |i, a| {
-            let method = { let v = arg(i, a, 0)?; method_of(i, &v)? };
+            let info = arg(i, a, 0)?;
+            let method = method_of(i, &info)?;
             let ty = crate::reflection::described(i, a, 1)?;
             let target = if a.len() > 2 { arg(i, a, 2)? } else { Value::Null };
-            make_delegate(i, ty, target, method)
+            make_delegate(i, ty, target, method, &info)
         });
     }
     // CreateDelegate<T>() / CreateDelegate<T>(object): T from the call site.
     for member in ["System.Reflection.MethodInfo::CreateDelegate()", "System.Reflection.MethodInfo::CreateDelegate(object)"] {
         interp.register_native(member, |i, a| {
-            let method = { let v = arg(i, a, 0)?; method_of(i, &v)? };
+            let info = arg(i, a, 0)?;
+            let method = method_of(i, &info)?;
             let Some(ty) = generic_arg(i, 0) else {
                 return Err(ExecutionError::MissingImplementation("CreateDelegate<T>: T unknown here".into()));
             };
             let target = if a.len() > 1 { arg(i, a, 1)? } else { Value::Null };
-            make_delegate(i, ty, target, method)
+            make_delegate(i, ty, target, method, &info)
         });
     }
 }
@@ -403,7 +406,7 @@ fn is_method_info(i: &Interpreter, v: &Value) -> bool {
 
 fn method_of(i: &mut Interpreter, info: &Value) -> ExecResult<rustclr_core::types::MethodId> {
     let h = info.as_handle().filter(|h| !h.is_null()).ok_or_else(ExecutionError::null_reference)?;
-    if let Some(id) = crate::emit::dynamic_method_id(i, h) {
+    if let Some(id) = crate::emit::finished_method_id(i, h) {
         return Ok(rustclr_core::types::MethodId(id?));
     }
     let id = i.heap.with::<ClrObject, _>(h, |o| o.fields.first().and_then(|v| v.as_i32())).flatten().unwrap_or(-1);
@@ -418,6 +421,7 @@ fn make_delegate(
     ty: rustclr_core::types::TypeId,
     target: Value,
     method: rustclr_core::types::MethodId,
+    info: &Value,
 ) -> ExecResult<Option<Value>> {
     let (ty, shown) = match i.loader.registry.ty(ty).generic_definition {
         Some(definition) if i.loader.is_framework_type(definition) => (definition, ty),
@@ -428,7 +432,8 @@ fn make_delegate(
         true => method,
         false => i.resolve_virtual_target(receiver, method)?,
     };
-    let d = i.alloc_counted(ty, ClrDelegate { type_id: ty, shown, targets: vec![DelegateTarget { receiver, method }] });
+    let construction = crate::reflection::static_construction(i, core::slice::from_ref(info), method);
+    let d = i.alloc_counted(ty, ClrDelegate { type_id: ty, shown, targets: vec![DelegateTarget { receiver, method, construction }] });
     Ok(Some(Value::Obj(d)))
 }
 
@@ -632,6 +637,7 @@ fn register_spans(interp: &mut Interpreter) {
                 let element = i.heap.with::<ClrArray, _>(h, |arr| arr.element_type).unwrap_or(i.loader.core().object);
                 i.zero_of(element)
             }
+            Source::Place { of, .. } if of.is_valid() => i.zero_of(*of),
             _ => Value::I32(0),
         };
         crate::spans::write_window(i, &source, start, &vec![zero; length as usize])?;
@@ -836,10 +842,6 @@ fn register_numbers(interp: &mut Interpreter) {
     }
     interp.register_native("System.IntPtr::ToInt32()", |i, a| Ok(Some(Value::I32(this_int(i, a)? as i32))));
     interp.register_native("System.IntPtr::ToInt64()", |i, a| Ok(Some(Value::I64(this_int(i, a)?))));
-    interp.register_native("System.IntPtr::GetHashCode()", |i, a| {
-        let v = this_int(i, a)?;
-        Ok(Some(Value::I32((v ^ (v >> 32)) as i32)))
-    });
     // A pointer held in an IntPtr stays that pointer: `(void*)p` must still
     // reach its buffer.
     for name in ["System.IntPtr::ToPointer()", "System.UIntPtr::ToPointer()"] {
@@ -902,17 +904,7 @@ fn register_numbers(interp: &mut Interpreter) {
         };
         interp.register_native(member, f);
     }
-    for member in ["System.Single::GetHashCode()", "System.Byte::GetHashCode()", "System.UInt32::GetHashCode()", "System.UInt64::GetHashCode()", "System.UInt16::GetHashCode()", "System.SByte::GetHashCode()", "System.Int16::GetHashCode()"] {
-        interp.register_native(member, |i, a| {
-            let v = match a.first() {
-                Some(Value::Ref(r)) => i.load_indirect_public(r.clone())?,
-                Some(v) => v.clone(),
-                None => Value::Null,
-            };
-            let h = crate::equality::hash(i, &v)?;
-            Ok(Some(Value::I32((h ^ (h >> 32)) as i32)))
-        });
-    }
+    crate::codes::register(interp);
 }
 
 // -- text --------------------------------------------------------------------
@@ -999,15 +991,7 @@ fn register_text(interp: &mut Interpreter) {
             Some(v) => v.clone(),
             None => Value::Null,
         };
-        let text = display(i, &this).replace('-', "");
-        let mut out = [0u8; 16];
-        for n in 0..16 {
-            out[n] = u8::from_str_radix(text.get(n * 2..n * 2 + 2).unwrap_or("00"), 16).unwrap_or(0);
-        }
-        out[0..4].reverse();
-        out[4..6].reverse();
-        out[6..8].reverse();
-        Ok(out)
+        Ok(guid_image(i, &this))
     }
     interp.register_native("System.Guid::ToByteArray()", |i, a| {
         let out = guid_bytes(i, a)?;
@@ -1021,19 +1005,9 @@ fn register_text(interp: &mut Interpreter) {
         if length < 16 {
             return Ok(Some(Value::I32(0)));
         }
-        let buffer = match source {
-            Source::Array(h) | Source::Raw { buffer: h, .. } => h,
-            Source::Text(_) => return Ok(Some(Value::I32(0))),
-        };
-        let s = start as usize;
-        let done = i.heap.with_mut::<ClrArray, _>(buffer, |arr| match &mut arr.storage {
-            ArrayStorage::U8(dst) if s + 16 <= dst.len() => {
-                dst[s..s + 16].copy_from_slice(&out);
-                true
-            }
-            _ => false,
-        });
-        Ok(Some(Value::I32((done == Some(true)) as i32)))
+        let values: Vec<Value> = out.iter().map(|b| Value::I32(*b as i32)).collect();
+        crate::spans::write_window(i, &source, start, &values)?;
+        Ok(Some(Value::I32(1)))
     });
     // new Guid(int a, short b, short c, byte d..k): the field form.
     interp.register_native("System.Guid::.ctor(int,short,short,byte,byte,byte,byte,byte,byte,byte,byte)", |i, a| {
@@ -1061,20 +1035,38 @@ fn register_text(interp: &mut Interpreter) {
         if bytes.len() != 16 {
             return Err(ExecutionError::exception(ClrExceptionKind::Argument, "Byte array for Guid must be exactly 16 bytes long."));
         }
-        let mut b = [0u8; 16];
-        b.copy_from_slice(&bytes);
-        b[0..4].reverse();
-        b[4..6].reverse();
-        b[6..8].reverse();
-        let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
-        let text = format!("{}-{}-{}-{}-{}", &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32]);
-        let v = string_value(i, &text);
+        let v = string_value(i, &guid_text(&bytes));
         if let Some(Value::Ref(r)) = a.first() {
             i.store_indirect_public(r.clone(), v)?;
             return Ok(None);
         }
         Ok(Some(v))
     });
+}
+
+/// The sixteen bytes of a `Guid`, whose value here is its text.
+pub(crate) fn guid_image(i: &Interpreter, this: &Value) -> [u8; 16] {
+    let units = this.as_handle().and_then(|h| i.heap.with::<ClrString, _>(h, |s| s.units.clone())).unwrap_or_default();
+    let text = String::from_utf16_lossy(&units).replace('-', "");
+    let mut out = [0u8; 16];
+    for (n, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(text.get(n * 2..n * 2 + 2).unwrap_or("00"), 16).unwrap_or(0);
+    }
+    out[0..4].reverse();
+    out[4..6].reverse();
+    out[6..8].reverse();
+    out
+}
+
+/// The text of the `Guid` with these sixteen bytes.
+pub(crate) fn guid_text(bytes: &[u8]) -> String {
+    let mut b = [0u8; 16];
+    b.copy_from_slice(bytes);
+    b[0..4].reverse();
+    b[4..6].reverse();
+    b[6..8].reverse();
+    let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!("{}-{}-{}-{}-{}", &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32])
 }
 
 fn utf16_arg(i: &mut Interpreter, a: &[Value], n: usize) -> ExecResult<Vec<u16>> {
@@ -1213,6 +1205,23 @@ fn register_reflection(interp: &mut Interpreter) {
         if let Some(h) = second.as_handle().filter(|h| !h.is_null()) {
             if i.heap.with::<ClrArray, _>(h, |_| ()).is_some() {
                 let args = array_values(i, h);
+                // An array's constructors take its lengths.
+                let (kind, element) = { let t = i.loader.registry.ty(id); (t.kind, t.element_type) };
+                if let (TypeKind::SzArray | TypeKind::Array, Some(element), false) = (kind, element, args.is_empty()) {
+                    let lengths: Vec<Value> = args.iter().map(|v| crate::extras::unbox_value(i, v)).collect();
+                    if let ([length], TypeKind::SzArray) = (lengths.as_slice(), kind) {
+                        let length = length.as_i64().unwrap_or(0);
+                        if length < 0 {
+                            return Err(ExecutionError::exception(ClrExceptionKind::Overflow, "Arithmetic operation resulted in an overflow."));
+                        }
+                        return Ok(Some(Value::Obj(i.alloc_array(element, length as usize))));
+                    }
+                    if lengths.iter().any(|v| v.as_i64().unwrap_or(0) < 0) {
+                        return Err(ExecutionError::exception(ClrExceptionKind::Overflow, "Arithmetic operation resulted in an overflow."));
+                    }
+                    let lengths = lengths.iter().map(|v| v.as_i64().unwrap_or(0) as u32).collect();
+                    return Ok(Some(Value::Obj(i.alloc_grid(element, lengths))));
+                }
                 if !args.is_empty() {
                     return construct_with(i, id, args);
                 }
@@ -1255,6 +1264,10 @@ fn construct_with(i: &mut Interpreter, type_id: rustclr_core::types::TypeId, arg
     };
     crate::reflection::run_constructor(i, ctor, type_id, None, args, true)
 }
+
+/// Where an `ArgumentOutOfRangeException` keeps the value: after the message,
+/// the inner exception and the stack trace.
+const ACTUAL_VALUE: usize = 3;
 
 // -- everything else ---------------------------------------------------------
 
@@ -1427,22 +1440,16 @@ fn register_misc(interp: &mut Interpreter) {
             )),
         }
     });
-    interp.register_native("System.ArgumentOutOfRangeException::get_ActualValue()", |_i, _a| Ok(Some(Value::Null)));
-    // Type.GetMember(name): methods, then properties and fields, of that name.
-    interp.register_native("System.Type::GetMember(string)", |i, a| {
-        let id = crate::reflection::described(i, a, 0)?;
-        let name = arg_string_or_empty(i, a, 1)?;
-        let methods: Vec<_> = crate::reflection::declared_methods(i, id, false)
-            .into_iter()
-            .filter(|m| i.loader.registry.method(*m).name == name)
-            .collect();
-        let member_ty = i.loader.type_or_offer("System.Reflection.MemberInfo")?.unwrap_or(i.loader.core().object);
-        let array = i.alloc_array(member_ty, methods.len());
-        for (n, m) in methods.into_iter().enumerate() {
-            let v = crate::reflection::new_member(i, "MethodInfo", m.0, id);
-            i.heap.with_mut::<ClrArray, _>(array, |arr| { arr.storage.set(n, &v); });
-        }
-        Ok(Some(Value::Obj(array)))
+    interp.register_native("System.ArgumentOutOfRangeException::get_ActualValue()", |i, a| {
+        let this = arg_handle(i, a, 0)?;
+        Ok(Some(i.heap.with::<rustclr_core::ClrObject, _>(this, |o| o.fields.get(ACTUAL_VALUE).cloned()).flatten().unwrap_or(Value::Null)))
+    });
+    // The message says it, whichever way the exception was made.
+    interp.register_native("System.ArgumentException::get_ParamName()", |i, a| {
+        let this = arg_handle(i, a, 0)?;
+        let message = crate::runtime::exception_message(i, this);
+        let name = message.rsplit_once("(Parameter '").and_then(|(_, rest)| rest.split_once("')")).map(|(name, _)| name);
+        Ok(Some(name.map_or(Value::Null, |name| string_value(i, name))))
     });
     for name in ["System.OutOfMemoryException", "System.MissingMemberException", "System.MissingMethodException",
                  "System.MissingFieldException", "System.EntryPointNotFoundException", "System.DllNotFoundException",
@@ -1468,19 +1475,26 @@ fn register_misc(interp: &mut Interpreter) {
         let this = arg_handle(i, a, 0)?;
         let param = arg_string_or_empty(i, a, 1)?;
         let message = arg_string_or_empty(i, a, 3)?;
-        let text = if param.is_empty() { message } else { format!("{message} (Parameter '{param}')") };
+        let mut text = if param.is_empty() { message } else { format!("{message} (Parameter '{param}')") };
+        let actual = arg(i, a, 2)?;
+        if !actual.is_null() {
+            let shown = crate::support::display_as(i, &actual, None);
+            text.push_str(if cfg!(windows) { "\r\n" } else { "\n" });
+            text.push_str(&format!("Actual value was {shown}."));
+        }
         crate::runtime::store_exception_message(i, this, text);
+        i.heap.with_mut::<rustclr_core::ClrObject, _>(this, |o| {
+            if o.fields.len() <= ACTUAL_VALUE {
+                o.fields.resize(ACTUAL_VALUE + 1, Value::Null);
+            }
+            o.fields[ACTUAL_VALUE] = actual;
+        });
         Ok(None)
     });
+    #[cfg(not(managed_types))]
     interp.register_native("System.Globalization.CultureInfo::get_LCID()", |_i, _a| Ok(Some(Value::I32(127))));
-    // Exception.Data: a fresh dictionary (Hashtable, RustBCL.Framework) each
-    // time it is read. What is written to it is not kept with the exception.
-    interp.register_native("System.Exception::get_Data()", |i, _a| {
-        let Some(ty) = i.loader.type_or_offer("System.Collections.Hashtable")? else { return Ok(Some(Value::Null)) };
-        construct_with(i, ty, Vec::new())
-    });
-    interp.register_native("System.Exception::set_HelpLink(string)", |_i, _a| Ok(None));
-    interp.register_native("System.Exception::get_HelpLink()", |_i, _a| Ok(Some(Value::Null)));
+    #[cfg(not(managed_types))]
+    register_exception_data(interp);
     // Convert.ChangeType(value, type, provider) / Convert.ToBoolean(value, provider).
     // IConvertible on a boxed primitive / string: ToType is Convert.ChangeType,
     // the ToX conversions go through it too.
@@ -1716,8 +1730,14 @@ fn byte_ref_as_pointer(i: &Interpreter, v: &Value) -> Option<Value> {
 
 fn write_image(i: &mut Interpreter, target: Value, t: Option<TypeId>, value: Value) -> ExecResult<()> {
     if let Value::Ref(r) = &target {
-        // `ref T` destination: an ordinary store.
-        return i.store_indirect_public(r.clone(), value);
+        // `ref T` destination: an ordinary store, or one to the bytes of a
+        // variable that is something else.
+        let Some(t) = t else { return i.store_indirect_public(r.clone(), value) };
+        let r = i.as_bytes(r.clone());
+        return i.store_as(r, t, value);
+    }
+    if let (Value::Ptr(p), Some(t)) = (&target, t.filter(|t| i.image_size(*t).is_some())) {
+        return i.store_image(*p, t, &value);
     }
     let Some((buf, off)) = raw_pointer(&target) else {
         return Err(ExecutionError::null_reference());
@@ -1740,7 +1760,12 @@ fn write_image(i: &mut Interpreter, target: Value, t: Option<TypeId>, value: Val
 
 fn read_image(i: &mut Interpreter, source: Value, t: Option<TypeId>) -> ExecResult<Value> {
     if let Value::Ref(r) = &source {
-        return i.load_indirect_public(r.clone());
+        let Some(t) = t else { return i.load_indirect_public(r.clone()) };
+        let r = i.as_bytes(r.clone());
+        return i.load_as(r, t);
+    }
+    if let (Value::Ptr(p), Some(t)) = (&source, t.filter(|t| i.image_size(*t).is_some())) {
+        return i.load_image(*p, t);
     }
     let Some((buf, off)) = raw_pointer(&source) else {
         return Err(ExecutionError::null_reference());
@@ -1776,4 +1801,17 @@ fn round_even(x: f64) -> f64 {
     } else {
         floor + 1.0
     }
+}
+
+/// What an exception keeps without the C# of RustBCL.Types: nothing.
+#[cfg(not(managed_types))]
+fn register_exception_data(interp: &mut Interpreter) {
+    // Exception.Data: a fresh dictionary (Hashtable, RustBCL.Framework) each
+    // time it is read. What is written to it is not kept with the exception.
+    interp.register_native("System.Exception::get_Data()", |i, _a| {
+        let Some(ty) = i.loader.type_or_offer("System.Collections.Hashtable")? else { return Ok(Some(Value::Null)) };
+        construct_with(i, ty, Vec::new())
+    });
+    interp.register_native("System.Exception::set_HelpLink(string)", |_i, _a| Ok(None));
+    interp.register_native("System.Exception::get_HelpLink()", |_i, _a| Ok(Some(Value::Null)));
 }

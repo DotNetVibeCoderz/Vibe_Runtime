@@ -101,6 +101,8 @@ enum Next {
     Interpret,
     /// Run this type's static constructor and ask again.
     Init(TypeId),
+    /// Load the library assemblies the method names and ask again.
+    Bind,
     Run(*const Native),
 }
 
@@ -308,6 +310,14 @@ impl<A: Arch> Inner<A> {
     fn drop_native(&mut self, unit: Unit) {
         let Some(at) = self.by_unit.remove(&unit) else { return };
         let Some(native) = self.natives[at as usize].take() else { return };
+        // Who calls it asks the interpreter again: the code goes once nothing
+        // runs, and its caller may still be there.
+        if unit.entry.is_none() {
+            for entry in self.entries.get(&unit.method).into_iter().flatten() {
+                // SAFETY: a table's entries are taken out below when it goes.
+                unsafe { entry.cast::<[i64; 2]>().write([0, 0]) };
+            }
+        }
         let table = native.table.as_ptr_range();
         for callee in &native.calls {
             if let Some(entries) = self.entries.get_mut(callee) {
@@ -476,6 +486,12 @@ impl<A: Arch> Inner<A> {
                 if calls + 1 < threshold.max(1) && !long {
                     return Next::Interpret;
                 }
+                // What it names of libraries nobody loaded yet comes first.
+                let waits = loader.assembly_opt(loader.registry.method(method).assembly).is_some_and(|a| a.late.is_some());
+                if waits {
+                    *state = State::Due;
+                    return Next::Bind;
+                }
                 self.prepare(loader, method.into(), threshold)
             }
             State::Due => self.prepare(loader, method.into(), threshold),
@@ -606,6 +622,12 @@ impl<A: Arch> NativeCodeTier<A> {
             match next {
                 Next::Interpret => return None,
                 Next::Run(native) => break native,
+                Next::Bind => {
+                    if interp.loader.bind_before_running(unit.method).is_err() {
+                        self.inner.borrow_mut().decline(unit);
+                        return None;
+                    }
+                }
                 Next::Init(ty) => {
                     if interp.ensure_cctor_holding(ty, args).is_err() {
                         // Whoever uses the type raises that again.
@@ -618,7 +640,11 @@ impl<A: Arch> NativeCodeTier<A> {
         self.active.set(self.active.get() + 1);
         // SAFETY: a compiled method stays where it is while `active` is not
         // zero, and is not written to but through its table and cells.
-        let outcome = unsafe { self.run(interp, &*native, args, construction) };
+        let run = |i: &mut Interpreter| unsafe { self.run(i, &*native, args, construction) };
+        // It runs on a copy of what a reference points at, and the copy goes
+        // back when it is over: until then nothing else may hold the object
+        // that is to go into, a constructor's `this` least of all.
+        let outcome = if args.iter().any(|a| matches!(a, Value::Ref(_))) { interp.with_roots(args, run) } else { run(interp) };
         self.active.set(self.active.get() - 1);
         outcome
     }

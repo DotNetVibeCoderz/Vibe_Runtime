@@ -290,7 +290,7 @@ namespace System.Collections.Immutable
         }
     }
 
-    public sealed class ImmutableSortedSet<T> : IImmutableSet<T>, ISet<T>, IList<T>, IReadOnlyList<T>
+    public sealed class ImmutableSortedSet<T> : IImmutableSet<T>, ISet<T>, IReadOnlySet<T>, IList<T>, IReadOnlyList<T>
     {
         public static readonly ImmutableSortedSet<T> Empty = new ImmutableSortedSet<T>(null, Comparer<T>.Default);
 

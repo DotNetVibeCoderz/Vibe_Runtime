@@ -13,3 +13,14 @@ namespace System
 
     public delegate void AsyncCallback(IAsyncResult ar);
 }
+
+namespace System.Threading.Tasks.Sources
+{
+    /// <summary>What a value task gives its source to call.</summary>
+    static class SourceWait
+    {
+        public static Action<object> Then { get; } = Finish;
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.InternalCall)]
+        static extern void Finish(object state);
+    }
+}

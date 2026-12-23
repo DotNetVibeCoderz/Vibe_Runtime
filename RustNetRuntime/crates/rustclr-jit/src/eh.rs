@@ -42,9 +42,6 @@ pub enum Handles {
     /// Catches whatever is assignable to this.
     Type(TypeId),
     Everything,
-    /// A type nothing loaded can be: it cannot be proven to match, and
-    /// swallowing the exception would be worse than letting it go.
-    Nothing,
     /// Whatever the filter at this offset of the method, as it was written,
     /// says yes to.
     Filter(u32),
@@ -92,7 +89,8 @@ pub fn clauses(
                 HandlerKind::Finally | HandlerKind::Fault => Handles::Always,
                 HandlerKind::Catch(token) if token.is_null() => Handles::Everything,
                 HandlerKind::Catch(token) => match loader.resolve_type_token(assembly, token) {
-                    None => Handles::Nothing,
+                    // The interpreter loads it when it runs the method.
+                    None => return Err("a catch of a type that is not loaded".into()),
                     Some(ty) if ty == loader.core().object || ty == loader.core().exception => Handles::Everything,
                     Some(ty) => Handles::Type(ty),
                 },
@@ -262,7 +260,7 @@ pub unsafe extern "C" fn catch(
         let thrown = (*interp).type_of(exception);
         let catches = |handles: &Handles| match handles {
             Handles::Always | Handles::Everything => true,
-            Handles::Nothing | Handles::Filter(_) => false,
+            Handles::Filter(_) => false,
             Handles::Type(ty) => thrown.is_none_or(|t| (*interp).loader.registry.is_assignable_to(t, *ty)),
         };
 

@@ -284,7 +284,7 @@ fn invoke_delegate(
                 call_args.push(value);
             }
         }
-        result = interp.invoke(target.method, call_args)?;
+        result = interp.invoke_in_construction(target.method, call_args, target.construction)?;
     }
     Ok(result)
 }
@@ -389,7 +389,10 @@ fn register_volatile(interp: &mut Interpreter) {
                 return Err(ExecutionError::null_reference());
             };
             let slot: ByRef = slot.clone();
-            Ok(Some(i.load_indirect_public(slot)?))
+            let read = i.load_indirect_public(slot)?;
+            // An object another thread put there may be of a type made there.
+            i.loader.catch_up();
+            Ok(Some(read))
         });
     }
     for member in ["Write/2", "Write(int&,int)"] {

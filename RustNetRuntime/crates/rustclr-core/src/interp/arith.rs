@@ -73,6 +73,16 @@ impl Interpreter {
                 let step = other.as_i64().unwrap_or(0);
                 Ok(Some(Value::Ptr(p.offset_by(step))))
             }
+            // From a pointer to a variable, and the way the compiler steps
+            // through `fixed uint bits[16]`: in bytes.
+            (Value::Ref(x), Value::Ref(y)) if op == Op::Sub => Ok(self.bytes_between(x, y).map(Value::NativeInt)),
+            (Value::Ref(r), other @ (Value::I32(_) | Value::I64(_) | Value::NativeInt(_))) if matches!(op, Op::Add | Op::Sub) => {
+                let step = other.as_i64().unwrap_or(0);
+                Ok(Some(Value::Ref(self.moved(r, if op == Op::Sub { -step } else { step }))))
+            }
+            (other @ (Value::I32(_) | Value::I64(_) | Value::NativeInt(_)), Value::Ref(r)) if op == Op::Add => {
+                Ok(Some(Value::Ref(self.moved(r, other.as_i64().unwrap_or(0)))))
+            }
             _ => Ok(None),
         }
     }
@@ -390,30 +400,25 @@ impl Interpreter {
         // the array behind it is laid out in bytes.
         //
         // Every other managed pointer is structural: a path to a local, a
-        // field, a slot. There is no honest byte address for one, and yielding
-        // 0 would surface later as a null dereference a long way from here.
+        // field, a slot. It stays one, and says how many bytes into the
+        // variable it is (`ByRef::Bytes`).
         if matches!(op, Op::ConvI | Op::ConvU) {
             if let Value::Ref(ByRef::ArrayElement { array, index }) = v {
                 let width = self
                     .heap
                     .with::<ClrArray, _>(*array, |a| a.storage.element_width())
                     .flatten();
+                // Of structs: they have a byte image each, one after another.
                 let Some(width) = width else {
-                    return Err(ExecutionError::Unsupported(
-                        "a raw pointer into an array of references: its elements are handles, not bytes"
-                            .into(),
-                    ));
+                    return Ok(Value::Ref(self.as_bytes(ByRef::ArrayElement { array: *array, index: *index })));
                 };
                 return Ok(Value::Ptr(RawPtr {
                     buffer: *array,
                     offset: *index as i64 * width as i64,
                 }));
             }
-            if matches!(v, Value::Ref(_)) {
-                return Err(ExecutionError::Unsupported(
-                    "converting a managed reference to a raw pointer: this reference is a path to a slot, not an address"
-                        .into(),
-                ));
+            if let Value::Ref(r) = v {
+                return Ok(Value::Ref(self.as_bytes(r.clone())));
             }
         }
 
@@ -513,7 +518,8 @@ impl Interpreter {
             (F(x), F(y)) => x == y,
             (F(x), other) | (other, F(x)) => *x == to_i64(other) as f64,
             (Ref(x), Ref(y)) => x == y,
-            (FnPtr(x), FnPtr(y)) => x == y,
+            (Ref(_), I32(_) | I64(_) | NativeInt(_) | Null) | (I32(_) | I64(_) | NativeInt(_) | Null, Ref(_)) => false,
+            (FnPtr(x, c), FnPtr(y, d)) => x == y && c == d,
             // Same buffer, same offset. Two pointers into different buffers
             // are never equal, which is what .NET guarantees for pointers into
             // different objects.
@@ -541,6 +547,10 @@ impl Interpreter {
             // n; p++)` is the whole reason this exists, and without it `to_i64`
             // reads both as zero and the loop never runs.
             (Ptr(x), Ptr(y)) => Some(x.offset.cmp(&y.offset)),
+            (Ref(ByRef::Bytes { offset: x, .. }), Ref(ByRef::Bytes { offset: y, .. })) => Some(x.cmp(y)),
+            // Against a number a pointer is compared with null.
+            (Ref(_), I32(_) | I64(_) | NativeInt(_) | Null) => Some(1.cmp(&to_i64(b))),
+            (I32(_) | I64(_) | NativeInt(_) | Null, Ref(_)) => Some(to_i64(a).cmp(&1)),
             // A pointer against anything else is a null check.
             (Ptr(x), other) => Some((!x.is_null() as i64).cmp(&to_i64(other))),
             (other, Ptr(y)) => Some(to_i64(other).cmp(&(!y.is_null() as i64))),

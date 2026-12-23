@@ -9,7 +9,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [features]
-default = ["std", "managed", "cultures", "net11", "drawing", "sockets", "crypto"]
+default = ["std", "managed", "cultures", "net11", "drawing", "sockets", "crypto", "library"]
 # What .NET 11 added (runtime async, `FullJoin`, `Random.NextInteger<T>`,
 # `DivisionRounding`, ordinal casing, the `Rune` overloads) and generic math on
 # primitives through `INumber<T>`. About 80 KB of code, so off for a board: the
@@ -18,6 +18,11 @@ net11 = []
 # The parts of RustBCL written in C# (`managed/`), compiled by the build script
 # and loaded only when a program names one of their types. Off for a board.
 managed = ["dep:miniz_oxide"]
+# .NET's own System.Xml, System.Data, System.Text.Json and the rest that is
+# plain IL (`managed/library/library.pack`, made by `tools/dotnet-library`),
+# loaded when a program names one of their types. 2.4 MB in the executable: a
+# host with a file system can leave it out and call `library::offer_from`.
+library = ["managed"]
 # The formats and names of some fifty cultures; without it there is the
 # invariant one. Needs either `std` or a single thread.
 cultures = []

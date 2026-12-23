@@ -925,7 +925,7 @@ fn register_empty(interp: &mut Interpreter) {
         params: Vec::new(),
         sentinel_at: None,
     };
-    let cctor = interp.loader.intern_internal_call(string, ".cctor", signature, "System.String::.cctor()".into());
+    let cctor = interp.loader.intern_internal_call(string, ".cctor", signature, "System.String::.cctor()".into(), rustclr_core::AssemblyId(0));
     interp.loader.registry.ty_mut(string).cctor = Some(cctor);
     interp.loader.registry.ty_mut(string).cctor_state = rustclr_core::CctorState::NotRun;
     interp.register_native("System.String::.cctor()", |i, _| {

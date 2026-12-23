@@ -703,10 +703,11 @@ pub extern "C" fn type_of(sink: *mut AllocSink, handle: i64) -> i64 {
     sink.heap().with::<ClrObject, _>(handle, |o| o.type_id.index() as i64).unwrap_or(-2)
 }
 
-/// `isinst` to a class or interface the program defines: the object, or zero.
+/// `isinst` to a class or interface with metadata: the object, or zero.
 ///
-/// Only an object with a type of its own, or a boxed value, can be one: the
-/// runtime's strings, arrays and delegates implement nothing a program wrote.
+/// Mostly it is an object with a type of its own, or a boxed value. Strings,
+/// arrays and delegates implement nothing a program wrote, but some of what
+/// the framework has in C# (`IStructuralComparable`).
 pub extern "C" fn is_instance(sink: *mut AllocSink, handle: i64, ty: i64) -> i64 {
     let sink = unsafe { &mut *sink };
     let object = Handle::from_bits(handle as u64);
@@ -717,7 +718,14 @@ pub extern "C" fn is_instance(sink: *mut AllocSink, handle: i64, ty: i64) -> i64
     let actual = sink
         .heap()
         .with::<ClrObject, _>(object, |o| o.type_id)
-        .or_else(|| sink.heap().with::<ClrBox, _>(object, |b| b.type_id));
+        .or_else(|| sink.heap().with::<ClrBox, _>(object, |b| b.type_id))
+        // SAFETY: emitted code passes the running call's sink.
+        .or_else(|| unsafe { (*sink.interp).type_of(object) });
+    // One another thread made may be of a type this one has not heard of.
+    if actual.is_some_and(|t| t.is_valid() && t.index() >= sink.loader().registry.type_count()) {
+        // SAFETY: as above.
+        unsafe { (*sink.interp).loader.catch_up() };
+    }
     match actual {
         Some(t) if t == wanted || sink.loader().registry.is_assignable_to(t, wanted) => handle,
         _ => {

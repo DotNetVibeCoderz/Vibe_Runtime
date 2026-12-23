@@ -41,48 +41,6 @@ namespace System.Globalization
 
     /// <summary>Comparing as String.Compare does; of the options, ignoring case
     /// and comparing ordinally.</summary>
-    public sealed class CompareInfo
-    {
-        readonly string _name;
-        internal CompareInfo(string name) { _name = name; }
-        public string Name => _name;
-        public int LCID => 127;
-        public static CompareInfo GetCompareInfo(string name) => new CompareInfo(name);
-        /// <summary>CultureInfo.CompareInfo.</summary>
-        public static CompareInfo Of(CultureInfo culture) => new CompareInfo(culture.Name);
-
-        static StringComparison How(CompareOptions o)
-        {
-            if (o == CompareOptions.Ordinal) return StringComparison.Ordinal;
-            if (o == CompareOptions.OrdinalIgnoreCase) return StringComparison.OrdinalIgnoreCase;
-            return (o & CompareOptions.IgnoreCase) != 0 ? StringComparison.InvariantCultureIgnoreCase : StringComparison.InvariantCulture;
-        }
-
-        public int Compare(string string1, string string2) => string.Compare(string1, string2, StringComparison.InvariantCulture);
-        public int Compare(string string1, string string2, CompareOptions options) => string.Compare(string1, string2, How(options));
-        public int Compare(string string1, int offset1, string string2, int offset2) => Compare(string1.Substring(offset1), string2.Substring(offset2));
-        public int Compare(string string1, int offset1, int length1, string string2, int offset2, int length2) => Compare(string1.Substring(offset1, length1), string2.Substring(offset2, length2));
-        public int Compare(string string1, int offset1, int length1, string string2, int offset2, int length2, CompareOptions options) => Compare(string1.Substring(offset1, length1), string2.Substring(offset2, length2), options);
-        public bool IsPrefix(string source, string prefix) => source.StartsWith(prefix, StringComparison.InvariantCulture);
-        public bool IsPrefix(string source, string prefix, CompareOptions options) => source.StartsWith(prefix, How(options));
-        public bool IsSuffix(string source, string suffix) => source.EndsWith(suffix, StringComparison.InvariantCulture);
-        public bool IsSuffix(string source, string suffix, CompareOptions options) => source.EndsWith(suffix, How(options));
-        public int IndexOf(string source, char value) => source.IndexOf(value);
-        public int IndexOf(string source, string value) => source.IndexOf(value, StringComparison.InvariantCulture);
-        public int IndexOf(string source, char value, CompareOptions options) => source.IndexOf(value.ToString(), How(options));
-        public int IndexOf(string source, string value, CompareOptions options) => source.IndexOf(value, How(options));
-        public int IndexOf(string source, string value, int startIndex, CompareOptions options) => source.IndexOf(value, startIndex, How(options));
-        public int IndexOf(string source, string value, int startIndex, int count, CompareOptions options) => source.IndexOf(value, startIndex, count, How(options));
-        public int LastIndexOf(string source, char value) => source.LastIndexOf(value);
-        public int LastIndexOf(string source, string value) => source.LastIndexOf(value, StringComparison.InvariantCulture);
-        public int LastIndexOf(string source, string value, CompareOptions options) => source.LastIndexOf(value, How(options));
-        public int GetHashCode(string source, CompareOptions options) => (options & (CompareOptions.IgnoreCase | CompareOptions.OrdinalIgnoreCase)) != 0 ? source.ToUpperInvariant().GetHashCode() : source.GetHashCode();
-        public static bool IsSortable(string text) => text.Length > 0;
-        public override bool Equals(object value) => value is CompareInfo c && c._name == _name;
-        public override int GetHashCode() => _name.GetHashCode();
-        public override string ToString() => "CompareInfo - " + _name;
-    }
-
     public class CultureNotFoundException : ArgumentException
     {
         public CultureNotFoundException() { }
@@ -216,6 +174,7 @@ namespace System.Reflection
             return all.ToArray();
         }
 
+        public static MemberInfo[] GetMember(Type t, string name) => GetMember(t, name, Public);
         public static MemberInfo[] GetMember(Type t, string name, BindingFlags flags) => Named(GetMembers(t, flags), name, MemberTypes.All, (flags & BindingFlags.IgnoreCase) != 0);
         public static MemberInfo[] GetMember(Type t, string name, MemberTypes type, BindingFlags flags) => Named(GetMembers(t, flags), name, type, (flags & BindingFlags.IgnoreCase) != 0);
         static MemberInfo[] Named(MemberInfo[] all, string name, MemberTypes type, bool ignoreCase)

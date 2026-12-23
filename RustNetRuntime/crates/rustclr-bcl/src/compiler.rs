@@ -137,15 +137,7 @@ fn forward(i: &mut Interpreter, key: &str, a: &[Value]) -> ExecResult<Option<Val
 
 /// The characters of a `ReadOnlySpan<char>` / `ReadOnlyMemory<char>` argument.
 pub(crate) fn span_text(i: &mut Interpreter, a: &[Value], n: usize) -> ExecResult<alloc::string::String> {
-    use crate::spans::Source;
-    let (source, start, length) = crate::spans::window_of(i, a, n)?;
-    let units: Vec<u16> = match source {
-        Source::Text(u) => u.get(start as usize..(start + length) as usize).map(|s| s.to_vec()).unwrap_or_default(),
-        Source::Array(h) if !h.is_null() => (start..start + length)
-            .map(|k| crate::spans::element(i, h, k).as_i32().unwrap_or(0) as u16)
-            .collect(),
-        _ => Vec::new(),
-    };
+    let units = crate::spans::char_units(i, a, n)?;
     Ok(alloc::string::String::from_utf16_lossy(&units))
 }
 
@@ -196,23 +188,24 @@ pub(crate) fn register(interp: &mut Interpreter) {
         });
     }
     // `System.Runtime.CompilerServices.Unsafe`, the part Roslyn's collections
-    // use. A managed pointer here is a path, not an address, so the null
+    // use. A managed pointer here is a path, not an address; the null
     // reference `Unsafe.AsRef<T>(null)` stays the native int 0 it was made
-    // from, and `AsPointer` of anything else is a non-zero stand-in: enough
-    // for `IsNullRef`, the only thing such code does with the address.
+    // from.
     const UNSAFE: &str = "System.Runtime.CompilerServices.Unsafe::";
     for k in ["AsRef(void*)", "AsRef/1"] {
         interp.register_native(Box::leak(format!("{UNSAFE}{k}").into_boxed_str()), |i, a| Ok(Some(arg(i, a, 0)?)));
     }
     for k in ["AsPointer(!!0&)", "AsPointer/1"] {
         interp.register_native(Box::leak(format!("{UNSAFE}{k}").into_boxed_str()), |i, a| {
-            let v = arg(i, a, 0)?;
-            let null = match v {
-                Value::NativeInt(0) | Value::I32(0) | Value::I64(0) | Value::Null => true,
-                Value::Ptr(_) => return Ok(Some(v)),
-                _ => false,
-            };
-            Ok(Some(Value::NativeInt(if null { 0 } else { 0x1000 })))
+            Ok(Some(match a.first() {
+                None | Some(Value::NativeInt(0) | Value::I32(0) | Value::I64(0) | Value::Null) => Value::NativeInt(0),
+                // Into an array of numbers it can be told as an address.
+                Some(v) => match (i.as_raw_pointer(v), v) {
+                    (Some(p), _) => Value::Ptr(p),
+                    (None, Value::Ref(r)) => Value::Ref(i.as_bytes(r.clone())),
+                    (None, v) => v.clone(),
+                },
+            }))
         });
     }
     for k in ["IsNullRef(!!0&)", "IsNullRef/1"] {
@@ -258,63 +251,18 @@ pub(crate) fn register(interp: &mut Interpreter) {
     }
 }
 
-/// `MemoryMarshal.AsBytes(span)`: a byte view. A span over raw memory keeps
-/// its buffer; anything else gets its little-endian bytes copied into a fresh
-/// byte array, which is right for the read-only uses (System.Reflection.Metadata
-/// hashing and writing UTF-16 strings) but does not alias a writable span.
+/// `MemoryMarshal.AsBytes(span)` and `Cast`: the same memory read as
+/// something else.
 pub(crate) fn register_as_bytes(interp: &mut Interpreter) {
-    for name in ["AsBytes/1"] {
-        interp.register_native(
-            alloc::format!("System.Runtime.InteropServices.MemoryMarshal::{name}"),
-            |i, a| {
-                use crate::spans::Source;
-                let (source, start, length) = crate::spans::window_of(i, a, 0)?;
-                let bytes: Vec<u8> = match source {
-                    Source::Raw { buffer, width } => {
-                        let w = crate::spans::new_window(i, buffer, start, length * width)?;
-                        crate::spans::set_window_width(i, w, 1);
-                        return Ok(Some(Value::Obj(w)));
-                    }
-                    Source::Text(units) => units
-                        .iter()
-                        .skip(start as usize)
-                        .take(length as usize)
-                        .flat_map(|u| u.to_le_bytes())
-                        .collect(),
-                    Source::Array(h) if h.is_null() => Vec::new(),
-                    Source::Array(h) => {
-                        let (s, n) = (start as usize, length as usize);
-                        i.heap
-                            .with::<ClrArray, _>(h, |arr| match &arr.storage {
-                                ArrayStorage::U8(v) => Some(v[s..s + n].to_vec()),
-                                ArrayStorage::I8(v) => Some(v[s..s + n].iter().map(|b| *b as u8).collect()),
-                                ArrayStorage::Bool(v) => Some(v[s..s + n].iter().map(|b| *b as u8).collect()),
-                                ArrayStorage::I16(v) => Some(v[s..s + n].iter().flat_map(|x| x.to_le_bytes()).collect()),
-                                ArrayStorage::U16(v) | ArrayStorage::Char(v) => {
-                                    Some(v[s..s + n].iter().flat_map(|x| x.to_le_bytes()).collect())
-                                }
-                                ArrayStorage::I32(v) => Some(v[s..s + n].iter().flat_map(|x| x.to_le_bytes()).collect()),
-                                ArrayStorage::U32(v) => Some(v[s..s + n].iter().flat_map(|x| x.to_le_bytes()).collect()),
-                                ArrayStorage::I64(v) => Some(v[s..s + n].iter().flat_map(|x| x.to_le_bytes()).collect()),
-                                ArrayStorage::U64(v) => Some(v[s..s + n].iter().flat_map(|x| x.to_le_bytes()).collect()),
-                                ArrayStorage::F32(v) => Some(v[s..s + n].iter().flat_map(|x| x.to_le_bytes()).collect()),
-                                ArrayStorage::F64(v) => Some(v[s..s + n].iter().flat_map(|x| x.to_le_bytes()).collect()),
-                                _ => None,
-                            })
-                            .flatten()
-                            .ok_or_else(|| ExecutionError::Unsupported("MemoryMarshal.AsBytes of a span of structs".into()))?
-                    }
-                };
-                let byte = i.loader.primitive_type(rustclr_core::Primitive::Byte);
-                let len = bytes.len();
-                let array = i.alloc_array(byte, len);
-                i.heap.with_mut::<ClrArray, _>(array, |arr| {
-                    if let ArrayStorage::U8(dst) = &mut arr.storage {
-                        dst.copy_from_slice(&bytes);
-                    }
-                });
-                Ok(Some(Value::Obj(crate::spans::new_window(i, array, 0, len as i32)?)))
-            },
-        );
-    }
+    const MM: &str = "System.Runtime.InteropServices.MemoryMarshal";
+    interp.register_native(alloc::format!("{MM}::AsBytes/1"), |i, a| {
+        let byte = i.loader.primitive_type(rustclr_core::Primitive::Byte);
+        let from = crate::extras::type_arg(i, 0);
+        crate::spans::cast_window(i, a, from, byte)
+    });
+    interp.register_native(alloc::format!("{MM}::Cast/1"), |i, a| {
+        let from = crate::extras::type_arg(i, 0);
+        let to = crate::extras::type_arg(i, 1).unwrap_or(i.loader.core().object);
+        crate::spans::cast_window(i, a, from, to)
+    });
 }

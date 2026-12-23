@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Part of RustBCL, written in C# rather than Rust.
+
+    What the framework's own types still lack in Rust. System.Math has a Sin
+    there and a Sinh here: a static class named after the type
+    (RustBCL.Members.System_Math) with a method of the same name and
+    parameters, an instance method's receiver first and a constructor as New.
+    The interpreter turns to it when no native answers for a member
+    (Loader::stand_in), so a native always wins.
+
+    Loading this assembly loads what it names. Keep to types that are native,
+    and put a class that needs a Stream beside Stream.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>RustBCL.Members</AssemblyName>
+    <RootNamespace>RustBCL.Members</RootNamespace>
+    <LangVersion>latest</LangVersion>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <AssemblyVersion>0.1.0</AssemblyVersion>
+    <Version>0.1.0</Version>
+    <Authors>Gravicode Studios</Authors>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <NoWarn>$(NoWarn);CS0436;CS1591;CS1718;SYSLIB0050;SYSLIB0051;SYSLIB0003;SYSLIB0011;CS0618;CS0672</NoWarn>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <Deterministic>true</Deterministic>
+  </PropertyGroup>
+
+</Project>

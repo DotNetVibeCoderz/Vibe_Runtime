@@ -420,7 +420,7 @@ namespace System.Collections.Immutable
         }
     }
 
-    public sealed class ImmutableHashSet<T> : IImmutableSet<T>, ISet<T>, IReadOnlyCollection<T>
+    public sealed class ImmutableHashSet<T> : IImmutableSet<T>, ISet<T>, IReadOnlySet<T>, IReadOnlyCollection<T>
     {
         public static readonly ImmutableHashSet<T> Empty = new ImmutableHashSet<T>(null, 0, EqualityComparer<T>.Default);
 

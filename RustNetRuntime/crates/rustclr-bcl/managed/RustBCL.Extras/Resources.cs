@@ -54,6 +54,28 @@ namespace System.Resources
         public Stream GetStream(string name) => GetStream(name, null);
         public Stream GetStream(string name, CultureInfo culture) => GetObject(name, culture) is byte[] b ? new MemoryStream(b, false) : null;
         public virtual ResourceSet GetResourceSet(CultureInfo culture, bool createIfNotExists, bool tryParents) => tryParents || culture.Name.Length == 0 ? Set : null;
+        protected static CultureInfo GetNeutralResourcesLanguage(Assembly a)
+        {
+            string name = Told(a, "NeutralResourcesLanguageAttribute", "CultureName");
+            return name == null ? CultureInfo.InvariantCulture : new CultureInfo(name);
+        }
+        protected static Version GetSatelliteContractVersion(Assembly a)
+        {
+            string version = Told(a, "SatelliteContractVersionAttribute", "Version");
+            return version == null ? null : new Version(version);
+        }
+        // The attributes come from an assembly above this one.
+        static string Told(Assembly a, string attribute, string property)
+        {
+            foreach (object d in a.GetCustomAttributes(false))
+                if (d.GetType().Name == attribute) return d.GetType().GetProperty(property)?.GetValue(d) as string;
+            return null;
+        }
+        protected virtual string GetResourceFileName(CultureInfo culture) => BaseName + (culture.Name.Length == 0 ? "" : "." + culture.Name) + ".resources";
+        protected virtual ResourceSet InternalGetResourceSet(CultureInfo culture, bool createIfNotExists, bool tryParents) => GetResourceSet(culture, createIfNotExists, tryParents);
+        public virtual Type ResourceSetType => typeof(ResourceSet);
+        public static readonly int MagicNumber = unchecked((int)0xBEEFCACE);
+        public static readonly int HeaderVersionNumber = 1;
         public virtual void ReleaseAllResources() { _set = null; _looked = false; }
     }
 

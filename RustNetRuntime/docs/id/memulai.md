@@ -102,10 +102,8 @@ bersih berarti program itu semestinya jalan:
 rustnet run bin/Release/net10.0/AplikasiAnda.dll
 ```
 
-Kalau `verify` melaporkan anggota framework yang hilang, itu wajar untuk apa pun
-yang memakai `Span<T>`, TPL, atau tipe framework yang belum diimplementasikan
-RustBCL — lihat [limitations.md](../limitations.md). Koleksi generic, LINQ, dan
-`async`/`await` sudah jalan.
+Kalau `verify` melaporkan anggota framework yang hilang, RustBCL memang belum
+memilikinya — lihat [limitations.md](../limitations.md).
 
 ---
 

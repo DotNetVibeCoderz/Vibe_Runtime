@@ -25,7 +25,9 @@ impl Interpreter {
 
         match ins.op {
             // -- no-ops and prefixes -----------------------------------------
-            Op::Nop | Op::Break | Op::Volatile | Op::Readonly | Op::Tail | Op::Unaligned
+            // What a volatile read finds may have been made on another thread.
+            Op::Volatile => self.loader.catch_up(),
+            Op::Nop | Op::Break | Op::Readonly | Op::Tail | Op::Unaligned
             | Op::No => {}
 
             Op::Constrained => {
@@ -321,7 +323,11 @@ impl Interpreter {
             Op::Ldftn => {
                 let token = ins.operand.as_token().ok_or_else(|| self.bad_operand(ins))?;
                 let m = self.resolve_method(token)?;
-                self.push(Value::FnPtr(m));
+                let of = match self.loader.registry.method(m).is_static() {
+                    true => self.frame_construction(token).or_else(|| self.constructed_owner(token)),
+                    false => None,
+                };
+                self.push(Value::FnPtr(m, of.unwrap_or(TypeId::INVALID)));
             }
             Op::Ldvirtftn => {
                 let token = ins.operand.as_token().ok_or_else(|| self.bad_operand(ins))?;
@@ -331,7 +337,7 @@ impl Interpreter {
                     Some(h) if !h.is_null() => self.resolve_virtual_target(h, declared)?,
                     _ => declared,
                 };
-                self.push(Value::FnPtr(target));
+                self.push(Value::FnPtr(target, TypeId::INVALID));
             }
 
             // -- fields --------------------------------------------------------------
@@ -340,10 +346,24 @@ impl Interpreter {
                 let mut obj = self.pop()?;
                 // `ptr[i].X` with `T* ptr = stackalloc T[n]`: the struct's
                 // byte image at the pointer.
-                if let Value::Ptr(p) = obj {
+                if let Some(p) = pointed(&obj) {
                     let field = self.resolve_field(token)?;
-                    let owner = self.loader.registry.field(field).declaring_type;
-                    obj = self.load_image(p, owner)?;
+                    let (at, of) = self.member_of(token, field).ok_or_else(unlaid)?;
+                    let v = self.load_image(p.offset_by(at as i64), of)?;
+                    self.push(v);
+                    return Ok(StepOutcome::Continue);
+                } else if let Value::Ref(r @ ByRef::Bytes { .. }) = &obj {
+                    let field = self.resolve_field(token)?;
+                    let owner = self.field_owner(token, field);
+                    match self.settled(r.clone(), owner) {
+                        ByRef::Bytes { base, offset } if self.member_of(token, field).is_some() => {
+                            let (at, of) = self.member_of(token, field).ok_or_else(unlaid)?;
+                            let v = self.load_as(ByRef::Bytes { base, offset: offset + at as i32 }, of)?;
+                            self.push(v);
+                            return Ok(StepOutcome::Continue);
+                        }
+                        _ => obj = self.load_as(r.clone(), owner)?,
+                    }
                 }
                 let v = self.load_field(&obj, token)?;
                 self.push(v);
@@ -351,25 +371,50 @@ impl Interpreter {
             Op::Stfld => {
                 let token = ins.operand.as_token().ok_or_else(|| self.bad_operand(ins))?;
                 let value = self.pop()?;
-                let obj = self.pop()?;
+                let mut obj = self.pop()?;
+                if let Some(p) = pointed(&obj) {
+                    let field = self.resolve_field(token)?;
+                    let (at, of) = self.member_of(token, field).ok_or_else(unlaid)?;
+                    self.store_image(p.offset_by(at as i64), of, &value)?;
+                    return Ok(StepOutcome::Continue);
+                }
+                if let Value::Ref(r @ ByRef::Bytes { .. }) = &obj {
+                    let field = self.resolve_field(token)?;
+                    let owner = self.field_owner(token, field);
+                    let r = self.settled(r.clone(), owner);
+                    if let ByRef::Bytes { base, offset } = r {
+                        let (at, of) = self.member_of(token, field).ok_or_else(untyped)?;
+                        self.store_as(ByRef::Bytes { base, offset: offset + at as i32 }, of, value)?;
+                        return Ok(StepOutcome::Continue);
+                    }
+                    obj = Value::Ref(r);
+                }
                 self.store_field(&obj, token, value)?;
             }
             Op::Ldflda => {
                 let token = ins.operand.as_token().ok_or_else(|| self.bad_operand(ins))?;
-                let obj = self.pop()?;
+                let mut obj = self.pop()?;
                 let field = self.resolve_field(token)?;
+                if let Value::Ref(r @ ByRef::Bytes { .. }) = &obj {
+                    let owner = self.field_owner(token, field);
+                    let r = self.settled(r.clone(), owner);
+                    if let ByRef::Bytes { base, offset } = r {
+                        let (at, _) = self.member_of(token, field).ok_or_else(untyped)?;
+                        self.push(Value::Ref(ByRef::Bytes { base, offset: offset + at as i32 }));
+                        return Ok(StepOutcome::Continue);
+                    }
+                    obj = Value::Ref(r);
+                }
 
                 // The receiver is either a heap object, or a managed pointer to
                 // a value type — `p.X` where `p` is a struct local compiles to
                 // `ldloca p; ldflda X`, and there is no object to point at.
                 let address = match &obj {
                     // `&ptr[i].X`: the field's place in the struct's image.
-                    Value::Ptr(p) => {
-                        let owner = self.loader.registry.field(field).declaring_type;
-                        let offset = self.image_field_offset(owner, field).ok_or_else(|| {
-                            ExecutionError::Unsupported("a field address through a pointer to a struct of unknown layout".into())
-                        })?;
-                        self.push(Value::Ptr(p.offset_by(offset as i64)));
+                    v if pointed(v).is_some() => {
+                        let p = pointed(v).unwrap_or(RawPtr::NULL);
+                        let (at, _) = self.member_of(token, field).ok_or_else(unlaid)?;
+                        self.push(Value::Ptr(p.offset_by(at as i64)));
                         return Ok(StepOutcome::Continue);
                     }
                     Value::Ref(base) => {
@@ -379,6 +424,10 @@ impl Interpreter {
                             // Written back, so the pointer handed out below
                             // addresses a struct that has the field.
                             self.store_indirect(base.clone(), container.clone())?;
+                        }
+                        if let Some((member, _)) = self.union_member(base, field) {
+                            self.push(Value::Ref(member));
+                            return Ok(StepOutcome::Continue);
                         }
                         match container {
                             Value::Struct(s) => {
@@ -391,7 +440,7 @@ impl Interpreter {
                             // A pointer to a slot holding a reference: the
                             // field lives on the object it refers to.
                             Value::Obj(h) if !h.is_null() => {
-                                let type_id = self.type_of(h).unwrap_or(TypeId::INVALID);
+                                let type_id = self.live_type_of(h).unwrap_or(TypeId::INVALID);
                                 let slot = self
                                     .field_slot(type_id, field)
                                     .ok_or_else(|| self.missing_field(field))?
@@ -406,7 +455,7 @@ impl Interpreter {
                             .as_handle()
                             .filter(|h| !h.is_null())
                             .ok_or_else(ExecutionError::null_reference)?;
-                        let type_id = self.type_of(handle).unwrap_or(TypeId::INVALID);
+                        let type_id = self.live_type_of(handle).unwrap_or(TypeId::INVALID);
                         let slot = self
                             .field_slot(type_id, field)
                             .ok_or_else(|| self.missing_field(field))?
@@ -456,7 +505,10 @@ impl Interpreter {
                     }
                     other => {
                         let r = other.as_byref().ok_or_else(ExecutionError::null_reference)?;
-                        self.load_indirect(r)?
+                        match &r {
+                            ByRef::Bytes { .. } => self.load_bytes_of(&r, ins.op)?,
+                            _ => self.load_indirect(r)?,
+                        }
                     }
                 };
                 self.push(self.narrow_for_ldind(ins.op, v));
@@ -473,7 +525,10 @@ impl Interpreter {
                     }
                     other => {
                         let r = other.as_byref().ok_or_else(ExecutionError::null_reference)?;
-                        self.store_indirect(r, narrowed)?;
+                        match r {
+                            ByRef::Bytes { .. } => self.store_bytes_of(r, narrowed, ins.op)?,
+                            _ => self.store_indirect(r, narrowed)?,
+                        }
                     }
                 }
             }
@@ -486,36 +541,51 @@ impl Interpreter {
                 let tuple = self.loader.registry.ty(type_id).name.starts_with("ValueTuple`");
                 let made = if tuple { self.boxed_construction(token, type_id) } else { None };
                 let zero = self.zero_of(made.unwrap_or(type_id));
-                if let Value::Ptr(p) = addr {
+                if let Some(p) = pointed(&addr) {
+                    let type_id = self.image_type(token)?;
                     self.store_image(p, type_id, &zero)?;
                 } else {
                     let r = addr.as_byref().ok_or_else(ExecutionError::null_reference)?;
-                    self.store_indirect(r, zero)?;
+                    let type_id = if let ByRef::Bytes { .. } = r { self.image_type(token)? } else { type_id };
+                    self.store_as(r, type_id, zero)?;
                 }
             }
             Op::Ldobj => {
                 let addr = self.pop()?;
-                if let Value::Ptr(p) = addr {
+                if let Some(p) = pointed(&addr) {
                     let token = ins.operand.as_token().ok_or_else(|| self.bad_operand(ins))?;
-                    let type_id = self.resolve_type(token)?;
+                    let type_id = self.image_type(token)?;
                     let v = self.load_image(p, type_id)?;
                     self.push(v);
                 } else {
                     let r = addr.as_byref().ok_or_else(ExecutionError::null_reference)?;
-                    let v = self.load_indirect(r)?;
+                    let v = match r {
+                        ByRef::Bytes { .. } => {
+                            let token = ins.operand.as_token().ok_or_else(|| self.bad_operand(ins))?;
+                            let type_id = self.image_type(token)?;
+                            self.load_as(r, type_id)?
+                        }
+                        _ => self.load_indirect(r)?,
+                    };
                     self.push(v);
                 }
             }
             Op::Stobj => {
                 let value = self.pop()?;
                 let addr = self.pop()?;
-                if let Value::Ptr(p) = addr {
+                if let Some(p) = pointed(&addr) {
                     let token = ins.operand.as_token().ok_or_else(|| self.bad_operand(ins))?;
-                    let type_id = self.resolve_type(token)?;
+                    let type_id = self.image_type(token)?;
                     self.store_image(p, type_id, &value)?;
                 } else {
                     let r = addr.as_byref().ok_or_else(ExecutionError::null_reference)?;
-                    self.store_indirect(r, value)?;
+                    if let ByRef::Bytes { .. } = r {
+                        let token = ins.operand.as_token().ok_or_else(|| self.bad_operand(ins))?;
+                        let type_id = self.image_type(token)?;
+                        self.store_as(r, type_id, value)?;
+                    } else {
+                        self.store_indirect(r, value)?;
+                    }
                 }
             }
             Op::Cpobj => {
@@ -593,18 +663,18 @@ impl Interpreter {
                 match v.as_handle() {
                     Some(h) if h.is_null() => self.push(Value::Null),
                     Some(h) => {
-                        let actual = self.type_of(h).unwrap_or(TypeId::INVALID);
+                        let actual = self.live_type_of(h).unwrap_or(TypeId::INVALID);
                         // A native that knows no better makes an `object[]`
                         // where the program was promised a `string[]`.
                         let vague = |core: &Self| {
                             let object = core.loader.core().object;
-                            core.heap.with::<ClrArray, _>(h, |a| a.element_type == object) == Some(true)
-                                && core.loader.registry.ty(target).kind == TypeKind::SzArray
+                            core.heap.with::<ClrArray, _>(h, |a| a.element_type == object && a.dimensions.len() <= 1) == Some(true)
+                                && (core.loader.registry.ty(target).kind == TypeKind::SzArray || core.is_instance(h, actual, target))
                         };
-                        if self.is_named_instance(token, h, actual, target) && self.is_shown_as(token, h) || vague(self) {
+                        if self.is_named_instance(token, h, actual, target) || vague(self) {
                             self.push(Value::Obj(h));
                         } else {
-                            let from = self.exact_type_of(h).map_or_else(|| "<unknown>".into(), |t| self.loader.registry.text_of(t));
+                            let from = self.seen_type_of(h).map_or_else(|| "<unknown>".into(), |t| self.loader.registry.text_of(t));
                             let assembly = self.frame_ref().assembly;
                             let spec = self.loader.assembly(assembly).type_specs.get(&token.row()).filter(|_| token.table() == Some(TableId::TypeSpec)).cloned();
                             let named = spec.and_then(|sig| self.frame_argument_of_sig(&sig)).unwrap_or(target);
@@ -625,8 +695,8 @@ impl Interpreter {
                 }
                 match v.as_handle() {
                     Some(h) if !h.is_null() => {
-                        let actual = self.type_of(h).unwrap_or(TypeId::INVALID);
-                        if self.is_named_instance(token, h, actual, target) && self.is_shown_as(token, h) {
+                        let actual = self.live_type_of(h).unwrap_or(TypeId::INVALID);
+                        if self.is_named_instance(token, h, actual, target) {
                             self.push(Value::Obj(h));
                         } else {
                             self.push(Value::Null);
@@ -826,7 +896,7 @@ impl Interpreter {
             }
             Op::Sizeof => {
                 let token = ins.operand.as_token().ok_or_else(|| self.bad_operand(ins))?;
-                let type_id = self.resolve_type(token)?;
+                let type_id = self.image_type(token)?;
                 self.push(Value::I32(self.size_of(type_id) as i32));
             }
 
@@ -1047,12 +1117,17 @@ impl Interpreter {
         if lengths.iter().any(|n| *n < 0) {
             return Err(ExecutionError::exception(ClrExceptionKind::Overflow, "Arithmetic operation resulted in an overflow."));
         }
-        let total: usize = lengths.iter().map(|n| *n as usize).product();
-        let array = self.alloc_array(element, total);
         let dims: Vec<u32> = lengths.iter().map(|n| *n as u32).collect();
-        self.heap.with_mut::<ClrArray, _>(array, |a| a.dimensions = dims);
+        let array = self.alloc_grid(element, dims);
         self.push(Value::Obj(array));
         Ok(Some(StepOutcome::Continue))
+    }
+
+    /// `new T[2, 3]`: an array of these lengths.
+    pub fn alloc_grid(&mut self, element: TypeId, lengths: Vec<u32>) -> Handle {
+        let array = self.alloc_array(element, lengths.iter().map(|n| *n as usize).product());
+        self.heap.with_mut::<ClrArray, _>(array, |a| a.dimensions = lengths);
+        array
     }
 
     /// `T[,]::Get`, `Set` and `Address`: row-major indexing.
@@ -1128,12 +1203,48 @@ impl Interpreter {
 
     /// [`Self::is_instance`] for a cast to the type `token` names, resolved as
     /// `target` -- which for an `int[,]` is no more than `System.Array`.
-    fn is_named_instance(&self, token: Token, h: Handle, actual: TypeId, target: TypeId) -> bool {
+    fn is_named_instance(&mut self, token: Token, h: Handle, actual: TypeId, target: TypeId) -> bool {
         if let Some((element, rank)) = self.loader.grid_spec(self.frame_ref().assembly, token) {
             let shape = self.heap.with::<ClrArray, _>(h, |a| (a.element_type, a.dimensions.len()));
             return shape.is_some_and(|(of, n)| n == rank as usize && self.loader.is_element_compatible(of, element));
         }
-        self.is_instance(h, actual, target)
+        let want = self.tested_construction(token);
+        if let Some(known) = want.and_then(|w| self.known_to_be(h, actual, w)) {
+            return known;
+        }
+        self.is_instance(h, actual, target) && want.is_none_or(|w| self.is_told_as(h, w))
+    }
+
+    /// The type a token names, for reading or writing its bytes: a tuple with
+    /// what it is a tuple of.
+    fn image_type(&mut self, token: Token) -> ExecResult<TypeId> {
+        let t = self.resolve_type(token)?;
+        let ty = self.loader.registry.ty(t);
+        Ok(if ty.generic_param_count > 0 && ty.generic_args.is_empty() { self.boxed_construction(token, t).unwrap_or(t) } else { t })
+    }
+
+    /// The type a field token names a field of, with its type arguments.
+    fn field_owner(&mut self, token: Token, field: FieldId) -> TypeId {
+        let declaring = self.loader.registry.field(field).declaring_type;
+        if token.table() != Some(TableId::MemberRef) || self.loader.registry.ty(declaring).generic_param_count == 0 {
+            return declaring;
+        }
+        let loaded = self.loader.assembly(self.frame_ref().assembly);
+        let row = token.row();
+        // `Pair<T>` in code generic itself, or a tuple.
+        let spec = loaded.member_ref_open_class.get(&row).or_else(|| loaded.made_class.get(&row)).copied();
+        let owner = loaded.member_ref_owner.get(&row).copied();
+        match spec {
+            Some(spec) => self.image_type(spec).unwrap_or(declaring),
+            None => owner.unwrap_or(declaring),
+        }
+    }
+
+    /// The place and the type of a field in the bytes of its struct.
+    fn member_of(&mut self, token: Token, field: FieldId) -> Option<(usize, TypeId)> {
+        let owner = self.field_owner(token, field);
+        let slot = self.field_slot(owner, field)?;
+        self.member_at(owner, slot)
     }
 
     /// The construction a `box` of a framework's generic struct names, or an
@@ -1168,28 +1279,60 @@ impl Interpreter {
         Some(construction)
     }
 
-    /// Whether a list that knows what it is a list of is one of what `token`
-    /// names: `list is List<string>`, `list is IEnumerable<Fruit>`. True for
-    /// every object that does not know, or that says nothing about the type.
-    fn is_shown_as(&mut self, token: Token, h: Handle) -> bool {
+    /// The construction a type test names, when it is one no open type
+    /// parameter is left in: `x is List<string>`, `x is IEnumerable<Fruit>`.
+    fn tested_construction(&mut self, token: Token) -> Option<TypeId> {
         if token.table() != Some(TableId::TypeSpec) {
-            return true;
+            return None;
         }
-        let Some(told) = self.told_type_of(h) else { return true };
         let assembly = self.frame_ref().assembly;
         let site = (assembly.index() as u32, token.row());
-        let want = match self.tested_constructions.get(&site) {
-            Some(&known) => known,
-            None => {
-                let Some(sig) = self.loader.assembly(assembly).type_specs.get(&token.row()).cloned() else { return true };
-                let Some(want) = self.frame_argument_of_sig(&sig) else { return true };
-                if !crate::loader::mentions_generic_parameter(&sig) {
-                    self.tested_constructions.insert(site, want);
-                }
-                want
-            }
-        };
-        told == want || self.is_told_as(h, want)
+        if let Some(&known) = self.tested_constructions.get(&site) {
+            return Some(known);
+        }
+        let sig = self.loader.assembly(assembly).type_specs.get(&token.row())?.clone();
+        let want = self.frame_argument_of_sig(&sig).filter(|t| !self.is_unbound(*t))?;
+        if !crate::loader::mentions_generic_parameter(&sig) {
+            self.tested_constructions.insert(site, want);
+        }
+        Some(want)
+    }
+
+    /// Whether the object is a `want`, a construction, where that can be told:
+    /// a class with metadata says of what its interfaces and its base are, and
+    /// an array what it holds. `None` for the framework's own objects, which
+    /// may not know their type arguments.
+    fn known_to_be(&mut self, h: Handle, actual: TypeId, want: TypeId) -> Option<bool> {
+        let registry = &self.loader.registry;
+        let wanted = registry.ty(want);
+        let &of = wanted.generic_args.first()?;
+        let own = registry.ty(actual);
+        if own.assembly != AssemblyId(0) {
+            let erased = own.generic_param_count > 0 && own.generic_args.is_empty();
+            return if erased { None } else { Some(self.loader.reflect_assignable(want, actual)) };
+        }
+        if own.is_struct_or_primitive() && own.generic_param_count == 0 && own.namespace == "System" || own.kind == TypeKind::String {
+            return Some(self.loader.reflect_assignable(want, actual));
+        }
+        let shape = self.heap.with::<ClrArray, _>(h, |a| {
+            (a.element_type, matches!(a.storage, crate::ArrayStorage::Values(_)), a.dimensions.len())
+        });
+        let (element, erased, rank) = shape?;
+        // A native that knows no better makes an `object[]`.
+        if erased && element == self.loader.core().object {
+            return None;
+        }
+        let list = rank <= 1 && matches!(wanted.name.as_str(), "IList`1" | "ICollection`1" | "IEnumerable`1" | "IReadOnlyList`1" | "IReadOnlyCollection`1");
+        Some(list && (registry.same_type(element, of) || self.loader.is_element_compatible(element, of)))
+    }
+
+    /// Whether the object is a `want`, as `is` answers.
+    pub fn is_a(&mut self, h: Handle, want: TypeId) -> bool {
+        let Some(actual) = self.live_type_of(h) else { return false };
+        match self.known_to_be(h, actual, want) {
+            Some(known) => known,
+            None => self.is_instance(h, actual, want) && self.is_told_as(h, want),
+        }
     }
 
     /// Whether what an object says it was made as allows it to be a `want`,
@@ -1199,32 +1342,16 @@ impl Interpreter {
             return true;
         }
         let Some(shown) = self.exact_type_of(h).filter(|t| *t != want) else { return true };
-        if let Some(&known) = self.told_answers.get(&(shown, want)) {
-            return known;
-        }
-        let answer = self.construction_fits(shown, want);
-        self.told_answers.insert((shown, want), answer);
-        answer
+        self.loader.registry.framework_definition(want).is_none() || self.loader.reflect_assignable(want, shown)
     }
 
-    fn construction_fits(&mut self, shown: TypeId, want: TypeId) -> bool {
-        let registry = &self.loader.registry;
-        let Some(definition) = registry.framework_definition(want) else { return true };
-        let had = if registry.ty(shown).generic_definition == Some(definition) {
-            Some(shown)
-        } else {
-            self.loader.reflect_interfaces(shown).into_iter().find(|t| self.loader.registry.ty(*t).generic_definition == Some(definition))
-        };
-        let Some(had) = had else { return true };
-        let registry = &self.loader.registry;
-        let covariant = matches!(
-            registry.ty(definition).name.as_str(),
-            "IEnumerable`1" | "IEnumerator`1" | "IReadOnlyCollection`1" | "IReadOnlyList`1" | "IGrouping`2"
-        );
-        registry.ty(had).generic_args.iter().zip(&registry.ty(want).generic_args).all(|(&have, &want)| {
-            registry.same_type(have, want)
-                || covariant && !registry.ty(have).kind.is_value_like() && registry.is_assignable_to(have, want)
-        })
+    /// Whether a type parameter nobody filled in stands in it.
+    fn is_unbound(&self, ty: TypeId) -> bool {
+        if !ty.is_valid() || self.loader.parameter_owner(ty).is_some() {
+            return true;
+        }
+        let ty = self.loader.registry.ty(ty);
+        ty.element_type.is_some_and(|t| self.is_unbound(t)) || ty.generic_args.iter().any(|t| self.is_unbound(*t))
     }
 
     /// Whether the object `h`, of runtime type `actual`, is a `target`.
@@ -1384,6 +1511,7 @@ impl Interpreter {
         out.clear();
         for arg in &args {
             match self.frame_type_of_sig(arg) {
+                Some(t) if self.loader.is_open_tuple(t) => out.push(self.frame_argument_of_sig(arg).unwrap_or(t)),
                 Some(t) => out.push(t),
                 None => {
                     self.recycle_type_args(out);
@@ -1401,12 +1529,10 @@ impl Interpreter {
     /// references — so a struct stored into it read back as null. The real
     /// arguments exist only now, in the frame.
     fn frame_construction(&mut self, token: Token) -> Option<TypeId> {
-        if token.table() != Some(TableId::MemberRef) {
-            return None;
-        }
+        let row = self.member_row(token)?;
         let assembly = self.frame_ref().assembly;
         let loaded = self.loader.assembly(assembly);
-        let class = *loaded.member_ref_open_class.get(&token.row())?;
+        let class = *loaded.member_ref_open_class.get(&row)?;
         let sig = loaded.type_specs.get(&class.row())?.clone();
         let constructed = self.frame_type_of_sig(&sig)?;
         // Framework generics are erased by design; only a program's own
@@ -1490,15 +1616,19 @@ impl Interpreter {
 
     /// The closed construction a member reference names, if it names one.
     fn constructed_owner(&self, token: Token) -> Option<TypeId> {
-        if token.table() != Some(TableId::MemberRef) {
-            return None;
-        }
+        let row = self.member_row(token)?;
         let assembly = self.frame_ref().assembly;
-        self.loader
-            .assembly(assembly)
-            .member_ref_owner
-            .get(&token.row())
-            .copied()
+        self.loader.assembly(assembly).member_ref_owner.get(&row).copied()
+    }
+
+    /// The `MemberRef` row that names the method's class: the token's own, or
+    /// of a `MethodSpec` the one it instantiates.
+    fn member_row(&self, token: Token) -> Option<u32> {
+        match token.table()? {
+            TableId::MemberRef => Some(token.row()),
+            TableId::MethodSpec => self.loader.assembly(self.frame_ref().assembly).method_spec_refs.get(&token.row()).copied(),
+            _ => None,
+        }
     }
 
     /// The type a `!!N` or `!N` token stands for in the frame currently
@@ -1703,7 +1833,7 @@ impl Interpreter {
         let arg_count = site.params.len() + usize::from(site.has_this);
 
         let pointer = self.pop()?;
-        let Value::FnPtr(method) = pointer else {
+        let Value::FnPtr(method, of) = pointer else {
             // A function pointer here names a *method*, not an address, which
             // is what makes `calli` possible at all without a code map. The
             // cost is that it does not survive being stored somewhere shaped
@@ -1733,6 +1863,8 @@ impl Interpreter {
         }
         args.reverse();
 
+        let construction = of.is_valid().then_some(of);
+        self.site_construction = construction;
         match self.enter(method, args)? {
             Entered::Native(value) => {
                 if let Some(v) = value {
@@ -1740,7 +1872,12 @@ impl Interpreter {
                 }
                 Ok(StepOutcome::Continue)
             }
-            Entered::Frame => Ok(StepOutcome::Continue),
+            Entered::Frame => {
+                if construction.is_some() {
+                    self.frame().construction = construction;
+                }
+                Ok(StepOutcome::Continue)
+            }
         }
     }
 
@@ -1903,6 +2040,7 @@ impl Interpreter {
         let info = self.loader.registry.method(declared);
         let arg_count = info.arg_count();
         let has_this = info.signature.has_this;
+        let returns_void = info.returns_void();
 
         // the arguments are the top `arg_count` values, first argument deepest:
         // moved over in one copy, already in order
@@ -1960,6 +2098,23 @@ impl Interpreter {
                 }
             }
         }
+        // Memory a pointer stands at is a place like another, typed by who
+        // is called: `p->Move(1)` changes it.
+        if has_this {
+            if let Some(p) = args.first().and_then(pointed).filter(|p| !p.is_null()) {
+                let of = match constrained {
+                    Some(ct) => self.image_type(ct)?,
+                    None => self.loader.registry.method(declared).declaring_type,
+                };
+                let ty = self.loader.registry.ty(of);
+                if ty.kind.is_value_like() && ty.primitive.is_none() && ty.kind != TypeKind::Enum && self.image_size(of).is_some() {
+                    args[0] = Value::Ref(raw_place(p));
+                } else if constrained.is_some() && ty.kind.is_value_like() && self.image_size(of).is_some() {
+                    let v = self.load_image(p, of)?;
+                    args[0] = Value::Obj(self.box_value(of, v));
+                }
+            }
+        }
         if let (Some(ct), true) = (constrained, has_this) {
             let mut type_id = self.resolve_type(ct)?;
             let value_like = self.loader.registry.ty(type_id).kind.is_value_like();
@@ -1967,7 +2122,8 @@ impl Interpreter {
             // with what its value does, or what an absent one does.
             if self.loader.registry.ty(type_id).is_named("System", "Nullable`1") {
                 if let Some(Value::Ref(r)) = args.first().cloned() {
-                    let held = match self.load_indirect(r)? {
+                    let held = if let ByRef::Bytes { .. } = r { let t = self.image_type(ct)?; self.load_as(r, t)? } else { self.load_indirect(r)? };
+                    let held = match held {
                         Value::Struct(s) if s.fields.first().is_some_and(|f| f.is_truthy()) => s.fields.get(1).cloned(),
                         _ => None,
                     };
@@ -1990,9 +2146,11 @@ impl Interpreter {
                     }
                 }
             }
-            if let Some(first) = args.first_mut() {
+            if let Some(first) = args.first() {
                 if let Value::Ref(r) = first.clone() {
-                    let inner = self.load_indirect(r.clone())?;
+                    let of = if let ByRef::Bytes { .. } = r { self.image_type(ct)? } else { type_id };
+                    let inner = self.load_as(r.clone(), of)?;
+                    let Some(first) = args.first_mut() else { return Err(ExecutionError::null_reference()) };
                     *first = if value_like {
                         Value::Obj(self.box_value(type_id, inner))
                     } else {
@@ -2092,11 +2250,14 @@ impl Interpreter {
                 }
                 Ok(StepOutcome::Continue)
             }
-            Entered::Native(Some(v)) => {
+            // A constructor makes its object for `newobj`. Called, it has set
+            // the variable it was given (`ldloca d; call DateTime::.ctor`),
+            // and what it answers would lie on the stack under the next `dup`.
+            Entered::Native(Some(v)) if !returns_void => {
                 self.push(v);
                 Ok(StepOutcome::Continue)
             }
-            Entered::Native(None) => Ok(StepOutcome::Continue),
+            Entered::Native(_) => Ok(StepOutcome::Continue),
         }
     }
 
@@ -2160,6 +2321,7 @@ impl Interpreter {
         actual_type: TypeId,
         name: &str,
         sig: &rustclr_metadata::MethodSig,
+        from: AssemblyId,
     ) -> Option<MethodId> {
         let receiver = self.loader.registry.ty(actual_type).full_name();
         for candidate in [
@@ -2172,6 +2334,7 @@ impl Interpreter {
                     name,
                     sig.clone(),
                     candidate,
+                    from,
                 ));
             }
         }
@@ -2231,7 +2394,7 @@ impl Interpreter {
         receiver: Handle,
         declared: MethodId,
     ) -> ExecResult<MethodId> {
-        let actual_type = match self.type_of(receiver) {
+        let actual_type = match self.live_type_of(receiver) {
             Some(t) => t,
             None => return Ok(declared),
         };
@@ -2255,7 +2418,7 @@ impl Interpreter {
         if self.loader.registry.ty(declaring).kind != TypeKind::Interface {
             return None;
         }
-        let actual = self.type_of(receiver)?;
+        let actual = self.live_type_of(receiver)?;
         let m = self.loader.explicit_implementation_for(actual, declared, call_site_args)?;
         Some(self.most_derived(actual, m))
     }
@@ -2277,7 +2440,8 @@ impl Interpreter {
         {
             return None;
         }
-        let actual = self.type_of(receiver)?;
+        let actual = self.live_type_of(receiver)?;
+        let info = self.loader.registry.method(declared);
         let name = info.name.clone();
         let arity = info.signature.params.len();
         let candidates = match self.overload_candidates.get(&(declared, actual)) {
@@ -2375,7 +2539,7 @@ impl Interpreter {
         declared: MethodId,
     ) -> ExecResult<MethodId> {
         let info = self.loader.registry.method(declared);
-        let declaring = info.declaring_type;
+        let (declaring, from) = (info.declaring_type, info.assembly);
 
         // Interface dispatch: the declared slot is meaningless on the target,
         // so match by name and shape across the receiver's hierarchy.
@@ -2395,9 +2559,8 @@ impl Interpreter {
             // implementation: `IEmbedder.EmbedAsync(IReadOnlyList<string>)`
             // names its parameter with that assembly's tokens, so the
             // structural comparison above cannot see the match.
-            let declared_in = info.assembly;
-            if let Some(from) = self.loader.assembly_opt(declared_in) {
-                if let Some(m) = self.loader.find_method_on_type_from(actual_type, &name, &sig, from) {
+            if let Some(place) = self.loader.assembly_opt(from) {
+                if let Some(m) = self.loader.find_method_on_type_from(actual_type, &name, &sig, place) {
                     return Ok(self.most_derived(actual_type, m));
                 }
             }
@@ -2421,10 +2584,10 @@ impl Interpreter {
                 if self.loader.registry.ty(owner).is_named("System", "Object") {
                     break;
                 }
-                if let Some(m) = self.native_override(owner, &explicit, &sig) {
+                if let Some(m) = self.native_override(owner, &explicit, &sig, from) {
                     return Ok(m);
                 }
-                if let Some(m) = self.native_override(owner, &name, &sig) {
+                if let Some(m) = self.native_override(owner, &name, &sig, from) {
                     return Ok(m);
                 }
             }
@@ -2485,7 +2648,7 @@ impl Interpreter {
                 // `MemberInfo::get_Name` — and answering it with the base's
                 // implementation would read a type id as a method id.
                 if actual_type != declaring {
-                    if let Some(m) = self.native_override(actual_type, &name, &sig) {
+                    if let Some(m) = self.native_override(actual_type, &name, &sig, from) {
                         return Ok(m);
                     }
                 }
@@ -2573,8 +2736,8 @@ impl Interpreter {
 
         // Delegates are constructed by the runtime from (target, method).
         if kind == TypeKind::Delegate {
-            let method = match args.get(1) {
-                Some(Value::FnPtr(m)) => *m,
+            let (method, of) = match args.get(1) {
+                Some(Value::FnPtr(m, of)) => (*m, *of),
                 _ => {
                     return Err(ExecutionError::InvalidProgram(
                         "delegate constructor expects a method pointer".into(),
@@ -2586,7 +2749,7 @@ impl Interpreter {
             let h = self.alloc_counted(type_id, ClrDelegate {
                 type_id,
                 shown,
-                targets: vec![DelegateTarget { receiver, method }],
+                targets: vec![DelegateTarget { receiver, method, construction: of.is_valid().then_some(of) }],
             });
             self.push(Value::Obj(h));
             return Ok(StepOutcome::Continue);
@@ -2775,7 +2938,13 @@ impl Interpreter {
             // In place when the slot is reachable and already holds the
             // struct with room for the field; otherwise read-modify-write
             // below (which also builds the struct from a collapsed zero).
-            let declaring = self.loader.registry.field(field).declaring_type;
+            let info = self.loader.registry.field(field);
+            let declaring = info.declaring_type;
+            if info.offset.is_some() {
+                if let Some((to, of)) = self.union_member(r, field) {
+                    return self.store_as(to, of, value);
+                }
+            }
             let mut value = Some(value);
             if let Some(slot) = self.field_slot(declaring, field) {
                 self.slot_mut(r, &mut |v| {
@@ -2959,28 +3128,23 @@ impl Interpreter {
         let (width, signed) = Self::access_width(op).unwrap_or((element, true));
 
         // Reading exactly one element of a typed array — what `fixed` over an
-        // `int[]` does — reads the value, not its bytes. The array holds typed
-        // values here rather than a byte image, so there is nothing else it
-        // could honestly mean.
-        if element == width {
+        // `int[]` does — reads the value.
+        if element == width && p.offset % element as i64 == 0 {
             let index = (p.offset / element as i64) as usize;
-            if p.offset % element as i64 != 0 {
-                return Err(unaligned(p.offset, element));
-            }
-            return self
+            let v = self
                 .heap
                 .with::<ClrArray, _>(buffer, |a| a.storage.get(index))
                 .flatten()
-                .ok_or_else(|| past_the_end("read"));
+                .ok_or_else(|| past_the_end("read"))?;
+            // The bits of a `double` read as a `long`, and back.
+            return Ok(match (v, op) {
+                (Value::I32(n), Op::LdindR4) => Value::F(f32::from_bits(n as u32) as f64),
+                (Value::I64(n), Op::LdindR8) => Value::F(f64::from_bits(n as u64)),
+                (v, _) => v,
+            });
         }
 
-        // Otherwise the buffer must be bytes — `stackalloc` memory — and the
-        // value is assembled from `width` of them, little-endian.
-        if element != 1 {
-            return Err(ExecutionError::Unsupported(format!(
-                "a {width}-byte read through a pointer into {element}-byte elements"
-            )));
-        }
+        // Otherwise the value is assembled from `width` bytes, little-endian.
         let bytes = self.read_bytes(p, width)?;
         let mut raw = 0u64;
         for (n, b) in bytes.iter().enumerate() {
@@ -3008,14 +3172,19 @@ impl Interpreter {
         let (buffer, element) = self.pointer_buffer(p)?;
         let (width, _) = Self::access_width(op).unwrap_or((element, true));
 
-        if element == width {
-            if p.offset % element as i64 != 0 {
-                return Err(unaligned(p.offset, element));
-            }
+        if element == width && p.offset % element as i64 == 0 {
             let index = (p.offset / element as i64) as usize;
             let stored = self
                 .heap
                 .with_mut::<ClrArray, _>(buffer, |a| {
+                    let floats = matches!(a.storage, crate::ArrayStorage::F32(_) | crate::ArrayStorage::F64(_));
+                    let value = match (&value, op) {
+                        (Value::F(f), Op::StindR4) if !floats => Value::I32((*f as f32).to_bits() as i32),
+                        (Value::F(f), Op::StindR8) if !floats => Value::I64(f.to_bits() as i64),
+                        (Value::I32(n), Op::StindI4) if floats => Value::F(f32::from_bits(*n as u32) as f64),
+                        (Value::I64(n), Op::StindI8) if floats => Value::F(f64::from_bits(*n as u64)),
+                        (v, _) => v.clone(),
+                    };
                     if index < a.storage.len() {
                         a.storage.set(index, &value);
                         true
@@ -3027,91 +3196,97 @@ impl Interpreter {
             return if stored { Ok(()) } else { Err(past_the_end("write")) };
         }
 
-        if element != 1 {
-            return Err(ExecutionError::Unsupported(format!(
-                "a {width}-byte write through a pointer into {element}-byte elements"
-            )));
-        }
         let raw = match (width, op) {
             (4, Op::StindR4) => (value.as_f64().unwrap_or(0.0) as f32).to_bits() as u64,
             (8, Op::StindR8) => value.as_f64().unwrap_or(0.0).to_bits(),
             _ => value.as_i64().unwrap_or(0) as u64,
         };
-        for n in 0..width {
-            self.store_byte(p.offset_by(n as i64), (raw >> (8 * n)) as u8)?;
-        }
-        Ok(())
+        self.store_bytes(p, &raw.to_le_bytes()[..width])
     }
 
-    /// Writes one byte of a byte buffer.
-    fn store_byte(&mut self, p: RawPtr, byte: u8) -> ExecResult<()> {
-        let index = p.offset as usize;
-        let stored = self
-            .heap
-            .with_mut::<ClrArray, _>(p.buffer, |a| {
-                if index < a.storage.len() {
-                    a.storage.set(index, &Value::I32(byte as i32));
-                    true
-                } else {
-                    false
-                }
-            })
-            .unwrap_or(false);
-        if stored {
-            Ok(())
-        } else {
-            Err(past_the_end("write"))
+    /// Writes bytes into whatever a pointer points into.
+    fn store_bytes(&mut self, p: RawPtr, bytes: &[u8]) -> ExecResult<()> {
+        let (buffer, _) = self.pointer_buffer(p)?;
+        match self.heap.with_mut::<ClrArray, _>(buffer, |a| a.storage.write_raw(p.offset as usize, bytes)) {
+            Some(true) => Ok(()),
+            _ => Err(past_the_end("write")),
+        }
+    }
+
+    /// The bytes a managed pointer into an array stands at; any other pointer
+    /// as it is.
+    pub fn as_raw_pointer(&self, v: &Value) -> Option<RawPtr> {
+        match v {
+            Value::Ptr(p) => Some(*p),
+            Value::NativeInt(n) | Value::I64(n) => RawPtr::from_number(*n),
+            Value::Ref(ByRef::ArrayElement { array, index }) => {
+                let width = self.heap.with::<ClrArray, _>(*array, |a| a.storage.element_width()).flatten()?;
+                Some(RawPtr { buffer: *array, offset: (*index as usize * width) as i64 })
+            }
+            _ => None,
         }
     }
 
     /// `cpblk`: copy `count` bytes from one pointer to another.
     ///
-    /// Both sides must be byte buffers. Copying between arrays of wider
-    /// elements would mean reinterpreting their bytes, and this runtime holds
-    /// them as typed values rather than a byte image, so there is nothing to
-    /// reinterpret — it refuses instead of producing something plausible.
+    /// Arrays of numbers have the bytes little-endian memory would hold; what
+    /// holds references has none, and is refused.
     pub(super) fn copy_block(&mut self, to: Value, from: Value, count: usize) -> ExecResult<()> {
-        let (Value::Ptr(to), Value::Ptr(from)) = (to, from) else {
+        if count == 0 {
+            return Ok(());
+        }
+        if let (Value::Ref(_), _) | (_, Value::Ref(_)) = (&to, &from) {
+            let bytes = match (self.as_raw_pointer(&from), &from) {
+                (Some(p), _) => self.read_bytes(p, count)?,
+                (_, Value::Ref(r)) => self.place_bytes(r, count)?,
+                _ => return Err(ExecutionError::null_reference()),
+            };
+            return match (self.as_raw_pointer(&to), &to) {
+                (Some(p), _) => self.store_bytes(p, &bytes),
+                (_, Value::Ref(r)) => self.set_place_bytes(r, &bytes),
+                _ => Err(ExecutionError::null_reference()),
+            };
+        }
+        let (Some(to), Some(from)) = (self.as_raw_pointer(&to), self.as_raw_pointer(&from)) else {
             return Err(ExecutionError::Unsupported(
-                "`cpblk` between anything other than two raw pointers".into(),
+                "`cpblk` between anything other than pointers into arrays of numbers".into(),
             ));
         };
         let bytes = self.read_bytes(from, count)?;
-        for (n, byte) in bytes.into_iter().enumerate() {
-            self.store_byte(to.offset_by(n as i64), byte)?;
-        }
-        Ok(())
+        self.store_bytes(to, &bytes)
     }
 
-    /// `initblk`: set `count` bytes to `fill`.
+    /// `initblk`: write one byte over and over.
     pub(super) fn fill_block(&mut self, to: Value, fill: u8, count: usize) -> ExecResult<()> {
-        let Value::Ptr(to) = to else {
+        if count == 0 {
+            return Ok(());
+        }
+        if let (None, Value::Ref(r)) = (self.as_raw_pointer(&to), &to) {
+            return self.set_place_bytes(r, &vec![fill; count]);
+        }
+        let Some(to) = self.as_raw_pointer(&to) else {
             return Err(ExecutionError::Unsupported(
-                "`initblk` on anything other than a raw pointer".into(),
+                "`initblk` on anything other than a pointer into an array of numbers".into(),
             ));
         };
-        for n in 0..count {
-            self.store_byte(to.offset_by(n as i64), fill)?;
-        }
-        Ok(())
+        self.store_bytes(to, &vec![fill; count])
     }
 
     fn read_bytes(&mut self, from: RawPtr, count: usize) -> ExecResult<Vec<u8>> {
-        let mut out = Vec::with_capacity(count);
-        for n in 0..count {
-            let v = self.load_through_pointer(from.offset_by(n as i64), Op::LdindU1)?;
-            out.push(v.as_i32().unwrap_or(0) as u8);
+        let (buffer, _) = self.pointer_buffer(from)?;
+        let mut out = vec![0; count];
+        match self.heap.with::<ClrArray, _>(buffer, |a| a.storage.read_raw(from.offset as usize, &mut out)) {
+            Some(true) => Ok(out),
+            _ => Err(past_the_end("read")),
         }
-        Ok(out)
     }
 
     // -- indirect access -----------------------------------------------------------
 
     /// Runs `f` on the slot `r` names, in place, when it is directly
     /// reachable: a local or argument of a live frame, a field of an object,
-    /// the value in a box, or a field of a struct in one of those. Returns
-    /// whether `f` ran. Array elements and statics are not reachable this way
-    /// (typed array storage holds no `Value`s).
+    /// the value in a box, a struct in an array, or a field of a struct in one
+    /// of those. Returns whether `f` ran.
     pub(super) fn slot_mut(&mut self, r: &ByRef, f: &mut dyn FnMut(&mut Value)) -> bool {
         match r {
             ByRef::Local { frame, index } => match self.frames.iter_mut().rev().find(|x| x.id == *frame).and_then(|x| x.locals.get_mut(*index as usize)) {
@@ -3139,6 +3314,15 @@ impl Interpreter {
                     }
                 });
                 reached && ran
+            }
+            // Structs in an array; numbers are not kept as `Value`s.
+            ByRef::ArrayElement { array, index } => {
+                let at = *index as usize;
+                let here = self.heap.with_mut::<ClrArray, _>(*array, |a| match &mut a.storage {
+                    ArrayStorage::Values(v) => v.get_mut(at).map(|v| f(v)),
+                    _ => None,
+                });
+                here.flatten().is_some()
             }
             _ => false,
         }
@@ -3179,7 +3363,40 @@ impl Interpreter {
                     other => return Err(self.type_error("load through a struct field pointer", &other)),
                 }
             }
+            ByRef::Bytes { base, offset: 0 } => self.load_indirect(*base)?,
+            ByRef::Bytes { .. } => return Err(untyped()),
         })
+    }
+
+    /// `ldind` through a pointer to bytes of a variable.
+    fn load_bytes_of(&mut self, r: &ByRef, op: Op) -> ExecResult<Value> {
+        let ByRef::Bytes { base, offset } = r else { return self.load_indirect(r.clone()) };
+        let width = Self::access_width(op).map(|w| w.0).filter(|_| op != Op::LdindRef);
+        // A reference, or a pointer, has no bytes; it is there or not.
+        let Some(width) = width.filter(|_| *offset != 0 || self.has_image(base)) else { return self.load_indirect(r.clone()) };
+        let mut raw = [0; 8];
+        raw[..width].copy_from_slice(&self.place_bytes(r, width)?);
+        let n = u64::from_le_bytes(raw);
+        Ok(match op {
+            Op::LdindR4 => Value::F(f32::from_bits(n as u32) as f64),
+            Op::LdindR8 => Value::F(f64::from_bits(n)),
+            Op::LdindI => Value::NativeInt(n as i64),
+            Op::LdindI8 => Value::I64(n as i64),
+            _ => Value::I32(n as i32),
+        })
+    }
+
+    /// `stind` through one.
+    fn store_bytes_of(&mut self, r: ByRef, value: Value, op: Op) -> ExecResult<()> {
+        let ByRef::Bytes { base, offset } = &r else { return self.store_indirect(r, value) };
+        let width = Self::access_width(op).map(|w| w.0).filter(|_| op != Op::StindRef);
+        let Some(width) = width.filter(|_| *offset != 0 || self.has_image(base)) else { return self.store_indirect(r, value) };
+        let n = match (&value, op) {
+            (Value::F(f), Op::StindR4) => (*f as f32).to_bits() as u64,
+            (Value::F(f), _) => f.to_bits(),
+            (v, _) => v.as_i64().unwrap_or(0) as u64,
+        };
+        self.set_place_bytes(&r, &n.to_le_bytes()[..width])
     }
 
     pub(super) fn store_indirect(&mut self, r: ByRef, value: Value) -> ExecResult<()> {
@@ -3221,6 +3438,11 @@ impl Interpreter {
                 }
             }
             ByRef::StructField { base, slot } => {
+                // In place where the struct can be reached.
+                let mut value = Some(value);
+                let r = ByRef::StructField { base, slot };
+                self.slot_mut(&r, &mut |f| *f = value.take().unwrap_or(Value::Null));
+                let (Some(value), ByRef::StructField { base, .. }) = (value, r) else { return Ok(()) };
                 // Value types are copied, not aliased: read the container,
                 // write the field, write the container back through the same
                 // pointer. The base always resolves to the live slot, so the
@@ -3240,6 +3462,8 @@ impl Interpreter {
                 }
                 return self.store_indirect(*base, container);
             }
+            ByRef::Bytes { base, offset: 0 } => return self.store_indirect(*base, value),
+            ByRef::Bytes { .. } => return Err(untyped()),
             ByRef::ArrayElement { array, index } => {
                 let ok = self
                     .heap.with_mut::<ClrArray, _>(array, |a| a.storage.set(index as usize, &value))
@@ -3359,7 +3583,7 @@ impl Interpreter {
                 // value, so a boxed `bool` came out as an `Int32` (Avalonia's
                 // `BindingValue<T>.GetValueOrDefault<object>`).
                 if any && !self.loader.registry.ty(target).kind.is_value_like() {
-                    let actual = self.type_of(h).unwrap_or(TypeId::INVALID);
+                    let actual = self.live_type_of(h).unwrap_or(TypeId::INVALID);
                     if self.is_instance(h, actual, target) {
                         return Ok(Value::Obj(h));
                     }
@@ -3409,7 +3633,7 @@ impl Interpreter {
                 }
                 if any {
                     // `unbox.any` on a reference type is a cast.
-                    let actual = self.type_of(h).unwrap_or(TypeId::INVALID);
+                    let actual = self.live_type_of(h).unwrap_or(TypeId::INVALID);
                     if self.is_instance(h, actual, target) {
                         return Ok(Value::Obj(h));
                     }
@@ -3487,11 +3711,9 @@ impl Interpreter {
                 let fields = ty.generic_args.iter().map(|t| self.zero_of(*t)).collect();
                 return Value::Struct(crate::value::StructRef::new(StructValue { type_id, fields }));
             }
-            Value::Struct(crate::value::StructRef::new(StructValue {
-                type_id,
-                // A struct field of a struct is itself a zeroed struct, not
-                // a placeholder: `default(RoundedRect).Rect.X` reads through it.
-                fields: fields
+            // A struct field of a struct is itself a zeroed struct, not
+            // a placeholder: `default(RoundedRect).Rect.X` reads through it.
+            let mut fields: Vec<Value> = fields
                     .iter()
                     .map(|f| match self.loader.registry.field(*f).signature.unwrap_modifiers() {
                         TypeSig::ValueType(_) | TypeSig::GenericInst { .. } => self.loader.zero_of_field(*f, 1),
@@ -3500,8 +3722,11 @@ impl Interpreter {
                         }
                         sig => self.default_value_for(sig),
                     })
-                    .collect(),
-            }))
+                    .collect();
+            if let Some(n) = ty.inline_length {
+                fields = vec![fields[0].clone(); n as usize];
+            }
+            Value::Struct(crate::value::StructRef::new(StructValue { type_id, fields }))
         }
     }
 
@@ -3511,12 +3736,12 @@ impl Interpreter {
         if let Some(p) = ty.primitive {
             return p.size();
         }
-        if let Some(size) = ty.explicit_size {
-            return size as usize;
-        }
         if ty.kind.is_value_like() {
             if let Some(size) = self.image_size(type_id) {
                 return size;
+            }
+            if let Some(size) = ty.explicit_size {
+                return size as usize;
             }
             return self
                 .instance_fields(type_id)
@@ -3537,11 +3762,27 @@ impl Interpreter {
     }
 }
 
-/// A pointer whose offset does not land on an element boundary.
-fn unaligned(offset: i64, width: usize) -> ExecutionError {
-    ExecutionError::Unsupported(alloc::format!(
-        "an unaligned pointer: byte {offset} into {width}-byte elements"
-    ))
+/// The pointer `v` is, which may have been a number in memory.
+fn pointed(v: &Value) -> Option<RawPtr> {
+    match v {
+        Value::Ptr(p) => Some(*p),
+        Value::NativeInt(n) | Value::I64(n) => RawPtr::from_number(*n),
+        _ => None,
+    }
+}
+
+/// The memory at `p`, as a place.
+fn raw_place(p: RawPtr) -> ByRef {
+    ByRef::Bytes { base: Box::new(ByRef::ArrayElement { array: p.buffer, index: 0 }), offset: p.offset as i32 }
+}
+
+fn unlaid() -> ExecutionError {
+    ExecutionError::Unsupported("a field through a pointer to a struct of unknown layout".into())
+}
+
+/// Bytes in the middle of a variable, asked for without saying as what.
+fn untyped() -> ExecutionError {
+    ExecutionError::Unsupported("a pointer into the middle of a variable, used as a reference".into())
 }
 
 fn past_the_end(what: &str) -> ExecutionError {

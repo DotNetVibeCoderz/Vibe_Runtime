@@ -122,7 +122,7 @@ namespace System.Collections.Specialized
 namespace System.Collections.ObjectModel
 {
     /// <summary>A list whose every change goes through four methods a subclass can override.</summary>
-    public class Collection<T> : IList<T>, IReadOnlyList<T>
+    public class Collection<T> : IList<T>, IReadOnlyList<T>, IList
     {
         private readonly IList<T> items;
 
@@ -186,6 +186,42 @@ namespace System.Collections.ObjectModel
 
         public IEnumerator<T> GetEnumerator() => items.GetEnumerator();
         IEnumerator IEnumerable.GetEnumerator() => items.GetEnumerator();
+
+        bool IList.IsReadOnly => items.IsReadOnly;
+        bool IList.IsFixedSize => items is IList list ? list.IsFixedSize : items.IsReadOnly;
+        bool ICollection.IsSynchronized => false;
+        object ICollection.SyncRoot => items is ICollection list ? list.SyncRoot : this;
+        object IList.this[int index] { get => items[index]; set => this[index] = Typed(value, nameof(value)); }
+
+        int IList.Add(object value)
+        {
+            Add(Typed(value, nameof(value)));
+            return Count - 1;
+        }
+
+        bool IList.Contains(object value) => Fits(value) && Contains((T)value);
+        int IList.IndexOf(object value) => Fits(value) ? IndexOf((T)value) : -1;
+        void IList.Insert(int index, object value) => Insert(index, Typed(value, nameof(value)));
+
+        void IList.Remove(object value)
+        {
+            if (Fits(value)) Remove((T)value);
+        }
+
+        void ICollection.CopyTo(Array array, int index)
+        {
+            if (array == null) throw new ArgumentNullException(nameof(array));
+            for (var i = 0; i < items.Count; i++) array.SetValue(items[i], index + i);
+        }
+
+        private static bool Fits(object value) => value is T || value == null && default(T) == null;
+
+        private static T Typed(object value, string name)
+        {
+            if (value == null && default(T) != null) throw new ArgumentNullException(name);
+            if (!Fits(value)) throw new ArgumentException($"The value \"{value}\" is not of type \"{typeof(T)}\" and cannot be used in this generic collection.", name);
+            return (T)value;
+        }
 
         protected virtual void ClearItems() => items.Clear();
         protected virtual void InsertItem(int index, T item) => items.Insert(index, item);

@@ -66,8 +66,22 @@ namespace System
         public static bool operator ==(ArraySegment<T> a, ArraySegment<T> b) => a.Equals(b);
         public static bool operator !=(ArraySegment<T> a, ArraySegment<T> b) => !a.Equals(b);
 
-        public IEnumerator<T> GetEnumerator() { for (int i = 0; i < _count; i++) yield return _array[_offset + i]; }
-        IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+        public Enumerator GetEnumerator() => new Enumerator(this);
+        IEnumerator<T> IEnumerable<T>.GetEnumerator() => new Enumerator(this);
+        IEnumerator IEnumerable.GetEnumerator() => new Enumerator(this);
+
+        public struct Enumerator : IEnumerator<T>
+        {
+            readonly T[] _array;
+            readonly int _start, _end;
+            int _at;
+            internal Enumerator(ArraySegment<T> of) { _array = of._array; _start = of._offset; _end = of._offset + of._count; _at = _start - 1; }
+            public bool MoveNext() { if (_at < _end) _at++; return _at < _end; }
+            public readonly T Current => _at < _start ? throw new InvalidOperationException("Enumeration has not started. Call MoveNext.") : _at >= _end ? throw new InvalidOperationException("Enumeration already finished.") : _array[_at];
+            readonly object IEnumerator.Current => Current;
+            void IEnumerator.Reset() { _at = _start - 1; }
+            public readonly void Dispose() { }
+        }
 
         int IList<T>.IndexOf(T item)
         {

@@ -79,8 +79,18 @@ fn member(i: &mut Interpreter, owner: &str, line: &str, args: &[TypeId], out: &m
         params.push(FrameworkParameter { name: called.trim_start_matches('*').into(), ty, is_params: called.starts_with('*'), default: default.and_then(constant) });
     }
     let void = i.loader.core().void;
-    let make = |i: &Interpreter, name: String, spelled: &[&str], params: Vec<FrameworkParameter>, returns: TypeId, property: Option<String>| {
-        let key = binding(i, owner, &name, spelled)?;
+    let make = |i: &mut Interpreter, name: String, spelled: &[&str], params: Vec<FrameworkParameter>, returns: TypeId, property: Option<String>| {
+        let key = match binding(i, owner, &name, spelled) {
+            Some(key) => key,
+            None => {
+                // Written in C#, then.
+                let open = i.loader.registry.find_type_by_name(owner)?;
+                let own: Vec<TypeId> = (0..generic.len() as u32).map(|n| i.loader.method_parameter_of(MethodId::INVALID, n)).collect();
+                let types: Vec<TypeId> = params.iter().map(|p| p.ty).collect();
+                i.loader.stand_in_for(open, &name, instance, &types, Some(returns), args, &own)?;
+                format!("{owner}::{name}/{}", spelled.len())
+            }
+        };
         Some(FrameworkMember { name, params, returns, instance, generic: generic.clone(), key, property })
     };
     if name == "new" {
@@ -103,6 +113,34 @@ fn member(i: &mut Interpreter, owner: &str, line: &str, args: &[TypeId], out: &m
         params.push(FrameworkParameter { name: "value".into(), ty: returns, is_params: false, default: None });
         out.extend(make(i, format!("set_{property}"), &spelled, params, void, Some(property.into())));
     }
+}
+
+/// The rows of the table nothing here answers for, each after its type. For
+/// `examples/missing_members.rs`.
+#[doc(hidden)]
+pub fn missing(i: &mut Interpreter) -> (usize, Vec<(&'static str, &'static str)>) {
+    let (mut owner, mut args, mut there, mut count, mut out) = ("", Vec::new(), false, 0, Vec::new());
+    for line in TABLE.lines() {
+        if let Some(name) = line.strip_prefix('@') {
+            owner = name.trim_end();
+            let open = i.loader.type_or_offer(owner).ok().flatten();
+            let parameters = open.map_or(0, |t| i.loader.registry.ty(t).generic_param_count);
+            args = open.map(|t| (0..parameters).map(|n| i.loader.type_parameter_of(t, n)).collect()).unwrap_or_default();
+            // One written in C# whole has its members, and an interface has
+            // its implementers'.
+            there = open.is_none_or(|t| !i.loader.registry.ty(t).methods.is_empty() || i.loader.registry.ty(t).kind == rustclr_core::TypeKind::Interface);
+            continue;
+        }
+        count += 1;
+        let mut found = Vec::new();
+        if !there {
+            member(i, owner, line, &args, &mut found);
+            if found.len() < if line.trim_start_matches('+').starts_with(".w") { 2 } else { 1 } {
+                out.push((owner, line));
+            }
+        }
+    }
+    (count, out)
 }
 
 /// A default value the way metadata keeps one: its element type and its bytes.

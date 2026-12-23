@@ -73,7 +73,7 @@ pub(crate) fn call(interp: &mut Interpreter, delegate: &Value, args: &[Value]) -
             call_args.push(Value::Obj(target.receiver));
         }
         call_args.extend_from_slice(args);
-        result = interp.invoke(target.method, call_args)?.unwrap_or(Value::Null);
+        result = interp.invoke_in_construction(target.method, call_args, target.construction)?.unwrap_or(Value::Null);
     }
     Ok(result)
 }

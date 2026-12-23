@@ -87,7 +87,10 @@ use rustclr_metadata::{Image, TableId};
 /// Raised to 1,060,000 for everything unmodified NuGet packages and the C#
 /// compiler ask for (expression trees, `dynamic`, reflection over interfaces,
 /// the coders, sorted collections, ...). Still nothing between 376 KiB and 3 MiB.
-pub const FULL_BCL_BYTES: usize = 1_060_000;
+/// Raised to 1,300,000 (measured 1,268,986) for `dynamic`, lazy LINQ and the
+/// types and members .NET's own XML, JSON and data libraries lean on. Still
+/// nothing in between.
+pub const FULL_BCL_BYTES: usize = 1_300_000;
 
 /// Peak allocation with only the bindings a console program needs.
 ///
@@ -125,7 +128,9 @@ pub const FULL_BCL_BYTES: usize = 1_060_000;
 /// (ESP32, Meadow F7) stay on this tier.
 /// Raised to 292,000 (measured 291,311): `Dictionary` and `HashSet` keep their
 /// comparer. The 288 KiB boards (294,912 bytes) stay on this tier.
-pub const MINIMAL_BCL_BYTES: usize = 292_000;
+/// Raised to 292,400 (measured 292,016): the interpreter gained the byte
+/// layouts of structs and the library offers, empty here but for their headers.
+pub const MINIMAL_BCL_BYTES: usize = 292_400;
 
 /// What a board's memory budget allows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

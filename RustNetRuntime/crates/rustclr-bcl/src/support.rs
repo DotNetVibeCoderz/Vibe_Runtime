@@ -99,7 +99,7 @@ pub fn display(interp: &mut Interpreter, v: &Value) -> String {
         Value::I64(i) => i.to_string(),
         Value::NativeInt(i) => i.to_string(),
         Value::F(f) => crate::culture::plain(format_double(*f)),
-        Value::FnPtr(_) => "System.IntPtr".into(),
+        Value::FnPtr(..) => "System.IntPtr".into(),
         // .NET renders a pointer as its address. There is no address here, so
         // the offset stands in: it is what distinguishes two pointers into the
         // same buffer, which is the only comparison a program can make.
@@ -141,9 +141,21 @@ pub fn display(interp: &mut Interpreter, v: &Value) -> String {
                     }
                 }
             }
+            if let Some(text) = own_text(interp, type_id, v) {
+                return text;
+            }
             interp.loader.registry.ty(type_id).full_name()
         }
         Value::Obj(h) => display_handle(interp, *h),
+    }
+}
+
+/// What the C# of a framework type says of a value: `1..^2`.
+fn own_text(interp: &mut Interpreter, ty: rustclr_core::TypeId, v: &Value) -> Option<String> {
+    let method = interp.loader.own_override(ty, "ToString")?;
+    match interp.invoke(method, vec![v.clone()]) {
+        Ok(Some(Value::Obj(text))) => interp.string_value(text),
+        _ => None,
     }
 }
 
@@ -206,6 +218,7 @@ fn display_handle(interp: &mut Interpreter, h: Handle) -> String {
         match interp.loader.registry.ty(type_id).full_name().as_str() {
             "System.DateTime" => return crate::datetime::text(interp, inner.as_i64().unwrap_or(0), ""),
             "System.TimeSpan" => return crate::format::format_timespan(inner.as_i64().unwrap_or(0), ""),
+            #[cfg(not(managed_core))]
             "System.DateTimeOffset" => return crate::extras::format_datetimeoffset(interp, inner.as_i64().unwrap_or(0), ""),
             // A char and a bool share the int32 slot; the box says which.
             // Half a surrogate pair has no Rust `char`, so it shows as U+FFFD.
@@ -213,9 +226,14 @@ fn display_handle(interp: &mut Interpreter, h: Handle) -> String {
                 return char::from_u32(inner.as_i32().unwrap_or(0) as u32).unwrap_or('\u{fffd}').to_string();
             }
             "System.Boolean" => return if inner.is_truthy() { "True".into() } else { "False".into() },
+            // Kept as a double, whose own digits are more than it has.
+            "System.Single" => return crate::culture::plain(format_single(inner.as_f64().unwrap_or(0.0) as f32)),
             "System.UInt32" => return (inner.as_i32().unwrap_or(0) as u32).to_string(),
             "System.UInt64" => return (inner.as_i64().unwrap_or(0) as u64).to_string(),
             _ => {}
+        }
+        if let Some(text) = own_text(interp, type_id, &inner) {
+            return text;
         }
         return display(interp, &inner);
     }
@@ -270,6 +288,9 @@ fn display_handle(interp: &mut Interpreter, h: Handle) -> String {
                     return s;
                 }
             }
+        }
+        if let Some(text) = own_text(interp, type_id, &Value::Obj(h)) {
+            return text;
         }
         let exact = interp.exact_type_of(h).unwrap_or(type_id);
         return crate::reflection::type_text(interp, exact);
@@ -558,4 +579,26 @@ pub fn fill_byte_array(interp: &mut Interpreter, target: Handle, bytes: &[u8]) -
             n
         })
         .unwrap_or(0)
+}
+
+/// A spin lock: works with and without threads, with and without std.
+pub(crate) struct Locked<T> {
+    busy: core::sync::atomic::AtomicBool,
+    value: core::cell::UnsafeCell<T>,
+}
+unsafe impl<T: Send> Sync for Locked<T> {}
+
+impl<T> Locked<T> {
+    pub(crate) const fn new(v: T) -> Self {
+        Locked { busy: core::sync::atomic::AtomicBool::new(false), value: core::cell::UnsafeCell::new(v) }
+    }
+    pub(crate) fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        while self.busy.compare_exchange(false, true, core::sync::atomic::Ordering::Acquire, core::sync::atomic::Ordering::Relaxed).is_err() {
+            core::hint::spin_loop();
+        }
+        // SAFETY: the flag gives this closure exclusive access.
+        let r = f(unsafe { &mut *self.value.get() });
+        self.busy.store(false, core::sync::atomic::Ordering::Release);
+        r
+    }
 }

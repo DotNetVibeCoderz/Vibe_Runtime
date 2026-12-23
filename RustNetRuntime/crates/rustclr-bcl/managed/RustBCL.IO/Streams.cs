@@ -82,14 +82,14 @@ namespace System.IO
         {
             byte[] tmp = new byte[buffer.Length];
             int n = Read(tmp, 0, tmp.Length);
-            for (int i = 0; i < n; i++) buffer[i] = tmp[i];
+            if ((uint)n > (uint)buffer.Length) throw new IOException("Stream was too long.");
+            new ReadOnlySpan<byte>(tmp, 0, n).CopyTo(buffer);
             return n;
         }
 
         public virtual void Write(ReadOnlySpan<byte> buffer)
         {
-            byte[] tmp = new byte[buffer.Length];
-            for (int i = 0; i < tmp.Length; i++) tmp[i] = buffer[i];
+            byte[] tmp = buffer.ToArray();
             Write(tmp, 0, tmp.Length);
         }
 
@@ -118,13 +118,16 @@ namespace System.IO
             }
         }
 
-        public int ReadAtLeast(byte[] buffer, int minimumBytes, bool throwOnEndOfStream = true)
+        public void ReadExactly(Span<byte> buffer) => ReadAtLeast(buffer, buffer.Length, true);
+
+        public int ReadAtLeast(Span<byte> buffer, int minimumBytes, bool throwOnEndOfStream = true)
         {
+            AtLeast(minimumBytes, buffer.Length);
             int total = 0;
             while (total < minimumBytes)
             {
-                int n = Read(buffer, total, buffer.Length - total);
-                if (n <= 0)
+                int n = Read(buffer.Slice(total));
+                if (n == 0)
                 {
                     if (throwOnEndOfStream) throw IoErrors.EndOfStream();
                     break;
@@ -133,6 +136,66 @@ namespace System.IO
             }
             return total;
         }
+
+        static void AtLeast(int minimumBytes, int length)
+        {
+            if (minimumBytes < 0) throw new ArgumentOutOfRangeException("minimumBytes", "Non-negative number required.");
+            if (length < minimumBytes) throw new ArgumentOutOfRangeException("minimumBytes", "Must not be greater than the length of the buffer.");
+        }
+
+        public ValueTask ReadExactlyAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken = default)
+        {
+            IoErrors.CheckRange(buffer, offset, count);
+            return ReadExactlyAsync(new Memory<byte>(buffer, offset, count), cancellationToken);
+        }
+
+        public async ValueTask ReadExactlyAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) => await ReadAtLeastAsync(buffer, buffer.Length, true, cancellationToken);
+
+        public async ValueTask<int> ReadAtLeastAsync(Memory<byte> buffer, int minimumBytes, bool throwOnEndOfStream = true, CancellationToken cancellationToken = default)
+        {
+            AtLeast(minimumBytes, buffer.Length);
+            int total = 0;
+            while (total < minimumBytes)
+            {
+                int n = await ReadAsync(buffer.Slice(total), cancellationToken);
+                if (n == 0)
+                {
+                    if (throwOnEndOfStream) throw IoErrors.EndOfStream();
+                    break;
+                }
+                total += n;
+            }
+            return total;
+        }
+
+        // The pair of calls tasks took the place of: over the same reads.
+        static Task Told(Task task, AsyncCallback callback)
+        {
+            if (callback != null) task.ContinueWith(t => callback(t));
+            return task;
+        }
+
+        static Task Asked(IAsyncResult asyncResult)
+        {
+            if (asyncResult == null) throw new ArgumentNullException("asyncResult");
+            return asyncResult as Task ?? throw new ArgumentException("Either the IAsyncResult object did not come from the corresponding async method on this type, or the End method was called multiple times with the same IAsyncResult.");
+        }
+
+        public virtual IAsyncResult BeginRead(byte[] buffer, int offset, int count, AsyncCallback callback, object state)
+            => Told(Task.Factory.StartNew(_ => Read(buffer, offset, count), state), callback);
+
+        public virtual int EndRead(IAsyncResult asyncResult) => ((Task<int>)Asked(asyncResult)).GetAwaiter().GetResult();
+
+        public virtual IAsyncResult BeginWrite(byte[] buffer, int offset, int count, AsyncCallback callback, object state)
+            => Told(Task.Factory.StartNew(_ => Write(buffer, offset, count), state), callback);
+
+        public virtual void EndWrite(IAsyncResult asyncResult) => Asked(asyncResult).GetAwaiter().GetResult();
+
+        [Obsolete("CreateWaitHandle has been deprecated. Use the ManualResetEvent(false) constructor instead.")]
+        protected virtual WaitHandle CreateWaitHandle() => new ManualResetEvent(false);
+
+        [Obsolete("Do not call or override this method.")]
+        protected virtual void ObjectInvariant() { }
 
         public void CopyTo(Stream destination) => CopyTo(destination, 81920);
 
@@ -174,7 +237,7 @@ namespace System.IO
         {
             byte[] bytes = new byte[buffer.Length];
             int n = await ReadAsync(bytes, 0, bytes.Length, cancellationToken);
-            for (int i = 0; i < n; i++) buffer.Span[i] = bytes[i];
+            new ReadOnlySpan<byte>(bytes, 0, n).CopyTo(buffer.Span);
             return n;
         }
 
@@ -319,7 +382,7 @@ namespace System.IO
                 if (_expandable && value != _capacity)
                 {
                     byte[] fresh = new byte[value];
-                    for (int i = 0; i < _length; i++) fresh[i] = _buffer[i];
+                    Array.Copy(_buffer, 0, fresh, 0, _length);
                     _buffer = fresh;
                     _capacity = value;
                 }
@@ -373,7 +436,7 @@ namespace System.IO
         {
             int count = _length - _origin;
             byte[] copy = new byte[count];
-            for (int i = 0; i < count; i++) copy[i] = _buffer[_origin + i];
+            Array.Copy(_buffer, _origin, copy, 0, count);
             return copy;
         }
 
@@ -384,7 +447,7 @@ namespace System.IO
             int n = _length - _position;
             if (n > count) n = count;
             if (n <= 0) return 0;
-            for (int i = 0; i < n; i++) buffer[offset + i] = _buffer[_position + i];
+            Array.Copy(_buffer, _position, buffer, offset, n);
             _position += n;
             return n;
         }
@@ -447,8 +510,26 @@ namespace System.IO
                 }
                 _length = end;
             }
-            for (int i = 0; i < count; i++) _buffer[_position + i] = buffer[offset + i];
+            Array.Copy(buffer, offset, _buffer, _position, count);
             _position = end;
+        }
+
+        // A class of the program's own may have changed the one over arrays.
+        public override int Read(Span<byte> buffer)
+        {
+            if (GetType() != typeof(MemoryStream)) return base.Read(buffer);
+            EnsureOpen();
+            int n = Math.Min(_length - _position, buffer.Length);
+            if (n <= 0) return 0;
+            new ReadOnlySpan<byte>(_buffer, _position, n).CopyTo(buffer);
+            _position += n;
+            return n;
+        }
+
+        public virtual bool TryGetBuffer(out ArraySegment<byte> buffer)
+        {
+            buffer = _exposable ? new ArraySegment<byte>(_buffer, _origin, _length - _origin) : default;
+            return _exposable;
         }
 
         public override void WriteByte(byte value)

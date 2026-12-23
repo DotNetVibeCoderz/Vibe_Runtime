@@ -443,7 +443,7 @@ namespace System.Reflection.Emit
         [MethodImpl(MethodImplOptions.InternalCall)]
         internal static extern int Bind(object builder, Type type, int kind, int index);
         [MethodImpl(MethodImplOptions.InternalCall)]
-        internal static extern int Define(MethodInfo self, string name, Type? returnType, Type[]? parameterTypes, byte[] il, int ilLength, Type[] locals, int maxStack, bool initLocals, object[] tokens, int tokenCount, int[] clauses, int clauseCount, Type? owner);
+        internal static extern int Define(MethodInfo self, string name, Type? returnType, Type[]? parameterTypes, byte[] il, int ilLength, Type[] locals, int maxStack, bool initLocals, object[] tokens, int tokenCount, int[] clauses, int clauseCount, Type? owner, int declared);
     }
 
     public class ILGenerator
@@ -748,6 +748,7 @@ namespace System.Reflection.Emit
         private readonly Type? _owner;
         private ILGenerator? _il;
         private int _id = -1;
+        private bool _ready;
         private bool _initLocals = true;
 
         public DynamicMethod(string name, Type? returnType, Type[]? parameterTypes) : this(name, returnType, parameterTypes, (Type?)null) { }
@@ -772,15 +773,26 @@ namespace System.Reflection.Emit
         public ILGenerator GetILGenerator(int streamSize) => GetILGenerator();
         public bool InitLocals { get => _initLocals; set => _initLocals = value; }
 
-        // Called by the runtime (and by CreateDelegate/Invoke): bakes the IL
-        // into a method the first time, and returns its id ever after.
+        // Called by the runtime: names the method, which has no body yet. Two
+        // of them may call each other.
         internal int __Id()
         {
-            if (_id >= 0) return _id;
+            if (_id < 0) _id = EmitPal.Define(this, _name, _returnType, _parameterTypes, Array.Empty<byte>(), 0, Type.EmptyTypes, 8, _initLocals, Array.Empty<object>(), 0, Array.Empty<int>(), 0, _owner, -1);
+            return _id;
+        }
+
+        // Called by who runs it, or makes a delegate of it: gives it the IL as
+        // it is now, and the dynamic methods it calls theirs.
+        internal int __Ready()
+        {
+            if (_ready) return _id;
             var il = GetILGenerator();
             il.Bake();
-            _id = EmitPal.Define(this, _name, _returnType, _parameterTypes, il.Bytes, il.Length, il.LocalTypes, il.MaxStack, _initLocals, il.Tokens, il.TokenCount, il.Clauses, il.ClauseCount, _owner);
-            return _id;
+            int id = __Id();
+            EmitPal.Define(this, _name, _returnType, _parameterTypes, il.Bytes, il.Length, il.LocalTypes, il.MaxStack, _initLocals, il.Tokens, il.TokenCount, il.Clauses, il.ClauseCount, _owner, id);
+            _ready = true;
+            for (int k = 0; k < il.TokenCount; k++) (il.Tokens[k] as DynamicMethod)?.__Ready();
+            return id;
         }
 
         public override string Name => _name;
@@ -796,18 +808,19 @@ namespace System.Reflection.Emit
         public override ICustomAttributeProvider ReturnTypeCustomAttributes => throw new NotSupportedException();
         public override MethodInfo GetBaseDefinition() => this;
         public override MethodImplAttributes GetMethodImplementationFlags() => MethodImplAttributes.IL | MethodImplAttributes.NoInlining;
-        public override ParameterInfo[] GetParameters() => throw new NotSupportedException("DynamicMethod.GetParameters is not supported on RustCLR");
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        public override extern ParameterInfo[] GetParameters();
         public override object[] GetCustomAttributes(bool inherit) => new object[0];
         public override object[] GetCustomAttributes(Type attributeType, bool inherit) => new object[0];
         public override bool IsDefined(Type attributeType, bool inherit) => false;
         public override string ToString() => _returnType.Name + " " + _name;
         public ParameterBuilder? DefineParameter(int position, ParameterAttributes attributes, string? parameterName) => null;
 
-        public override Delegate CreateDelegate(Type delegateType) { __Id(); return base.CreateDelegate(delegateType); }
-        public override Delegate CreateDelegate(Type delegateType, object? target) { __Id(); return base.CreateDelegate(delegateType, target); }
+        public override Delegate CreateDelegate(Type delegateType) { __Ready(); return base.CreateDelegate(delegateType); }
+        public override Delegate CreateDelegate(Type delegateType, object? target) { __Ready(); return base.CreateDelegate(delegateType, target); }
         public override object? Invoke(object? obj, BindingFlags invokeAttr, Binder? binder, object?[]? parameters, CultureInfo? culture)
         {
-            __Id();
+            __Ready();
             return base.Invoke(obj, parameters);
         }
     }

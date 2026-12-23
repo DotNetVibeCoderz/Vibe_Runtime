@@ -29,6 +29,9 @@ namespace System.Net
             _scope = scopeid;
         }
 
+        public IPAddress(ReadOnlySpan<byte> address) : this(address.ToArray(), 0) { }
+        public IPAddress(ReadOnlySpan<byte> address, long scopeid) : this(address.ToArray(), scopeid) { }
+
         /// <summary>An IPv4 address from its value in network byte order read as little-endian (what .NET does).</summary>
         public IPAddress(long newAddress)
         {
@@ -47,6 +50,13 @@ namespace System.Net
                 return _bytes[10] == 0xFF && _bytes[11] == 0xFF;
             }
         }
+        // What .NET's own code asks an address of its library for.
+        internal uint PrivateAddress => (uint)(_bytes[0] | _bytes[1] << 8 | _bytes[2] << 16 | _bytes[3] << 24);
+        internal uint PrivateIPv4Address => PrivateAddress;
+        public bool IsIPv6Multicast => _bytes.Length == 16 && _bytes[0] == 0xFF;
+        public bool IsIPv6SiteLocal => _bytes.Length == 16 && _bytes[0] == 0xFE && (_bytes[1] & 0xC0) == 0xC0;
+        public bool IsIPv6Teredo => _bytes.Length == 16 && _bytes[0] == 0x20 && _bytes[1] == 0x01 && _bytes[2] == 0 && _bytes[3] == 0;
+        public bool IsIPv6UniqueLocal => _bytes.Length == 16 && (_bytes[0] & 0xFE) == 0xFC;
         public bool IsIPv6LinkLocal => _bytes.Length == 16 && _bytes[0] == 0xFE && (_bytes[1] & 0xC0) == 0x80;
 
         [Obsolete]

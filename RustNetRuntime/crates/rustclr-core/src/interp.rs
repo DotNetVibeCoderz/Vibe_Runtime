@@ -259,14 +259,6 @@ impl core::ops::Deref for CodeRef {
 }
 
 impl Frame {
-    fn current_offset(&self) -> u32 {
-        self.code
-            .instructions
-            .get(self.pc)
-            .map(|i| i.offset)
-            .unwrap_or_else(|| self.code.instructions.last().map_or(0, |i| i.next_offset()))
-    }
-
     /// Offset of the instruction that is currently executing (pc has already
     /// been advanced past it).
     pub(crate) fn executing_offset(&self) -> u32 {
@@ -544,6 +536,10 @@ pub struct Interpreter {
     /// reading the object's type at all. That read was a second trip through
     /// the heap's lock for every `ldfld` and `stfld` in the program.
     field_slots: crate::rowmap::RowMap<usize>,
+    /// Byte images of the runtime's own structs, by type name.
+    native_images: Vec<(&'static str, rawimage::NativeImage)>,
+    /// How the structs whose bytes were asked for are laid out.
+    layouts: core::cell::RefCell<HashMap<TypeId, Arc<rawimage::Layout>>>,
     /// How a thread this program starts gets its console.
     ///
     /// `None` means real stdio, which is right for `rustnet run` and wrong for
@@ -658,10 +654,8 @@ pub struct Interpreter {
     /// What a constructor reference of a framework generic makes, by assembly
     /// and row, where every frame means the same by it.
     made_constructions: HashMap<(u32, u32), TypeId>,
-    /// The same for the types casts name, and whether an object told to be
-    /// the first type is the second.
+    /// The same for the types casts name.
     tested_constructions: HashMap<(u32, u32), TypeId>,
-    told_answers: HashMap<(TypeId, TypeId), bool>,
     /// Overrides of virtual generic methods, instantiated per call-site
     /// type arguments. See `resolve_virtual_target`.
     ///
@@ -691,6 +685,9 @@ pub struct Interpreter {
     process: crate::process::Process,
     /// The class constructors this thread is running.
     constructing: Vec<TypeId>,
+    /// The calls in progress when a member nobody has was asked for: the
+    /// error is no exception and brings no trace of its own.
+    pub missing_trace: Vec<String>,
     /// The threads that run `Task.Run` and `Parallel.*`, started on first use.
     ///
     /// Lazily, because building it copies the loader once per core, and a
@@ -723,6 +720,8 @@ pub struct Interpreter {
     /// `new Span<int>(ptr, 4)` spells `int` out in its `TypeSpec`. Set for the
     /// duration of one native call, like `current_native`.
     current_native_type_args: Vec<TypeId>,
+    /// The task whose body this thread runs, and whether it refuses children.
+    pub running_task: (Handle, bool),
     /// The type arguments of the running native's method where the frame that
     /// calls it knows more than the instantiation does. See
     /// [`Self::method_arguments`].
@@ -802,12 +801,13 @@ impl Interpreter {
             trivial_ctors: crate::rowmap::RowMap::new(),
             made_constructions: HashMap::new(),
             tested_constructions: HashMap::new(),
-            told_answers: HashMap::new(),
 
             dispatch_cache: HashMap::new(),
             overload_candidates: HashMap::new(),
             field_defaults: crate::rowmap::RowMap::new(),
             field_slots: crate::rowmap::RowMap::new(),
+            native_images: Vec::new(),
+            layouts: core::cell::RefCell::new(HashMap::new()),
             dispatching: Vec::new(),
             native_roots: Vec::new(),
             native_depth: 0,
@@ -838,6 +838,7 @@ impl Interpreter {
             monitors: crate::monitor::Monitors::default(),
             process: Default::default(),
             constructing: Vec::new(),
+            missing_trace: Vec::new(),
             #[cfg(feature = "threads")]
             pool: None,
             #[cfg(feature = "threads")]
@@ -852,6 +853,7 @@ impl Interpreter {
             next_thread_id: 0,
             loaded_size: 0,
             current_native_type_args: Vec::new(),
+            running_task: (Handle::NULL, false),
             native_method_args: None,
             open_method_args: None,
             pending_type_args: Vec::new(),
@@ -866,6 +868,25 @@ impl Interpreter {
         self.natives.insert(key.into(), f);
         // A binding added later can satisfy a method an earlier lookup missed.
         self.native_cache.clear();
+    }
+
+    /// Registers a native for every overload with this many parameters, less
+    /// those C# was written for: `IndexOfAny/2` is a span and another span,
+    /// but not a span and a `SearchValues`.
+    pub fn register_loose(&mut self, key: impl Into<String>, f: NativeFn) {
+        let key = key.into();
+        self.loader.loose_natives.insert(key.clone(), ());
+        self.register_native(key, f);
+    }
+
+    /// The native bound to `method`, if any.
+    fn bound_native(&mut self, method: MethodId) -> Option<NativeFn> {
+        let keys = self.loader.native_keys(method);
+        let (key, f) = keys.into_iter().find_map(|key| self.natives.get(&key).copied().map(|f| (key, f)))?;
+        if self.loader.loose_natives.contains_key(&key) && self.loader.stand_in(method).is_some() {
+            return None;
+        }
+        Some(f)
     }
 
     /// Registers an intrinsic: a native used *instead of* the IL body of the
@@ -1094,6 +1115,10 @@ impl Interpreter {
                             inner = self.instance_fields(d);
                         }
                     }
+                    if self.loader.registry.ty(t).inline_length.is_some() {
+                        defaults.push(self.zero_of(t));
+                        continue;
+                    }
                     let values: Vec<Value> = inner.iter().map(|f| self.loader.zero_of_field(*f, 1)).collect();
                     defaults.push(Value::Struct(crate::value::StructRef::new(crate::value::StructValue { type_id: t, fields: values })));
                     continue;
@@ -1314,6 +1339,16 @@ impl Interpreter {
         }
     }
 
+    /// [`Self::type_of`], where what comes next looks the type up. An object
+    /// can be here before the news of its type: another thread made both.
+    pub fn live_type_of(&mut self, handle: Handle) -> Option<TypeId> {
+        let ty = self.type_of(handle)?;
+        if ty.is_valid() && ty.index() >= self.loader.registry.type_count() {
+            self.loader.catch_up();
+        }
+        Some(ty)
+    }
+
     pub fn type_of(&self, handle: Handle) -> Option<TypeId> {
         // `with_any` keeps the borrow inside the lock; see `SharedHeap`.
         self.heap.with_any(handle, |obj| {
@@ -1368,7 +1403,7 @@ impl Interpreter {
     /// [`Self::type_of`] as the program sees it: a list is a `List<int>`
     /// when it was made as one.
     pub fn exact_type_of(&mut self, handle: Handle) -> Option<TypeId> {
-        let own = self.type_of(handle)?;
+        let own = self.live_type_of(handle)?;
         let Some(told) = self.told_type_of(handle) else { return Some(own) };
         let registry = &self.loader.registry;
         let made = registry.ty(told);
@@ -1523,6 +1558,7 @@ impl Interpreter {
             frame.exceptions(&mut out);
         }
         out.extend(self.dispatching.iter().copied());
+        out.extend(Some(self.running_task.0).filter(|h| !h.is_null()));
         for v in &self.native_roots {
             v.trace_handles(&mut out);
         }
@@ -1783,13 +1819,15 @@ impl Interpreter {
         self.task_pool().schedule(delay, job);
     }
 
-    /// Announces this thread blocked until the guard drops, holding no roots.
+    /// Announces this thread blocked until the guard drops.
     ///
     /// For a pool worker waiting for work: it is between jobs, so its frames
-    /// are empty and there is nothing for a collection to keep.
+    /// are empty and there is next to nothing for a collection to keep.
     #[cfg(feature = "threads")]
     pub fn blocked_now(&self) -> rustclr_gc::safepoint::Blocked {
-        self.mutators.blocked()
+        // What it does keep between two jobs: the cells the next struct is made
+        // in, which would otherwise be swept while it sleeps and used after.
+        self.mutators.blocked_with(self.struct_cells.clone())
     }
 
     /// Keeps a runtime failure that happened where nothing could return it —
@@ -2040,6 +2078,7 @@ impl Interpreter {
         if let Some(Some(c)) = self.code_cache.get(method.index()) {
             return Ok(c.clone());
         }
+        self.loader.bind_before_running(method)?;
         let info = self.loader.registry.method(method);
         let MethodKind::Il(body) = &info.kind else {
             return Err(ExecutionError::MissingImplementation(format!(
@@ -2177,6 +2216,9 @@ impl Interpreter {
 
     /// Runs a method to completion and returns its result.
     pub fn invoke(&mut self, method: MethodId, args: Vec<Value>) -> ExecResult<Option<Value>> {
+        // What a native calls (a delegate, a continuation) may come from
+        // another thread, and be of a type or an instantiation made there.
+        self.loader.catch_up();
         let base = self.frames.len();
         // Mark the floor for this invocation. A method returning *to* the floor
         // is returning to this call, not to the managed frame underneath it —
@@ -2334,13 +2376,16 @@ impl Interpreter {
                 ByRef::Field { object, .. } | ByRef::Boxed { object } => (false, object.to_bits(), 0),
                 ByRef::ArrayElement { array, index } => (true, array.to_bits(), *index as u64),
                 ByRef::Static { slot, .. } => (false, u64::MAX, *slot as u64),
-                ByRef::StructField { base, .. } => variable(base),
+                ByRef::StructField { base, .. } | ByRef::Bytes { base, .. } => variable(base),
             }
         }
         let mut seen = Vec::new();
         let mut out = args.to_vec();
         for value in &mut out {
             let Value::Ref(r) = value else { continue };
+            if let ByRef::Bytes { .. } = r {
+                return None;
+            }
             if let ByRef::ArrayElement { array, .. } = r {
                 // Compiled code addresses a primitive element where it is.
                 let flat = self.heap.with::<ClrArray, _>(*array, |a| a.storage.element_width().is_some());
@@ -2679,7 +2724,9 @@ impl Interpreter {
             _ if kind.is_value_like() => Receiver::Pointer,
             _ => Receiver::Exactly(declaring),
         };
-        self.loader.native_keys(method).iter().find(|key| self.natives.contains_key(*key))?;
+        if !self.loader.native_keys(method).iter().any(|key| self.natives.contains_key(key)) {
+            self.loader.stand_in(method)?;
+        }
         self.ensure_cctor(declaring).ok()?;
         let type_args = self.call_site_type_arguments(token);
         Some(NativeSite { method, type_args, receiver, index })
@@ -2756,7 +2803,7 @@ impl Interpreter {
         } else {
             args[0] = Value::Obj(target.receiver);
         }
-        Ok(self.invoke(target.method, args))
+        Ok(self.invoke_in_construction(target.method, args, target.construction))
     }
 
     /// The target of a delegate that has one.
@@ -2800,7 +2847,8 @@ impl Interpreter {
     }
 
     fn call_non_il(&mut self, method: MethodId, args: &[Value]) -> ExecResult<Option<Value>> {
-        let mut result = self.run_non_il(method, args);
+        let bytes = args.iter().any(|a| matches!(a, Value::Ref(ByRef::Bytes { .. })));
+        let mut result = if bytes { self.run_on_bytes(method, args) } else { self.run_non_il(method, args) };
         if let Err(error) = &mut result {
             // A null receiver is the caller's fault, and a delegate is no
             // method of its own.
@@ -2810,6 +2858,57 @@ impl Interpreter {
                 self.raised_inside(method, error);
             }
         }
+        result
+    }
+
+    /// A native call some argument of which is a pointer to bytes of a
+    /// variable: a native reads and writes a variable of its parameter's type,
+    /// so it is given one, and what it leaves there goes back.
+    #[cold]
+    #[inline(never)]
+    fn run_on_bytes(&mut self, method: MethodId, args: &[Value]) -> ExecResult<Option<Value>> {
+        let info = self.loader.registry.method(method);
+        let (owner, signature, assembly) = (info.declaring_type, info.signature.clone(), info.assembly);
+        let ty = self.loader.registry.ty(owner);
+        // Those that are about references themselves know what one is.
+        if matches!(ty.name.as_str(), "Unsafe" | "MemoryMarshal" | "Span`1" | "ReadOnlySpan`1") {
+            return self.run_non_il(method, args);
+        }
+        let this = signature.has_this as usize;
+        let mut given = args.to_vec();
+        let mut lent = Vec::new();
+        let mark = self.native_roots.len();
+        for (n, arg) in args.iter().enumerate() {
+            let Value::Ref(r @ ByRef::Bytes { .. }) = arg else { continue };
+            let t = match n.checked_sub(this).and_then(|p| signature.params.get(p)).map(|p| p.unwrap_modifiers()) {
+                None if n < this => Some(owner),
+                Some(TypeSig::ByRef(of)) => match of.unwrap_modifiers() {
+                    TypeSig::MVar(k) => self.pending_type_args.get(*k as usize).copied(),
+                    TypeSig::Var(_) => None,
+                    of => self.loader.assembly_opt(assembly).and_then(|a| self.loader.resolve_type_sig(a, of)),
+                },
+                _ => None,
+            };
+            let Some(t) = t else { continue };
+            given[n] = match self.settled(r.clone(), t) {
+                ByRef::Bytes { .. } => {
+                    let v = self.load_as(r.clone(), t)?;
+                    let object = self.box_value(t, v.clone());
+                    self.native_roots.push(Value::Obj(object));
+                    lent.push((r.clone(), t, object, v));
+                    Value::Ref(ByRef::Boxed { object })
+                }
+                whole => Value::Ref(whole),
+            };
+        }
+        let result = self.run_non_il(method, &given);
+        for (r, t, object, before) in lent {
+            let after = self.heap.with::<ClrBox, _>(object, |b| b.value.clone());
+            if let Some(after) = after.filter(|v| *v != before) {
+                self.store_as(r, t, after)?;
+            }
+        }
+        self.native_roots.truncate(mark);
         result
     }
 
@@ -2827,11 +2926,7 @@ impl Interpreter {
                 let cached = match self.native_cache.get(slot).copied().flatten() {
                     Some(found) => found,
                     None => {
-                        let found = self
-                            .loader
-                            .native_keys(method)
-                            .into_iter()
-                            .find_map(|key| self.natives.get(&key).copied());
+                        let found = self.bound_native(method);
                         if slot >= self.native_cache.len() {
                             self.native_cache.resize(slot + 1, None);
                         }
@@ -2891,7 +2986,15 @@ impl Interpreter {
                 if let Some(v) = self.try_runtime_intrinsic(method, args)? {
                     return Ok(v);
                 }
-                Err(ExecutionError::MissingImplementation(self.loader.registry.method(method).qualified_name.clone()))
+                if let Some(stand_in) = self.loader.stand_in(method) {
+                    return self.call_stand_in(method, stand_in, args);
+                }
+                // An interface member the receiver's type has in C# only.
+                let on = args.first().and_then(|v| v.as_handle()).and_then(|h| self.live_type_of(h));
+                if let Some(stand_in) = on.and_then(|on| self.loader.stand_in_on(on, method)) {
+                    return self.invoke(stand_in, args.to_vec());
+                }
+                Err(self.missing(method, args))
             }
             MethodKind::PInvoke { library, entry_point, .. } => {
                 let key = format!("pinvoke:{library}!{entry_point}");
@@ -2916,6 +3019,51 @@ impl Interpreter {
         }
     }
 
+    /// Runs the C# written for a framework member. See [`Loader::stand_in`].
+    fn call_stand_in(&mut self, method: MethodId, stand_in: MethodId, args: &[Value]) -> ExecResult<Option<Value>> {
+        let info = self.loader.registry.method(method);
+        let (has_this, declaring) = (info.signature.has_this, info.declaring_type);
+        let value = has_this && self.loader.registry.ty(declaring).kind.is_value_like();
+        let constructs = value && info.name == ".ctor";
+        let mut of = core::mem::take(&mut self.pending_type_args);
+        let own = self
+            .open_method_args
+            .take()
+            .filter(|(m, _)| *m == method)
+            .map(|(_, exact)| exact)
+            .or_else(|| self.loader.native_arguments.get(&method).cloned())
+            .unwrap_or_else(|| self.loader.registry.method(method).generic_args.clone());
+        let wanted = self.loader.registry.method(stand_in).signature.generic_param_count as usize;
+        if wanted > 0 {
+            let class = wanted.saturating_sub(own.len());
+            if of.len() != class {
+                of.clear();
+                let told = args.first().and_then(|v| v.as_handle()).filter(|h| has_this && !h.is_null()).and_then(|h| self.exact_type_of(h));
+                of.extend_from_slice(&self.loader.registry.ty(told.unwrap_or(declaring)).generic_args);
+                of.resize(class, self.loader.core().object);
+            }
+            of.extend_from_slice(&own);
+        }
+        let target = if wanted == 0 { stand_in } else { self.loader.instantiate_method(stand_in, &of) };
+        self.recycle_type_args(of);
+
+        let mut given = self.frame_vec();
+        given.extend_from_slice(if constructs { &args[1..] } else { args });
+        if value && !constructs {
+            // The receiver comes by reference; most of these want the value.
+            let by_ref = matches!(self.loader.registry.method(stand_in).signature.params.first(), Some(rustclr_metadata::TypeSig::ByRef(_)));
+            if let (false, Some(Value::Ref(r))) = (by_ref, given.first().cloned()) {
+                given[0] = self.load_indirect(r)?;
+            }
+        }
+        let made = self.invoke(target, given)?;
+        if let (true, Some(value), Some(Value::Ref(r))) = (constructs, &made, args.first()) {
+            self.store_through(r.clone(), value.clone())?;
+            return Ok(None);
+        }
+        Ok(made)
+    }
+
     /// Handles members the runtime implements structurally.
     fn try_runtime_intrinsic(
         &mut self,
@@ -2935,7 +3083,7 @@ impl Interpreter {
                     call_args.push(Value::Obj(target.receiver));
                 }
                 call_args.extend_from_slice(&args[1..]);
-                return Ok(Some(self.invoke(target.method, call_args)?));
+                return Ok(Some(self.invoke_in_construction(target.method, call_args, target.construction)?));
             }
             let targets = self
                 .heap
@@ -2959,7 +3107,7 @@ impl Interpreter {
                 }
                 call_args.extend_from_slice(&args[1..]);
                 // A multicast delegate returns the last invocation's result.
-                result = self.invoke(target.method, call_args);
+                result = self.invoke_in_construction(target.method, call_args, target.construction);
                 if result.is_err() {
                     break;
                 }
@@ -3064,6 +3212,18 @@ impl Interpreter {
         self.loader.registry.ty_mut(type_id).cctor_state = state;
         self.monitor_exit(lock);
         outcome
+    }
+
+    #[cold]
+    fn missing(&mut self, method: MethodId, args: &[Value]) -> ExecutionError {
+        self.missing_trace = self.stack_trace();
+        let m = self.loader.registry.method(method);
+        let mut name = m.qualified_name.clone();
+        let interface = self.loader.registry.ty(m.declaring_type).kind == crate::types::TypeKind::Interface;
+        if let Some(of) = args.first().filter(|_| interface).and_then(|v| v.as_handle()).and_then(|h| self.live_type_of(h)) {
+            name = format!("{name} on {}", self.loader.registry.ty(of).full_name());
+        }
+        ExecutionError::MissingImplementation(name)
     }
 
     fn failed_initialiser(&self, type_id: TypeId) -> ExecutionError {
@@ -3212,6 +3372,15 @@ impl Interpreter {
         };
 
         self.debug_stop(reason, il_offset, depth);
+    }
+
+    /// Whether a debugger is attached. With `stop`, it is stopped for as soon
+    /// as the method running now has returned: `Debugger.Break()`.
+    pub fn debugged(&mut self, stop: bool) -> bool {
+        if stop && self.debugger.is_some() {
+            self.stepping = Some(crate::debug::Stepping::Out(self.frames.len()));
+        }
+        self.debugger.is_some()
     }
 
     /// Describes the stopped program, asks the debugger, and records what it
@@ -3744,6 +3913,7 @@ pub mod runtime_async;
 mod exec;
 mod fused;
 mod rawimage;
+pub use rawimage::NativeImage;
 
 /// A service polled from the interpreter's instruction loop.
 ///

@@ -30,6 +30,27 @@ pub(crate) fn canceled(i: &mut Interpreter, of_task: bool, message: &str, source
     ExecutionError::Exception { kind, message: message.into(), object }
 }
 
+/// Whether it is a `TaskCanceledException`.
+pub(crate) fn is_task_canceled(i: &Interpreter, exception: Handle) -> bool {
+    let registry = &i.loader.registry;
+    i.type_of(exception).is_some_and(|t| registry.base_chain(t).any(|b| registry.ty(b).full_name() == TASK_CANCELED))
+}
+
+/// Whether it is an `OperationCanceledException`, or one derived from it.
+pub(crate) fn is_canceled(i: &Interpreter, exception: Handle) -> bool {
+    let registry = &i.loader.registry;
+    i.type_of(exception).is_some_and(|t| registry.base_chain(t).any(|b| registry.ty(b).full_name() == CANCELED))
+}
+
+/// What the `CancellationToken` of an `OperationCanceledException` is of.
+pub(crate) fn token_of(i: &Interpreter, exception: Handle) -> Handle {
+    let name = i.type_name_of(exception);
+    if name != TASK_CANCELED && name != CANCELED {
+        return Handle::NULL;
+    }
+    i.heap.with::<ClrObject, _>(exception, |o| o.fields.get(TOKEN).and_then(Value::as_handle)).flatten().unwrap_or(Handle::NULL)
+}
+
 fn set_token(i: &mut Interpreter, exception: Handle, token: Value) {
     i.heap.with_mut::<ClrObject, _>(exception, |o| {
         if o.fields.len() <= TOKEN {

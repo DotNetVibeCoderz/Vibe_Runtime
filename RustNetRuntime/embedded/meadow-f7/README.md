@@ -11,7 +11,7 @@ RISC-V from [embedded/esp32-demo](../esp32-demo), and all three print
 **byte-identical** reports.
 
 **It executes IL** — 376 KB of SRAM1+SRAM2 goes to the allocator and the
-stack lives in the 128 KB DTCM (see `memory.x`), which clears the 292,000
+stack lives in the 128 KB DTCM (see `memory.x`), which clears the 292,400
 bytes the minimal RustBCL tier needs. The full tier (730,000 bytes) does not
 fit the part's 512 KB of SRAM, so this board runs the minimal one and does not
 carry RustBCL's `net11` bindings. Flash is mapped to 1.5 MB of the 2 MB,

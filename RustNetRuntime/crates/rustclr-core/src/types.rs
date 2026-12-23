@@ -375,6 +375,10 @@ pub struct RuntimeType {
     /// Declared size for explicit-layout / interop types.
     pub explicit_size: Option<u32>,
     pub packing_size: Option<u16>,
+    /// A buffer inside a struct, `fixed uint bits[16]` or `[InlineArray(16)]`:
+    /// how many elements. The metadata declares one field; a value has this
+    /// many slots, each of that field's type.
+    pub inline_length: Option<u32>,
 }
 
 impl RuntimeType {
@@ -395,6 +399,12 @@ impl RuntimeType {
 
     pub fn is_value_type(&self) -> bool {
         self.kind.is_value_like()
+    }
+
+    /// Whether the program knows this as a struct. A `KeyValuePair` is one,
+    /// though its instances here are objects.
+    pub fn is_struct_or_primitive(&self) -> bool {
+        self.kind.is_value_like() || self.is_named("System.Collections.Generic", "KeyValuePair`2")
     }
 
     pub fn is_array(&self) -> bool {
@@ -538,6 +548,10 @@ impl TypeRegistry {
         self.properties_of(ty)
             .into_iter()
             .find(|p| self.properties[p.index()].name == name)
+    }
+
+    pub fn type_names(&self) -> impl Iterator<Item = &str> {
+        self.by_name.keys().map(|k| k.as_ref())
     }
 
     pub fn add_type(&mut self, mut ty: RuntimeType) -> TypeId {
@@ -824,29 +838,68 @@ impl TypeRegistry {
         // cast to `IComparable` (a sort over `object` keys) was refused.
         if ns == "System" {
             let a = self.ty(actual);
+            // Framework types written in C#, below the assembly that has these.
+            if matches!(iface, "ISpanFormattable" | "IUtf8SpanFormattable" | "IFormattable")
+                && matches!(
+                    (a.namespace.as_str(), a.name.as_str()),
+                    ("System", "DateOnly" | "TimeOnly" | "Version") | ("System.Numerics", "BigInteger") | ("System.Net", "IPAddress")
+                )
+            {
+                return true;
+            }
             let system_value = a.namespace == "System"
                 && matches!(a.name.as_str(), "DateTime" | "TimeSpan" | "Decimal" | "Guid" | "DateTimeOffset");
             return match a.kind {
-                TypeKind::Primitive => matches!(
-                    iface,
-                    "IComparable" | "IComparable`1" | "IEquatable`1" | "IFormattable" | "IConvertible"
-                ),
+                TypeKind::Primitive => match iface {
+                    "IComparable" | "IComparable`1" | "IEquatable`1" => true,
+                    "IFormattable" | "ISpanFormattable" | "IUtf8SpanFormattable" => a.name != "Boolean",
+                    "IConvertible" => !matches!(a.name.as_str(), "IntPtr" | "UIntPtr"),
+                    _ => false,
+                },
                 TypeKind::String => {
                     matches!(iface, "IComparable" | "IComparable`1" | "IEquatable`1" | "IConvertible" | "ICloneable")
                 }
-                TypeKind::Enum => matches!(iface, "IComparable" | "IFormattable" | "IConvertible"),
-                _ if system_value => {
-                    matches!(iface, "IComparable" | "IComparable`1" | "IEquatable`1" | "IFormattable")
-                }
+                TypeKind::Enum => matches!(iface, "IComparable" | "IFormattable" | "ISpanFormattable" | "IConvertible"),
+                _ if system_value => match iface {
+                    "IComparable" | "IComparable`1" | "IEquatable`1" | "IFormattable" | "ISpanFormattable" | "IUtf8SpanFormattable" => true,
+                    "IConvertible" => matches!(a.name.as_str(), "DateTime" | "Decimal"),
+                    _ => false,
+                },
+                TypeKind::Delegate => iface == "ICloneable",
                 TypeKind::SzArray | TypeKind::Array => iface == "ICloneable",
+                _ if a.name.starts_with("ValueTuple") => iface == "IComparable",
+                _ if a.is_named("System.Globalization", "CultureInfo") => iface == "ICloneable",
+                _ if a.is_named("System.Threading.Tasks", "Task") => matches!(iface, "IAsyncResult" | "IDisposable"),
                 _ if a.namespace == "System" && a.name == "CharEnumerator" => matches!(iface, "ICloneable" | "IDisposable"),
                 _ if a.name.ends_with("+Enumerator") => iface == "IDisposable",
+                TypeKind::Interface => iface == "IDisposable" && a.name.starts_with("IEnumerator`"),
                 _ => false,
             };
         }
         if ns == "System.Runtime.CompilerServices" && iface == "ITuple" {
             let a = self.ty(actual);
             return a.namespace == "System" && (a.name.starts_with("ValueTuple`") || a.name.starts_with("Tuple`"));
+        }
+        if matches!(iface, "IStructuralEquatable" | "IStructuralComparable") {
+            let a = self.ty(actual);
+            return matches!(a.kind, TypeKind::SzArray | TypeKind::Array)
+                || a.namespace == "System" && (a.name == "Array" || a.name.starts_with("ValueTuple"));
+        }
+        // `EqualityComparer<T>.Default`, which may not know its `T`.
+        if let Some(own) = match (ns, iface) {
+            ("System.Collections.Generic", "IEqualityComparer`1") | ("System.Collections", "IEqualityComparer") => Some("EqualityComparer`1"),
+            ("System.Collections.Generic", "IComparer`1") | ("System.Collections", "IComparer") => Some("Comparer`1"),
+            _ => None,
+        } {
+            if let Some(a) = self.base_chain(actual).map(|b| self.ty(b)).find(|b| b.assembly == AssemblyId(0) && b.is_named("System.Collections.Generic", own)) {
+                return match (a.generic_args.first(), t.generic_args.first()) {
+                    (Some(x), Some(y)) if x != y => {
+                        let open = |id: TypeId| self.ty(id).generic_definition.unwrap_or(id);
+                        open(*x) == open(*y) || !self.ty(*x).is_struct_or_primitive() && self.is_assignable_to(*y, *x)
+                    }
+                    _ => true,
+                };
+            }
         }
         let generic = match ns {
             "System.Collections.Generic" => true,
@@ -876,12 +929,17 @@ impl TypeRegistry {
             _ if a.namespace == "System.Text.RegularExpressions" && matches!(a.name.as_str(), "MatchCollection" | "GroupCollection") => (LIST, UNTYPED),
             TypeKind::Interface => match adef.name.as_str() {
                 "IList`1" | "ICollection`1" => (&["IEnumerable`1", "ICollection`1"], &["IEnumerable"]),
-                "IReadOnlyList`1" | "IReadOnlyCollection`1" => (SEQUENCE, &["IEnumerable"]),
-                "IDictionary`2" | "IReadOnlyDictionary`2" => (&["IEnumerable`1"], &["IEnumerable"]),
+                "IReadOnlyList`1" | "IReadOnlyCollection`1" | "IReadOnlySet`1" => (SEQUENCE, &["IEnumerable"]),
+                "IDictionary`2" => (&["IEnumerable`1", "ICollection`1"], &["IEnumerable"]),
+                "IReadOnlyDictionary`2" => (SEQUENCE, &["IEnumerable"]),
+                "IGrouping`2" | "IOrderedEnumerable`1" => (&["IEnumerable`1"], &["IEnumerable"]),
+                "ILookup`2" => return matches!(iface, "IEnumerable" | "IEnumerable`1"),
+                "IEnumerator`1" => (&[], &["IEnumerator"]),
                 "ISet`1" => (&["IEnumerable`1", "ICollection`1"], &["IEnumerable"]),
                 "IEnumerable`1" => (&[], &["IEnumerable"]),
                 "IList" | "IDictionary" => (&[], &["IEnumerable", "ICollection"]),
                 "ICollection" => (&[], &["IEnumerable"]),
+                "IDictionaryEnumerator" => (&[], &["IEnumerator"]),
                 _ => return false,
             },
             _ if a.namespace == "System" && a.name == "CharEnumerator" => return matches!(iface, "IEnumerator" | "IEnumerator`1"),
@@ -895,7 +953,7 @@ impl TypeRegistry {
             },
             _ if adef.namespace == "System.Collections.Generic" => match adef.name.as_str() {
                 "List`1" => (LIST, UNTYPED),
-                "HashSet`1" => (&["IEnumerable`1", "IReadOnlyCollection`1", "ICollection`1", "ISet`1"], &["IEnumerable"]),
+                "HashSet`1" => (&["IEnumerable`1", "IReadOnlyCollection`1", "ICollection`1", "ISet`1", "IReadOnlySet`1"], &["IEnumerable"]),
                 "Queue`1" | "Stack`1" => (SEQUENCE, &["IEnumerable", "ICollection"]),
                 "Dictionary`2" => (
                     &["IEnumerable`1", "IReadOnlyCollection`1", "ICollection`1", "IDictionary`2", "IReadOnlyDictionary`2"],
@@ -920,16 +978,21 @@ impl TypeRegistry {
         let element = match a.kind {
             TypeKind::SzArray | TypeKind::Array => a.element_type,
             TypeKind::String => self.find_type_by_name("System.Char"),
-            _ if adef.name == "Dictionary`2" => {
+            _ if matches!(adef.name.as_str(), "Dictionary`2" | "IDictionary`2" | "IReadOnlyDictionary`2") => {
                 // IDictionary<K,V> and IReadOnlyDictionary<K,V> name both
                 // arguments; the sequence interfaces name KeyValuePair<K,V>.
                 if iface.contains("Dictionary") && a.generic_args.len() == 2 && t.generic_args.len() == 2 {
                     return a.generic_args == t.generic_args;
                 }
-                return true;
+                let Some(&wanted) = t.generic_args.first().filter(|w| !iface.contains("Dictionary") && valid(**w)) else {
+                    return true;
+                };
+                let w = self.ty(wanted);
+                return w.name == "KeyValuePair`2"
+                    && (a.generic_args.len() != 2 || w.generic_args.len() != 2 || a.generic_args == w.generic_args);
             }
             // The elements of a group come second.
-            _ if adef.name == "Grouping`2" => a.generic_args.get(1).copied(),
+            _ if matches!(adef.name.as_str(), "Grouping`2" | "IGrouping`2") => a.generic_args.get(1).copied(),
             _ => a.generic_args.first().copied(),
         };
         let (Some(element), Some(&wanted)) = (element, t.generic_args.first()) else {
@@ -943,7 +1006,7 @@ impl TypeRegistry {
             return true;
         }
         // Covariance: a string[] is an IEnumerable<object>, an int[] is not.
-        let by_reference = |ty: &RuntimeType| !matches!(ty.kind, TypeKind::ValueType | TypeKind::Enum | TypeKind::Primitive);
+        let by_reference = |ty: &RuntimeType| !ty.is_struct_or_primitive();
         by_reference(e) && by_reference(self.ty(wanted)) && matches!(iface, "IEnumerable`1" | "IReadOnlyCollection`1" | "IReadOnlyList`1") && self.is_assignable_to(element, wanted)
     }
 

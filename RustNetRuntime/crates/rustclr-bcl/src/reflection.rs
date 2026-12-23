@@ -172,7 +172,11 @@ fn register_type(interp: &mut Interpreter) {
 
     interp.register_native(key(TYPE, "get_BaseType()"), |i, a| {
         let id = described(i, a, 0)?;
-        match i.loader.registry.ty(id).base {
+        let own = i.loader.registry.ty(id);
+        let own = i.loader.registry.ty(own.generic_definition.unwrap_or(id));
+        // A list to the natives, and to nobody else.
+        let hidden = own.is_named("System.Collections.ObjectModel", "ReadOnlyCollection`1");
+        match if hidden { Some(i.loader.core().object) } else { i.loader.exact_base(id) } {
             Some(base) => {
                 let handle = i.type_object(base);
                 Ok(Some(Value::Obj(handle)))
@@ -544,6 +548,7 @@ fn register_type(interp: &mut Interpreter) {
     for member in ["GetFields()", "GetFields/1"] {
         interp.register_native(key(TYPE, member), |i, a| {
             let id = described(i, a, 0)?;
+            describe_enum(i, id);
             let flags = if a.len() > 1 { arg_i32(i, a, 1)? } else { PUBLIC_MEMBERS };
             let ids: Vec<u32> = fields_of(i, id, flags).iter().map(|f| f.0).collect();
             Ok(Some(id_array(i, "FieldInfo", id, &ids)))
@@ -552,6 +557,7 @@ fn register_type(interp: &mut Interpreter) {
     for member in ["GetField(string)", "GetField/2"] {
         interp.register_native(key(TYPE, member), |i, a| {
             let id = described(i, a, 0)?;
+            describe_enum(i, id);
             let name = arg_string_or_empty(i, a, 1)?;
             let flags = if a.len() > 2 { arg_i32(i, a, 2)? } else { PUBLIC_MEMBERS };
             let found = fields_of(i, id, flags).into_iter().find(|f| i.loader.registry.field(*f).name == name);
@@ -652,7 +658,7 @@ pub(crate) fn outer_name(interp: &Interpreter, id: TypeId) -> String {
 
 /// `Type.FullName`: with the type arguments and the assemblies they are of,
 /// ``List`1[[System.Int32, System.Private.CoreLib, ...]]``.
-fn reflection_name(interp: &Interpreter, id: TypeId) -> String {
+pub(crate) fn reflection_name(interp: &Interpreter, id: TypeId) -> String {
     let registry = &interp.loader.registry;
     let ty = registry.ty(id);
     if let Some(element) = ty.element_type {
@@ -679,13 +685,26 @@ fn reflection_name(interp: &Interpreter, id: TypeId) -> String {
 
 fn assembly_text(interp: &Interpreter, id: AssemblyId) -> String {
     let assembly = interp.loader.assembly(id);
+    // The framework is one assembly here, called what .NET calls the first of
+    // its: what a program writes down of a type is then what .NET would read.
+    if interp.loader.is_framework_part(id) {
+        let name = if assembly.name.starts_with("RustBCL") { "System.Private.CoreLib" } else { &assembly.name };
+        return format!("{name}, Version=10.0.0.0, Culture=neutral, PublicKeyToken=7cec85d7bea7798e");
+    }
     format!("{}, Version={}, Culture=neutral, PublicKeyToken=null", assembly.name, assembly.version)
 }
+
+/// The assemblies the framework is divided into on .NET, one a line. All of
+/// them are the one here.
+#[cfg(feature = "net11")]
+const FRAMEWORK_ASSEMBLIES: &str = include_str!("../members/assemblies.txt");
+#[cfg(not(feature = "net11"))]
+const FRAMEWORK_ASSEMBLIES: &str = "System.Private.CoreLib\nSystem.Runtime\nmscorlib\nnetstandard\nSystem";
 
 /// The type a name means, as `Type.FullName` and `AssemblyQualifiedName` spell
 /// them, or with the bare names of the type arguments.
 fn type_spelled(interp: &mut Interpreter, name: &str) -> Option<TypeId> {
-    if let Some(found) = interp.loader.registry.find_type_by_name(name.trim()) {
+    if let Some(found) = interp.loader.type_or_offer(name.trim()).ok().flatten() {
         return Some(found);
     }
     let (found, _) = parse_type(interp, name.trim())?;
@@ -695,7 +714,7 @@ fn type_spelled(interp: &mut Interpreter, name: &str) -> Option<TypeId> {
 /// One type at the start of `text`, and what follows it.
 fn parse_type<'t>(interp: &mut Interpreter, text: &'t str) -> Option<(TypeId, &'t str)> {
     let end = text.find(['[', ',', ']', '&']).unwrap_or(text.len());
-    let mut found = interp.loader.registry.find_type_by_name(text[..end].trim())?;
+    let mut found = interp.loader.type_or_offer(text[..end].trim()).ok().flatten()?;
     let mut rest = &text[end..];
     // `[[A, asm],[B, asm]]` or `[A,B]`; `[]` and `[,]` come after.
     if rest.starts_with('[') && !matches!(rest.as_bytes().get(1), Some(b']' | b',')) {
@@ -900,6 +919,15 @@ pub(crate) const PUBLIC_MEMBERS: i32 = 4 | 8 | 16;
 
 /// The fields `GetFields(flags)` gives: a type's own, then what it inherits,
 /// which leaves out a base's private and static ones.
+/// Gives an enum of the framework's own the fields its members are.
+fn describe_enum(interp: &mut Interpreter, id: TypeId) {
+    let ty = interp.loader.registry.ty(id);
+    if ty.kind == TypeKind::Enum && ty.static_fields.is_empty() {
+        let members = crate::extras::enum_members(interp, id);
+        interp.loader.describe_enum(id, members);
+    }
+}
+
 fn fields_of(interp: &Interpreter, type_id: TypeId, flags: i32) -> Vec<FieldId> {
     const DECLARED_ONLY: i32 = 2;
     const FLATTEN: i32 = 64;
@@ -1356,6 +1384,16 @@ pub(crate) fn member_id(interp: &mut Interpreter, args: &[Value]) -> ExecResult<
     Ok(field(interp, handle, 0).as_i32().unwrap_or(0) as u32)
 }
 
+/// The same, of a method about to run: a dynamic one gets its body.
+fn runnable_id(interp: &mut Interpreter, args: &[Value]) -> ExecResult<u32> {
+    if let Some(h) = arg(interp, args, 0)?.as_handle().filter(|h| !h.is_null()) {
+        if let Some(id) = crate::emit::finished_method_id(interp, h) {
+            return id;
+        }
+    }
+    member_id(interp, args)
+}
+
 fn register_members(interp: &mut Interpreter) {
     // `info != null` compiles to `op_Inequality` on the member type, not to a
     // null check, so these have to exist or the comparison fails to resolve.
@@ -1445,7 +1483,7 @@ fn register_members(interp: &mut Interpreter) {
         interp.register_native(key(full, "Invoke/3"), invoke_method);
         // Invoke(object, BindingFlags, Binder, object[], CultureInfo)
         interp.register_native(key(full, "Invoke/5"), |i, a| {
-            let id = MethodId(member_id(i, a)?);
+            let id = MethodId(runnable_id(i, a)?);
             let (target, given) = (arg(i, a, 1)?, arg(i, a, 4)?.as_handle().filter(|h| !h.is_null()));
             let supplied = given.map(|h| array_values(i, h)).unwrap_or_default();
             let wrap = arg_i32(i, a, 2)? & DO_NOT_WRAP_EXCEPTIONS == 0;
@@ -1468,7 +1506,7 @@ fn register_members(interp: &mut Interpreter) {
     // reports its position and its type, and `get_Name` answers `argN`. That is
     // a narrowing rather than a guess: nothing invents a name that was in the
     // metadata and got lost.
-    for type_name in ["MethodInfo", "ConstructorInfo", "MethodBase"] {
+    for type_name in ["MethodInfo", "ConstructorInfo", "MethodBase", "Emit.DynamicMethod"] {
         let full: &'static str = Box::leak(format!("{REFLECT}.{type_name}").into_boxed_str());
         interp.register_native(key(full, "GetParameters()"), |i, a| {
             let id = MethodId(member_id(i, a)?);
@@ -1671,6 +1709,10 @@ fn register_members(interp: &mut Interpreter) {
         let id = FieldId(member_id(i, a)?);
         let info = i.loader.registry.field(id);
         let (sig, declaring) = (info.signature.clone(), info.declaring_type);
+        // A member of an enum is of that enum.
+        if info.is_literal && i.loader.registry.ty(declaring).kind == TypeKind::Enum {
+            return Ok(Some(Value::Obj(i.type_object(declaring))));
+        }
         let assembly = i.loader.registry.ty(declaring).assembly;
         let closed = class_arguments(i, a, declaring);
         let resolved = i.loader.reflect_type_sig_in(assembly, &sig, &closed).unwrap_or_else(|| i.loader.core().object);
@@ -1683,14 +1725,19 @@ fn register_members(interp: &mut Interpreter) {
         declaring_as_seen(i, a, declaring)
     });
     interp.register_native(key(field_type, "GetValue(object)"), |i, a| {
-        let id = FieldId(member_id(i, a)?);
+        let id = field_as_seen(i, a)?;
         let receiver_type = arg(i, a, 1).ok().and_then(|v| v.as_handle()).filter(|h| !h.is_null()).and_then(|h| i.type_of(h));
         let info = i.loader.registry.field(id);
         let sig = info.signature.clone();
         let declaring = info.declaring_type;
         let owner = i.loader.registry.ty(declaring).assembly;
+        let (row, literal) = (info.token.row(), info.is_literal);
         let value = if info.is_static {
-            i.loader.static_value(id).clone()
+            let text = i.loader.assembly_opt(owner).filter(|_| literal).and_then(|a| a.field_strings.get(&row));
+            match text.map(|bytes| bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect()) {
+                Some(units) => Value::Obj(i.alloc_clr_string(rustclr_core::ClrString { units })),
+                None => i.loader.static_value(id).clone(),
+            }
         } else {
             let target = arg(i, a, 1)?
                 .as_handle()
@@ -1706,6 +1753,7 @@ fn register_members(interp: &mut Interpreter) {
         };
         // `GetValue` returns `object`, so a value-typed field comes back boxed.
         let hint = match sig.unwrap_modifiers() {
+            _ if literal && i.loader.registry.ty(declaring).kind == TypeKind::Enum => Some(declaring),
             rustclr_core::metadata::TypeSig::Var(n) => receiver_type
                 .and_then(|t| construction_of(i, t, declaring))
                 .and_then(|t| i.loader.registry.ty(t).generic_args.get(*n as usize).copied()),
@@ -1714,7 +1762,7 @@ fn register_members(interp: &mut Interpreter) {
         Ok(Some(crate::collections::box_for_object(i, value, hint)))
     });
     interp.register_native(key(field_type, "SetValue(object,object)"), |i, a| {
-        let id = FieldId(member_id(i, a)?);
+        let id = field_as_seen(i, a)?;
         let value = arg(i, a, 2)?;
         let field_sig = i.loader.registry.field(id).signature.clone();
         let declaring = i.loader.registry.field(id).declaring_type;
@@ -1737,6 +1785,22 @@ fn register_members(interp: &mut Interpreter) {
         set_field(i, target, slot, value);
         Ok(None)
     });
+}
+
+/// The field a `FieldInfo` is of. Each construction has its own static ones:
+/// `typeof(Cache<int>).GetField("Count")`.
+fn field_as_seen(i: &mut Interpreter, a: &[Value]) -> ExecResult<FieldId> {
+    let id = FieldId(member_id(i, a)?);
+    let info = i.loader.registry.field(id);
+    if !info.is_static {
+        return Ok(id);
+    }
+    let (declaring, name) = (info.declaring_type, info.name.clone());
+    let reached = arg(i, a, 0)?.as_handle().map(|h| TypeId(field(i, h, 1).as_i32().unwrap_or(-1) as u32));
+    let owner = reached.filter(|t| t.is_valid() && t.index() < i.loader.registry.type_count()).and_then(|t| construction_of(i, t, declaring)).unwrap_or(declaring);
+    i.ensure_cctor(owner)?;
+    let registry = &i.loader.registry;
+    Ok(registry.ty(owner).static_fields.iter().copied().find(|f| registry.field(*f).name == name).unwrap_or(id))
 }
 
 /// The slot a field occupies on a concrete instance.
@@ -2007,7 +2071,7 @@ pub(crate) fn wrapped(interp: &mut Interpreter, mut error: ExecutionError) -> Ex
 }
 
 fn invoke_method(interp: &mut Interpreter, args: &[Value]) -> ExecResult<Option<Value>> {
-    let id = MethodId(member_id(interp, args)?);
+    let id = MethodId(runnable_id(interp, args)?);
     let target = arg(interp, args, 1)?;
     // The argument array is the last parameter in both overloads.
     let given = args.last().and_then(|v| v.as_handle()).filter(|h| !h.is_null());
@@ -2032,7 +2096,7 @@ pub(crate) fn run_method(
 
 /// The construction a static method was reached through: `Page<int>.Make`,
 /// which no receiver says.
-fn static_construction(interp: &mut Interpreter, args: &[Value], method: MethodId) -> Option<TypeId> {
+pub(crate) fn static_construction(interp: &mut Interpreter, args: &[Value], method: MethodId) -> Option<TypeId> {
     let info = interp.loader.registry.method(method);
     let (is_static, declaring) = (info.is_static(), info.declaring_type);
     if !is_static || interp.loader.registry.ty(declaring).generic_param_count == 0 {
@@ -2047,7 +2111,7 @@ fn static_construction(interp: &mut Interpreter, args: &[Value], method: MethodI
     construction_of(interp, reached, declaring).filter(|c| !interp.loader.registry.ty(*c).generic_args.is_empty())
 }
 
-fn run_method_on(
+pub(crate) fn run_method_on(
     interp: &mut Interpreter,
     mut id: MethodId,
     target: Value,
@@ -2320,12 +2384,8 @@ fn register_activator(interp: &mut Interpreter) {
     // through carries `T` — resolved from the caller's frame when the caller
     // was itself generic.
     interp.register_native(key(ACTIVATOR, "CreateInstance()"), |i, _a| {
-        let object = i.loader.core().object;
-        let t = i
-            .method_arguments()
-            .first()
-            .copied()
-            .filter(|t| t.is_valid() && *t != object);
+        // An `object` too: `new T()` for a `T` that is one.
+        let t = i.method_arguments().first().copied().filter(|t| t.is_valid());
         match t {
             Some(t) => Ok(Some(construct(i, t)?)),
             None => Err(ExecutionError::MissingImplementation(
@@ -2856,9 +2916,9 @@ fn assembly_attributes(interp: &mut Interpreter, args: &[Value]) -> ExecResult<V
 /// microcontroller there is no filesystem to search.
 fn register_assembly(interp: &mut Interpreter) {
     register_plain_attributes(interp);
+    register_assembly_name(interp);
     let assembly_type: &'static str = Box::leak(format!("{REFLECT}.Assembly").into_boxed_str());
     let module_type: &'static str = Box::leak(format!("{REFLECT}.Module").into_boxed_str());
-    let name_type: &'static str = Box::leak(format!("{REFLECT}.AssemblyName").into_boxed_str());
 
     // The assembly whose code is running. Not the entry assembly: a method in a
     // library reports the library, which is what `GetExecutingAssembly` means.
@@ -2879,48 +2939,6 @@ fn register_assembly(interp: &mut Interpreter) {
         }))
     });
 
-    // `new AssemblyName("Dyn")` (an AssemblyBuilder's name): only the text.
-    interp.register_native(key(name_type, ".ctor(string)"), |i, a| {
-        let me = arg(i, a, 0)?.as_handle().filter(|h| !h.is_null()).ok_or_else(ExecutionError::null_reference)?;
-        let text = arg(i, a, 1)?;
-        set_field(i, me, 0, Value::I32(-1));
-        set_field(i, me, 1, text);
-        Ok(None)
-    });
-    interp.register_native(key(name_type, ".ctor()"), |i, a| {
-        let me = arg(i, a, 0)?.as_handle().filter(|h| !h.is_null()).ok_or_else(ExecutionError::null_reference)?;
-        set_field(i, me, 0, Value::I32(-1));
-        Ok(None)
-    });
-    interp.register_native(key(name_type, "set_Name(string)"), |i, a| {
-        let me = arg(i, a, 0)?.as_handle().filter(|h| !h.is_null()).ok_or_else(ExecutionError::null_reference)?;
-        let text = arg(i, a, 1)?;
-        set_field(i, me, 0, Value::I32(-1));
-        set_field(i, me, 1, text);
-        Ok(None)
-    });
-    for member in ["get_FullName()", "ToString()"] {
-        interp.register_native(key(name_type, member), |i, a| {
-            let me = arg(i, a, 0)?.as_handle().filter(|h| !h.is_null()).ok_or_else(ExecutionError::null_reference)?;
-            if field(i, me, 0).as_i32() == Some(-1) {
-                return Ok(Some(field(i, me, 1)));
-            }
-            let id = assembly_of(i, a)?;
-            let text = assembly_text(i, id);
-            Ok(Some(string_value(i, &text)))
-        });
-    }
-    // `null` for a name made from a bare string, as in .NET.
-    interp.register_native(key(name_type, "get_Version()"), |i, a| {
-        let me = arg(i, a, 0)?.as_handle().filter(|h| !h.is_null()).ok_or_else(ExecutionError::null_reference)?;
-        if field(i, me, 0).as_i32() == Some(-1) {
-            return Ok(Some(Value::Null));
-        }
-        let id = assembly_of(i, a)?;
-        let version = i.loader.assembly(id).version.clone();
-        let text = string_value(i, &version);
-        crate::gaps::forward_static(i, "System.Reflection.AssemblyVersions", "Of", vec![text], false)
-    });
     for type_name in [assembly_type, module_type] {
         for member in ["GetCustomAttributes/1", "GetCustomAttributes/2"] {
             interp.register_native(key(type_name, member), |i, a| {
@@ -2933,15 +2951,6 @@ fn register_assembly(interp: &mut Interpreter) {
             Ok(Some(Value::I32(!matching(i, a, &found).is_empty() as i32)))
         });
     }
-    interp.register_native(key(name_type, "get_Name()"), |i, a| {
-        let me = arg(i, a, 0)?.as_handle().filter(|h| !h.is_null()).ok_or_else(ExecutionError::null_reference)?;
-        if field(i, me, 0).as_i32() == Some(-1) {
-            return Ok(Some(field(i, me, 1)));
-        }
-        let id = assembly_of(i, a)?;
-        let name = i.loader.assembly(id).name.clone();
-        Ok(Some(string_value(i, &name)))
-    });
     for (type_name, member) in [
         (assembly_type, "get_FullName()"),
         (assembly_type, "ToString()"),
@@ -3016,20 +3025,26 @@ fn register_assembly(interp: &mut Interpreter) {
             if let Some(id) = found {
                 return Ok(Some(new_assembly(i, "Assembly", id)));
             }
+            if !is_path && FRAMEWORK_ASSEMBLIES.lines().any(|n| n.eq_ignore_ascii_case(simple)) {
+                return Ok(Some(new_assembly(i, "Assembly", AssemblyId(0))));
+            }
+            if name.is_empty() {
+                return Err(ExecutionError::exception(ClrExceptionKind::Argument, "The value cannot be an empty string. (Parameter 'assemblyName')"));
+            }
             #[cfg(feature = "std")]
-            let why = match i.loader.load_by_name(&name) {
-                Ok(id) => return Ok(Some(new_assembly(i, "Assembly", id))),
-                Err(e) => format!("{e}"),
-            };
-            #[cfg(not(feature = "std"))]
-            let why = String::from("not found");
+            if let Ok(id) = i.loader.load_by_name(if is_path { &name } else { simple }) {
+                return Ok(Some(new_assembly(i, "Assembly", id)));
+            }
             if let Some(bytes) = i.host.assembly_bytes(&name) {
                 let id = i.loader.load_image_bytes(bytes, false)?;
                 return Ok(Some(new_assembly(i, "Assembly", id)));
             }
             Err(ExecutionError::exception(
                 ClrExceptionKind::Managed("System.IO.FileNotFoundException".into()),
-                format!("Could not load file or assembly '{name}'. {why}"),
+                match is_path || name.contains(',') {
+                    true => format!("Could not load file or assembly '{name}'. The system cannot find the file specified."),
+                    false => format!("Could not load file or assembly '{name}, Culture=neutral, PublicKeyToken=null'. The system cannot find the file specified."),
+                },
             ))
         });
     }
@@ -3044,7 +3059,7 @@ fn register_assembly(interp: &mut Interpreter) {
     });
     interp.register_native(key(assembly_type, "GetName()"), |i, a| {
         let id = assembly_of(i, a)?;
-        Ok(Some(new_assembly(i, "AssemblyName", id)))
+        Ok(Some(assembly_name(i, id)?))
     });
 
     // Every type the assembly declares, in load order.
@@ -3064,6 +3079,10 @@ fn register_assembly(interp: &mut Interpreter) {
         interp.register_native(key(assembly_type, member), |i, a| {
             let id = assembly_of(i, a)?;
             let wanted = arg_string_or_empty(i, a, 1)?;
+            if i.loader.is_framework_part(id) {
+                let found = i.loader.type_or_offer(&wanted)?.filter(|t| i.loader.is_framework_part(i.loader.registry.ty(*t).assembly));
+                return Ok(Some(found.map_or(Value::Null, |t| Value::Obj(i.type_object(t)))));
+            }
             let found = i
                 .loader
                 .assembly(id)
@@ -3208,8 +3227,98 @@ fn constructor_lookup(i: &mut Interpreter, id: TypeId, types: Handle, non_public
     Ok(Some(Value::Null))
 }
 
-/// An `Assembly`, `Module` or `AssemblyName` handle over an assembly id.
-fn new_assembly(interp: &mut Interpreter, type_name: &str, id: AssemblyId) -> Value {
+/// `new AssemblyName(...)` of a loaded assembly.
+#[cfg(managed_core)]
+fn assembly_name(interp: &mut Interpreter, id: AssemblyId) -> ExecResult<Value> {
+    let text = assembly_text(interp, id);
+    named_assembly(interp, &text)
+}
+
+/// The `AssemblyName` a long name stands for.
+#[cfg(managed_core)]
+pub(crate) fn named_assembly(interp: &mut Interpreter, text: &str) -> ExecResult<Value> {
+    let text = string_value(interp, text);
+    let made = crate::gaps::forward_static(interp, "System.Reflection.AssemblyName", "Of", vec![text], false)?;
+    Ok(made.unwrap_or(Value::Null))
+}
+
+#[cfg(managed_core)]
+fn register_assembly_name(_interp: &mut Interpreter) {}
+
+#[cfg(not(managed_core))]
+fn assembly_name(interp: &mut Interpreter, id: AssemblyId) -> ExecResult<Value> {
+    Ok(new_assembly(interp, "AssemblyName", id))
+}
+
+#[cfg(not(managed_core))]
+pub(crate) fn named_assembly(interp: &mut Interpreter, text: &str) -> ExecResult<Value> {
+    let Some(ty) = interp.loader.registry.find_type_by_name("System.Reflection.AssemblyName") else { return Ok(Value::Null) };
+    let text = string_value(interp, text);
+    let made = interp.with_roots(&[text.clone()], |i| i.alloc_object(ty));
+    set_field(interp, made, 0, Value::I32(-1));
+    set_field(interp, made, 1, text);
+    Ok(Value::Obj(made))
+}
+
+/// The members of the plain `AssemblyName`, which knows only its text.
+#[cfg(not(managed_core))]
+fn register_assembly_name(interp: &mut Interpreter) {
+    let name_type: &'static str = Box::leak(format!("{REFLECT}.AssemblyName").into_boxed_str());
+    // `new AssemblyName("Dyn")` (an AssemblyBuilder's name): only the text.
+    interp.register_native(key(name_type, ".ctor(string)"), |i, a| {
+        let me = arg(i, a, 0)?.as_handle().filter(|h| !h.is_null()).ok_or_else(ExecutionError::null_reference)?;
+        let text = arg(i, a, 1)?;
+        set_field(i, me, 0, Value::I32(-1));
+        set_field(i, me, 1, text);
+        Ok(None)
+    });
+    interp.register_native(key(name_type, ".ctor()"), |i, a| {
+        let me = arg(i, a, 0)?.as_handle().filter(|h| !h.is_null()).ok_or_else(ExecutionError::null_reference)?;
+        set_field(i, me, 0, Value::I32(-1));
+        Ok(None)
+    });
+    interp.register_native(key(name_type, "set_Name(string)"), |i, a| {
+        let me = arg(i, a, 0)?.as_handle().filter(|h| !h.is_null()).ok_or_else(ExecutionError::null_reference)?;
+        let text = arg(i, a, 1)?;
+        set_field(i, me, 0, Value::I32(-1));
+        set_field(i, me, 1, text);
+        Ok(None)
+    });
+    for member in ["get_FullName()", "ToString()"] {
+        interp.register_native(key(name_type, member), |i, a| {
+            let me = arg(i, a, 0)?.as_handle().filter(|h| !h.is_null()).ok_or_else(ExecutionError::null_reference)?;
+            if field(i, me, 0).as_i32() == Some(-1) {
+                return Ok(Some(field(i, me, 1)));
+            }
+            let id = assembly_of(i, a)?;
+            let text = assembly_text(i, id);
+            Ok(Some(string_value(i, &text)))
+        });
+    }
+    // `null` for a name made from a bare string, as in .NET.
+    interp.register_native(key(name_type, "get_Version()"), |i, a| {
+        let me = arg(i, a, 0)?.as_handle().filter(|h| !h.is_null()).ok_or_else(ExecutionError::null_reference)?;
+        if field(i, me, 0).as_i32() == Some(-1) {
+            return Ok(Some(Value::Null));
+        }
+        let id = assembly_of(i, a)?;
+        let version = i.loader.assembly(id).version.clone();
+        let text = string_value(i, &version);
+        crate::gaps::forward_static(i, "System.Version", "Parse", vec![text], false)
+    });
+    interp.register_native(key(name_type, "get_Name()"), |i, a| {
+        let me = arg(i, a, 0)?.as_handle().filter(|h| !h.is_null()).ok_or_else(ExecutionError::null_reference)?;
+        if field(i, me, 0).as_i32() == Some(-1) {
+            return Ok(Some(field(i, me, 1)));
+        }
+        let id = assembly_of(i, a)?;
+        let name = i.loader.assembly(id).name.clone();
+        Ok(Some(string_value(i, &name)))
+    });
+}
+
+/// An `Assembly` or `Module` handle over an assembly id.
+pub(crate) fn new_assembly(interp: &mut Interpreter, type_name: &str, id: AssemblyId) -> Value {
     let Some(type_id) = interp
         .loader
         .registry

@@ -43,6 +43,8 @@ pub fn register(interp: &mut Interpreter) {
     // The types these bindings belong to; registered here, not in the
     // loader, so the minimal tier a small board runs does not pay for them.
     interp.loader.register_business_types();
+    #[cfg(not(managed_core))]
+    interp.loader.register_plain_types();
     register_numbers(interp);
     crate::datetime::register(interp);
     register_timespan(interp);
@@ -95,10 +97,16 @@ pub(crate) fn store_out(interp: &mut Interpreter, args: &[Value], index: usize, 
 pub(crate) fn type_arg(interp: &Interpreter, index: usize) -> Option<TypeId> {
     if let Some(m) = interp.current_native_method() {
         if let Some(t) = interp.loader.registry.method(m).generic_args.get(index) {
-            return Some(*t);
+            return Some(exact_tuple(interp, index, *t));
         }
     }
     interp.current_type_arguments().get(index).copied()
+}
+
+/// Type argument `index`, found to be `t`: a tuple is the tuple it is, whose
+/// size depends on it.
+pub(crate) fn exact_tuple(interp: &Interpreter, index: usize, t: TypeId) -> TypeId {
+    if interp.loader.is_open_tuple(t) { interp.method_arguments().get(index).copied().unwrap_or(t) } else { t }
 }
 
 /// The full name of parameter `index` of the method being run natively, so a
@@ -312,6 +320,7 @@ pub fn format_value(interp: &mut Interpreter, value: &Value, type_hint: Option<T
     match hint.as_str() {
         "System.DateTime" => return crate::datetime::text(interp, value.as_i64().unwrap_or(0), spec),
         "System.TimeSpan" => return format::format_timespan(value.as_i64().unwrap_or(0), spec),
+        #[cfg(not(managed_core))]
         "System.DateTimeOffset" => return format_datetimeoffset(interp, value.as_i64().unwrap_or(0), spec),
         "System.Decimal" => return crate::decimal::decode(value).format(spec),
         "System.Guid" => {
@@ -734,13 +743,60 @@ pub(crate) fn now_ticks(i: &mut Interpreter, local: bool) -> i64 {
 // bits, and bit 62 set when it reads in the host's offset (`Now`, `ToLocalTime`).
 // Any other offset keeps the instant exactly and reads as UTC; see
 // `docs/limitations.md`. `default(DateTimeOffset)` is 0001-01-01 +00:00, as in .NET.
-
-const DTO_LOCAL: i64 = 1 << 62;
-const DTO_TICKS: i64 = DTO_LOCAL - 1;
+//
+// That is a build without RustBCL.Core, a board's. With it the type is C#
+// (managed/RustBCL.Core/DateTimeOffset.cs) and holds any offset; from here it
+// has the reading and writing of text.
 
 pub(crate) fn host_offset_ticks(i: &mut Interpreter) -> i64 {
     i.host.utc_offset_minutes() as i64 * TICKS_PER_MINUTE
 }
+
+/// `DateTimeOffset`'s text, for the type written in C#.
+#[cfg(managed_core)]
+fn register_datetimeoffset(interp: &mut Interpreter) {
+    interp.register_native("System.DateTimeOffset::Shown/4", |i, a| {
+        let (clock, minutes) = (arg_i64(i, a, 0)?, arg_i32(i, a, 1)? as i64);
+        let spec = arg_string_or_empty(i, a, 2)?;
+        let _culture = crate::culture::scope(i, a);
+        let text = format::format_date_offset(clock, minutes, &spec);
+        Ok(Some(string_value(i, &text)))
+    });
+    interp.register_native("System.DateTimeOffset::Read/4", |i, a| {
+        let text = arg_string_or_empty(i, a, 0)?;
+        let formats = match arg(i, a, 1)?.as_handle().filter(|h| !h.is_null()) {
+            None => None,
+            Some(given) => Some(match i.string_value(given) {
+                Some(one) => vec![one],
+                None => array_values(i, given).iter().filter_map(|v| v.as_handle().and_then(|h| i.string_value(h))).collect(),
+            }),
+        };
+        let _culture = crate::culture::scope(i, a);
+        let found = match &formats {
+            None => {
+                let (clock, minutes) = format::split_offset(&text);
+                format::parse_date(clock).map(|ticks| (ticks, minutes))
+            }
+            Some(formats) => formats.iter().find_map(|f| format::parse_exact(&text, f)).map(|d| (d.ticks, d.offset)),
+        };
+        drop(_culture);
+        let (clock, minutes) = found.unwrap_or((-1, None));
+        store_out(i, a, 3, Value::I32(minutes.unwrap_or(-9999) as i32))?;
+        Ok(Some(Value::I64(clock)))
+    });
+}
+
+#[cfg(not(managed_core))]
+pub(crate) use native_offset::format_datetimeoffset;
+#[cfg(not(managed_core))]
+use native_offset::register_datetimeoffset;
+
+#[cfg(not(managed_core))]
+mod native_offset {
+use super::*;
+
+const DTO_LOCAL: i64 = 1 << 62;
+const DTO_TICKS: i64 = DTO_LOCAL - 1;
 
 /// `(utc ticks, offset ticks)` of the offset in argument `index`.
 fn dto(i: &mut Interpreter, a: &[Value], index: usize) -> ExecResult<(i64, i64)> {
@@ -828,7 +884,7 @@ fn dto_exactly(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<i64>> {
     Ok(None)
 }
 
-fn register_datetimeoffset(interp: &mut Interpreter) {
+pub(super) fn register_datetimeoffset(interp: &mut Interpreter) {
     const DTO: &str = "System.DateTimeOffset";
     let key = |m: &str| k(format!("{DTO}::{m}"));
     for name in ["ParseExact/3", "ParseExact/4"] {
@@ -1068,6 +1124,14 @@ fn register_datetimeoffset(interp: &mut Interpreter) {
     }
 }
 
+/// How a boxed or formatted `DateTimeOffset` prints.
+pub(crate) fn format_datetimeoffset(interp: &mut Interpreter, raw: i64, spec: &str) -> String {
+    let offset = if raw & DTO_LOCAL != 0 { host_offset_ticks(interp) } else { 0 };
+    let utc = raw & DTO_TICKS;
+    format::format_date_offset(utc + offset, offset / TICKS_PER_MINUTE, spec)
+}
+}
+
 /// The values of the static fields the loader declares on `TimeSpan`,
 /// `DateTime`, `DateTimeOffset` and `Guid`. They are constants, so they are
 /// set once here rather than by a type initializer.
@@ -1091,6 +1155,7 @@ fn fill_value_statics(interp: &mut Interpreter) {
         ("System.IntPtr", "Zero", Value::NativeInt(0)),
         ("System.UIntPtr", "Zero", Value::NativeInt(0)),
         ("System.BitConverter", "IsLittleEndian", Value::I32(cfg!(target_endian = "little") as i32)),
+        ("System.Text.RegularExpressions.Regex", "InfiniteMatchTimeout", Value::I64(-10_000)),
         // `Path.Combine` here always joins with '/', which every host (and
         // Windows) accepts, so that is the separator it reports.
         ("System.IO.Path", "DirectorySeparatorChar", Value::I32('/' as i32)),
@@ -1111,13 +1176,6 @@ fn fill_value_statics(interp: &mut Interpreter) {
             interp.loader.set_static(field, value);
         }
     }
-}
-
-/// How a boxed or formatted `DateTimeOffset` prints.
-pub(crate) fn format_datetimeoffset(interp: &mut Interpreter, raw: i64, spec: &str) -> String {
-    let offset = if raw & DTO_LOCAL != 0 { host_offset_ticks(interp) } else { 0 };
-    let utc = raw & DTO_TICKS;
-    format::format_date_offset(utc + offset, offset / TICKS_PER_MINUTE, spec)
 }
 
 /// A value-type constructor's result. `newobj` takes it as the return value;
@@ -2074,7 +2132,13 @@ fn register_string_builder(interp: &mut Interpreter) {
         let this = arg_handle(i, a, 0)?;
         let at = arg_i32(i, a, 1)?.max(0) as usize;
         let v = arg(i, a, 2)?;
-        let add = display(i, &v);
+        // The overload says what the value is: a `float` is kept as a double.
+        let of = i.current_native_method().and_then(|m| {
+            let info = i.loader.registry.method(m);
+            let (assembly, sig) = (info.assembly, info.signature.params.get(1).cloned()?);
+            i.loader.reflect_type_sig(assembly, &sig)
+        });
+        let add = crate::support::display_as(i, &v, of);
         let mut s: Vec<u16> = sb_get(i, this).encode_utf16().collect();
         let at = at.min(s.len());
         s.splice(at..at, add.encode_utf16());
@@ -2188,6 +2252,49 @@ fn char_test(i: &mut Interpreter, a: &[Value], test: fn(char) -> bool) -> ExecRe
     Ok(Some(Value::I32(test(c) as i32)))
 }
 
+/// `Lazy<T>` without the C# one of RustBCL.Core.
+#[cfg(not(managed_core))]
+fn register_lazy(interp: &mut Interpreter) {
+    // Lazy<T>: (factory, value, created).
+    for name in ["System.Lazy`1::.ctor/1", "System.Lazy`1::.ctor/2"] {
+        interp.register_native(name, |i, a| {
+            let this = receiver(i, a)?;
+            let factory = arg(i, a, 1)?;
+            // Lazy(T value) is not a constructor .NET has; a non-delegate
+            // argument is a `bool isThreadSafe` and the factory is absent.
+            let is_delegate = matches!(&factory, Value::Obj(h) if i.heap.with::<ClrDelegate, _>(*h, |_| ()).is_some());
+            set_field(i, this, 0, if is_delegate { factory } else { Value::Null });
+            set_field(i, this, 2, Value::I32(0));
+            Ok(None)
+        });
+    }
+    interp.register_native("System.Lazy`1::get_Value()", |i, a| {
+        let this = receiver(i, a)?;
+        if field(i, this, 2).is_truthy() {
+            return Ok(Some(field(i, this, 1)));
+        }
+        let factory = field(i, this, 0);
+        let value = if factory.is_null() {
+            match type_arg(i, 0) {
+                Some(t) => {
+                    let instance = i.alloc_object(t);
+                    Value::Obj(instance)
+                }
+                None => Value::Null,
+            }
+        } else {
+            crate::linq::call(i, &factory, &[])?
+        };
+        set_field(i, this, 1, value.clone());
+        set_field(i, this, 2, Value::I32(1));
+        Ok(Some(value))
+    });
+    interp.register_native("System.Lazy`1::get_IsValueCreated()", |i, a| {
+        let this = receiver(i, a)?;
+        Ok(Some(Value::I32(field(i, this, 2).is_truthy() as i32)))
+    });
+}
+
 // ── enums ────────────────────────────────────────────────────────────────────
 
 /// Names of the framework enums RustBCL defines natively.
@@ -2216,6 +2323,10 @@ fn native_flag_names(type_name: &str) -> Option<&'static [(&'static str, i64)]> 
             ("None", 0), ("AllowLeadingWhite", 1), ("AllowTrailingWhite", 2), ("AllowLeadingSign", 4), ("Integer", 7), ("AllowTrailingSign", 8),
             ("AllowParentheses", 16), ("AllowDecimalPoint", 32), ("AllowThousands", 64), ("Number", 111), ("AllowExponent", 128), ("Float", 167),
             ("AllowCurrencySymbol", 256), ("Currency", 383), ("Any", 511), ("AllowHexSpecifier", 512), ("HexNumber", 515), ("AllowBinarySpecifier", 1024), ("BinaryNumber", 1027), ("HexFloat", 679),
+        ],
+        "System.Text.RegularExpressions.RegexOptions" => &[
+            ("None", 0), ("IgnoreCase", 1), ("Multiline", 2), ("ExplicitCapture", 4), ("Compiled", 8), ("Singleline", 16),
+            ("IgnorePatternWhitespace", 32), ("RightToLeft", 64), ("ECMAScript", 256), ("CultureInvariant", 512), ("NonBacktracking", 1024),
         ],
         "System.Globalization.DateTimeStyles" => &[
             ("None", 0), ("AllowLeadingWhite", 1), ("AllowTrailingWhite", 2), ("AllowInnerWhite", 4), ("AllowWhiteSpaces", 7), ("NoCurrentDateDefault", 8),
@@ -2765,6 +2876,17 @@ fn type_arg_of(i: &mut Interpreter, a: &[Value], index: usize) -> ExecResult<Typ
 fn register_reflective_values(interp: &mut Interpreter) {
     interp.register_native("System.Array::CreateInstance/2", |i, a| {
         let element = type_arg_of(i, a, 0)?;
+        // `CreateInstance(type, params int[] lengths)`.
+        if let Some(h) = arg(i, a, 1)?.as_handle() {
+            let lengths: Vec<i32> = array_values(i, h).iter().map(|v| v.as_i32().unwrap_or(-1)).collect();
+            if lengths.is_empty() {
+                return Err(ExecutionError::exception(ClrExceptionKind::Argument, "Must provide at least one rank."));
+            }
+            if let Some(n) = lengths.iter().position(|n| *n < 0) {
+                return Err(out_range(&format!("Non-negative number required. (Parameter 'lengths[{n}]')")));
+            }
+            return Ok(Some(Value::Obj(i.alloc_grid(element, lengths.iter().map(|n| *n as u32).collect()))));
+        }
         let length = arg_i32(i, a, 1)?;
         if length < 0 {
             return Err(out_range("Non-negative number required. (Parameter 'length')"));
@@ -3249,9 +3371,10 @@ fn register_sets_and_dictionaries(interp: &mut Interpreter) {
         }
         Ok(Some(Value::I32(new as i32)))
     });
-    // CollectionExtensions.GetValueOrDefault(dictionary, key[, default]).
+    // CollectionExtensions.GetValueOrDefault(dictionary, key[, default]), of a
+    // `Dictionary`; the C# one takes any `IReadOnlyDictionary`.
     for name in ["GetValueOrDefault/2", "GetValueOrDefault/3"] {
-        interp.register_native(k(format!("System.Collections.Generic.CollectionExtensions::{name}")), |i, a| {
+        interp.register_loose(k(format!("System.Collections.Generic.CollectionExtensions::{name}")), |i, a| {
             let this = arg_handle(i, a, 0)?;
             let key = arg(i, a, 1)?;
             if let Some(v) = crate::collections::dict_get(i, this, &key)? {
@@ -3333,7 +3456,7 @@ fn register_delegates(interp: &mut Interpreter) {
         if n > 0 && n <= targets.len() {
             for start in (0..=targets.len() - n).rev() {
                 let window = &targets[start..start + n];
-                if window.iter().zip(&remove).all(|(p, q)| p.method == q.method && p.receiver == q.receiver) {
+                if window.iter().zip(&remove).all(|(p, q)| p.method == q.method && p.receiver == q.receiver && p.construction == q.construction) {
                     kept.drain(start..start + n);
                     break;
                 }
@@ -3419,7 +3542,7 @@ fn register_delegates(interp: &mut Interpreter) {
             params: Vec::new(),
             sentinel_at: None,
         };
-        let cctor = interp.loader.intern_internal_call(ty, ".cctor", signature, "System.EventArgs::.cctor()".into());
+        let cctor = interp.loader.intern_internal_call(ty, ".cctor", signature, "System.EventArgs::.cctor()".into(), rustclr_core::AssemblyId(0));
         interp.loader.registry.ty_mut(ty).cctor = Some(cctor);
         // Native types are created already initialised; this one has work to do.
         interp.loader.registry.ty_mut(ty).cctor_state = rustclr_core::CctorState::NotRun;
@@ -3436,7 +3559,7 @@ fn register_delegates(interp: &mut Interpreter) {
                 params: Vec::new(),
                 sentinel_at: None,
             };
-            let cctor = interp.loader.intern_internal_call(ty, ".cctor", signature, "System.Type::.cctor()".into());
+            let cctor = interp.loader.intern_internal_call(ty, ".cctor", signature, "System.Type::.cctor()".into(), rustclr_core::AssemblyId(0));
             interp.loader.registry.ty_mut(ty).cctor = Some(cctor);
             interp.loader.registry.ty_mut(ty).cctor_state = rustclr_core::CctorState::NotRun;
         }
@@ -3471,7 +3594,7 @@ fn delegates_equal(i: &Interpreter, x: &Value, y: &Value) -> bool {
     match (delegate_targets(i, x), delegate_targets(i, y)) {
         (None, None) => true,
         (Some((_, a)), Some((_, b))) => {
-            a.len() == b.len() && a.iter().zip(&b).all(|(p, q)| p.method == q.method && p.receiver == q.receiver)
+            a.len() == b.len() && a.iter().zip(&b).all(|(p, q)| p.method == q.method && p.receiver == q.receiver && p.construction == q.construction)
         }
         _ => false,
     }
@@ -3713,44 +3836,8 @@ fn register_misc(interp: &mut Interpreter) {
         });
     }
 
-    // Lazy<T>: (factory, value, created).
-    for name in ["System.Lazy`1::.ctor/1", "System.Lazy`1::.ctor/2"] {
-        interp.register_native(name, |i, a| {
-            let this = receiver(i, a)?;
-            let factory = arg(i, a, 1)?;
-            // Lazy(T value) is not a constructor .NET has; a non-delegate
-            // argument is a `bool isThreadSafe` and the factory is absent.
-            let is_delegate = matches!(&factory, Value::Obj(h) if i.heap.with::<ClrDelegate, _>(*h, |_| ()).is_some());
-            set_field(i, this, 0, if is_delegate { factory } else { Value::Null });
-            set_field(i, this, 2, Value::I32(0));
-            Ok(None)
-        });
-    }
-    interp.register_native("System.Lazy`1::get_Value()", |i, a| {
-        let this = receiver(i, a)?;
-        if field(i, this, 2).is_truthy() {
-            return Ok(Some(field(i, this, 1)));
-        }
-        let factory = field(i, this, 0);
-        let value = if factory.is_null() {
-            match type_arg(i, 0) {
-                Some(t) => {
-                    let instance = i.alloc_object(t);
-                    Value::Obj(instance)
-                }
-                None => Value::Null,
-            }
-        } else {
-            crate::linq::call(i, &factory, &[])?
-        };
-        set_field(i, this, 1, value.clone());
-        set_field(i, this, 2, Value::I32(1));
-        Ok(Some(value))
-    });
-    interp.register_native("System.Lazy`1::get_IsValueCreated()", |i, a| {
-        let this = receiver(i, a)?;
-        Ok(Some(Value::I32(field(i, this, 2).is_truthy() as i32)))
-    });
+    #[cfg(not(managed_core))]
+    register_lazy(interp);
 
     // Uri escaping (RFC 3986 unreserved characters pass through).
     interp.register_native("System.Uri::EscapeDataString(string)", |i, a| {
@@ -4282,20 +4369,54 @@ fn register_collection_interfaces(interp: &mut Interpreter) {
         }
         Ok(this)
     }
-    interp.register_native("System.Collections.IDictionary::set_Item(object,object)", |i, a| {
+    // An argument of an untyped member, as the dictionary's own type for it.
+    fn fitting(i: &mut Interpreter, this: Handle, a: &[Value], n: usize, name: &str) -> ExecResult<Value> {
+        let given = arg(i, a, n)?;
+        let of = i.told_argument(this, n - 1).filter(|t| !i.loader.registry.ty(*t).is_named("System", "Object"));
+        if given.is_null() {
+            let must = n == 1 || of.is_some_and(|t| i.loader.registry.ty(t).is_value_type() && !i.loader.registry.ty(t).is_named("System", "Nullable`1"));
+            return if must { Err(crate::linq::argument_null(name)) } else { Ok(given) };
+        }
+        let actual = given.as_handle().and_then(|h| i.told_type_of(h).or_else(|| i.type_of(h)));
+        if let (Some(of), Some(actual)) = (of, actual) {
+            let registry = &i.loader.registry;
+            let known = registry.ty(of).generic_args.is_empty() && registry.ty(actual).generic_args.is_empty();
+            if known && registry.ty(of).element_type.is_none() && !registry.is_assignable_to(actual, of) {
+                let (shown, wanted) = (display(i, &given), i.loader.registry.text_of(of));
+                return Err(argument(&format!(
+                    "The value \"{shown}\" is not of type \"{wanted}\" and cannot be used in this generic collection. (Parameter '{name}')"
+                )));
+            }
+        }
+        Ok(unbox_value(i, &given))
+    }
+    interp.register_native("System.Collections.IDictionary::Remove(object)", |i, a| {
         let this = dictionary(i, a)?;
         let key = { let v = arg(i, a, 1)?; unbox_value(i, &v) };
-        let value = { let v = arg(i, a, 2)?; unbox_value(i, &v) };
+        if key.is_null() {
+            return Err(crate::linq::argument_null("key"));
+        }
+        let place = crate::table::locate(i, this, &key)?;
+        crate::table::remove(i, this, &place, true);
+        Ok(None)
+    });
+    interp.register_native("System.Collections.IDictionary::get_IsReadOnly()", |_i, _a| Ok(Some(Value::I32(0))));
+    interp.register_native("System.Collections.IDictionary::get_IsFixedSize()", |_i, _a| Ok(Some(Value::I32(0))));
+    interp.register_native("System.Collections.IDictionary::set_Item(object,object)", |i, a| {
+        let this = dictionary(i, a)?;
+        let key = fitting(i, this, a, 1, "key")?;
+        let value = fitting(i, this, a, 2, "value")?;
         crate::collections::dictionary_set(i, this, key, value)?;
         Ok(None)
     });
     interp.register_native("System.Collections.IDictionary::Add(object,object)", |i, a| {
         let this = dictionary(i, a)?;
-        let key = { let v = arg(i, a, 1)?; unbox_value(i, &v) };
+        let key = fitting(i, this, a, 1, "key")?;
+        let value = fitting(i, this, a, 2, "value")?;
         if crate::collections::dict_contains(i, this, &key)? {
-            return Err(argument("An item with the same key has already been added."));
+            let shown = display(i, &key);
+            return Err(argument(&format!("An item with the same key has already been added. Key: {shown}")));
         }
-        let value = { let v = arg(i, a, 2)?; unbox_value(i, &v) };
         crate::collections::dictionary_set(i, this, key, value)?;
         Ok(None)
     });
@@ -4340,7 +4461,7 @@ fn same_assembly(i: &Interpreter, x: &Value, y: &Value) -> bool {
 /// An exception's inner exception, whichever shape it has: a runtime-raised
 /// `ClrException`, or an object `newobj` built, where slot 1 is
 /// `Exception._innerException` — declared, so the same slot in every subclass.
-pub(crate) fn inner_exception(i: &Interpreter, h: Handle) -> Handle {
+pub fn inner_exception(i: &Interpreter, h: Handle) -> Handle {
     if let Some(inner) = i.heap.with::<ClrException, _>(h, |e| e.inner) {
         return inner;
     }
@@ -4380,30 +4501,7 @@ pub(crate) fn exception_with_inner(i: &mut Interpreter, a: &[Value]) -> ExecResu
 /// interpolated `StringBuilder.Append`, `string.Create` with a culture,
 /// `Array.Clone`, base-n `Convert` parsing and `double.CompareTo`.
 fn register_framework_gaps(interp: &mut Interpreter) {
-    interp.register_native("System.Net.WebUtility::HtmlEncode(string)", |i, a| {
-        let Some(text) = arg(i, a, 0)?.as_handle().filter(|h| !h.is_null()).and_then(|h| i.string_value(h)) else {
-            return Ok(Some(Value::Null));
-        };
-        let mut out = String::with_capacity(text.len());
-        for c in text.chars() {
-            match c {
-                '<' => out.push_str("&lt;"),
-                '>' => out.push_str("&gt;"),
-                '&' => out.push_str("&amp;"),
-                '"' => out.push_str("&quot;"),
-                '\'' => out.push_str("&#39;"),
-                c => out.push(c),
-            }
-        }
-        Ok(Some(string_value(i, &out)))
-    });
-    interp.register_native("System.Net.WebUtility::HtmlDecode(string)", |i, a| {
-        let Some(text) = arg(i, a, 0)?.as_handle().filter(|h| !h.is_null()).and_then(|h| i.string_value(h)) else {
-            return Ok(Some(Value::Null));
-        };
-        let out = text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&");
-        Ok(Some(string_value(i, &out)))
-    });
+    crate::html::register(interp);
     interp.register_native("System.Net.WebUtility::UrlEncode(string)", |i, a| {
         let Some(text) = arg(i, a, 0)?.as_handle().filter(|h| !h.is_null()).and_then(|h| i.string_value(h)) else {
             return Ok(Some(Value::Null));
@@ -4493,6 +4591,28 @@ fn register_framework_gaps(interp: &mut Interpreter) {
         let handler = a.get(1).cloned().unwrap_or(Value::Null);
         let text = crate::interpolation::take_handler_text(i, &handler)?;
         Ok(Some(string_value(i, &text)))
+    });
+    // Through the interface: a string is its own copy, and the rest that
+    // implements it here natively has a `Clone` of its own.
+    interp.register_native("System.ICloneable::Clone()", |i, a| {
+        let this = arg_handle(i, a, 0)?;
+        if this.is_null() {
+            return Err(ExecutionError::null_reference());
+        }
+        if i.heap.with::<ClrString, _>(this, |_| ()).is_some() {
+            return Ok(Some(Value::Obj(this)));
+        }
+        if let Some(copy) = i.heap.with::<ClrDelegate, _>(this, |d| ClrDelegate { type_id: d.type_id, shown: d.shown, targets: d.targets.clone() }) {
+            return Ok(Some(Value::Obj(i.alloc_counted(copy.type_id, copy))));
+        }
+        let own = match i.heap.with::<ClrArray, _>(this, |_| ()) {
+            Some(()) => i.native("System.Array::Clone()"),
+            None => i.type_of(this).and_then(|t| i.native(&format!("{}::Clone()", i.loader.registry.ty(t).full_name()))),
+        };
+        match own {
+            Some(clone) => clone(i, a),
+            None => Err(ExecutionError::MissingImplementation(format!("Clone() of {}", i.type_name_of(this)))),
+        }
     });
     interp.register_native("System.Array::Clone()", |i, a| {
         let this = arg_handle(i, a, 0)?;

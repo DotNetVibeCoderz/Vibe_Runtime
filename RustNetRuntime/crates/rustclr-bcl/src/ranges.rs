@@ -29,6 +29,7 @@ pub(crate) fn tuple(i: &mut Interpreter, a: Value, b: Value) -> ExecResult<Optio
 }
 
 pub fn register(interp: &mut Interpreter) {
+    register_images(interp);
     register_index(interp);
     register_range(interp);
     register_tuples(interp);
@@ -47,6 +48,92 @@ pub fn register(interp: &mut Interpreter) {
 /// .NET stores a from-end index as `~value`, which keeps `Index` a single int.
 fn encode(value: i32, from_end: bool) -> i32 {
     if from_end { !value } else { value }
+}
+
+/// The bytes of the structs this crate implements, for a span over memory of
+/// `stackalloc` and for reading one through a pointer.
+fn register_images(interp: &mut Interpreter) {
+    use rustclr_core::NativeImage;
+    fn word(v: &Value) -> i64 {
+        v.as_i64().unwrap_or(0)
+    }
+    fn long(bytes: &[u8]) -> i64 {
+        let mut raw = [0; 8];
+        raw.copy_from_slice(&bytes[..8]);
+        i64::from_le_bytes(raw)
+    }
+    fn int(bytes: &[u8]) -> i32 {
+        i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+    }
+    interp.register_image("System.Index", NativeImage {
+        size: 4,
+        align: 4,
+        encode: |_, v, to| to.copy_from_slice(&(word(v) as i32).to_le_bytes()),
+        decode: |_, bytes| Value::I32(int(bytes)),
+    });
+    interp.register_image("System.Range", NativeImage {
+        size: 8,
+        align: 4,
+        encode: |_, v, to| {
+            if let Value::Struct(s) = v {
+                for (n, end) in s.fields.iter().take(2).enumerate() {
+                    to[n * 4..n * 4 + 4].copy_from_slice(&(word(end) as i32).to_le_bytes());
+                }
+            }
+        },
+        decode: |i, bytes| make_range(i, int(bytes), int(&bytes[4..])),
+    });
+    interp.register_image("System.TimeSpan", NativeImage {
+        size: 8,
+        align: 8,
+        encode: |_, v, to| to.copy_from_slice(&word(v).to_le_bytes()),
+        decode: |_, bytes| Value::I64(long(bytes)),
+    });
+    // .NET keeps the kind in the two bits above the ticks.
+    interp.register_image("System.DateTime", NativeImage {
+        size: 8,
+        align: 8,
+        encode: |_, v, to| {
+            let (ticks, kind) = crate::format::decode_date(word(v));
+            to.copy_from_slice(&(ticks | kind << 62).to_le_bytes());
+        },
+        decode: |_, bytes| {
+            let raw = long(bytes) as u64;
+            Value::I64(crate::format::encode_date((raw & (1 << 62) - 1) as i64, (raw >> 62) as i64))
+        },
+    });
+    // The flags (scale and sign), the high 32 bits and the low 64.
+    interp.register_image("System.Decimal", NativeImage {
+        size: 16,
+        align: 8,
+        encode: |_, v, to| {
+            if let Value::Struct(s) = v {
+                let (low, rest) = (s.fields.first().map_or(0, word), s.fields.get(1).map_or(0, word) as u64);
+                let flags = ((rest >> 32 & 0xFF) << 16 | rest >> 63 << 31) as u32;
+                to[..4].copy_from_slice(&flags.to_le_bytes());
+                to[4..8].copy_from_slice(&(rest as u32).to_le_bytes());
+                to[8..].copy_from_slice(&low.to_le_bytes());
+            }
+        },
+        decode: |i, bytes| {
+            let flags = int(bytes) as u32 as u64;
+            let rest = int(&bytes[4..]) as u32 as u64 | (flags >> 16 & 0xFF) << 32 | flags >> 31 << 63;
+            let type_id = i.loader.registry.find_type_by_name("System.Decimal").unwrap_or(i.loader.core().object);
+            Value::Struct(rustclr_core::StructRef::new(StructValue { type_id, fields: vec![Value::I64(long(&bytes[8..])), Value::I64(rest as i64)] }))
+        },
+    });
+    interp.register_image("System.Guid", NativeImage {
+        size: 16,
+        align: 4,
+        encode: |i, v, to| to.copy_from_slice(&crate::gaps::guid_image(i, v)),
+        decode: |i, bytes| {
+            if bytes.iter().all(|b| *b == 0) {
+                return Value::Null;
+            }
+            let text = crate::gaps::guid_text(bytes);
+            string_value(i, &text)
+        },
+    });
 }
 
 fn register_index(interp: &mut Interpreter) {

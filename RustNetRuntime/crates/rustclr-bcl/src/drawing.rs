@@ -15,8 +15,6 @@
 
 use crate::support::*;
 use alloc::sync::Arc;
-use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, Ordering};
 use rustclr_canvas::text::{self, FontStore, Placement};
 use rustclr_canvas::{Combine, Paint, StrokeIn};
 use rustclr_core::{ArrayStorage, ClrArray, ExecResult, Interpreter, Primitive, Value};
@@ -24,28 +22,6 @@ use rustclr_gc::Handle;
 
 #[allow(unused_imports)]
 use crate::prelude::*;
-
-/// A spin lock: works with and without threads, with and without std.
-struct Locked<T> {
-    busy: AtomicBool,
-    value: UnsafeCell<T>,
-}
-unsafe impl<T: Send> Sync for Locked<T> {}
-
-impl<T> Locked<T> {
-    const fn new(v: T) -> Self {
-        Locked { busy: AtomicBool::new(false), value: UnsafeCell::new(v) }
-    }
-    fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
-        while self.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-            core::hint::spin_loop();
-        }
-        // SAFETY: the flag gives this closure exclusive access.
-        let r = f(unsafe { &mut *self.value.get() });
-        self.busy.store(false, Ordering::Release);
-        r
-    }
-}
 
 struct Fonts {
     store: FontStore,

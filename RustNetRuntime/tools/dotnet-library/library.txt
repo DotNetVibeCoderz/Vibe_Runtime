@@ -1,0 +1,45 @@
+# What RustNetRuntime takes from .NET's own library. See README.md.
+assembly System.Private.Xml System.Private.Xml.Linq System.Data.Common
+assembly System.Collections.NonGeneric System.Collections.Specialized
+assembly System.ComponentModel System.ComponentModel.Primitives System.ComponentModel.TypeConverter System.ComponentModel.EventBasedAsync
+assembly System.Text.Json System.Text.Encodings.Web
+assembly System.Linq.Queryable System.Linq.Parallel System.Linq.AsyncEnumerable
+assembly System.Threading.Tasks.Dataflow System.IO.Pipelines System.Memory
+assembly System.Web.HttpUtility System.Runtime.Numerics System.Collections.Immutable System.Collections System.Collections.Concurrent
+assembly System.Diagnostics.TraceSource System.Diagnostics.TextWriterTraceListener System.ObjectModel
+
+assembly System.Net.Primitives System.Net.WebHeaderCollection System.Net.WebProxy
+
+never System.Numerics.I* System.Runtime.Intrinsics.* System.Numerics.Vector System.Numerics.Vector`1 System.Numerics.BitOperations
+never Internal.* Interop* System.RuntimeType* System.Runtime.InteropServices.* System.Runtime.Loader.*
+never Microsoft.Win32.*
+# Written for vector instructions: RustBCL.Types has compact ones.
+never System.SpanHelpers* System.PackedSpanHelpers System.Number* System.Marvin System.Text.Unicode.* System.Text.Ascii* System.Text.Latin1* System.Buffers.*
+never System.IO.*Strategy System.IO.File* System.IO.Strategies.* System.Threading.*
+
+# Plain code of System.Private.CoreLib, and what it needs.
+core System.Globalization.*Calendar System.Globalization.DaylightTime System.Globalization.ISOWeek System.Globalization.IdnMapping
+core System.Globalization.StringInfo System.Globalization.TextElementEnumerator System.Globalization.SortVersion
+core System.CodeDom.Compiler.IndentedTextWriter System.Collections.ObjectModel.ReadOnlySet`1 System.Collections.ObjectModel.ReadOnlyCollection
+core System.DuplicateWaitObjectException System.NotFiniteNumberException System.Lazy`2 System.TupleExtensions System.Tuple`8 System.TimeZone
+core System.Diagnostics.Contracts.Contract System.Diagnostics.Contracts.ContractException System.Diagnostics.Contracts.ContractFailedEventArgs
+core System.IO.BufferedStream System.IO.EnumerationOptions System.IO.Enumeration.FileSystemName
+core System.Reflection.NullabilityInfo System.Reflection.NullabilityInfoContext
+core System.Runtime.Versioning.FrameworkName System.Security.SecurityElement System.Security.Principal.IIdentity System.Security.Principal.IPrincipal
+# Attributes are looked up by name; these are for a program that asks for one.
+core System.*Attribute System.Diagnostics.DebuggableAttribute/*
+core System.Text.CompositeFormat System.Runtime.Remoting.ObjectHandle
+
+constant System.Runtime.CompilerServices.RuntimeFeature::get_IsDynamicCodeSupported 0
+constant System.Runtime.CompilerServices.RuntimeFeature::get_IsDynamicCodeCompiled 0
+constant System.Globalization.GlobalizationMode::get_Invariant 1
+constant System.Globalization.GlobalizationMode::get_UseNls 0
+# A serializer that writes no code: 1 is ReflectionOnly.
+constant System.Xml.Serialization.XmlSerializer::get_Mode 1
+constant System.SR::UsingResourceKeys 0
+# That one sets a collection it cannot set; the serializer .NET uses there
+# writes code, which adds to the one that is there.
+redirect System.Xml.Serialization.ReflectionXmlSerializationReader::GetSetMemberValueDelegate System.Reflection.PropertyInfo::SetValue RustBCL.Members.XmlMember::Set
+redirect System.Xml.Serialization.ReflectionXmlSerializationReader::GetSetMemberValueDelegate System.Reflection.FieldInfo::SetValue RustBCL.Members.XmlMember::Set
+# It makes the exception for an element it does not know, and drops it.
+redirect System.Xml.Serialization.ReflectionXmlSerializationReader::CreateUnknownNodeException System.Xml.Serialization.XmlSerializationReader::CreateUnknownNodeException RustBCL.Members.XmlMember::Unknown

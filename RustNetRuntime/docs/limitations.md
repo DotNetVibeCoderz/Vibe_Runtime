@@ -39,6 +39,13 @@ shape. The object still says what it was made as — `list.GetType()`,
 `((IList)days)[0]` is a boxed `Day`, and `(true, 'c')` prints as `(True, c)`
 (`GenericArgumentChecks.cs`, `PrintedChecks.cs`).
 
+**`x is IEnumerable<Fruit>` answers what .NET answers.** A class that is a
+`List<string>`, an `IEquatable<A>` and an `IEquatable<B>` is asked about each
+with its arguments, covariance and contravariance included; an `int[]` is an
+`IList<int>` and no `IEnumerable<object>`, and neither is a `Dictionary`, whose
+pairs are structs. An `object[]` a native made in place of a `T[]` still passes
+for any: a cast that .NET allows must not fail because of who made the array.
+
 **A generic method** knows its arguments from a different source. Every call
 site emits a `MethodSpec` carrying them, and each instantiation records them —
 so although `M<int>` and `M<string>` share one body, the body can ask what `T`
@@ -641,22 +648,16 @@ print the shortest text that reads back as the same `float`.
 
 ---
 
-## `DateTimeOffset` keeps two offsets: UTC and the host's
+## Dates, offsets and time zones
 
-A `DateTimeOffset` is one 64-bit slot, like `DateTime`: the instant as UTC
-ticks, plus one bit saying whether it reads in the host's UTC offset. `UtcNow`,
-`Now`, `ToLocalTime`, the Unix-time conversions, arithmetic, comparisons and
-formatting (`zzz`, `o`, `K`) all behave as in .NET.
+A `DateTimeOffset` keeps the offset it was given, any of them. `DateTime` keeps
+its `Kind` up to the year 9602; a later date, such as `DateTime.MaxValue`,
+always reads as `Unspecified`.
 
-An offset that is neither zero nor the host's (`new DateTimeOffset(..., TimeSpan.FromHours(7))`
-on a machine at UTC+1, or `Parse("...+07:00")`) keeps the **instant** exactly,
-so comparisons, `UtcTicks` and `ToUnixTimeMilliseconds` are right. Its `Offset`
-then reads as zero, so `Hour` and `ToString` show the UTC clock. Convert with
-`ToOffset` only to UTC or the local offset.
-
-`DateTime` keeps its `Kind` up to the year 9602; a later date, such as
-`DateTime.MaxValue`, always reads as `Unspecified`. Local times use the host's
-*current* offset, also for dates on the other side of a daylight-saving change.
+`TimeZoneInfo.FindSystemTimeZoneById` knows the zones by both their names, and
+their daylight-saving rules **as they are today**: no history. A date from the
+years when a country kept another clock gets today's rule. Zones a program makes
+itself (`CreateCustomTimeZone`) work in full.
 
 ---
 
@@ -758,6 +759,11 @@ newobj   ReadOnlySpan<char>::.ctor(ref char)
 call     string String::Concat(ReadOnlySpan<char>, ReadOnlySpan<char>)
 ```
 
+A span over one variable (`new Span<int>(ref x)`,
+`MemoryMarshal.CreateSpan(ref x, 1)`), over an `[InlineArray]` or a `fixed`
+buffer, and over the bytes of a struct (`MemoryMarshal.AsBytes`) is a fourth:
+see *A pointer here is not an address* below.
+
 A line like `text += "0123456789ABCDEF"[nibble]`, which never mentions `Span`,
 failed with *no implementation for System.String::op_Implicit* before that
 existed, and three of CodeGen's own templates hit it. Every accessor reads all
@@ -773,9 +779,6 @@ every member reference, framework generics included. Indexing raw memory yields
 a raw pointer rather than a managed reference, and the `ldind`/`stind` that
 follows already knows its own width from the instruction.
 
-**Slicing a span that stands for a string** refuses: the string is the whole
-representation and there is no offset in it.
-
 **The blob length was the one real trap.** `ReadOnlySpan<char> x = ['a', 'b']`
 puts its characters in the image and calls `CreateSpan`, but metadata does not
 record an RVA field's length — `InitializeArray` gets away with that because the
@@ -786,7 +789,7 @@ reads the alignment, and gives a two-character span a length of one.
 
 ---
 
-## Reflection works, except for attributes
+## Reflection works
 
 **`System.Reflection.Emit`: `DynamicMethod` + `ILGenerator`** (RustBCL.Core,
 `Emit.cs`; natives in `rustclr-bcl/src/emit.rs`). `ILGenerator` writes real IL
@@ -834,8 +837,8 @@ together (so they may refer to each other) with `Save(Stream)` /
 is loader growth (`Growth::Image`), so every thread's copy of the registry
 loads it. Not here: two types of a *run* assembly that refer to each other
 before either is created, `Save` of a run assembly, `CreateTypeInfo` (null:
-a `Type` is not a `TypeInfo`), explicit layout and packing sizes (accepted,
-ignored), function-pointer signatures.
+a `Type` is not a `TypeInfo`), `DefineInitializedData`, function-pointer
+signatures.
 
 Not here for either: `calli` signatures, `DefineParameter`, `GetParameters` on a
 `DynamicMethod`, and `call` (not `callvirt`) of an instance method on a
@@ -912,8 +915,12 @@ Without `std` the host is asked for the bytes instead
 its own file system (Buitenzorg's clrhost maps a name onto `/disk`) serves it,
 and one without answers `None`, which throws `FileNotFoundException`.
 
-**Constructing a generic type at run time** is still absent, and that is
-blocked by generic erasure rather than by reflection.
+**The framework is one assembly here.** `Assembly.Load("System.Collections")`
+and every other name of .NET's shared framework answer it, `GetType(name)` on it
+finds any type of the framework, and it calls itself `System.Private.CoreLib`,
+so an assembly-qualified name written by a program reads back on .NET when the
+type is one of that assembly's. `typeof(Console).Assembly == typeof(string).Assembly`
+is true here and false there.
 
 **Custom attributes are decoded**, including constructor arguments, named
 fields and named properties:
@@ -997,9 +1004,49 @@ Unmodified from NuGet, on .NET and here with the same output: **Newtonsoft.Json,
 Humanizer, CsvHelper, YamlDotNet, Microsoft.Extensions.DependencyInjection,
 Serilog** (with its console and file sinks). Each came with library members that
 were missing; those are in `LibraryChecks.cs`. What those packages, Roslyn
-included, still name and RustBCL does not have: `System.Data`, `System.Xml`. A type that is only *named* there -- in an `is`, an
+included, still name and RustBCL does not have is a short list that
+`rustnet verify` prints. A type that is only *named* there -- in an `is`, an
 attribute, a signature -- is a stand-in with no members, so code around it runs;
 calling one of its members says which is missing.
+
+---
+
+## `System.Xml`, `System.Data`, `System.Text.Json`: .NET's own library
+
+These are not rewritten. `crates/rustclr-bcl/managed/library/library.pack` holds
+.NET's own IL for them, which is MIT licensed, and RustCLR runs it: XML
+(documents, readers and writers, XPath, schemas, XSLT, LINQ to XML,
+`XmlSerializer`), `System.Data` (`DataSet`, `DataTable`, views, constraints and
+the provider base classes), `System.Text.Json` with its source generator's
+output, `TypeConverter` and descriptors, PLINQ, `System.Threading.Tasks.Dataflow`,
+`System.IO.Pipelines` and trace listeners. `tools/dotnet-library` makes the pack:
+it takes the assemblies of an installed .NET, folds the vectorised and
+unmanaged paths out, and writes down where it did (`library.txt`).
+
+A program that names none of these types reads none of it: an assembly of the
+pack is unpacked when a method that uses one of its types is about to run.
+
+**What it costs.** 2.3 MB in the program, which a build without the `library`
+feature leaves out; a host with a file system can keep the pack in a file
+instead and hand it over with `library::offer_from`. And speed: this is IL that
+RustCLR compiles as it goes, so the first XSLT transform takes a noticeable
+moment.
+
+**Not there:** `System.Data` has no providers (`SqlClient` and the like are
+packages on .NET too), and `XmlSerializer` works by reflection and never
+generates code.
+
+---
+
+## Members written in C#
+
+A member of a type that is native here (`String`, `Task`, `Encoding`,
+`Assembly`) does not have to be native itself. A static class in
+`RustBCL.Members` or `RustBCL.Further`, called after the type with every
+character that is no letter or digit as an underscore, answers for the ones with
+no native: `System_Text_Encoding.GetEncodings()`. The loader looks there before
+it reports a member as missing. `cargo run --example missing_members [Type...]`
+lists what is still missing of .NET's reference assemblies.
 
 ---
 
@@ -1099,9 +1146,6 @@ skipped:
 
 `arglist` · `mkrefany` · `refanyval` · `refanytype` · `jmp`
 
-Multi-dimensional arrays parse but only single-dimension zero-based arrays are
-allocated and indexed.
-
 ### `localloc`, `cpblk` and `initblk` work, and so does `unsafe`
 
 `stackalloc`, `fixed`, pointer arithmetic, comparison and dereference all run.
@@ -1117,10 +1161,17 @@ its buffer, so `stackalloc` memory outlives every reference to it rather than
 dying with a stack frame. Everything a program can observe is unchanged.
 
 This is why a raw pointer and a `ByRef` are different things. A `ByRef` is a
-*path* — to a local, a field, an element — and cannot be byte-addressed or
-advanced past its target. `conv.u` on one is exactly what `fixed` compiles to,
-and it is the conversion that turns the path into a pointer. `conv.u` on any
-other `ByRef` still refuses: a pointer to a local has no byte offset to give.
+*path* — to a local, a field, an element. `conv.u` on one is exactly what
+`fixed` compiles to, and it turns the path into a pointer. When the path leads
+to a variable or a field rather than an array element, the pointer is that place
+and an offset into the bytes .NET would keep there: `&x`, `(byte*)&point + 4`,
+a `fixed` buffer, `Unsafe.As<A, B>(ref x)` and an `[InlineArray]` all read and
+write the variable itself.
+
+**Layouts are .NET's where a program can see them.** `sizeof`,
+`Marshal.OffsetOf`, `Unsafe.SizeOf` and every pointer into a struct agree on the
+offsets, with `[StructLayout]`'s `Explicit`, `Pack` and `Size`: fields that
+overlap are a union. A *class* with an explicit layout keeps its fields apart.
 
 **The access width comes from the instruction, not the pointer.** `int* p` and
 `byte* q` are the same value here; `*p` versus `*q` is the difference between
@@ -1129,8 +1180,7 @@ every `stackalloc int[]` write to a single byte — invisible for values below
 256, and wrong for everything else.
 
 **What still refuses:** an unaligned pointer into typed storage, a pointer into
-an array of references (its elements are handles, not bytes), and `cpblk` between
-anything other than two byte buffers.
+an array of references (its elements are handles, not bytes).
 
 ---
 
@@ -1767,16 +1817,14 @@ What differs, and why:
 | | .NET | RustCLR | why |
 | --- | --- | --- | --- |
 | Two keys whose **hash codes are equal** | a bucket's second item is the root of an inner tree, which `Remove` reorders | the bucket keeps insertion order | only collisions show it; matching it would mean porting a second tree for an order no program should depend on |
-| `IReadOnlySet<T>` | implemented by `ImmutableHashSet` and `ImmutableSortedSet` | not implemented | RustBCL has no `IReadOnlySet<T>` for them to implement |
-| non-generic `ICollection`, `IList`, `IDictionary` | implemented | not implemented | not yet needed: no library tried so far reaches an immutable collection through them, and on an immutable collection every mutating member of each throws. RustBCL has no `System.Collections.IDictionary` to implement at all |
+| non-generic `ICollection`, `IList`, `IDictionary` | implemented | not implemented | not yet needed: no library tried so far reaches an immutable collection through them, and on an immutable collection every mutating member of each throws |
 | `IStructuralEquatable`, `IStructuralComparable` on `ImmutableArray` | implemented | not implemented | no caller found |
 | a builder's version check | an enumerator over a builder that changes throws | the enumerator walks the version it started on | the builders here wrap the immutable value rather than mutate a tree in place, so there is nothing to invalidate |
 | `ImmutableArray<T>.Builder.GetEnumerator` | walks the live buffer | walks a copy | same reason |
 
 The hashed collections order by the key's hash, so their order is .NET's
-exactly when the hashes are: `int`, `long`, `double`, `bool`, `char` and a
-type's own `GetHashCode` all hash as .NET does (`EqualityComparer<T>.Default`
-was fixed to, which it had not). A `string`'s hash is *randomised per
+exactly when the hashes are: the numbers, `bool`, `char`, `decimal`, `Guid`,
+`DateTime`, `TimeSpan` and a type's own `GetHashCode` all hash as .NET does. A `string`'s hash is *randomised per
 process* on .NET, so a string-keyed `ImmutableDictionary` has no order two
 runs of `dotnet` agree on either.
 
@@ -1822,14 +1870,6 @@ no ICU and no collation tables, and a board has no room for them.
 .NET returns the difference of the first unequal code units (`31` for `"a"`
 against `"B"`). Code that tests `< 0` or `> 0`, which is what the contract
 promises, sees no difference.
-
-## `Console.Error` and `Console.Out`
-
-There is no `TextWriter` in RustBCL. `Console.WriteLine` and `Console.Write`
-are bound directly; `Console.Out` and `Console.Error` as objects are not, so
-a program that writes to `Console.Error` — or hands `Console.Out` to
-something — is not served. Library loggers reach for exactly that, which is
-one of the things behind Orleans' console logger above.
 
 ## Intrinsics
 
@@ -1939,7 +1979,7 @@ and a call through `INumber<T>` fails as "could not resolve token".
 
 Decimal32/64/128, `BFloat16`, Zstandard compression, the new `Process`
 APIs, the cryptography additions, the new hardware intrinsics, `System.Text.Json`
-union support, the `Microsoft.Extensions.*` libraries the shared framework
+union support (the pack is .NET 10's), the `Microsoft.Extensions.*` libraries the shared framework
 now carries, `ReadOnlyMemoryStream`/`WritableMemoryStream`/`StringStream`,
 `EqualityComparer<T>.Create(keySelector)`, `BitArray.PopCount` and the
 `TryParsePartial` methods. None is refused silently: each fails naming the

@@ -134,6 +134,18 @@ const PROJECTS: &[(&str, &str, &str, &str)] = &[
         "managed_expressions",
         "System.Linq.Expressions: expression trees, their visitor, and Compile()",
     ),
+    (
+        "RustBCL.Members",
+        "RUSTBCL_MEMBERS_DLL",
+        "managed_members",
+        "the members of int, Math, Convert, TimeSpan, List and other framework types that have no native",
+    ),
+    (
+        "RustBCL.Types",
+        "RUSTBCL_TYPES_DLL",
+        "managed_types",
+        "Int128, Half, SearchValues, Utf8Parser, Lock, Parallel with loop state and the framework's smaller enums, delegates and exceptions",
+    ),
 ];
 
 /// Projects that need the `drawing` feature (and its native engine).
@@ -143,6 +155,7 @@ fn main() {
     for (_, _, cfg, _) in PROJECTS {
         println!("cargo::rustc-check-cfg=cfg({cfg})");
     }
+    println!("cargo::rustc-check-cfg=cfg(managed_library)");
     println!("cargo:rerun-if-env-changed=RUSTBCL_MANAGED_DIR");
     println!("cargo:rerun-if-env-changed=RUSTBCL_UPDATE_PREBUILT");
     if std::env::var_os("CARGO_FEATURE_MANAGED").is_none() {
@@ -150,6 +163,14 @@ fn main() {
     }
 
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    if std::env::var_os("CARGO_FEATURE_LIBRARY").is_some() {
+        let pack = manifest.join("managed/library/library.pack");
+        println!("cargo:rerun-if-changed={}", pack.display());
+        if pack.is_file() {
+            println!("cargo:rustc-env=RUSTBCL_LIBRARY_PACK={}", pack.display());
+            println!("cargo:rustc-cfg=managed_library");
+        }
+    }
     let drawing = std::env::var_os("CARGO_FEATURE_DRAWING").is_some();
     let sockets = std::env::var_os("CARGO_FEATURE_SOCKETS").is_some();
     let crypto = std::env::var_os("CARGO_FEATURE_CRYPTO").is_some();

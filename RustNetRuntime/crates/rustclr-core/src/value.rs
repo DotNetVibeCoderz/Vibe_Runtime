@@ -41,6 +41,14 @@ pub enum ByRef {
     /// to the boxed value, so `ldflda` on `this` and writes through it work,
     /// and land in the box).
     Boxed { object: Handle },
+    /// So many bytes into what `base` refers to: a pointer to a variable that
+    /// does not lie in memory laid out in bytes, or a reference that sees it
+    /// as another type (`(byte*)&number`, `Unsafe.As<float, int>(ref x)`).
+    /// What is read is the byte image the variable's own type has.
+    ///
+    /// `base` refers to a whole variable, never to bytes of one. Of an array
+    /// or a buffer inside a struct it is one element, and the others follow.
+    Bytes { base: Box<ByRef>, offset: i32 },
 }
 
 /// One evaluation-stack slot.
@@ -67,7 +75,10 @@ pub enum Value {
     /// allocations.
     Struct(StructRef),
     /// A method pointer produced by `ldftn` / `ldvirtftn`.
-    FnPtr(crate::types::MethodId),
+    ///
+    /// The second is the construction it is a static method of (`Cache<int>`),
+    /// which a method shared by all of them cannot tell; invalid without one.
+    FnPtr(crate::types::MethodId, crate::types::TypeId),
     /// An unmanaged pointer: a byte offset into a buffer on the managed heap.
     ///
     /// Not an address. C# reaches for one through `stackalloc` or `fixed`, and
@@ -274,7 +285,7 @@ impl Value {
             Value::NativeInt(v) => *v != 0,
             Value::F(v) => *v != 0.0,
             Value::Obj(h) => !h.is_null(),
-            Value::Ref(_) | Value::FnPtr(_) => true,
+            Value::Ref(_) | Value::FnPtr(..) => true,
             Value::Struct(_) => true,
             // A null pointer is false, exactly as `brfalse` on one expects.
             Value::Ptr(p) => !p.is_null() || p.offset != 0,
@@ -292,7 +303,7 @@ impl Value {
             Value::Obj(_) => "O",
             Value::Ref(_) => "&",
             Value::Struct(_) => "value type",
-            Value::FnPtr(_) => "method pointer",
+            Value::FnPtr(..) => "method pointer",
             Value::Ptr(_) => "native int",
         }
     }
@@ -311,7 +322,7 @@ impl Value {
             // A pointer into a struct roots whatever its base roots: the
             // struct may live in a field of a heap object that nothing else
             // on the stack refers to.
-            Value::Ref(ByRef::StructField { base, .. }) => {
+            Value::Ref(ByRef::StructField { base, .. } | ByRef::Bytes { base, .. }) => {
                 Value::Ref((**base).clone()).trace_handles(out)
             }
             Value::Struct(s) => {
@@ -335,7 +346,7 @@ impl core::fmt::Display for Value {
             Value::Obj(h) => write!(f, "{h:?}"),
             Value::Ref(r) => write!(f, "&{r:?}"),
             Value::Struct(s) => write!(f, "struct#{}", s.type_id.0),
-            Value::FnPtr(m) => write!(f, "fn#{}", m.0),
+            Value::FnPtr(m, _) => write!(f, "fn#{}", m.0),
             Value::Ptr(p) => write!(f, "{:?}+{}", p.buffer, p.offset),
         }
     }

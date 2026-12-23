@@ -20,6 +20,15 @@ pub fn register(interp: &mut Interpreter) {
     register_random(interp);
 }
 
+/// The C# a framework type has for a member of `Object`, and what to call it
+/// on: what a box holds.
+fn own_method(i: &mut Interpreter, h: Handle, name: &'static str) -> Option<(rustclr_core::MethodId, Value)> {
+    let ty = i.type_of(h).filter(|t| *t != i.loader.core().object)?;
+    let method = i.loader.own_override(ty, name)?;
+    let held = i.heap.with::<rustclr_core::ClrBox, _>(h, |b| b.value.clone());
+    Some((method, held.unwrap_or(Value::Obj(h))))
+}
+
 fn register_object(interp: &mut Interpreter) {
     // Every constructor chain ends here.
     interp.register_native("System.Object::.ctor()", |_i, _a| Ok(None));
@@ -35,8 +44,14 @@ fn register_object(interp: &mut Interpreter) {
     // else by identity.
     interp.register_native("System.Object::GetHashCode()", |i, a| {
         let h = arg_handle(i, a, 0)?;
-        let boxed = i.heap.with::<rustclr_core::ClrBox, _>(h, |b| b.value.clone());
-        Ok(Some(Value::I32(match boxed {
+        if let Some((method, this)) = own_method(i, h, "GetHashCode") {
+            return i.invoke(method, vec![this]);
+        }
+        let boxed = i.heap.with::<rustclr_core::ClrBox, _>(h, |b| (b.type_id, b.value.clone()));
+        if let Some(code) = boxed.as_ref().and_then(|(t, v)| crate::codes::code(i, &i.loader.registry.ty(*t).full_name(), v)) {
+            return Ok(Some(Value::I32(code)));
+        }
+        Ok(Some(Value::I32(match boxed.map(|(_, v)| v) {
             Some(Value::I32(v)) => v,
             Some(Value::I64(v)) | Some(Value::NativeInt(v)) => (v as i32) ^ ((v >> 32) as i32),
             Some(v) => crate::equality::hash(i, &v)? as i32,
@@ -48,6 +63,9 @@ fn register_object(interp: &mut Interpreter) {
         let y = arg_handle(i, a, 1)?;
         if x == y {
             return Ok(Some(Value::I32(1)));
+        }
+        if let Some((method, this)) = own_method(i, x, "Equals") {
+            return i.invoke(method, vec![this, Value::Obj(y)]);
         }
         let left = i.heap.with::<rustclr_core::ClrBox, _>(x, |b| (b.type_id, b.value.clone()));
         let right = i.heap.with::<rustclr_core::ClrBox, _>(y, |b| (b.type_id, b.value.clone()));
@@ -445,8 +463,8 @@ fn is_string(interp: &Interpreter, value: &Value) -> bool {
 }
 
 /// The exceptions a constructor argument names: one exception, an array of
-/// them, or a list. Anything else is refused rather than guessed at.
-fn exceptions_in(interp: &mut Interpreter, value: &Value) -> rustclr_core::ExecResult<Vec<Handle>> {
+/// them, or any sequence.
+pub(crate) fn exceptions_in(interp: &mut Interpreter, value: &Value) -> rustclr_core::ExecResult<Vec<Handle>> {
     let Some(handle) = value.as_handle().filter(|h| !h.is_null()) else {
         return Err(rustclr_core::ExecutionError::exception(
             rustclr_core::ClrExceptionKind::ArgumentNull,
@@ -468,9 +486,20 @@ fn exceptions_in(interp: &mut Interpreter, value: &Value) -> rustclr_core::ExecR
     if is_exception {
         return Ok(alloc::vec![handle]);
     }
-    Err(rustclr_core::ExecutionError::MissingImplementation(format!(
-        "AggregateException over a {type_name}: only an exception, an array or a List<Exception> is supported"
-    )))
+    Ok(crate::collections::sequence_values(interp, value)?.iter().filter_map(|v| v.as_handle()).collect())
+}
+
+/// An `AggregateException` of these.
+pub(crate) fn aggregate_of(interp: &mut Interpreter, inner: &[Handle]) -> Handle {
+    let Some(type_id) = interp.loader.registry.find_type_by_name("System.AggregateException") else { return Handle::NULL };
+    let held: Vec<Value> = inner.iter().map(|h| Value::Obj(*h)).collect();
+    interp.with_roots(&held, |i| {
+        let made = i.alloc_object(type_id);
+        i.with_roots(&[Value::Obj(made)], |i| {
+            let _ = build_aggregate(i, made, "One or more errors occurred.".into(), inner.to_vec());
+            made
+        })
+    })
 }
 
 /// Fills a freshly made `AggregateException`.
@@ -631,7 +660,7 @@ pub fn exception_message(interp: &Interpreter, handle: Handle) -> String {
 
 /// `Exception.ToString()`: the type and the message, the exceptions behind it,
 /// and where it has been.
-pub(crate) fn exception_text(interp: &mut Interpreter, handle: Handle) -> String {
+pub fn exception_text(interp: &mut Interpreter, handle: Handle) -> String {
     let Some(ty) = interp.type_of(handle) else { return String::new() };
     let mut text = crate::reflection::type_text(interp, ty);
     // `Message` is virtual.
@@ -748,12 +777,10 @@ fn register_environment(interp: &mut Interpreter) {
     // every variable is unset, which .NET reports as null.
     interp.register_native("System.Environment::GetEnvironmentVariable(string)", |i, a| {
         let name = arg_string(i, a, 0)?;
-        #[cfg(feature = "std")]
-        if let Ok(value) = std::env::var(&name) {
-            return Ok(Some(string_value(i, &value)));
-        }
-        let _ = name;
-        Ok(Some(Value::Null))
+        Ok(Some(match crate::stand_ins::variable(&name) {
+            Some(value) => string_value(i, &value),
+            None => Value::Null,
+        }))
     });
     interp.register_native("System.Environment::get_MachineName()", |i, _a| {
         Ok(Some(string_value(i, "rustclr")))

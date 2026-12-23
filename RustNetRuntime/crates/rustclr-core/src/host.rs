@@ -130,6 +130,22 @@ pub trait Host: Send {
         }
     }
 
+    /// Sets when a file or directory was last written; false where the host
+    /// keeps no such time or will not have it changed.
+    fn path_set_written(&mut self, path: &str, millis: i64) -> bool {
+        #[cfg(feature = "std")]
+        {
+            let span = std::time::Duration::from_millis(millis.unsigned_abs());
+            let at = if millis < 0 { std::time::UNIX_EPOCH - span } else { std::time::UNIX_EPOCH + span };
+            std::fs::OpenOptions::new().write(true).open(path).and_then(|f| f.set_modified(at)).is_ok()
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            let _ = (path, millis);
+            false
+        }
+    }
+
     /// Gives a file or a directory another path. Returns whether it worked.
     fn path_rename(&mut self, from: &str, to: &str) -> bool {
         #[cfg(feature = "std")]

@@ -42,7 +42,7 @@
 //! The continuation path is real regardless: a `TaskCompletionSource` completed
 //! later genuinely suspends its awaiter and resumes it on completion.
 
-use crate::collections::{elements, field, field_handle, sequence_values, set_field};
+use crate::collections::{elements, field, field_handle, set_field};
 use crate::support::*;
 use rustclr_core::{
     ClrDelegate, ClrExceptionKind, ClrObject, ExecResult, ExecutionError, Interpreter, MethodId,
@@ -70,6 +70,10 @@ const OPTIONS: usize = 5;
 /// `TaskCreationOptions.RunContinuationsAsynchronously`.
 const RUN_CONTINUATIONS_ASYNCHRONOUSLY: i32 = 64;
 
+/// Above the options: the status a task made with `new` is said to have while
+/// it is pending, plus one.
+const SAID_SHIFT: i32 = 16;
+
 const PENDING: i32 = 0;
 const COMPLETED: i32 = 1;
 const FAULTED: i32 = 2;
@@ -86,6 +90,16 @@ const ENTRY_WHEN_ANY: i32 = 2;
 /// `[ENTRY_UNWRAP, outer]`: the outer task of `Task.Run(async () => …)` takes
 /// on the inner task's outcome when it arrives.
 const ENTRY_UNWRAP: i32 = 3;
+/// `[ENTRY_WHEN_ALL, result, tasks, left, element]`: one entry on the lists of
+/// all the tasks, counting down; `element` is the results' type, or -1.
+const ENTRY_WHEN_ALL: i32 = 4;
+/// `[ENTRY_CHILD, parent]`: the task was made with `AttachedToParent`.
+const ENTRY_CHILD: i32 = 5;
+
+/// Of `TaskContinuationOptions`: what the antecedent must not have ended as.
+const NOT_ON_COMPLETED: i32 = 0x10000;
+const NOT_ON_FAULTED: i32 = 0x20000;
+const NOT_ON_CANCELED: i32 = 0x40000;
 
 /// Leaks a stable key string; the native table holds it for the process life.
 fn key(type_name: &str, member: &str) -> &'static str {
@@ -102,6 +116,7 @@ pub fn register(interp: &mut Interpreter) {
     register_async_iterators(interp);
     register_completion_source(interp);
     register_parallel(interp);
+    register_waits(interp);
     #[cfg(feature = "net11")]
     runtime_async::register_runtime_async(interp);
 }
@@ -208,7 +223,7 @@ fn run_in_parallel(
 }
 
 /// `Parallel.Invoke`: one thread per action.
-#[cfg(feature = "threads")]
+#[cfg(all(feature = "threads", not(managed_types)))]
 fn run_each_in_parallel(interp: &mut Interpreter, actions: Vec<Value>) -> ExecResult<()> {
     if actions.len() <= 1 {
         for action in actions {
@@ -259,7 +274,7 @@ fn run_in_parallel(
     Ok(())
 }
 
-#[cfg(not(feature = "threads"))]
+#[cfg(all(not(feature = "threads"), not(managed_types)))]
 fn run_each_in_parallel(interp: &mut Interpreter, actions: Vec<Value>) -> ExecResult<()> {
     for action in actions {
         crate::linq::call(interp, &action, &[])?;
@@ -279,7 +294,20 @@ fn awaited_tasks(interp: &mut Interpreter, source: &Value) -> ExecResult<Vec<Val
     crate::collections::sequence_values(interp, source)
 }
 
+/// `body` for 0, 1, 2 ... `parts`, across threads: what the C# `Parallel` of
+/// RustBCL.Types is built on.
+#[cfg(managed_types)]
+pub(crate) fn run_parts(interp: &mut Interpreter, body: &Value, parts: i32) -> ExecResult<()> {
+    run_in_parallel(interp, body, (0..parts).map(|n| alloc::vec![Value::I32(n)]).collect())
+}
+
+#[cfg(managed_types)]
+fn register_parallel(_interp: &mut Interpreter) {}
+
+/// The loops there are without that C#.
+#[cfg(not(managed_types))]
 fn register_parallel(interp: &mut Interpreter) {
+    interp.loader.register_parallel_type();
     let parallel: &'static str = Box::leak(format!("{TASKS}.Parallel").into_boxed_str());
 
     // `Parallel.For(from, to, body)`, and the overload taking loop state.
@@ -326,7 +354,14 @@ fn register_parallel(interp: &mut Interpreter) {
         run_each_in_parallel(i, actions)?;
         Ok(None)
     });
+}
 
+/// `Task.WaitAll` and `WaitAny` without the C# of RustBCL.Types.
+#[cfg(managed_types)]
+fn register_waits(_interp: &mut Interpreter) {}
+
+#[cfg(not(managed_types))]
+fn register_waits(interp: &mut Interpreter) {
     // `Task.WaitAll` / `Task.WaitAny`. These genuinely wait now: a task started
     // by `Task.Run` is running on another thread, and returning before it
     // finishes would let the caller read a result that does not exist yet.
@@ -410,6 +445,15 @@ fn already_final() -> ExecutionError {
 }
 
 /// Faults a task that is still pending; one already final is left alone.
+/// Ends the task of an async method that threw: an `OperationCanceledException`
+/// cancels it.
+fn fail_method(interp: &mut Interpreter, task: Handle, exception: Value) -> ExecResult<()> {
+    if exception.as_handle().is_some_and(|h| !h.is_null() && crate::exceptions::is_canceled(interp, h)) {
+        return transition(interp, task, CANCELED, exception).map(|_| ());
+    }
+    fault(interp, task, exception)
+}
+
 fn fault(interp: &mut Interpreter, task: Handle, exception: Value) -> ExecResult<()> {
     transition(interp, task, FAULTED, exception).map(|_| ())
 }
@@ -536,8 +580,12 @@ pub(crate) fn new_exception(interp: &mut Interpreter, type_name: &str, message: 
     handle
 }
 
-/// `AggregateException` around one exception, as `Wait` and `Result` throw.
-fn aggregate(interp: &mut Interpreter, inner: Handle) -> Handle {
+/// `AggregateException` around a task's exceptions, as `Wait` and `Result`
+/// throw.
+fn aggregate(interp: &mut Interpreter, failed: &[Handle]) -> Handle {
+    let &[inner] = failed else {
+        return crate::runtime::aggregate_of(interp, failed);
+    };
     // Either shape: a runtime-raised `ClrException`, or an object `newobj`
     // built, which keeps its message in its first field.
     let message = crate::runtime::exception_message(interp, inner);
@@ -674,17 +722,37 @@ fn run_entry(interp: &mut Interpreter, task: Handle, entry: Handle) -> ExecResul
         Some(ENTRY_CONTINUE_WITH) => {
             let body = parts.get(1).cloned().unwrap_or(Value::Null);
             let result = parts.get(2).and_then(|v| v.as_handle()).unwrap_or(Handle::NULL);
-            match invoke_delegate(interp, &body, &[Value::Obj(task)]) {
-                Ok(value) => {
-                    let _ = transition(interp, result, COMPLETED, value)?;
-                }
+            // Its token was canceled meanwhile.
+            if status_of(interp, result) != PENDING {
+                return Ok(());
+            }
+            let unwanted = match status_of(interp, task) {
+                FAULTED => NOT_ON_FAULTED,
+                CANCELED => NOT_ON_CANCELED,
+                _ => NOT_ON_COMPLETED,
+            };
+            let options = parts.get(3).and_then(Value::as_i32).unwrap_or(0);
+            if options & unwanted != 0 {
+                return cancel(interp, result, Handle::NULL).map(|_| ());
+            }
+            let mut given = alloc::vec![Value::Obj(task)];
+            given.extend(parts.get(4).filter(|state| state.as_handle() != Some(entry)).cloned());
+            let before = enter(interp, result, options);
+            let outcome = invoke_delegate(interp, &body, &given);
+            leave(interp, before);
+            match outcome {
+                Ok(value) => finish(interp, result, COMPLETED, value),
                 Err(e) => {
                     let exception = exception_value(interp, &e);
-                    fault(interp, result, exception)?;
+                    finish(interp, result, FAULTED, exception)
                 }
             }
-            Ok(())
         }
+        Some(ENTRY_WHEN_ALL) => one_fewer(interp, entry),
+        Some(ENTRY_CHILD) => match parts.get(1).and_then(Value::as_handle) {
+            Some(parent) => child_done(interp, task, parent),
+            None => Ok(()),
+        },
         Some(ENTRY_UNWRAP) => {
             let outer = parts.get(1).and_then(|v| v.as_handle()).unwrap_or(Handle::NULL);
             forward_outcome(interp, task, outer)
@@ -702,6 +770,8 @@ fn run_entry(interp: &mut Interpreter, task: Handle, entry: Handle) -> ExecResul
 
 /// Calls `MoveNext` on a state machine held in a one-field heap cell.
 fn resume(interp: &mut Interpreter, cell: Handle) -> ExecResult<()> {
+    // The method may have been started, and its type made, on another thread.
+    interp.loader.catch_up();
     let machine = interp
         .heap.with::<ClrObject, _>(cell, |o| o.fields.first().cloned()).flatten()
         .unwrap_or(Value::Null);
@@ -786,18 +856,28 @@ fn result_of_blocking(interp: &mut Interpreter, task: Handle) -> ExecResult<Valu
 
 fn observe(interp: &mut Interpreter, task: Handle, wrapped: bool) -> ExecResult<Value> {
     settle(interp, task)?;
+    // Its result may be of a type made on the thread that ran it.
+    interp.loader.catch_up();
     match status_of(interp, task) {
         FAULTED | CANCELED => {
-            let exception = field(interp, task, EXCEPTION);
-            match exception.as_handle().filter(|h| !h.is_null()) {
+            match exceptions_of(interp, task).as_slice() {
                 // Rethrow the original instance, so `catch` sees the exception
                 // the failing task actually threw rather than a stand-in.
-                Some(object) if wrapped => {
-                    let outer = aggregate(interp, object);
+                failed if wrapped && !failed.is_empty() => {
+                    // Waiting for a canceled task says so, whatever it threw.
+                    let canceled = status_of(interp, task) == CANCELED && !crate::exceptions::is_task_canceled(interp, failed[0]);
+                    let outer = if canceled {
+                        let source = crate::exceptions::token_of(interp, failed[0]);
+                        let mut error = crate::exceptions::canceled(interp, true, "A task was canceled.", source);
+                        let one = interp.materialise_exception(&mut error);
+                        interp.with_roots(&[Value::Obj(one)], |i| aggregate(i, &[one]))
+                    } else {
+                        aggregate(interp, failed)
+                    };
                     Err(rethrow(interp, outer))
                 }
-                Some(object) => Err(rethrow(interp, object)),
-                None => Err(ExecutionError::exception(
+                [object, ..] => Err(rethrow(interp, *object)),
+                [] => Err(ExecutionError::exception(
                     ClrExceptionKind::InvalidOperation,
                     "A task failed without recording an exception.",
                 )),
@@ -857,9 +937,9 @@ fn register_task(interp: &mut Interpreter) {
             if status_of(i, task) != FAULTED {
                 return Ok(Some(Value::Null));
             }
-            match field(i, task, EXCEPTION).as_handle().filter(|h| !h.is_null()) {
-                Some(inner) => Ok(Some(Value::Obj(aggregate(i, inner)))),
-                None => Ok(Some(Value::Null)),
+            match exceptions_of(i, task).as_slice() {
+                [] => Ok(Some(Value::Null)),
+                failed => Ok(Some(Value::Obj(aggregate(i, failed)))),
             }
         });
         // `TaskStatus`: RanToCompletion 5, Canceled 6, Faulted 7. A pending
@@ -872,7 +952,11 @@ fn register_task(interp: &mut Interpreter) {
                 COMPLETED => 5,
                 CANCELED => 6,
                 FAULTED => 7,
-                _ => 1,
+                // One made with `new` was told what it is; see `source_of`.
+                _ => match field(i, task, OPTIONS).as_i32().unwrap_or(0) >> SAID_SHIFT {
+                    0 => 1,
+                    said => said - 1,
+                },
             })))
         });
         interp.register_native(key(name, "Wait()"), |i, a| {
@@ -896,7 +980,7 @@ fn register_task(interp: &mut Interpreter) {
         // `ContinueWith(Action<Task>)` and `ContinueWith(Func<Task, T>)`, plus
         // the overloads adding a token, options or scheduler — which run the
         // continuation the same way, since this runtime has one scheduler.
-        for member in ["ContinueWith/1", "ContinueWith/2", "ContinueWith/3", "ContinueWith/4"] {
+        for member in ["ContinueWith/1", "ContinueWith/2", "ContinueWith/3", "ContinueWith/4", "ContinueWith/5"] {
             interp.register_native(key(name, member), continue_with);
         }
     }
@@ -966,32 +1050,7 @@ fn register_task(interp: &mut Interpreter) {
     interp.register_native(key(&format!("{TASKS}.Task"), "Run/1"), run_delegate);
     interp.register_native(key(&format!("{TASKS}.Task"), "Run/2"), run_delegate);
 
-    interp.register_native(key(&format!("{TASKS}.Task"), "WhenAll/1"), |i, a| {
-        let source = arg(i, a, 0)?;
-        let tasks = sequence_values(i, &source)?;
-        let mut results = Vec::with_capacity(tasks.len());
-        for t in tasks {
-            if let Some(h) = t.as_handle().filter(|h| !h.is_null()) {
-                results.push(result_of(i, h)?);
-            }
-        }
-        // `WhenAll` over `Task<T>` yields the results; over `Task` it yields
-        // nothing. Carrying the list is correct for both — an awaiter that
-        // wants no value simply ignores it.
-        // `WhenAll<T>` yields a `T[]`, which the caller indexes with `ldelem`
-        // and measures with `ldlen`; a list there is a null reference.
-        let element = i
-            .current_native_method()
-            .and_then(|m| i.loader.registry.method(m).generic_args.first().copied())
-            .unwrap_or(i.loader.core().object);
-        let array = i.alloc_array(element, results.len());
-        i.heap.with_mut::<rustclr_core::ClrArray, _>(array, |arr| {
-            for (n, v) in results.iter().enumerate() {
-                arr.storage.set(n, v);
-            }
-        });
-        Ok(Some(Value::Obj(completed_task(i, Value::Obj(array)))))
-    });
+    interp.register_native(key(&format!("{TASKS}.Task"), "WhenAll/1"), when_all);
     // `WhenAny` hands back a task that completes with whichever of the set
     // finishes first. It does not wait: each task gets a waiting-list entry
     // pointing at the result, and the first to finish completes it.
@@ -1110,23 +1169,145 @@ fn timeout_millis(interp: &mut Interpreter, args: &[Value], index: usize) -> Exe
 
 /// `ContinueWith`: a new task that runs `body(antecedent)` once the
 /// antecedent is final, however it got there.
+/// `[ENTRY_CONTINUE_WITH, body, result, options, state or itself]`.
 fn continue_with(interp: &mut Interpreter, args: &[Value]) -> ExecResult<Option<Value>> {
     let antecedent = as_task(interp, args, 0)?;
     let body = arg(interp, args, 1)?;
+    if body.is_null() {
+        return Err(ExecutionError::exception(ClrExceptionKind::ArgumentNull, "Value cannot be null. (Parameter 'continuationAction')"));
+    }
+    let Extras { options, state, token } = extras(interp, args, 2)?;
     let result = new_task(interp, true);
-    let entry = interp.with_roots(&[Value::Obj(result), body.clone()], |i| {
-        let entry = i.alloc_value_array(3);
+    let entry = interp.with_roots(&[Value::Obj(result), body.clone(), state.clone().unwrap_or(Value::Null)], |i| {
+        let entry = i.alloc_value_array(5);
         crate::collections::with_values(i, entry, |v| {
             v[0] = Value::I32(ENTRY_CONTINUE_WITH);
             v[1] = body.clone();
             v[2] = Value::Obj(result);
+            v[3] = Value::I32(options);
+            v[4] = state.unwrap_or(Value::Obj(entry));
         });
         entry
     });
-    if add_continuation(interp, antecedent, Value::Obj(entry)) {
-        interp.with_roots(&[Value::Obj(entry), Value::Obj(result)], |i| run_entry(i, antecedent, entry))?;
-    }
+    interp.with_roots(&[Value::Obj(entry), Value::Obj(result)], |i| {
+        if crate::cancellation::token_is_canceled(i, &token) {
+            return cancel(i, result, token.as_handle().unwrap_or(Handle::NULL)).map(|_| ());
+        }
+        crate::cancellation::cancel_task_on(i, &token, result)?;
+        if options & ATTACHED_TO_PARENT != 0 {
+            attach(i, result);
+        }
+        match add_continuation(i, antecedent, Value::Obj(entry)) {
+            true => run_entry(i, antecedent, entry),
+            false => Ok(()),
+        }
+    })?;
     Ok(Some(Value::Obj(result)))
+}
+
+/// `Task.WhenAll`: a task for the end of all of them. Nothing waits here: the
+/// tasks share an entry that counts them, and the last to finish settles it.
+fn when_all(interp: &mut Interpreter, args: &[Value]) -> ExecResult<Option<Value>> {
+    let source = arg(interp, args, 0)?;
+    let refuse = |kind, message: &str| Err(ExecutionError::exception(kind, message));
+    if source.is_null() {
+        return refuse(ClrExceptionKind::ArgumentNull, "Value cannot be null. (Parameter 'tasks')");
+    }
+    let tasks = awaited_tasks(interp, &source)?;
+    if tasks.iter().any(Value::is_null) {
+        return refuse(ClrExceptionKind::Argument, "The tasks argument included a null value. (Parameter 'tasks')");
+    }
+    // `WhenAll<T>` yields a `T[]`; over plain tasks there is nothing to give.
+    let element = interp.current_native_method().and_then(|m| interp.loader.registry.method(m).generic_args.first().copied());
+    interp.with_roots(&tasks, |i| {
+        let result = new_task(i, element.is_some());
+        i.with_roots(&[Value::Obj(result)], |i| {
+            let all = i.alloc_value_array(0);
+            crate::collections::with_values(i, all, |v| *v = tasks.clone());
+            let entry = i.with_roots(&[Value::Obj(all)], |i| i.alloc_value_array(5));
+            crate::collections::with_values(i, entry, |v| {
+                v[0] = Value::I32(ENTRY_WHEN_ALL);
+                v[1] = Value::Obj(result);
+                v[2] = Value::Obj(all);
+                // One more than there are, until all have the entry.
+                v[3] = Value::I32(tasks.len() as i32 + 1);
+                v[4] = Value::I32(element.map_or(-1, |e| e.0 as i32));
+            });
+            i.with_roots(&[Value::Obj(entry)], |i| {
+                for task in tasks.iter().filter_map(Value::as_handle) {
+                    if add_continuation(i, task, Value::Obj(entry)) {
+                        one_fewer(i, entry)?;
+                    }
+                }
+                one_fewer(i, entry)
+            })
+        })?;
+        Ok(Some(Value::Obj(result)))
+    })
+}
+
+/// One of the tasks of a [`when_all`] has finished.
+fn one_fewer(interp: &mut Interpreter, entry: Handle) -> ExecResult<()> {
+    let left = crate::collections::with_values(interp, entry, |v| {
+        let left = v[3].as_i32().unwrap_or(0) - 1;
+        v[3] = Value::I32(left);
+        (left == 0).then(|| (v[1].clone(), v[2].clone(), v[4].as_i32().unwrap_or(-1)))
+    });
+    let Some((Value::Obj(result), Value::Obj(all), element)) = left.flatten() else { return Ok(()) };
+    interp.with_roots(&[Value::Obj(result), Value::Obj(all)], |i| {
+        let tasks: Vec<Handle> = crate::collections::elements(i, all).iter().filter_map(Value::as_handle).collect();
+        let failed: Vec<Value> = tasks.iter().filter(|t| status_of(i, **t) == FAULTED).flat_map(|t| exceptions_of(i, *t)).map(Value::Obj).collect();
+        if !failed.is_empty() {
+            let payload = exceptions(i, failed);
+            return transition(i, result, FAULTED, payload).map(|_| ());
+        }
+        if let Some(canceled) = tasks.iter().find(|t| status_of(i, **t) == CANCELED) {
+            let payload = field(i, *canceled, EXCEPTION);
+            return transition(i, result, CANCELED, payload).map(|_| ());
+        }
+        if element < 0 {
+            return transition(i, result, COMPLETED, Value::Null).map(|_| ());
+        }
+        let results: Vec<Value> = tasks.iter().map(|t| field(i, *t, RESULT)).collect();
+        let array = i.alloc_array(rustclr_core::types::TypeId(element as u32), results.len());
+        i.heap.with_mut::<rustclr_core::ClrArray, _>(array, |arr| {
+            for (n, v) in results.iter().enumerate() {
+                arr.storage.set(n, v);
+            }
+        });
+        transition(i, result, COMPLETED, Value::Obj(array)).map(|_| ())
+    })
+}
+
+/// What a faulted task keeps for `failed`: the exception, or an array of them.
+fn exceptions(interp: &mut Interpreter, failed: Vec<Value>) -> Value {
+    if let [one] = failed.as_slice() {
+        return one.clone();
+    }
+    interp.with_roots(&failed, |i| {
+        let list = i.alloc_value_array(0);
+        crate::collections::with_values(i, list, |v| *v = failed.clone());
+        Value::Obj(list)
+    })
+}
+
+/// The exceptions a faulted or canceled task has.
+fn exceptions_of(interp: &Interpreter, task: Handle) -> Vec<Handle> {
+    let Some(kept) = field(interp, task, EXCEPTION).as_handle().filter(|h| !h.is_null()) else { return Vec::new() };
+    match interp.heap.with::<rustclr_core::ClrArray, _>(kept, |_| ()).is_some() {
+        true => crate::collections::elements(interp, kept).iter().filter_map(Value::as_handle).collect(),
+        false => alloc::vec![kept],
+    }
+}
+
+/// `SetException(e)` and `SetException(IEnumerable<Exception>)`, one key.
+fn given_exceptions(interp: &mut Interpreter, args: &[Value]) -> ExecResult<Value> {
+    let value = arg(interp, args, 1)?;
+    let given = crate::runtime::exceptions_in(interp, &value)?;
+    if given.is_empty() {
+        return Err(ExecutionError::exception(ClrExceptionKind::Argument, "The exceptions collection was empty. (Parameter 'exceptions')"));
+    }
+    Ok(exceptions(interp, given.into_iter().map(Value::Obj).collect()))
 }
 
 /// Queues work for after `delay`, keeping `handles` alive until it has run.
@@ -1167,75 +1348,219 @@ pub(crate) fn queue_rooted(
 /// body inline, and an `await` blocks rather than suspending. Starting several
 /// tasks and awaiting them afterwards genuinely runs them at once; awaiting one
 /// inside a loop does not.
-#[cfg(feature = "threads")]
 fn run_delegate(interp: &mut Interpreter, args: &[Value]) -> ExecResult<Option<Value>> {
     let body = args.first().cloned().unwrap_or(Value::Null);
-    start(interp, body, None, true)
+    if body.is_null() {
+        return Err(ExecutionError::exception(ClrExceptionKind::ArgumentNull, "Value cannot be null. (Parameter 'action')"));
+    }
+    // `Task.Run(body, token)` is static: its body is argument 0.
+    let token = args.get(1).cloned().unwrap_or(Value::Null);
+    start(interp, body, Extras { options: DENY_CHILD_ATTACH, state: None, token }, true)
 }
 
-/// Queues `body`, called with `state` when there is one.
-#[cfg(feature = "threads")]
-pub(crate) fn start(interp: &mut Interpreter, body: Value, state: Option<Value>, unwrap: bool) -> ExecResult<Option<Value>> {
-    let task = new_task(interp, true);
+/// Of `TaskCreationOptions`.
+const ATTACHED_TO_PARENT: i32 = 4;
+const DENY_CHILD_ATTACH: i32 = 8;
 
-    // Queued on the pool rather than given a thread of its own. A thousand
-    // tasks used to mean a thousand OS threads, each paying for a copy of the
-    // loader on the way up; now they share one worker per core.
-    // The task and the delegate are pinned while queued: the closure is the
-    // only thing holding the delegate, and nothing a collection can see.
-    let mut held = alloc::vec![task];
-    for v in [Some(&body), state.as_ref()].into_iter().flatten() {
-        if let Some(h) = v.as_handle().filter(|h| !h.is_null()) {
-            held.push(h);
+/// What the overloads that start a body have besides it. The scheduler some
+/// take is left out: this runtime has one.
+pub(crate) struct Extras {
+    pub options: i32,
+    /// What the body is given, declared an `object`.
+    pub state: Option<Value>,
+    pub token: Value,
+}
+
+/// Reads them from the arguments of the running native, from `first` on.
+pub(crate) fn extras(interp: &mut Interpreter, args: &[Value], first: usize) -> ExecResult<Extras> {
+    let mut out = Extras { options: 0, state: None, token: Value::Null };
+    let Some(method) = interp.current_native_method().filter(|_| args.len() > first) else { return Ok(out) };
+    let info = interp.loader.registry.method(method);
+    let (assembly, params, this) = (info.assembly, info.signature.params.clone(), info.signature.has_this as usize);
+    for (n, param) in params.iter().enumerate() {
+        if n + this < first {
+            continue;
+        }
+        let Some(ty) = interp.loader.reflect_type_sig(assembly, param) else { continue };
+        let value = arg(interp, args, n + this)?;
+        match interp.loader.registry.ty(ty).name.as_str() {
+            "TaskContinuationOptions" | "TaskCreationOptions" => out.options = value.as_i32().unwrap_or(0),
+            "CancellationToken" => out.token = value,
+            "Object" => out.state = Some(value),
+            _ => {}
         }
     }
-    let given: Vec<Value> = state.into_iter().collect();
-    queue_rooted(interp, core::time::Duration::ZERO, &held, move |worker| {
-        let outcome = match invoke_delegate(worker, &body, &given) {
-            Ok(value) if !unwrap => complete(worker, task, value),
+    Ok(out)
+}
+
+/// Starts `body` as a task: `Task.Run`, and `StartNew`, which does not unwrap
+/// the task an async body answers.
+pub(crate) fn start(interp: &mut Interpreter, body: Value, extras: Extras, unwrap: bool) -> ExecResult<Option<Value>> {
+    let task = new_task(interp, true);
+    interp.with_roots(&[Value::Obj(task)], |i| {
+        if crate::cancellation::token_is_canceled(i, &extras.token) {
+            return cancel(i, task, extras.token.as_handle().unwrap_or(Handle::NULL)).map(|_| ());
+        }
+        if extras.options & ATTACHED_TO_PARENT != 0 {
+            attach(i, task);
+        }
+        // Queued on the pool rather than given a thread of its own. A thousand
+        // tasks used to mean a thousand OS threads, each paying for a copy of
+        // the loader on the way up; now they share one worker per core.
+        // The task and the delegate are pinned while queued: the closure is the
+        // only thing holding the delegate, and nothing a collection can see.
+        #[cfg(feature = "threads")]
+        {
+            let mut held = alloc::vec![task];
+            held.extend([Some(&body), extras.state.as_ref(), Some(&extras.token)].into_iter().flatten().filter_map(Value::as_handle).filter(|h| !h.is_null()));
+            queue_rooted(i, core::time::Duration::ZERO, &held, move |worker| run_started(worker, task, &body, extras, unwrap));
+        }
+        // Without threads the body runs where it is created.
+        #[cfg(not(feature = "threads"))]
+        run_started(i, task, &body, extras, unwrap);
+        Ok(())
+    })?;
+    Ok(Some(Value::Obj(task)))
+}
+
+/// Runs the body of a started task and gives the task its outcome.
+fn run_started(interp: &mut Interpreter, task: Handle, body: &Value, extras: Extras, unwrap: bool) {
+    let source = extras.token.as_handle().unwrap_or(Handle::NULL);
+    let outcome = if crate::cancellation::token_is_canceled(interp, &extras.token) {
+        cancel(interp, task, source).map(|_| ())
+    } else {
+        let given: Vec<Value> = extras.state.into_iter().collect();
+        let before = enter(interp, task, extras.options);
+        let result = invoke_delegate(interp, body, &given);
+        leave(interp, before);
+        match result {
+            Ok(value) if !unwrap => finish(interp, task, COMPLETED, value),
             Ok(value) => {
-                // `Task.Run(async () => …)` hands back a task, and .NET's
+                // `Task.Run(async () => ...)` hands back a task, and .NET's
                 // overload unwraps it: the caller gets `Task<int>`, not
                 // `Task<Task<int>>`. Completing with the inner task itself
                 // would give a caller reading `Result` the task object.
-                unwrap_into(worker, value, task)
+                unwrap_into(interp, value, task)
             }
             // A failure inside the delegate becomes a faulted task rather than
             // escaping the worker, which is what `await` expects to observe.
             Err(e) => {
-                let exception = exception_value(worker, &e);
-                fault(worker, task, exception)
+                let exception = exception_value(interp, &e);
+                let of_token = !source.is_null() && exception.as_handle().is_some_and(|h| crate::exceptions::token_of(interp, h) == source);
+                // Of `Task.Run(async () => ...)`, any cancellation is one.
+                let any = unwrap && exception.as_handle().is_some_and(|h| crate::exceptions::is_canceled(interp, h));
+                let status = if any || of_token && crate::cancellation::token_is_canceled(interp, &Value::Obj(source)) { CANCELED } else { FAULTED };
+                finish(interp, task, status, exception)
             }
-        };
-        // Nothing above this can report an error anywhere useful — the caller
-        // is elsewhere by now — and a task that ends up neither completed nor
-        // faulted would hang whoever awaits it.
-        if outcome.is_err() {
-            let _ = fault(worker, task, Value::Null);
         }
-    });
-    Ok(Some(Value::Obj(task)))
-}
-
-/// Without threads the body runs where it is created, as it always did.
-#[cfg(not(feature = "threads"))]
-fn run_delegate(interp: &mut Interpreter, args: &[Value]) -> ExecResult<Option<Value>> {
-    let body = args.first().cloned().unwrap_or(Value::Null);
-    start(interp, body, None, true)
-}
-
-#[cfg(not(feature = "threads"))]
-pub(crate) fn start(interp: &mut Interpreter, body: Value, state: Option<Value>, _unwrap: bool) -> ExecResult<Option<Value>> {
-    let given: Vec<Value> = state.into_iter().collect();
-    match invoke_delegate(interp, &body, &given) {
-        Ok(value) => Ok(Some(Value::Obj(completed_task(interp, value)))),
-        Err(e) => {
-            let task = new_task(interp, true);
-            let exception = exception_value(interp, &e);
-            fault(interp, task, exception)?;
-            Ok(Some(Value::Obj(task)))
-        }
+    };
+    // Nothing above this can report an error anywhere useful -- the caller is
+    // elsewhere by now -- and a task that ends up neither completed nor faulted
+    // would hang whoever awaits it.
+    if outcome.is_err() {
+        let _ = fault(interp, task, Value::Null);
     }
+}
+
+// -- a task's children --------------------------------------------------------
+
+/// Slots of a task's family, which its `RESULT` holds while it runs: how much
+/// it still waits for (its own body is one), what failed of its children, and
+/// how its body ended.
+const FAMILY_LEFT: usize = 0;
+const FAMILY_FAILED: usize = 1;
+const FAMILY_STATUS: usize = 2;
+const FAMILY_PAYLOAD: usize = 3;
+
+/// The task this thread was running, and whether it had children.
+pub(crate) type Running = (Handle, bool);
+
+/// Makes `task` the one this thread runs.
+pub(crate) fn enter(interp: &mut Interpreter, task: Handle, options: i32) -> Running {
+    core::mem::replace(&mut interp.running_task, (task, options & DENY_CHILD_ATTACH != 0))
+}
+
+pub(crate) fn leave(interp: &mut Interpreter, before: Running) {
+    interp.running_task = before;
+}
+
+/// Makes the task just made a child of the one running, which then ends when
+/// its children have.
+pub(crate) fn attach(interp: &mut Interpreter, child: Handle) {
+    let (parent, denied) = interp.running_task;
+    if parent.is_null() || denied || status_of(interp, parent) != PENDING {
+        return;
+    }
+    interp.with_roots(&[Value::Obj(child), Value::Obj(parent)], |i| {
+        // Only the thread that runs the parent comes here.
+        let mut family = field_handle(i, parent, RESULT);
+        if family.is_null() {
+            let failed = i.alloc_value_array(0);
+            family = i.with_roots(&[Value::Obj(failed)], |i| i.alloc_value_array(4));
+            crate::collections::with_values(i, family, |v| {
+                v[FAMILY_LEFT] = Value::I32(1);
+                v[FAMILY_FAILED] = Value::Obj(failed);
+            });
+            set_field(i, parent, RESULT, Value::Obj(family));
+        }
+        crate::collections::with_values(i, family, |v| v[FAMILY_LEFT] = Value::I32(v[FAMILY_LEFT].as_i32().unwrap_or(0) + 1));
+        let entry = i.alloc_value_array(2);
+        crate::collections::with_values(i, entry, |v| {
+            v[0] = Value::I32(ENTRY_CHILD);
+            v[1] = Value::Obj(parent);
+        });
+        add_continuation(i, child, Value::Obj(entry));
+    });
+}
+
+/// Gives a task the outcome its body had, once its children are done too.
+pub(crate) fn finish(interp: &mut Interpreter, task: Handle, status: i32, payload: Value) -> ExecResult<()> {
+    let family = field_handle(interp, task, RESULT);
+    if family.is_null() || status_of(interp, task) != PENDING {
+        return transition(interp, task, status, payload).map(|_| ());
+    }
+    let left = crate::collections::with_values(interp, family, |v| {
+        v[FAMILY_STATUS] = Value::I32(status);
+        v[FAMILY_PAYLOAD] = payload;
+        one_less(v)
+    });
+    if left == Some(0) { settle_family(interp, task, family) } else { Ok(()) }
+}
+
+fn one_less(family: &mut [Value]) -> i32 {
+    let left = family[FAMILY_LEFT].as_i32().unwrap_or(0) - 1;
+    family[FAMILY_LEFT] = Value::I32(left);
+    left
+}
+
+/// A child has ended.
+fn child_done(interp: &mut Interpreter, child: Handle, parent: Handle) -> ExecResult<()> {
+    let family = field_handle(interp, parent, RESULT);
+    interp.with_roots(&[Value::Obj(parent), Value::Obj(family)], |i| {
+        if status_of(i, child) == FAULTED {
+            let failed = exceptions_of(i, child);
+            let failure = Value::Obj(aggregate(i, &failed));
+            let list = crate::collections::with_values(i, family, |v| v[FAMILY_FAILED].as_handle()).flatten().unwrap_or(Handle::NULL);
+            crate::collections::with_values(i, list, |v| v.push(failure));
+        }
+        let left = crate::collections::with_values(i, family, |v| one_less(v));
+        if left == Some(0) { settle_family(i, parent, family) } else { Ok(()) }
+    })
+}
+
+fn settle_family(interp: &mut Interpreter, task: Handle, family: Handle) -> ExecResult<()> {
+    interp.with_roots(&[Value::Obj(task), Value::Obj(family)], |i| {
+        let ended = elements(i, family);
+        let (mut status, mut payload) = (ended[FAMILY_STATUS].as_i32().unwrap_or(COMPLETED), ended[FAMILY_PAYLOAD].clone());
+        let failed = ended[FAMILY_FAILED].as_handle().map(|h| elements(i, h)).unwrap_or_default();
+        if !failed.is_empty() {
+            let own = if status == FAULTED { alloc::vec![payload] } else { Vec::new() };
+            payload = exceptions(i, [own, failed].concat());
+            status = FAULTED;
+        }
+        set_field(i, task, RESULT, Value::Null);
+        transition(i, task, status, payload).map(|_| ())
+    })
 }
 
 /// Whether the native being serviced returns nothing.
@@ -1257,7 +1582,6 @@ fn returns_void(interp: &Interpreter) -> bool {
 /// outer one's return would complete. That deadlocked RustNet.Concurrency's
 /// fixture one run in six. Now the outer task is settled by a continuation
 /// on the inner one, and the job returns at once.
-#[cfg(feature = "threads")]
 fn unwrap_into(interp: &mut Interpreter, value: Value, outer: Handle) -> ExecResult<()> {
     let inner = match value.as_handle().filter(|h| !h.is_null()) {
         Some(h) if is_task(interp, h) => h,
@@ -1450,7 +1774,7 @@ pub(crate) fn invoke_delegate(
             call_args.push(Value::Obj(target.receiver));
         }
         call_args.extend_from_slice(args);
-        result = interp.invoke(target.method, call_args)?.unwrap_or(Value::Null);
+        result = interp.invoke_in_construction(target.method, call_args, target.construction)?.unwrap_or(Value::Null);
     }
     Ok(result)
 }
@@ -1464,6 +1788,8 @@ fn register_builders(interp: &mut Interpreter) {
         "AsyncVoidMethodBuilder",
         "AsyncValueTaskMethodBuilder",
         "AsyncValueTaskMethodBuilder`1",
+        "PoolingAsyncValueTaskMethodBuilder",
+        "PoolingAsyncValueTaskMethodBuilder`1",
     ] {
         let full: &'static str = Box::leak(format!("{CS}.{name}").into_boxed_str());
         let generic = name.ends_with("`1");
@@ -1499,7 +1825,7 @@ fn register_builders(interp: &mut Interpreter) {
         interp.register_native(key(full, "SetException/1"), |i, a| {
             let task = as_task(i, a, 0)?;
             let exception = arg(i, a, 1)?;
-            fault(i, task, exception)?;
+            fail_method(i, task, exception)?;
             Ok(None)
         });
 
@@ -1682,6 +2008,7 @@ fn register_awaiters(interp: &mut Interpreter) {
 /// completed rather than refused, which is why these do not go through
 /// `as_task`.
 fn register_value_task(interp: &mut Interpreter) {
+    register_source_wait(interp);
     for name in ["ValueTask", "ValueTask`1"] {
         let full: &'static str = Box::leak(format!("{TASKS}.{name}").into_boxed_str());
 
@@ -2078,27 +2405,54 @@ fn task_for_source(interp: &mut Interpreter, source: Handle, token: Value) -> Ex
                     "a pending ValueTask source without OnCompleted".into(),
                 ));
             }
-            call_source(
-                i,
-                source,
-                "OnCompleted",
-                alloc::vec![Value::Null, Value::Obj(task), token.clone(), Value::I32(0)],
-            )?;
+            // An async iterator is its own source, and its promise knows this
+            // runtime's tasks. Any other gets a delegate, as `await` gives it.
+            let own = i.type_of(source).is_some_and(|t| i.loader.registry.ty(t).name.contains(">d__"));
+            let (then, state) = match own {
+                true => (Value::Null, Value::Obj(task)),
+                false => {
+                    let state = i.alloc_value_array(3);
+                    crate::collections::with_values(i, state, |v| *v = alloc::vec![Value::Obj(task), Value::Obj(source), token.clone()]);
+                    let state = Value::Obj(state);
+                    let then = i.with_roots(&[state.clone()], |i| {
+                        crate::gaps::forward_static(i, "System.Threading.Tasks.Sources.SourceWait", "get_Then", Vec::new(), false)
+                    })?;
+                    (then.unwrap_or(Value::Null), state)
+                }
+            };
+            i.with_roots(&[then.clone(), state.clone()], |i| {
+                call_source(i, source, "OnCompleted", alloc::vec![then.clone(), state.clone(), token.clone(), Value::I32(0)])
+            })?;
             return Ok(());
         }
-        match call_get_result(i, source, token.clone()) {
-            Ok(value) => complete(i, task, value),
-            Err(e) => {
-                let exception = exception_value(i, &e);
-                if exception.as_handle().filter(|h| !h.is_null()).is_some() {
-                    fault(i, task, exception)
-                } else {
-                    Err(e)
-                }
-            }
-        }
+        settle_from_source(i, task, source, token.clone())
     })?;
     Ok(task)
+}
+
+/// Gives a value task's task what its source ended with.
+fn settle_from_source(interp: &mut Interpreter, task: Handle, source: Handle, token: Value) -> ExecResult<()> {
+    match call_get_result(interp, source, token) {
+        Ok(value) => transition(interp, task, COMPLETED, value).map(|_| ()),
+        Err(e) => {
+            let exception = exception_value(interp, &e);
+            let Some(object) = exception.as_handle().filter(|h| !h.is_null()) else { return Err(e) };
+            let canceled = crate::exceptions::is_canceled(interp, object);
+            transition(interp, task, if canceled { CANCELED } else { FAULTED }, exception).map(|_| ())
+        }
+    }
+}
+
+fn register_source_wait(interp: &mut Interpreter) {
+    interp.register_native("System.Threading.Tasks.Sources.SourceWait::Finish/1", |i, a| {
+        let state = arg_handle(i, a, 0)?;
+        let parts = elements(i, state);
+        let (Some(task), Some(source), Some(token)) = (parts.first().and_then(Value::as_handle), parts.get(1).and_then(Value::as_handle), parts.get(2)) else {
+            return Err(ExecutionError::null_reference());
+        };
+        settle_from_source(i, task, source, token.clone())?;
+        Ok(None)
+    });
 }
 
 /// The storage behind a `ManualResetValueTaskSourceCore<T>` field.
@@ -2133,6 +2487,28 @@ fn promise_cell(interp: &mut Interpreter, args: &[Value]) -> ExecResult<Handle> 
             "a ValueTask source must be reached by reference".into(),
         )),
     }
+}
+
+/// A completion source for a task a program made with `new`: what finishes it
+/// when its body, which RustBCL.Members keeps, has run.
+pub(crate) fn source_of(interp: &mut Interpreter, task: Handle) -> ExecResult<Handle> {
+    interp.heap.with_mut::<ClrObject, _>(task, |o| {
+        o.fields.resize(6, Value::Null);
+        o.fields[STATUS] = Value::I32(PENDING);
+    });
+    let name = format!("{TASKS}.TaskCompletionSource`1");
+    let Some(type_id) = interp.loader.registry.find_type_by_name(&name) else {
+        return Err(ExecutionError::MissingImplementation(name));
+    };
+    let source = interp.with_roots(&[Value::Obj(task)], |i| i.alloc_object(type_id));
+    set_field(interp, source, 0, Value::Obj(task));
+    Ok(source)
+}
+
+/// What a pending task's `Status` is.
+pub(crate) fn say_status(interp: &mut Interpreter, task: Handle, status: i32) {
+    let options = field(interp, task, OPTIONS).as_i32().unwrap_or(0) & 0xFFFF;
+    set_field(interp, task, OPTIONS, Value::I32(options | (status + 1) << SAID_SHIFT));
 }
 
 // -- TaskCompletionSource ----------------------------------------------------
@@ -2190,7 +2566,7 @@ fn register_completion_source(interp: &mut Interpreter) {
         interp.register_native(key(full, "TrySetException/1"), |i, a| {
             let this = arg_handle(i, a, 0)?;
             let task = field_handle(i, this, 0);
-            let exception = arg(i, a, 1)?;
+            let exception = given_exceptions(i, a)?;
             Ok(Some(Value::I32(transition(i, task, FAULTED, exception)? as i32)))
         });
         interp.register_native(key(full, "TrySetResult()"), |i, a| {
@@ -2221,7 +2597,7 @@ fn register_completion_source(interp: &mut Interpreter) {
         interp.register_native(key(full, "SetException/1"), |i, a| {
             let this = arg_handle(i, a, 0)?;
             let task = field_handle(i, this, 0);
-            let exception = arg(i, a, 1)?;
+            let exception = given_exceptions(i, a)?;
             if transition(i, task, FAULTED, exception)? {
                 Ok(None)
             } else {
@@ -2351,7 +2727,7 @@ mod runtime_async {
             task
         };
         let roots = [Value::Obj(task)];
-        interp.with_roots(&roots, |i| fault(i, task, Value::Obj(exception)))?;
+        interp.with_roots(&roots, |i| fail_method(i, task, Value::Obj(exception)))?;
         Ok(Value::Obj(task))
     }
 

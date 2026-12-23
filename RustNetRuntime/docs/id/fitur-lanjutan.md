@@ -64,8 +64,8 @@ mengukur tumpang tindih waktu nyata akan gagal.
 | Fitur | RustCLR | Alasan |
 | --- | --- | --- |
 | P/Invoke | ✅ | Pemuatan dinamis sungguhan; probe-nya membaca process id sendiri |
-| Type Marshalling | ❌ | `Marshal.SizeOf<T>` / `PtrToStructure<T>` bersifat generic |
-| Unsafe Code, pointer | ❌ | Managed pointer di sini bersifat struktural dan tidak punya alamat |
+| Type Marshalling | ✅ | Struct blittable, dengan tata letak yang sama seperti .NET (`Explicit`, `Pack`, `Size`) |
+| Unsafe Code, pointer | ✅ | `stackalloc`, `fixed`, aritmetika, `&x`, buffer `fixed`, dan `[InlineArray]`. Pointer di sini bukan alamat mesin |
 
 ### High-Level Abstractions
 
@@ -77,6 +77,7 @@ mengukur tumpang tindih waktu nyata akan gagal.
 | Pattern Matching, switch expression | ✅ | Pattern tipe, relasional, logis, dan property |
 | Records | ✅ | Butuh `EqualityComparer<T>.Default`, yang kini sudah ada |
 | Source Generators | ✅ | Saat kompilasi; runtime hanya melihat IL biasa |
+| `System.Xml`, `System.Data`, `System.Text.Json`, PLINQ, Dataflow | ✅ | IL milik .NET sendiri, dijalankan apa adanya |
 | `dynamic` | ✅ | Binder C# berjalan di dalam program: overload, operator, konversi, `ExpandoObject`, `DynamicObject`. 3–5 µs per operasi |
 
 ---
@@ -105,47 +106,20 @@ Pengurutan membandingkan angka, string, tuple, dan tipe apa pun yang punya
 
 ---
 
-## async bersifat sinkron
+## Thread, task, dan `await` itu nyata
 
-`await` sudah jalan, dan hasil, urutan, serta propagasi exception sebuah metode
-async sama persis dengan .NET — termasuk exception yang dilempar melintasi
-`await` lalu ditangkap pemanggilnya. Yang tidak terjadi adalah *tumpang tindih*:
-sebuah task berjalan sampai selesai di titik ia dibuat, karena hanya ada satu
-thread interpreter. `Task.Run` langsung memanggil delegate-nya; `Task.Delay`
-tidur.
+`Thread.Start()` membuat thread OS dan `Join()` menunggunya. `lock` benar-benar
+mengecualikan, dan consumer yang menunggu producer yang dimulai belakangan tidak
+menggantung. Thread baru memakai heap, static, dan binding yang sama, dengan
+frame sendiri serta salinan loader sendiri, sehingga tidak ada lock di jalur yang
+menjalankan setiap instruksi.
 
-Jalur suspend-and-resume-nya nyata, bukan dilewati: sebuah
-`TaskCompletionSource` yang diselesaikan setelah awaiter-nya menggantung
-benar-benar memarkir state machine di heap dan melanjutkannya saat selesai.
-Itulah yang diuji conformance check `resumed continuation`.
-
-Biayanya adalah setiap program yang bergantung pada dua task berjalan bersamaan,
-dan setiap percepatan wall-clock dari paralelisme. Itu datang bersama
-interpreter re-entrant — lihat catatan tentang thread di bawah, penyebabnya sama.
-
----
-
-## Thread diserialkan
-
-`Thread.Start()` menjalankan delegate **secara sinkron di thread pemanggil**,
-dan `Join()` langsung kembali karena pekerjaannya sudah selesai. `lock` menjadi
-no-op dengan alasan yang sama: tanpa eksekusi bersamaan, tidak ada yang perlu
-dikecualikan.
-
-Ini benar untuk pola start-lalu-join yang lazim, dan untuk kode yang memakai
-thread guna menata pekerjaan, bukan untuk mengejar paralelisme. Ini **salah**
-untuk program yang bergantung pada dua thread berjalan bersamaan — consumer yang
-menunggu producer yang dimulai belakangan akan menggantung.
-
-Alternatifnya adalah menolak `Thread` sama sekali. Menyerialkannya membuat lebih
-banyak program berjalan, jadi ia ditawarkan dengan batasan yang dinyatakan di
-sini, di `rustnet capabilities`, dan di kode sumbernya — bukan dibiarkan untuk
-ditemukan sendiri.
-
-`rustclr-sched` sudah memiliki substrat aslinya — antrean lock-free, channel,
-dan thread pool, semuanya teruji. Yang belum ada adalah interpreter re-entrant
-yang bisa digerakkan beberapa thread OS sekaligus. Itulah satu-satunya bagian
-yang ditunggu baik oleh ini maupun oleh `async`.
+`await` menangguhkan: metode `async` yang menunggu task yang belum selesai
+menyalin state machine-nya ke heap lalu kembali, dan thread yang menyelesaikan
+task itulah yang melanjutkannya. `Task.Run` dan `Parallel.*` antre di pool dengan
+satu worker per core; `Task.Delay` memasang timer. Thread yang menunggu sebuah
+task ikut mengerjakan antrean, jadi task yang menunggu task lain tidak membuat
+pool macet.
 
 ---
 

@@ -262,7 +262,7 @@ impl<'a> Inspector<'a> {
                 Described { text: alloc::format!("{{{name}}}"), type_name: name, children: self.fields_of(s.type_id, &s.fields) }
             }
             Value::Obj(handle) => self.describe_object(*handle),
-            Value::FnPtr(m) => plain(alloc::format!("&{}", self.registry.method(*m).qualified_name)),
+            Value::FnPtr(m, _) => plain(alloc::format!("&{}", self.registry.method(*m).qualified_name)),
             other => plain(alloc::format!("{other:?}")),
         }
     }

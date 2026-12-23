@@ -1020,8 +1020,7 @@ fn of_type(i: &mut Interpreter, v: Value, element: Option<TypeId>, to: TypeId) -
         });
     }
     let h = v.as_handle().filter(|h| !h.is_null())?;
-    let actual = i.type_of(h)?;
-    if !i.loader.registry.is_assignable_to(actual, to) || !i.is_told_as(h, to) {
+    if !i.is_a(h, to) {
         return None;
     }
     // A boxed value type comes out unboxed, as a T.

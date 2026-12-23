@@ -197,6 +197,7 @@ pub(crate) fn register(interp: &mut Interpreter) {
         "System.Type::FindInterfaces/2" => TYPE_EXTRAS."FindInterfaces";
         "System.Type::GetMembers()" => TYPE_EXTRAS."GetMembers";
         "System.Type::GetMembers/1" => TYPE_EXTRAS."GetMembers";
+        "System.Type::GetMember/1" => TYPE_EXTRAS."GetMember";
         "System.Type::GetMember/2" => TYPE_EXTRAS."GetMember";
         "System.Type::GetMember/3" => TYPE_EXTRAS."GetMember";
         "System.Type::GetProperty/3" => TYPE_EXTRAS."GetProperty";
@@ -266,14 +267,9 @@ fn register_tasks(interp: &mut Interpreter) {
     interp.register_native(format!("{FACTORY}::.ctor()"), |_i, _a| Ok(None));
     for count in 1..=5 {
         interp.register_native(format!("{FACTORY}::StartNew/{count}"), |i, a| {
-            // The second one is a state when it is declared an object.
-            let state = i
-                .current_native_method()
-                .and_then(|m| i.loader.registry.method(m).signature.params.get(1).cloned())
-                .is_some_and(|p| matches!(p.unwrap_modifiers(), rustclr_core::metadata::TypeSig::Object));
-            let state = if state { Some(arg(i, a, 2)?) } else { None };
             let body = arg(i, a, 1)?;
-            crate::tasks::start(i, body, state, false)
+            let extras = crate::tasks::extras(i, a, 2)?;
+            crate::tasks::start(i, body, extras, false)
         });
     }
 }
@@ -380,25 +376,35 @@ fn register_types(interp: &mut Interpreter) {
     }
     interp.register_native("System.Reflection.Assembly::get_ManifestModule()", |i, a| {
         let id = member(i, a)?;
-        Ok(Some(new_member(i, "Module", id, TypeId(id))))
+        Ok(Some(crate::reflection::new_assembly(i, "Module", rustclr_core::AssemblyId(id))))
     });
     interp.register_native("System.Reflection.Assembly::GetReferencedAssemblies()", |i, a| {
         let id = member(i, a)?;
         let names = i.loader.assembly(rustclr_core::AssemblyId(id)).references.clone();
-        let name_type = i.loader.registry.find_type_by_name("System.Reflection.AssemblyName").unwrap_or(i.loader.core().object);
-        let array = i.alloc_array(name_type, names.len());
-        let root = Value::Obj(array);
-        i.with_roots(&[root.clone()], |i| {
-            for (n, name) in names.iter().enumerate() {
-                let one = i.alloc_object(name_type);
-                i.heap.with_mut::<ClrArray, _>(array, |x| x.storage.set(n, &Value::Obj(one)));
-                let text = string_value(i, name);
-                set_field(i, one, 0, Value::I32(-1));
-                set_field(i, one, 1, text);
+        let mut all = Vec::with_capacity(names.len());
+        let mark = i.kept();
+        for name in &names {
+            let one = crate::reflection::named_assembly(i, name)?;
+            i.keep(one.clone());
+            all.push(one);
+        }
+        let name_type = i.loader.type_or_offer("System.Reflection.AssemblyName")?.unwrap_or(i.loader.core().object);
+        let array = i.alloc_array(name_type, all.len());
+        i.heap.with_mut::<ClrArray, _>(array, |x| {
+            for (n, one) in all.iter().enumerate() {
+                x.storage.set(n, one);
             }
         });
-        Ok(Some(root))
+        i.release(mark);
+        Ok(Some(Value::Obj(array)))
     });
+    #[cfg(not(managed_core))]
+    register_assembly_name(interp);
+}
+
+/// What the plain `AssemblyName` says of its culture and key: nothing.
+#[cfg(not(managed_core))]
+fn register_assembly_name(interp: &mut Interpreter) {
     for name in ["get_CultureName()", "get_CultureInfo()"] {
         interp.register_native(format!("System.Reflection.AssemblyName::{name}"), |i, _a| Ok(Some(string_value(i, ""))));
     }
@@ -652,8 +658,8 @@ fn register_values(interp: &mut Interpreter) {
         if !arg_bool(i, a, 0)? {
             return Ok(None);
         }
-        let name = match arg(i, a, 1)?.as_handle().and_then(|h| i.type_of(h)) {
-            Some(t) => i.loader.registry.ty(t).full_name(),
+        let name = match arg(i, a, 1)?.as_handle().and_then(|h| i.seen_type_of(h)) {
+            Some(t) => crate::reflection::reflection_name(i, t),
             None => String::new(),
         };
         Err(ExecutionError::exception(
@@ -675,7 +681,7 @@ fn register_values(interp: &mut Interpreter) {
     macro_rules! any_of {
         ($($name:literal, $last:literal, $except:literal, $contains:literal;)*) => {$(
             for count in 2..=4 {
-                interp.register_native(format!("System.MemoryExtensions::{}/{count}", $name), |i, a| any_of(i, a, $last, $except, $contains));
+                interp.register_loose(format!("System.MemoryExtensions::{}/{count}", $name), |i, a| any_of(i, a, $last, $except, $contains));
             }
         )*};
     }
@@ -689,7 +695,7 @@ fn register_values(interp: &mut Interpreter) {
     }
 
     // string.Create(length, state, (span, state) => ...)
-    interp.register_native("System.String::Create/3", |i, a| {
+    interp.register_loose("System.String::Create/3", |i, a| {
         let length = arg_i32(i, a, 0)?;
         if length < 0 {
             return Err(ExecutionError::exception(ClrExceptionKind::ArgumentOutOfRange, "Non-negative number required. (Parameter 'length')"));
@@ -863,45 +869,25 @@ fn register_values(interp: &mut Interpreter) {
     for name in ["System.Environment::FailFast(string)", "System.Environment::FailFast/2"] {
         interp.register_native(name, |i, a| {
             let text = arg_string_or_empty(i, a, 0)?;
-            i.host.write_err(&format!("Process terminated. {text}\n"));
-            Err(ExecutionError::Unsupported(format!("Environment.FailFast: {text}")))
+            // Where it was asked, less what only passes a failed Debug.Assert on.
+            let calls = i.stack_trace();
+            let mut said = format!("Process terminated.\n{text}\n");
+            for line in calls.iter().filter(|l| !l.contains("System.Diagnostics.DebugProvider.") && !l.contains("RustBCL.Further.")) {
+                said.push_str(line);
+                said.push('\n');
+            }
+            i.host.write_err(&said);
+            // SIGABRT's code: no handler runs and nothing is caught.
+            i.request_exit(134);
+            i.host.exit(134);
+            Ok(None)
         });
     }
-    // .NET's numbers for the exceptions programs look at.
-    interp.register_native("System.Exception::get_HResult()", |i, a| {
-        let h = arg_handle(i, a, 0)?;
-        let mut t = i.type_of(h);
-        while let Some(ty) = t {
-            let info = i.loader.registry.ty(ty);
-            let code: Option<u32> = match info.full_name().as_str() {
-                "System.ArgumentNullException" => Some(0x8000_4003),
-                "System.ArgumentOutOfRangeException" => Some(0x8013_1502),
-                "System.ArgumentException" => Some(0x8007_0057),
-                "System.InvalidOperationException" => Some(0x8013_1509),
-                "System.NullReferenceException" => Some(0x8000_4003),
-                "System.IndexOutOfRangeException" => Some(0x8013_1508),
-                "System.InvalidCastException" => Some(0x8000_4002),
-                "System.FormatException" => Some(0x8013_1537),
-                "System.OverflowException" => Some(0x8013_1516),
-                "System.DivideByZeroException" => Some(0x8002_0012),
-                "System.NotSupportedException" => Some(0x8013_1515),
-                "System.NotImplementedException" => Some(0x8000_4001),
-                "System.IO.FileNotFoundException" => Some(0x8007_0002),
-                "System.IO.DirectoryNotFoundException" => Some(0x8007_0003),
-                "System.IO.IOException" => Some(0x8013_1620),
-                "System.UnauthorizedAccessException" => Some(0x8007_0005),
-                "System.TimeoutException" => Some(0x8013_1505),
-                "System.SystemException" => Some(0x8013_1501),
-                _ => None,
-            };
-            if let Some(code) = code {
-                return Ok(Some(Value::I32(code as i32)));
-            }
-            t = info.base;
-        }
-        Ok(Some(Value::I32(0x8013_1500u32 as i32)))
-    });
-    interp.register_native("System.Exception::set_HResult(int)", |_i, _a| Ok(None));
+    #[cfg(not(managed_types))]
+    {
+        interp.register_native("System.Exception::get_HResult()", exception_code);
+        interp.register_native("System.Exception::set_HResult(int)", |_i, _a| Ok(None));
+    }
     interp.register_native("System.Globalization.CultureInfo::get_CompareInfo()", |i, a| forward_static(i, "System.Globalization.CompareInfo", "Of", a.to_vec(), false));
     interp.register_native("System.Math::BigMul(ulong,ulong,ulong&)", |i, a| {
         let (x, y) = (arg_i64(i, a, 0)? as u64, arg_i64(i, a, 1)? as u64);
@@ -1011,4 +997,39 @@ fn at_indices(i: &mut Interpreter, a: &[Value], indices: usize, value: Option<Va
             Ok(Some(if v.as_handle().is_some() { v } else { Value::Obj(i.box_value(element, v)) }))
         }
     }
+}
+
+/// The `HResult` .NET gives the exceptions programs look at.
+pub(crate) fn exception_code(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
+    let h = arg_handle(i, a, 0)?;
+    let mut t = i.type_of(h);
+    while let Some(ty) = t {
+        let info = i.loader.registry.ty(ty);
+        let code: Option<u32> = match info.full_name().as_str() {
+            "System.ArgumentNullException" => Some(0x8000_4003),
+            "System.ArgumentOutOfRangeException" => Some(0x8013_1502),
+            "System.ArgumentException" => Some(0x8007_0057),
+            "System.InvalidOperationException" => Some(0x8013_1509),
+            "System.NullReferenceException" => Some(0x8000_4003),
+            "System.IndexOutOfRangeException" => Some(0x8013_1508),
+            "System.InvalidCastException" => Some(0x8000_4002),
+            "System.FormatException" => Some(0x8013_1537),
+            "System.OverflowException" => Some(0x8013_1516),
+            "System.DivideByZeroException" => Some(0x8002_0012),
+            "System.NotSupportedException" => Some(0x8013_1515),
+            "System.NotImplementedException" => Some(0x8000_4001),
+            "System.IO.FileNotFoundException" => Some(0x8007_0002),
+            "System.IO.DirectoryNotFoundException" => Some(0x8007_0003),
+            "System.IO.IOException" => Some(0x8013_1620),
+            "System.UnauthorizedAccessException" => Some(0x8007_0005),
+            "System.TimeoutException" => Some(0x8013_1505),
+            "System.SystemException" => Some(0x8013_1501),
+            _ => None,
+        };
+        if let Some(code) = code {
+            return Ok(Some(Value::I32(code as i32)));
+        }
+        t = info.base;
+    }
+    Ok(Some(Value::I32(0x8013_1500u32 as i32)))
 }

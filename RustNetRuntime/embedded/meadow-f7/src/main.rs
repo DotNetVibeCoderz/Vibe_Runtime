@@ -90,7 +90,7 @@ const BOARD: &str = "Meadow F7 Micro v1.0 (STM32F777, Cortex-M7)";
 // of `.bss`. The stack is not here: `memory.x` puts it in DTCM. At 288 KB,
 // with the stack sharing this region, the interpreter ran out of memory on
 // the chip (`memory allocation of 91520 bytes failed`) — the minimal BCL tier
-// needs 292,000 bytes, so it had under 3 KB of slack.
+// needs 292,400 bytes, so it had under 3 KB of slack.
 const HEAP_BYTES: usize = 376 * 1024;
 
 
