@@ -483,7 +483,9 @@ impl Interpreter {
                 let token = ins.operand.as_token().ok_or_else(|| self.bad_operand(ins))?;
                 let addr = self.pop()?;
                 let type_id = self.resolve_type(token)?;
-                let zero = self.zero_of(type_id);
+                let tuple = self.loader.registry.ty(type_id).name.starts_with("ValueTuple`");
+                let made = if tuple { self.boxed_construction(token, type_id) } else { None };
+                let zero = self.zero_of(made.unwrap_or(type_id));
                 if let Value::Ptr(p) = addr {
                     self.store_image(p, type_id, &zero)?;
                 } else {
@@ -560,7 +562,11 @@ impl Interpreter {
                 }
                 // Boxing a reference type is a no-op per III.4.1.
                 if self.loader.registry.ty(type_id).kind.is_value_like() {
+                    let shown = self.boxed_construction(token, type_id);
                     let h = self.box_value(type_id, v);
+                    if let Some(shown) = shown {
+                        self.show_as(h, shown);
+                    }
                     self.push(Value::Obj(h));
                 } else {
                     self.push(v);
@@ -583,7 +589,7 @@ impl Interpreter {
             Op::Castclass => {
                 let token = ins.operand.as_token().ok_or_else(|| self.bad_operand(ins))?;
                 let v = self.pop()?;
-                let target = self.resolve_vector_or_type(token)?;
+                let target = self.resolve_tested_type(token)?;
                 match v.as_handle() {
                     Some(h) if h.is_null() => self.push(Value::Null),
                     Some(h) => {
@@ -595,11 +601,14 @@ impl Interpreter {
                             core.heap.with::<ClrArray, _>(h, |a| a.element_type == object) == Some(true)
                                 && core.loader.registry.ty(target).kind == TypeKind::SzArray
                         };
-                        if self.is_named_instance(token, h, actual, target) || vague(self) {
+                        if self.is_named_instance(token, h, actual, target) && self.is_shown_as(token, h) || vague(self) {
                             self.push(Value::Obj(h));
                         } else {
-                            let from = self.type_name_of(h);
-                            let to = self.loader.registry.ty(target).full_name();
+                            let from = self.exact_type_of(h).map_or_else(|| "<unknown>".into(), |t| self.loader.registry.text_of(t));
+                            let assembly = self.frame_ref().assembly;
+                            let spec = self.loader.assembly(assembly).type_specs.get(&token.row()).filter(|_| token.table() == Some(TableId::TypeSpec)).cloned();
+                            let named = spec.and_then(|sig| self.frame_argument_of_sig(&sig)).unwrap_or(target);
+                            let to = self.loader.registry.text_of(named);
                             return Err(ExecutionError::invalid_cast(&from, &to));
                         }
                     }
@@ -609,7 +618,7 @@ impl Interpreter {
             Op::Isinst => {
                 let token = ins.operand.as_token().ok_or_else(|| self.bad_operand(ins))?;
                 let v = self.pop()?;
-                let mut target = self.resolve_vector_or_type(token)?;
+                let mut target = self.resolve_tested_type(token)?;
                 // There is no boxed `T?`: an object is one when it is a `T`.
                 if self.loader.registry.ty(target).is_named("System", "Nullable`1") {
                     target = self.frame_nullable_argument(token).unwrap_or(target);
@@ -617,7 +626,7 @@ impl Interpreter {
                 match v.as_handle() {
                     Some(h) if !h.is_null() => {
                         let actual = self.type_of(h).unwrap_or(TypeId::INVALID);
-                        if self.is_named_instance(token, h, actual, target) {
+                        if self.is_named_instance(token, h, actual, target) && self.is_shown_as(token, h) {
                             self.push(Value::Obj(h));
                         } else {
                             self.push(Value::Null);
@@ -792,7 +801,9 @@ impl Interpreter {
                             return Ok(StepOutcome::Continue);
                         }
                     }
-                    if let Ok(type_id) = self.resolve_type(token) {
+                    let missing = self.loader.assembly(self.frame_ref().assembly).missing_type_refs.get(&token.row()).copied();
+                    let missing = missing.filter(|_| token.table() == Some(TableId::TypeRef));
+                    if let Some(type_id) = missing.or_else(|| self.resolve_type(token).ok()) {
                         let handle = self.type_object(type_id);
                         self.push(Value::Obj(handle));
                         return Ok(StepOutcome::Continue);
@@ -919,10 +930,10 @@ impl Interpreter {
             }
         }
         let heap_bytes = &self.loader.assembly(assembly).user_strings;
-        let text = rustclr_metadata::heaps::UserStringHeap(heap_bytes)
-            .get(token.row())
+        let units = rustclr_metadata::heaps::UserStringHeap(heap_bytes)
+            .units(token.row())
             .map_err(ExecutionError::Metadata)?;
-        let handle = self.alloc_string(&text);
+        let handle = self.intern_string(crate::ClrString { units });
         self.literal_cache.insert(key, handle);
         Ok(handle)
     }
@@ -978,6 +989,17 @@ impl Interpreter {
             Some(vector) => Ok(vector),
             None => self.resolve_type(token),
         }
+    }
+
+    /// [`Self::resolve_vector_or_type`], for a cast, a test or a `typeof`:
+    /// these also take a type that is nowhere, which no object is of.
+    fn resolve_tested_type(&mut self, token: Token) -> ExecResult<TypeId> {
+        if token.table() == Some(TableId::TypeRef) {
+            if let Some(t) = self.loader.assembly(self.frame_ref().assembly).missing_type_refs.get(&token.row()) {
+                return Ok(*t);
+            }
+        }
+        self.resolve_vector_or_type(token)
     }
 
     /// The element type and rank when `token` names a member of `T[,]`.
@@ -1099,6 +1121,97 @@ impl Interpreter {
             return shape.is_some_and(|(of, n)| n == rank as usize && self.loader.is_element_compatible(of, element));
         }
         self.is_instance(h, actual, target)
+    }
+
+    /// The construction a `box` of a framework's generic struct names, or an
+    /// `initobj` of a tuple.
+    fn boxed_construction(&mut self, token: Token, ty: TypeId) -> Option<TypeId> {
+        if token.table() != Some(TableId::TypeSpec) || !self.loader.registry.framework_generic(ty) {
+            return None;
+        }
+        let sig = self.loader.assembly(self.frame_ref().assembly).type_specs.get(&token.row())?.clone();
+        self.frame_argument_of_sig(&sig)
+    }
+
+    /// The construction a `newobj` of a framework generic names: `List<int>`,
+    /// or `List<T>` for the `T` the executing frame runs for.
+    fn made_construction(&mut self, token: Token) -> Option<TypeId> {
+        if token.table() != Some(TableId::MemberRef) {
+            return None;
+        }
+        let assembly = self.frame_ref().assembly;
+        let user = self.loader.assembly(assembly);
+        let class = *user.made_class.get(&token.row())?;
+        let site = (assembly.index() as u32, token.row());
+        if let Some(&known) = self.made_constructions.get(&site) {
+            return Some(known);
+        }
+        let open = user.member_ref_open_class.contains_key(&token.row());
+        let sig = user.type_specs.get(&class.row())?.clone();
+        let construction = self.frame_argument_of_sig(&sig)?;
+        if !open {
+            self.made_constructions.insert(site, construction);
+        }
+        Some(construction)
+    }
+
+    /// Whether a list that knows what it is a list of is one of what `token`
+    /// names: `list is List<string>`, `list is IEnumerable<Fruit>`. True for
+    /// every object that does not know, or that says nothing about the type.
+    fn is_shown_as(&mut self, token: Token, h: Handle) -> bool {
+        if token.table() != Some(TableId::TypeSpec) {
+            return true;
+        }
+        let Some(told) = self.told_type_of(h) else { return true };
+        let assembly = self.frame_ref().assembly;
+        let site = (assembly.index() as u32, token.row());
+        let want = match self.tested_constructions.get(&site) {
+            Some(&known) => known,
+            None => {
+                let Some(sig) = self.loader.assembly(assembly).type_specs.get(&token.row()).cloned() else { return true };
+                let Some(want) = self.frame_argument_of_sig(&sig) else { return true };
+                if !crate::loader::mentions_generic_parameter(&sig) {
+                    self.tested_constructions.insert(site, want);
+                }
+                want
+            }
+        };
+        told == want || self.is_told_as(h, want)
+    }
+
+    /// Whether what an object says it was made as allows it to be a `want`,
+    /// when it is an instance of the definition of `want`.
+    pub fn is_told_as(&mut self, h: Handle, want: TypeId) -> bool {
+        if self.told_type_of(h).is_none_or(|t| t == want) {
+            return true;
+        }
+        let Some(shown) = self.exact_type_of(h).filter(|t| *t != want) else { return true };
+        if let Some(&known) = self.told_answers.get(&(shown, want)) {
+            return known;
+        }
+        let answer = self.construction_fits(shown, want);
+        self.told_answers.insert((shown, want), answer);
+        answer
+    }
+
+    fn construction_fits(&mut self, shown: TypeId, want: TypeId) -> bool {
+        let registry = &self.loader.registry;
+        let Some(definition) = registry.framework_definition(want) else { return true };
+        let had = if registry.ty(shown).generic_definition == Some(definition) {
+            Some(shown)
+        } else {
+            self.loader.reflect_interfaces(shown).into_iter().find(|t| self.loader.registry.ty(*t).generic_definition == Some(definition))
+        };
+        let Some(had) = had else { return true };
+        let registry = &self.loader.registry;
+        let covariant = matches!(
+            registry.ty(definition).name.as_str(),
+            "IEnumerable`1" | "IEnumerator`1" | "IReadOnlyCollection`1" | "IReadOnlyList`1" | "IGrouping`2"
+        );
+        registry.ty(had).generic_args.iter().zip(&registry.ty(want).generic_args).all(|(&have, &want)| {
+            registry.same_type(have, want)
+                || covariant && !registry.ty(have).kind.is_value_like() && registry.is_assignable_to(have, want)
+        })
     }
 
     /// Whether the object `h`, of runtime type `actual`, is a `target`.
@@ -1526,20 +1639,36 @@ impl Interpreter {
                 }
                 if complete {
                     let resolved = if count <= inline.len() { &inline[..count] } else { &spilled[..] };
-                    return Ok(self.instantiate_like(open, resolved));
+                    let method = self.instantiate_like(open, resolved);
+                    let core_array = self.loader.core().array;
+                    let less = |t: &TypeId| *t == core_array || self.loader.registry.framework_generic(*t);
+                    self.open_method_args = None;
+                    if native && resolved.iter().any(less) {
+                        let sigs = self.loader.assembly(assembly).method_spec_open.get(&row).map(|(_, a)| a.clone()).unwrap_or_default();
+                        let exact: Option<Vec<TypeId>> = sigs.iter().map(|sig| self.frame_argument_of_sig(sig)).collect();
+                        self.open_method_args = exact.map(|exact| (method, exact));
+                    }
+                    return Ok(method);
                 }
             }
         }
         self.loader
             .resolve_method_token(self.loader.assembly(assembly), token)
-            .ok_or_else(|| ExecutionError::UnresolvedToken { token, context: "method".into() })
+            .ok_or_else(|| self.unresolved(assembly, token, "method"))
+    }
+
+    /// The error for a member that is nowhere, with its name where that is kept.
+    fn unresolved(&self, assembly: AssemblyId, token: Token, what: &str) -> ExecutionError {
+        let known = self.loader.assembly_opt(assembly).filter(|_| token.table() == Some(TableId::MemberRef));
+        let name = known.and_then(|a| a.unresolved_members.get(&token.row()));
+        ExecutionError::UnresolvedToken { token, context: name.map_or_else(|| what.into(), |n| alloc::format!("{what} {n}")) }
     }
 
     pub(super) fn resolve_field(&mut self, token: Token) -> ExecResult<FieldId> {
         let assembly = self.frame_ref().assembly;
         self.loader
             .resolve_field_token(self.loader.assembly(assembly), token)
-            .ok_or_else(|| ExecutionError::UnresolvedToken { token, context: "field".into() })
+            .ok_or_else(|| self.unresolved(assembly, token, "field"))
     }
 
     // -- calls -------------------------------------------------------------------
@@ -2037,7 +2166,7 @@ impl Interpreter {
     }
 
     /// Picks the most-derived implementation for a virtual call.
-    pub(super) fn resolve_virtual_target(
+    pub fn resolve_virtual_target(
         &mut self,
         receiver: Handle,
         declared: MethodId,
@@ -2221,6 +2350,12 @@ impl Interpreter {
         Some(score)
     }
 
+    /// The method an object of `actual` runs when `declared`, of a class or an
+    /// interface it is one of, is called.
+    pub fn implementation_on(&mut self, actual: TypeId, declared: MethodId) -> ExecResult<MethodId> {
+        self.resolve_virtual_uncached(actual, declared)
+    }
+
     fn resolve_virtual_uncached(
         &mut self,
         actual_type: TypeId,
@@ -2390,6 +2525,14 @@ impl Interpreter {
             .or_else(|| self.constructed_owner(token))
             .unwrap_or_else(|| self.loader.registry.method(ctor).declaring_type);
 
+        // A tuple's type is all that says its `1` is `true`.
+        let type_id = match self.loader.registry.framework_generic(type_id)
+            && self.loader.registry.ty(type_id).name.starts_with("ValueTuple`")
+        {
+            true => self.made_construction(token).unwrap_or(type_id),
+            false => type_id,
+        };
+
         let kind = self.loader.registry.ty(type_id).kind;
 
         // For a class, everything that can run managed code or collect happens
@@ -2426,8 +2569,10 @@ impl Interpreter {
                 }
             };
             let receiver = args.first().and_then(|v| v.as_handle()).unwrap_or(Handle::NULL);
+            let shown = self.made_construction(token).unwrap_or(TypeId::INVALID);
             let h = self.alloc_counted(type_id, ClrDelegate {
                 type_id,
+                shown,
                 targets: vec![DelegateTarget { receiver, method }],
             });
             self.push(Value::Obj(h));
@@ -2488,6 +2633,12 @@ impl Interpreter {
         // No collection between here and the constructor's frame: the new
         // object and its arguments are rooted only once that frame exists.
         let handle = self.alloc_object(type_id);
+
+        // The framework's generic classes are one class for every `T`, and the
+        // object says which it was made as.
+        if let Some(construction) = self.made_construction(token) {
+            self.show_as(handle, construction);
+        }
 
         // A constructor that provably does nothing is not called.
         //
@@ -3099,11 +3250,15 @@ impl Interpreter {
         }
     }
 
+    /// `stind.i1` writes a `byte` as well as an `sbyte`, and does not say
+    /// which. A value either can hold is kept as it came: a compiler has
+    /// converted it to the variable's type already, and `ldloc` of an
+    /// `out char` holding U+FFFF must not read -1.
     fn narrow_for_stind(&self, op: Op, v: Value) -> Value {
         let Some(i) = v.as_i32() else { return v };
         match op {
-            Op::StindI1 => Value::I32(i as i8 as i32),
-            Op::StindI2 => Value::I32(i as i16 as i32),
+            Op::StindI1 if !(-0x80..=0xFF).contains(&i) => Value::I32(i as i8 as i32),
+            Op::StindI2 if !(-0x8000..=0xFFFF).contains(&i) => Value::I32(i as i16 as i32),
             _ => v,
         }
     }
@@ -3304,6 +3459,11 @@ impl Interpreter {
         if fields.is_empty() {
             Value::I32(0)
         } else {
+            let tuple = ty.name.starts_with("ValueTuple`") && ty.generic_args.len() == fields.len();
+            if tuple {
+                let fields = ty.generic_args.iter().map(|t| self.zero_of(*t)).collect();
+                return Value::Struct(crate::value::StructRef::new(StructValue { type_id, fields }));
+            }
             Value::Struct(crate::value::StructRef::new(StructValue {
                 type_id,
                 // A struct field of a struct is itself a zeroed struct, not
@@ -3312,6 +3472,9 @@ impl Interpreter {
                     .iter()
                     .map(|f| match self.loader.registry.field(*f).signature.unwrap_modifiers() {
                         TypeSig::ValueType(_) | TypeSig::GenericInst { .. } => self.loader.zero_of_field(*f, 1),
+                        TypeSig::Var(n) if ty.generic_args.get(*n as usize).is_some_and(|t| *t != type_id) => {
+                            self.zero_of(ty.generic_args[*n as usize])
+                        }
                         sig => self.default_value_for(sig),
                     })
                     .collect(),

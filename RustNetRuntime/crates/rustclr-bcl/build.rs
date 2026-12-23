@@ -24,8 +24,11 @@
 //!   `BinaryReader`/`BinaryWriter`, `TextReader`/`TextWriter` and the string
 //!   and stream readers and writers;
 //! * `RustBCL.Framework` — System.Numerics, weak references, synchronization
-//!   contexts, timers, wait handles and the remaining collections a UI
-//!   toolkit needs (feature `drawing`).
+//!   contexts, timers, wait handles, `Progress<T>` and the remaining
+//!   collections a UI toolkit needs (feature `drawing`);
+//! * `RustBCL.Expressions` — expression trees, compiled to dynamic methods;
+//! * `RustBCL.Extras` — what packages from NuGet ask for beyond that, and the
+//!   wait primitives (`Barrier`, `CountdownEvent`, `ReaderWriterLockSlim`, ...).
 //!
 //! With the `managed` feature on, each is compiled with the .NET SDK and its
 //! path set in an environment variable for `include_bytes!`, with a cfg saying
@@ -117,6 +120,18 @@ const PROJECTS: &[(&str, &str, &str, &str)] = &[
         "RUSTBCL_FRAMEWORK_DLL",
         "managed_framework",
         "System.Numerics vectors and matrices, WeakReference, ConditionalWeakTable, SynchronizationContext, Timer, wait handles, LinkedList, SortedList, GCHandle, FileInfo, Hashtable, ArraySegment, LocalDataStoreSlot",
+    ),
+    (
+        "RustBCL.Extras",
+        "RUSTBCL_EXTRAS_DLL",
+        "managed_extras",
+        "BigInteger, TimeZoneInfo, ArrayList, serialization, event sources and what else NuGet packages name",
+    ),
+    (
+        "RustBCL.Expressions",
+        "RUSTBCL_EXPRESSIONS_DLL",
+        "managed_expressions",
+        "System.Linq.Expressions: expression trees, their visitor, and Compile()",
     ),
 ];
 

@@ -16,6 +16,18 @@ use rustclr_core::{
     ByRef, ClrArray, ExecResult, ExecutionError, Interpreter, StructValue, Value,
 };
 
+/// A pair, of the types the running method was given when it was given two.
+pub(crate) fn tuple(i: &mut Interpreter, a: Value, b: Value) -> ExecResult<Option<Value>> {
+    let tuple = i
+        .loader
+        .registry
+        .find_type_by_name("System.ValueTuple`2")
+        .ok_or_else(|| ExecutionError::Unsupported("System.ValueTuple`2 is not loaded".into()))?;
+    let of = i.method_arguments().to_vec();
+    let type_id = if of.len() == 2 { i.loader.construct_generic(tuple, &of) } else { tuple };
+    Ok(Some(Value::Struct(rustclr_core::StructRef::new(rustclr_core::StructValue { type_id, fields: vec![a, b] }))))
+}
+
 pub fn register(interp: &mut Interpreter) {
     register_index(interp);
     register_range(interp);
@@ -159,6 +171,23 @@ fn tuple_ctor(interp: &mut Interpreter, args: &[Value]) -> ExecResult<Option<Val
         .current_native_method()
         .map(|m| interp.loader.registry.method(m).declaring_type)
         .unwrap_or(interp.loader.core().object);
+
+    // `(1, true)` prints as one: a tuple's own type is all that says so.
+    // `newobj` gives it to a slot that has it already.
+    let known = match args.first() {
+        Some(Value::Ref(slot)) => match interp.load_indirect_public(slot.clone())? {
+            Value::Struct(s) => Some(s.type_id).filter(|t| interp.loader.registry.ty(*t).generic_definition == Some(type_id)),
+            _ => None,
+        },
+        _ => None,
+    };
+    let type_id = match known {
+        Some(t) => t,
+        None => {
+            let of = interp.current_type_arguments().to_vec();
+            if of.len() + 1 == args.len() { interp.loader.construct_generic(type_id, &of) } else { type_id }
+        }
+    };
 
     let mut fields = Vec::with_capacity(args.len().saturating_sub(1));
     for index in 1..args.len() {

@@ -147,6 +147,25 @@ pub fn display(interp: &mut Interpreter, v: &Value) -> String {
     }
 }
 
+/// [`display`] for a value of type `ty`, when that is known.
+pub(crate) fn display_as(interp: &mut Interpreter, v: &Value, ty: Option<rustclr_core::TypeId>) -> String {
+    match (ty, v) {
+        (Some(t), Value::I32(_) | Value::I64(_) | Value::F(_)) if interp.loader.registry.ty(t).kind.is_value_like() => {
+            let boxed = interp.box_value(t, v.clone());
+            display_handle(interp, boxed)
+        }
+        // The value of a `T?` is a `T`.
+        (Some(t), Value::Struct(s)) if interp.loader.registry.ty(t).name == "Nullable`1" => {
+            let of = interp.loader.registry.ty(t).generic_args.first().copied();
+            match s.fields.first().is_some_and(|f| f.is_truthy()) {
+                true => display_as(interp, &s.fields.get(1).cloned().unwrap_or(Value::Null), of),
+                false => String::new(),
+            }
+        }
+        _ => display(interp, v),
+    }
+}
+
 fn tuple_elements(interp: &mut Interpreter, type_id: rustclr_core::TypeId, fields: &[Value]) -> String {
     let types = interp.loader.registry.ty(type_id).generic_args.clone();
     let mut parts = Vec::with_capacity(fields.len());
@@ -162,16 +181,7 @@ fn tuple_elements(interp: &mut Interpreter, type_id: rustclr_core::TypeId, field
                 }
             }
         }
-        let text = match (ty, field) {
-            (Some(t), Value::I32(_) | Value::I64(_) | Value::F(_))
-                if interp.loader.registry.ty(t).kind.is_value_like() =>
-            {
-                let boxed = interp.box_value(t, field.clone());
-                display_handle(interp, boxed)
-            }
-            _ => display(interp, field),
-        };
-        parts.push(text);
+        parts.push(display_as(interp, field, ty));
     }
     parts.join(", ")
 }
@@ -234,6 +244,10 @@ fn display_handle(interp: &mut Interpreter, h: Handle) -> String {
         if interp.loader.registry.ty(type_id).full_name() == "System.Uri" {
             return crate::uri::text(interp, h);
         }
+        if interp.loader.registry.ty(type_id).full_name() == "System.Collections.Generic.KeyValuePair`2" {
+            let (k, v) = (crate::collections::field(interp, h, 0), crate::collections::field(interp, h, 1));
+            return crate::collections::pair_text(interp, h, &k, &v);
+        }
         if let Some(method) = find_override(interp, type_id, "ToString") {
             if let Ok(Some(Value::Obj(result))) = interp.invoke(method, vec![Value::Obj(h)]) {
                 if let Some(s) = interp.string_value(result) {
@@ -244,7 +258,8 @@ fn display_handle(interp: &mut Interpreter, h: Handle) -> String {
         if interp.loader.registry.base_chain(type_id).any(|t| t == interp.loader.core().exception) {
             return crate::runtime::exception_text(interp, h);
         }
-        return crate::reflection::type_text(interp, type_id);
+        let exact = interp.exact_type_of(h).unwrap_or(type_id);
+        return crate::reflection::type_text(interp, exact);
     }
     "System.Object".into()
 }

@@ -15,6 +15,7 @@
 //! listed here is not guessed at: the call fails as it did before, naming the
 //! member.
 
+use crate::ranges::tuple;
 use crate::support::*;
 use rustclr_core::types::Primitive as P;
 use crate::fmath::fract;
@@ -311,18 +312,6 @@ fn float_constant(i: &mut Interpreter, single: f64, double: f64) -> ExecResult<O
         Kind::F64 => Ok(Some(Value::F(double))),
         _ => Err(ExecutionError::Unsupported("a floating-point constant on an integer type".into())),
     }
-}
-
-/// A pair as a tuple literal builds it: the open `ValueTuple`2`, because
-/// framework generics are erased and a constructed type would compare unequal
-/// to `(q, r)` written in the program.
-pub(crate) fn tuple(i: &mut Interpreter, a: Value, b: Value) -> ExecResult<Option<Value>> {
-    let tuple = i
-        .loader
-        .registry
-        .find_type_by_name("System.ValueTuple`2")
-        .ok_or_else(|| ExecutionError::Unsupported("DivRem: System.ValueTuple`2 is not loaded".into()))?;
-    Ok(Some(Value::Struct(rustclr_core::StructRef::new(rustclr_core::StructValue { type_id: tuple, fields: vec![a, b] }))))
 }
 
 #[derive(Clone, Copy)]

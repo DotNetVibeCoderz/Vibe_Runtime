@@ -145,6 +145,11 @@ pub(crate) fn invalid_operation(message: &str) -> ExecutionError {
     ExecutionError::exception(ClrExceptionKind::InvalidOperation, message.to_string())
 }
 
+/// What a read-only collection answers to being changed.
+pub(crate) fn read_only() -> ExecutionError {
+    ExecutionError::exception(ClrExceptionKind::NotSupported, "Collection is read-only.")
+}
+
 fn key_not_found(interp: &mut Interpreter, k: &Value) -> ExecutionError {
     let rendered = display(interp, k);
     // .NET's type, not `InvalidOperationException`: a `catch` names the type,
@@ -191,9 +196,15 @@ pub fn values_equal(interp: &Interpreter, a: &Value, b: &Value) -> bool {
             match (left, right) {
                 (Some(sx), Some(sy)) => sx == sy,
                 (None, None) => match (interp.type_from_object(*x), interp.type_from_object(*y)) {
-                    (Some(a), Some(b)) => interp.loader.registry.same_type(a, b),
+                    (Some(a), Some(b)) => a == b,
                     (None, None) if is_uri(interp, *x) && is_uri(interp, *y) => {
                         crate::uri::identity(interp, *x) == crate::uri::identity(interp, *y)
+                    }
+                    // Each search makes its own `PropertyInfo`, and two for
+                    // the same property are equal.
+                    (None, None) => {
+                        let member = crate::reflection::member_identity(interp, *x);
+                        member.is_some() && member == crate::reflection::member_identity(interp, *y)
                     }
                     _ => false,
                 },
@@ -206,6 +217,29 @@ pub fn values_equal(interp: &Interpreter, a: &Value, b: &Value) -> bool {
             _ => a == b,
         },
     }
+}
+
+/// Makes `this`, a new `ReadOnlyCollection<T>`, a view of `source`.
+pub(crate) fn read_only_view(i: &mut Interpreter, this: Handle, source: &Value) -> ExecResult<()> {
+    let Some(h) = source.as_handle().filter(|h| !h.is_null()) else {
+        return Err(ExecutionError::exception(
+            ClrExceptionKind::ArgumentNull,
+            "Value cannot be null. (Parameter 'list')",
+        ));
+    };
+    let is_list = i.type_of(h).is_some_and(|t| {
+        i.loader.registry.find_type_by_name("System.Collections.Generic.List`1").is_some_and(|l| i.loader.registry.is_assignable_to(t, l))
+    });
+    let array = if is_list {
+        ensure_list(i, h)
+    } else {
+        let seed = sequence_values(i, source)?;
+        let array = i.alloc_value_array(0);
+        with_values(i, array, |v| *v = seed);
+        array
+    };
+    set_field(i, this, LIST_ITEMS, Value::Obj(array));
+    Ok(())
 }
 
 /// The numeric value of a slot, whatever width it holds.
@@ -263,11 +297,13 @@ pub fn value_hash(interp: &Interpreter, v: &Value) -> u64 {
                 }
                 acc
             }
-            // A `Type` that compares equal to another hashes with it.
             None => match interp.type_from_object(*h) {
-                Some(t) => mix(interp.loader.registry.framework_definition(t).unwrap_or(t).index() as u64),
+                Some(t) => mix(t.index() as u64),
                 None if is_uri(interp, *h) => mix(crate::strings::string_hash(&crate::uri::identity(interp, *h)) as u32 as u64),
-                None => mix(h.to_bits()),
+                None => match crate::reflection::member_identity(interp, *h) {
+                    Some((_, id, _)) => mix(id as u32 as u64),
+                    None => mix(h.to_bits()),
+                },
             },
         },
         other => match other.as_i64() {
@@ -323,7 +359,7 @@ fn register_list(interp: &mut Interpreter) {
             set_field(i, this, LIST_ITEMS, Value::Obj(array));
             // `new List<T>(otherCollection)` copies the source in.
             if let Some(source) = a.get(1) {
-                let seed = sequence_values(i, source);
+                let seed = sequence_values(i, source)?;
                 with_values(i, array, |v| *v = seed);
             }
             Ok(None)
@@ -342,7 +378,7 @@ fn register_list(interp: &mut Interpreter) {
         let this = receiver(i, a)?;
         let array = ensure_list(i, this);
         let source = a.get(1).cloned().unwrap_or(Value::Null);
-        let extra = sequence_values(i, &source);
+        let extra = sequence_values(i, &source)?;
         with_values(i, array, |v| v.extend(extra));
         Ok(None)
     });
@@ -495,32 +531,14 @@ fn register_list(interp: &mut Interpreter) {
     interp.register_native(key("List`1", "GetEnumerator()"), |i, a| {
         let this = receiver(i, a)?;
         let array = ensure_list(i, this);
-        Ok(Some(new_enumerator(i, "List`1+Enumerator", array)))
+        Ok(Some(told_by(new_enumerator(i, "List`1+Enumerator", array), i, this)))
     });
 
     // `new ReadOnlyCollection<T>(list)` is a view: sharing a list's storage is
     // what makes a later `list.Add` visible through it. Anything else is copied.
     interp.register_native("System.Collections.ObjectModel.ReadOnlyCollection`1::.ctor/1", |i, a| {
-        let this = receiver(i, a)?;
-        let source = arg(i, a, 1)?;
-        let Some(h) = source.as_handle().filter(|h| !h.is_null()) else {
-            return Err(ExecutionError::exception(
-                ClrExceptionKind::ArgumentNull,
-                "Value cannot be null. (Parameter 'list')",
-            ));
-        };
-        let is_list = i.type_of(h).is_some_and(|t| {
-            i.loader.registry.find_type_by_name("System.Collections.Generic.List`1").is_some_and(|l| i.loader.registry.is_assignable_to(t, l))
-        });
-        let array = if is_list {
-            ensure_list(i, h)
-        } else {
-            let seed = sequence_values(i, &source);
-            let array = i.alloc_value_array(0);
-            with_values(i, array, |v| *v = seed);
-            array
-        };
-        set_field(i, this, LIST_ITEMS, Value::Obj(array));
+        let (this, source) = (receiver(i, a)?, arg(i, a, 1)?);
+        read_only_view(i, this, &source)?;
         Ok(None)
     });
     // A collection expression for a `List<T>`: the list is sized, then written
@@ -548,6 +566,23 @@ fn register_list(interp: &mut Interpreter) {
             interp.register_native(format!("System.Collections.ObjectModel.ReadOnlyCollection`1::{member}"), f);
         }
     }
+    // What `IList<T>` still offers of it.
+    for member in ["Add(!0)", "Insert(int,!0)", "set_Item(int,!0)", "Remove(!0)", "RemoveAt(int)", "Clear()"] {
+        interp.register_native(format!("System.Collections.ObjectModel.ReadOnlyCollection`1::{member}"), |_, _| Err(read_only()));
+    }
+    // For a class derived from it.
+    interp.register_native("System.Collections.ObjectModel.ReadOnlyCollection`1::get_Items()", |i, a| Ok(Some(Value::Obj(receiver(i, a)?))));
+    interp.register_native("System.Collections.ObjectModel.ReadOnlyCollection`1::get_Empty()", |i, _| {
+        let open = i.loader.registry.find_type_by_name("System.Collections.ObjectModel.ReadOnlyCollection`1").unwrap_or(i.loader.core().object);
+        let of = i.current_type_arguments().to_vec();
+        let view = i.alloc_object(open);
+        if of.len() == 1 {
+            let shown = i.loader.construct_generic(open, &of);
+            i.show_as(view, shown);
+        }
+        ensure_list(i, view);
+        Ok(Some(Value::Obj(view)))
+    });
 }
 
 pub(crate) fn index_of(interp: &mut Interpreter, array: Handle, item: &Value) -> ExecResult<Option<usize>> {
@@ -679,6 +714,13 @@ pub(crate) fn comparison_from(
         }));
     }
 
+    // `StringComparer.Ordinal` and the others have no IL either.
+    if let Some(ignore) = crate::extras::string_comparer_ignores_case(interp, &comparer) {
+        return Ok(Box::new(move |i: &mut Interpreter, a: &Value, b: &Value| {
+            Ok(ordering_from(crate::extras::text_compare(i, a, b, ignore)))
+        }));
+    }
+
     // An `IComparer<T>`. `Compare` is found on the object's own type, so a
     // class implementing the interface and a class deriving from `Comparer<T>`
     // both work without either being special-cased.
@@ -703,10 +745,9 @@ pub(crate) fn comparison_from(
         // `Comparer<T>.Default` is a framework object with no IL `Compare`:
         // the natural ordering is what it means.
         let framework = interp.loader.registry.base_chain(ty).into_iter().any(|t| {
-            let n = &interp.loader.registry.ty(t).name;
-            n == "Comparer`1" || n == "StringComparer"
+            interp.loader.registry.ty(t).name == "Comparer`1"
         });
-        if framework && interp.loader.registry.ty(ty).name != "StringComparer" {
+        if framework {
             return Ok(natural());
         }
         return Err(invalid_operation("Sort was given a comparer with no Compare(T, T) method."));
@@ -786,19 +827,33 @@ pub(crate) fn is_collection(interp: &Interpreter, h: Handle) -> bool {
 /// `GetEnumerator`, then `MoveNext` and `Current` until it stops. That is what
 /// lets LINQ and `new List<T>(source)` work over sequences this runtime has
 /// never heard of.
-pub fn sequence_values(interp: &mut Interpreter, source: &Value) -> Vec<Value> {
+///
+/// An exception its iterator throws is the caller's to pass on.
+pub fn sequence_values(interp: &mut Interpreter, source: &Value) -> ExecResult<Vec<Value>> {
+    first_values(interp, source, ENUMERATION_LIMIT)
+}
+
+/// The first `limit` values of a sequence, or all there are: no more is asked
+/// of an iterator than that, so one without an end can be taken from.
+pub(crate) fn first_values(interp: &mut Interpreter, source: &Value, limit: usize) -> ExecResult<Vec<Value>> {
+    let mut values = all_values(interp, source, limit)?;
+    values.truncate(limit);
+    Ok(values)
+}
+
+fn all_values(interp: &mut Interpreter, source: &Value, limit: usize) -> ExecResult<Vec<Value>> {
     let Some(h) = source.as_handle().filter(|h| !h.is_null()) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     // A plain array.
     if interp.heap.with::<ClrArray, _>(h, |_| ()).is_some() {
-        return elements(interp, h);
+        return Ok(elements(interp, h));
     }
     // A string is a sequence of its UTF-16 code units: `"abc".Select(...)`.
     if let Some(units) = interp.heap.with::<rustclr_core::ClrString, _>(h, |s| s.units.clone()) {
-        return units.into_iter().map(|u| Value::I32(u as i32)).collect();
+        return Ok(units.into_iter().map(|u| Value::I32(u as i32)).collect());
     }
-    let Some(type_id) = interp.type_of(h) else { return Vec::new() };
+    let Some(type_id) = interp.type_of(h) else { return Ok(Vec::new()) };
     // A program's own `class Props : Dictionary<string, object>` stores its
     // entries in the slots its native base laid out, so it reads as that base.
     let registry = &interp.loader.registry;
@@ -807,7 +862,7 @@ pub fn sequence_values(interp: &mut Interpreter, source: &Value) -> Vec<Value> {
         ty.namespace == GENERIC && matches!(ty.name.as_str(), "List`1" | "Queue`1" | "Stack`1" | "HashSet`1" | "Dictionary`2")
     });
     let name = registry.ty(native_base.unwrap_or(type_id)).full_name();
-    match name.rsplit_once('.').map(|(_, n)| n).unwrap_or(&name) {
+    Ok(match name.rsplit_once('.').map(|(_, n)| n).unwrap_or(&name) {
         "List`1" | "Queue`1" | "Stack`1" => elements(interp, field_handle(interp, h, 0)),
         "HashSet`1" => elements(interp, field_handle(interp, h, HASHSET_ITEMS)),
         "Grouping`2" => elements(interp, field_handle(interp, h, 1)),
@@ -818,15 +873,15 @@ pub fn sequence_values(interp: &mut Interpreter, source: &Value) -> Vec<Value> {
             let values = elements(interp, field_handle(interp, h, DICT_VALUES));
             keys.into_iter()
                 .zip(values)
-                .map(|(k, v)| new_key_value_pair(interp, k, v))
+                .map(|(k, v)| told_by(new_key_value_pair(interp, k, v), interp, h))
                 .collect()
         }
         "OrderedEnumerable`1" => crate::linq::ordered_values(interp, h),
         // .NET 9 binds `params` to `ReadOnlySpan<T>` overloads, so
         // `Task.WhenAll(a, b)` and `string.Join(",", x, y)` arrive as one.
         "Span`1" | "ReadOnlySpan`1" => crate::spans::values(interp, source).unwrap_or_default(),
-        _ => drive_enumerator(interp, h).unwrap_or_default(),
-    }
+        _ => drive_enumerator(interp, h, limit)?.unwrap_or_default(),
+    })
 }
 
 /// Walks an arbitrary `IEnumerable` by calling its own enumerator.
@@ -834,11 +889,11 @@ pub fn sequence_values(interp: &mut Interpreter, source: &Value) -> Vec<Value> {
 /// Bounded by [`ENUMERATION_LIMIT`]: an enumerator whose `MoveNext` never
 /// returns false would otherwise hang the process with no diagnosis. The limit
 /// is high enough that no honest sequence reaches it.
-fn drive_enumerator(interp: &mut Interpreter, source: Handle) -> Option<Vec<Value>> {
-    let type_id = interp.type_of(source)?;
-    let get_enumerator = find_get_enumerator(interp, type_id)?;
+fn drive_enumerator(interp: &mut Interpreter, source: Handle, limit: usize) -> ExecResult<Option<Vec<Value>>> {
+    let Some(type_id) = interp.type_of(source) else { return Ok(None) };
+    let Some(get_enumerator) = find_get_enumerator(interp, type_id) else { return Ok(None) };
     let receiver = receiver_for(interp, get_enumerator, source);
-    let enumerator = interp.invoke(get_enumerator, vec![receiver]).ok()??;
+    let Some(enumerator) = interp.invoke(get_enumerator, vec![receiver])? else { return Ok(None) };
     // The usual .NET shape — `List<T>.Enumerator`, `ImmutableArray<T>.Enumerator`,
     // most hand-written collections — is a *struct* enumerator. It is boxed
     // here so that `MoveNext`'s writes to its fields land somewhere the next
@@ -849,25 +904,45 @@ fn drive_enumerator(interp: &mut Interpreter, source: Handle) -> Option<Vec<Valu
             let ty = s.type_id;
             interp.box_value(ty, Value::Struct(s))
         }
-        other => other.as_handle().filter(|h| !h.is_null())?,
+        other => match other.as_handle().filter(|h| !h.is_null()) {
+            Some(h) => h,
+            None => return Ok(None),
+        },
     };
-    let enumerator_type = interp.type_of(enumerator_handle)?;
+    interp.with_roots(&[Value::Obj(source), Value::Obj(enumerator_handle)], |interp| walk(interp, enumerator_handle, limit))
+}
 
-    let move_next = find_member(interp, enumerator_type, "MoveNext", 0)?;
-    let current = find_member(interp, enumerator_type, "get_Current", 0)?;
+/// `MoveNext` and `Current` until it stops or `limit` is reached, then
+/// `Dispose`, as `foreach` does it: an iterator's `finally` runs there when it
+/// was not read to its end.
+fn walk(interp: &mut Interpreter, enumerator_handle: Handle, limit: usize) -> ExecResult<Option<Vec<Value>>> {
+    let Some(enumerator_type) = interp.type_of(enumerator_handle) else { return Ok(None) };
+    let Some(move_next) = find_member(interp, enumerator_type, "MoveNext", 0) else { return Ok(None) };
+    let Some(current) = find_member(interp, enumerator_type, "get_Current", 0) else { return Ok(None) };
     let advance_this = receiver_for(interp, move_next, enumerator_handle);
     let current_this = receiver_for(interp, current, enumerator_handle);
 
     let mut out = Vec::new();
-    for _ in 0..ENUMERATION_LIMIT {
-        let advanced = interp.invoke(move_next, vec![advance_this.clone()]).ok()?;
-        if advanced.and_then(|v| v.as_i32()).unwrap_or(0) == 0 {
-            return Some(out);
+    let mut read = || -> ExecResult<()> {
+        for _ in 0..limit {
+            let advanced = interp.invoke(move_next, vec![advance_this.clone()])?;
+            if advanced.and_then(|v| v.as_i32()).unwrap_or(0) == 0 {
+                break;
+            }
+            if let Some(item) = interp.invoke(current, vec![current_this.clone()])? {
+                out.push(item);
+            }
         }
-        let item = interp.invoke(current, vec![current_this.clone()]).ok()??;
-        out.push(item);
+        Ok(())
+    };
+    let outcome = read();
+    // Only a type of the program's has something to give back.
+    let own = matches!(interp.loader.registry.method(move_next).kind, rustclr_core::MethodKind::Il(_));
+    if let Some(dispose) = find_member(interp, enumerator_type, "Dispose", 0).filter(|_| own) {
+        let this = receiver_for(interp, dispose, enumerator_handle);
+        interp.invoke(dispose, vec![this])?;
     }
-    Some(out)
+    outcome.map(|()| Some(out))
 }
 
 /// The `GetEnumerator` an interface call on `type_id` would reach.
@@ -1045,7 +1120,7 @@ fn register_dictionary(interp: &mut Interpreter) {
             let (source, comparer) = source_and_comparer(i, a);
             set_comparer(i, this, comparer)?;
             let Some(source) = source else { return Ok(None) };
-            for pair in sequence_values(i, &source) {
+            for pair in sequence_values(i, &source)? {
                 let Some(p) = pair.as_handle().filter(|p| !p.is_null()) else { continue };
                 let k = field(i, p, 0);
                 let v = field(i, p, 1);
@@ -1166,16 +1241,16 @@ fn register_dictionary(interp: &mut Interpreter) {
 
     interp.register_native(key("Dictionary`2", "GetEnumerator()"), |i, a| {
         let this = receiver(i, a)?;
-        Ok(Some(new_enumerator(i, "Dictionary`2+Enumerator", this)))
+        Ok(Some(told_by(new_enumerator(i, "Dictionary`2+Enumerator", this), i, this)))
     });
 
     interp.register_native(key("Dictionary`2", "get_Keys()"), |i, a| {
         let this = receiver(i, a)?;
-        Ok(Some(new_view(i, "Dictionary`2+KeyCollection", this)))
+        Ok(Some(told_by(new_view(i, "Dictionary`2+KeyCollection", this), i, this)))
     });
     interp.register_native(key("Dictionary`2", "get_Values()"), |i, a| {
         let this = receiver(i, a)?;
-        Ok(Some(new_view(i, "Dictionary`2+ValueCollection", this)))
+        Ok(Some(told_by(new_view(i, "Dictionary`2+ValueCollection", this), i, this)))
     });
 
     // `Keys` and `Values` differ only in which entry array they expose. Native
@@ -1211,7 +1286,7 @@ fn view_enumerator(
     let this = receiver(interp, args)?;
     let source = field_handle(interp, this, 0);
     let array = field_handle(interp, source, slot);
-    Ok(Some(new_enumerator(interp, enumerator_type, array)))
+    Ok(Some(told_by(new_enumerator(interp, enumerator_type, array), interp, this)))
 }
 
 /// Appends to a `Values`-backed array.
@@ -1454,7 +1529,7 @@ fn register_hash_set(interp: &mut Interpreter) {
             let (source, comparer) = source_and_comparer(i, a);
             set_comparer(i, this, comparer)?;
             if let Some(source) = source {
-                for item in sequence_values(i, &source) {
+                for item in sequence_values(i, &source)? {
                     set_add(i, this, item)?;
                 }
             }
@@ -1501,7 +1576,7 @@ fn register_hash_set(interp: &mut Interpreter) {
     interp.register_native(key("HashSet`1", "GetEnumerator()"), |i, a| {
         let this = receiver(i, a)?;
         let items = field_handle(i, this, HASHSET_ITEMS);
-        Ok(Some(new_enumerator(i, "HashSet`1+Enumerator", items)))
+        Ok(Some(told_by(new_enumerator(i, "HashSet`1+Enumerator", items), i, this)))
     });
 }
 
@@ -1554,7 +1629,7 @@ fn register_linear_shared(interp: &mut Interpreter, type_name: &str) {
             let array = i.alloc_value_array(0);
             set_field(i, this, 0, Value::Obj(array));
             if let Some(source) = a.get(1) {
-                let seed = sequence_values(i, source);
+                let seed = sequence_values(i, source)?;
                 with_values(i, array, |v| *v = seed);
             }
             Ok(None)
@@ -1664,7 +1739,7 @@ fn linear_enumerator(
     let values = linear_order(interp, this, from_front);
     let snapshot = interp.alloc_value_array(0);
     with_values(interp, snapshot, |v| *v = values);
-    Ok(Some(new_enumerator(interp, enumerator_type, snapshot)))
+    Ok(Some(told_by(new_enumerator(interp, enumerator_type, snapshot), interp, this)))
 }
 
 
@@ -1703,9 +1778,17 @@ fn register_key_value_pair(interp: &mut Interpreter) {
         let this = receiver(i, a)?;
         let k = field(i, this, 0);
         let v = field(i, this, 1);
-        let text = format!("[{}, {}]", display(i, &k), display(i, &v));
+        let text = pair_text(i, this, &k, &v);
         Ok(Some(string_value(i, &text)))
     });
+}
+
+/// `[key, value]`, each through its own type.
+pub(crate) fn pair_text(i: &mut Interpreter, pair: Handle, k: &Value, v: &Value) -> String {
+    let (key, value) = (i.told_argument(pair, 0), i.told_argument(pair, 1));
+    let k = crate::support::display_as(i, k, key);
+    let v = crate::support::display_as(i, v, value);
+    format!("[{k}, {v}]")
 }
 
 pub(crate) fn new_key_value_pair(interp: &mut Interpreter, k: Value, v: Value) -> Value {
@@ -1753,6 +1836,36 @@ pub(crate) fn new_enumerator(interp: &mut Interpreter, type_name: &str, source: 
     set_field(interp, handle, ENUM_INDEX, Value::I32(-1));
     set_field(interp, handle, ENUM_CURRENT, Value::Null);
     Value::Obj(handle)
+}
+
+/// `made`, knowing the type arguments of what it was made from.
+pub(crate) fn told_by(made: Value, interp: &mut Interpreter, from: Handle) -> Value {
+    if let Value::Obj(h) = &made {
+        interp.tell(from, *h);
+    }
+    made
+}
+
+/// The type of what a sequence yields, where it is known: an array's elements,
+/// or the `T` of a framework collection. Values are held bare, so nothing but
+/// this says that a 1 is `true`.
+pub(crate) fn element_type(interp: &Interpreter, sequence: Handle) -> Option<TypeId> {
+    if sequence.is_null() {
+        return None;
+    }
+    let array = interp.heap.with::<ClrArray, _>(sequence, |a| a.element_type);
+    if array.is_some() {
+        return array.filter(|t| t.is_valid() && *t != interp.loader.core().object);
+    }
+    let own = &interp.loader.registry.ty(interp.type_of(sequence)?).name;
+    let n = match own.as_str() {
+        // Their elements are pairs, which know.
+        "Dictionary`2" | "Dictionary`2+Enumerator" => return None,
+        "Grouping`2" => 1,
+        name if name.starts_with("Dictionary`2+ValueCollection") => 1,
+        _ => 0,
+    };
+    interp.told_argument(sequence, n)
 }
 
 fn new_view(interp: &mut Interpreter, type_name: &str, source: Handle) -> Value {
@@ -1805,7 +1918,7 @@ fn register_enumerators(interp: &mut Interpreter) {
         }
         let k = element_at(i, keys, next as usize).unwrap_or(Value::Null);
         let v = element_at(i, values, next as usize).unwrap_or(Value::Null);
-        let pair = new_key_value_pair(i, k, v);
+        let pair = told_by(new_key_value_pair(i, k, v), i, this);
         set_field(i, this, ENUM_CURRENT, pair);
         Ok(Some(Value::I32(1)))
     });
@@ -1871,7 +1984,7 @@ fn register_enumerator_tail(interp: &mut Interpreter, type_name: &str) {
         let this = receiver(i, a)?;
         let current = field(i, this, ENUM_CURRENT);
         let source = field_handle(i, this, ENUM_SOURCE);
-        let element = i.heap.with::<ClrArray, _>(source, |arr| arr.element_type);
+        let element = element_type(i, source).or_else(|| element_type(i, this));
         Ok(Some(box_for_object(i, current, element)))
     });
     interp.register_native(key(type_name, "Reset()"), |i, a| {

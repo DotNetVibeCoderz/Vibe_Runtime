@@ -112,6 +112,35 @@ pub trait Host: Send {
         }
     }
 
+    /// When a file or directory was last written, in milliseconds since 1970
+    /// (UTC), where the host keeps that.
+    fn path_written(&mut self, path: &str) -> Option<i64> {
+        #[cfg(feature = "std")]
+        {
+            let written = std::fs::metadata(path).ok()?.modified().ok()?;
+            return Some(match written.duration_since(std::time::UNIX_EPOCH) {
+                Ok(d) => d.as_millis() as i64,
+                Err(e) => -(e.duration().as_millis() as i64),
+            });
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            let _ = path;
+            None
+        }
+    }
+
+    /// Gives a file or a directory another path. Returns whether it worked.
+    fn path_rename(&mut self, from: &str, to: &str) -> bool {
+        #[cfg(feature = "std")]
+        return std::fs::rename(from, to).is_ok();
+        #[cfg(not(feature = "std"))]
+        {
+            let _ = (from, to);
+            false
+        }
+    }
+
     /// Deletes a file or an empty directory. Returns whether it worked.
     fn path_delete(&mut self, path: &str) -> bool {
         #[cfg(feature = "std")]

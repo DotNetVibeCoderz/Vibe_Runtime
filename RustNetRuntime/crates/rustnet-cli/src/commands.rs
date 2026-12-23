@@ -537,6 +537,29 @@ pub fn verify(assembly: &str) -> Result<i32> {
         println!("  REF  cannot resolve {name} — its declaring type is not available");
     }
 
+    // Types it names that are nowhere: a base class or an interface among
+    // them breaks a class without any member of it being named. An attribute
+    // is left out, as nothing breaks without it.
+    let mut types: Vec<String> = Vec::new();
+    if let Ok(image) = rustclr_core::metadata::Image::from_file(assembly) {
+        let md = image.metadata();
+        for row in 1..=md.row_count(rustclr_core::metadata::TableId::TypeRef) {
+            let Ok(t) = md.type_ref(row) else { continue };
+            if t.namespace.is_empty() || t.name.ends_with("Attribute") {
+                continue;
+            }
+            let full = format!("{}.{}", t.namespace, t.name);
+            if interp.loader.registry.find_type_by_name(&full).is_none() {
+                types.push(full);
+            }
+        }
+    }
+    types.sort();
+    types.dedup();
+    for name in &types {
+        println!("  TYPE cannot find {name}");
+    }
+
     // 3. Members that resolved but have no native implementation.
     let mut missing: Vec<String> = Vec::new();
     for m in interp.loader.registry.iter_methods() {
@@ -547,6 +570,12 @@ pub fn verify(assembly: &str) -> Result<i32> {
         // caller's own type, and virtual dispatch finds it there. Reporting it
         // as a missing native would flag every `IDisposable` in the program.
         if interp.loader.registry.ty(m.declaring_type).kind == TypeKind::Interface {
+            continue;
+        }
+        // Nor what the interpreter does itself: making and calling a delegate,
+        // and an attribute's constructor, whose arguments are only kept.
+        let of = |name: &str| interp.loader.registry.base_chain(m.declaring_type).any(|t| interp.loader.registry.ty(t).full_name() == name);
+        if matches!(m.name.as_str(), "Invoke" | ".ctor") && (of("System.Delegate") || of("System.MulticastDelegate")) || m.name == ".ctor" && of("System.Attribute") {
             continue;
         }
         let keys = interp.loader.native_keys(m.id);
@@ -560,7 +589,7 @@ pub fn verify(assembly: &str) -> Result<i32> {
         println!("  BCL  no native implementation for {name}");
     }
 
-    let total = failures.len() + missing.len() + unbound.len();
+    let total = failures.len() + missing.len() + unbound.len() + types.len();
     if total == 0 {
         println!("  OK — every method verifies and every referenced member resolves.");
         Ok(0)
@@ -818,10 +847,9 @@ pub fn capabilities() -> Result<i32> {
     println!("                               two types, each with its own type arguments");
     println!("                               and its own static slots. A class type");
     println!("                               parameter is answered through the receiver.");
-    println!("                               Framework generics stay erased by choice -");
-    println!("                               native bindings are keyed by declaring type");
-    println!("                               name, and List<int> having its own name would");
-    println!("                               put List`1::Add out of reach.");
+    println!("                               List<int> and List<string> run the same native");
+    println!("                               methods, and each object remembers what it was");
+    println!("                               made as: GetType, is, casts and boxing agree.");
     println!("                               A class parameter in a STATIC method also");
     println!("                               answers: there is no receiver, so the frame");
     println!("                               carries the construction the CALL SITE named.");
@@ -867,13 +895,8 @@ pub fn capabilities() -> Result<i32> {
     println!("                               IsGenericType, IsGenericTypeDefinition,");
     println!("                               ContainsGenericParameters and");
     println!("                               GetGenericTypeDefinition.");
-    println!("                               GetGenericArguments on an OPEN definition is");
-    println!("                               REFUSED: .NET returns the parameter T and this");
-    println!("                               runtime records only a definition's arity, so");
-    println!("                               an empty array would quietly disagree.");
-    println!("                               typeof(T) on a generic parameter is REFUSED:");
-    println!("                               the argument was erased, so there is no type");
-    println!("                               to name and a guess would look plausible.");
+    println!("                               An open FRAMEWORK definition does not know the");
+    println!("                               names of its parameters.");
     println!("  custom attributes            yes - constructor arguments, named fields and");
     println!("                               named properties. An argument shape this");
     println!("                               runtime cannot decode (arrays, Type, boxed)");
@@ -1030,9 +1053,7 @@ Collections and LINQ");
     println!("                               [..xs, 4] and ReadOnlySpan<char> x =");
     println!("                               ['a','b'], the latter via CreateSpan.");
     println!("                               For raw memory the element width comes");
-    println!("                               from the CALL SITE - framework generics");
-    println!("                               are erased, but the TypeSpec still names");
-    println!("                               its arguments.");
+    println!("                               from the CALL SITE, whose TypeSpec names it.");
     println!("                               REFUSED: slicing a span that STANDS FOR a");
     println!("                               string - the string is the whole");
     println!("                               representation and has no offset in it.");

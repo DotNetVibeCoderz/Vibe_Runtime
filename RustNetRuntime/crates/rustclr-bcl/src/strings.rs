@@ -97,8 +97,7 @@ pub fn register(interp: &mut Interpreter) {
         // `char` element is a character, not its code.
         let element = i
             .current_native_method()
-            .and_then(|m| i.loader.registry.method(m).generic_args.first().copied())
-            .map(|t| i.loader.registry.ty(t).full_name());
+            .and_then(|m| i.loader.registry.method(m).generic_args.first().copied());
         let takes_sequence = element.is_some()
             || i.current_native_method().is_some_and(|m| {
                 matches!(
@@ -106,21 +105,16 @@ pub fn register(interp: &mut Interpreter) {
                     Some(rustclr_core::metadata::TypeSig::GenericInst { .. })
                 )
             });
-        let parts = crate::spans::window_values(i, value.clone())
-            .or_else(|| match &value {
-                Value::Obj(h) if !h.is_null() => {
-                    let values = array_values(i, *h);
-                    if !values.is_empty() {
-                        Some(values)
-                    } else if takes_sequence {
-                        Some(crate::collections::sequence_values(i, &value))
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            });
-        let as_chars = element.as_deref() == Some("System.Char");
+        let mut parts = crate::spans::window_values(i, value.clone());
+        if let (None, Value::Obj(h)) = (&parts, &value) {
+            let values = if h.is_null() { Vec::new() } else { array_values(i, *h) };
+            if !values.is_empty() {
+                parts = Some(values);
+            } else if takes_sequence && !h.is_null() {
+                parts = Some(crate::collections::sequence_values(i, &value)?);
+            }
+        }
+        let as_chars = element.is_some_and(|t| i.loader.registry.ty(t).full_name() == "System.Char");
         // Code units throughout, so a surrogate pair split across two chars
         // joins back into one character.
         let units: Vec<u16> = match parts {
@@ -129,7 +123,7 @@ pub fn register(interp: &mut Interpreter) {
                 for part in values {
                     match (&part, as_chars) {
                         (Value::I32(code), true) => out.push(*code as u16),
-                        _ => out.extend(display(i, &part).encode_utf16()),
+                        _ => out.extend(crate::support::display_as(i, &part, element).encode_utf16()),
                     }
                 }
                 out
@@ -243,6 +237,25 @@ pub fn register(interp: &mut Interpreter) {
         let s = arg_string_or_empty(i, a, 0)?;
         Ok(Some(string_value(i, s.trim_end())))
     });
+    // Every newline Unicode knows but the vertical tab, as .NET has it.
+    for member in ["System.String::ReplaceLineEndings()", "System.String::ReplaceLineEndings(string)"] {
+        interp.register_native(member, |i, a| {
+            let s = arg_string_or_empty(i, a, 0)?;
+            let with = if a.len() > 1 { arg_string_or_empty(i, a, 1)? } else { crate::support::NEWLINE.into() };
+            let mut out = String::with_capacity(s.len());
+            let mut after_return = false;
+            for c in s.chars() {
+                let ends = matches!(c, '\r' | '\n' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}');
+                if !ends {
+                    out.push(c);
+                } else if !(c == '\n' && after_return) {
+                    out.push_str(&with);
+                }
+                after_return = c == '\r';
+            }
+            Ok(Some(string_value(i, &out)))
+        });
+    }
     interp.register_native("System.String::Replace(string,string)", |i, a| {
         let s = arg_string_or_empty(i, a, 0)?;
         let from = arg_string_or_empty(i, a, 1)?;
@@ -341,6 +354,13 @@ pub fn register(interp: &mut Interpreter) {
         Ok(Some(Value::I32(xs.len() as i32 - ys.len() as i32)))
     });
     interp.register_native("System.String::CompareTo(string)", compare_ordinal);
+    interp.register_native("System.String::CompareTo(object)", |i, a| {
+        let other = arg(i, a, 1)?;
+        if other.as_handle().is_some_and(|h| !h.is_null() && i.heap.with::<ClrString, _>(h, |_| ()).is_none()) {
+            return Err(ExecutionError::exception(rustclr_core::ClrExceptionKind::Argument, "Object must be of type String."));
+        }
+        compare_ordinal(i, a)
+    });
     interp.register_native("System.String::Compare(string,string)", compare_ordinal);
     interp.register_native("System.String::Compare/2", compare_ordinal);
     interp.register_native("System.String::GetHashCode()", |i, a| {
@@ -366,9 +386,9 @@ pub fn register(interp: &mut Interpreter) {
     interp.register_native("System.String::Split/2", split_string);
     interp.register_native("System.String::Split/3", split_string);
     interp.register_native("System.String::ToCharArray()", |i, a| {
-        let s = arg_string_or_empty(i, a, 0)?;
-        let array = char_array(i, &s);
-        Ok(Some(Value::Obj(array)))
+        let s = arg(i, a, 0)?;
+        let units = s.as_handle().and_then(|h| i.heap.with::<ClrString, _>(h, |s| s.units.clone())).unwrap_or_default();
+        Ok(Some(Value::Obj(units_array(i, &units))))
     });
     // `Join` has an array overload and an `IEnumerable<T>` one. The latter's
     // typed key embeds metadata tokens, so both bind through the arity key and
@@ -411,6 +431,11 @@ pub fn register(interp: &mut Interpreter) {
             })
             .collect();
         Ok(Some(string_value(i, &format_composite(&fmt, &rendered))))
+    });
+    interp.register_native("System.String::IsInterned(string)", |i, a| {
+        let this = arg_handle(i, a, 0)?;
+        let text = i.heap.with::<rustclr_core::ClrString, _>(this, |s| s.clone());
+        Ok(Some(text.and_then(|s| i.interned(&s)).map_or(Value::Null, Value::Obj)))
     });
     interp.register_native("System.String::Intern(string)", |i, a| {
         let s = arg_string_or_empty(i, a, 0)?;
@@ -496,14 +521,21 @@ pub fn register(interp: &mut Interpreter) {
 /// there is no culture data here, and a comparison that claimed to be
 /// culture-aware while being ordinal would be wrong in a way nothing would
 /// notice until it shipped somewhere with a different collation.
+/// A `char[]` of these UTF-16 units, half a surrogate pair included.
+pub(crate) fn units_array(i: &mut Interpreter, units: &[u16]) -> Handle {
+    let char_type = i.loader.primitive_type(rustclr_core::Primitive::Char);
+    let array = i.alloc_array(char_type, units.len());
+    i.heap.with_mut::<rustclr_core::ClrArray, _>(array, |a| {
+        for (n, u) in units.iter().enumerate() {
+            a.storage.set(n, &Value::I32(*u as i32));
+        }
+    });
+    array
+}
+
 fn compare_ordinal(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
-    let x = arg_string_or_empty(i, a, 0)?;
-    let y = arg_string_or_empty(i, a, 1)?;
-    Ok(Some(Value::I32(match x.cmp(&y) {
-        core::cmp::Ordering::Less => -1,
-        core::cmp::Ordering::Equal => 0,
-        core::cmp::Ordering::Greater => 1,
-    })))
+    let (x, y) = (arg(i, a, 0)?, arg(i, a, 1)?);
+    Ok(Some(Value::I32(crate::extras::text_compare(i, &x, &y, false))))
 }
 
 /// `string.Split(...)`, however the call was spelled.
@@ -555,10 +587,11 @@ fn split_string(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
 fn join_sequence(interp: &mut Interpreter, args: &[Value]) -> ExecResult<Option<Value>> {
     let separator = arg_string_or_empty(interp, args, 0)?;
     let source = arg(interp, args, 1)?;
-    let values = crate::collections::sequence_values(interp, &source);
+    let values = crate::collections::sequence_values(interp, &source)?;
+    let element = source.as_handle().and_then(|h| crate::collections::element_type(interp, h));
     let parts: Vec<String> = values
         .into_iter()
-        .map(|v| display(interp, &v))
+        .map(|v| crate::support::display_as(interp, &v, element))
         .collect();
     Ok(Some(string_value(interp, &parts.join(&separator))))
 }

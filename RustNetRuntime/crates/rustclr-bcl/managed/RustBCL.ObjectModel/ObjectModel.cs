@@ -198,7 +198,20 @@ namespace System.Collections.ObjectModel
         private readonly Dictionary<TKey, TItem> byKey;
 
         protected KeyedCollection() : this(null) { }
-        protected KeyedCollection(IEqualityComparer<TKey> comparer) { byKey = comparer == null ? new Dictionary<TKey, TItem>() : new Dictionary<TKey, TItem>(comparer); }
+        protected KeyedCollection(IEqualityComparer<TKey> comparer) { Comparer = comparer ?? EqualityComparer<TKey>.Default; byKey = comparer == null ? new Dictionary<TKey, TItem>() : new Dictionary<TKey, TItem>(comparer); }
+        protected KeyedCollection(IEqualityComparer<TKey> comparer, int dictionaryCreationThreshold) : this(comparer) { }
+
+        /// <summary>Where the items are looked up; there from the start here, whatever the threshold.</summary>
+        protected IDictionary<TKey, TItem> Dictionary => byKey;
+        public IEqualityComparer<TKey> Comparer { get; }
+
+        protected void ChangeItemKey(TItem item, TKey newKey)
+        {
+            TKey old = GetKeyForItem(item);
+            if (Comparer.Equals(old, newKey)) return;
+            byKey.Remove(old);
+            byKey.Add(newKey, item);
+        }
 
         protected abstract TKey GetKeyForItem(TItem item);
 

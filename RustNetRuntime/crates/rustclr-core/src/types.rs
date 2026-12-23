@@ -592,6 +592,35 @@ impl TypeRegistry {
         self.by_name.iter().find(|(name, t)| **t == id && name.contains('+')).map(|(name, _)| name.as_str())
     }
 
+    /// The full name as reflection spells it: `Ns.Outer+Nested`.
+    pub fn outer_name(&self, id: TypeId) -> String {
+        let ty = self.ty(id);
+        // A nested type has no namespace of its own, so only those are searched.
+        if ty.namespace.is_empty() {
+            if let Some(name) = self.nested_name(ty.generic_definition.unwrap_or(id)) {
+                return name.into();
+            }
+        }
+        ty.full_name()
+    }
+
+    /// `Type.ToString()`: the full name, with the type arguments in brackets.
+    pub fn text_of(&self, id: TypeId) -> String {
+        let ty = self.ty(id);
+        if let (TypeKind::SzArray, Some(element)) = (ty.kind, ty.element_type) {
+            return format!("{}[]", self.text_of(element));
+        }
+        if let (TypeKind::Pointer, Some(element)) = (ty.kind, ty.element_type) {
+            return format!("{}&", self.text_of(element));
+        }
+        let name = self.outer_name(id);
+        if ty.generic_definition.is_none() || ty.generic_args.is_empty() || name.contains('[') {
+            return name;
+        }
+        let arguments: Vec<String> = ty.generic_args.iter().map(|t| self.text_of(*t)).collect();
+        format!("{name}[{}]", arguments.join(","))
+    }
+
     pub fn find_type_by_name(&self, full_name: &str) -> Option<TypeId> {
         self.by_name.get(full_name).copied()
     }
@@ -633,9 +662,15 @@ impl TypeRegistry {
         self.ty(id).generic_definition.filter(|d| self.ty(*d).assembly == AssemblyId(0))
     }
 
-    /// Whether two types are the same as far as this runtime can tell: an
-    /// object of a framework generic knows only its definition, so
-    /// `list.GetType() == typeof(List<int>)` holds for any list.
+    /// Whether this is the open definition of one of the framework's own generics.
+    pub fn framework_generic(&self, id: TypeId) -> bool {
+        let ty = self.ty(id);
+        ty.assembly == AssemblyId(0) && ty.generic_param_count > 0 && ty.generic_args.is_empty()
+    }
+
+    /// `type == type` as far as this runtime can tell: a list some native made
+    /// may know only that it is a `List<>`, and passes for every `List<T>`.
+    /// `Equals` and the keys of a dictionary are compared exactly.
     pub fn same_type(&self, a: TypeId, b: TypeId) -> bool {
         a == b || self.framework_definition(a) == Some(b) || self.framework_definition(b) == Some(a)
     }
@@ -707,7 +742,7 @@ impl TypeRegistry {
     /// checked when both sides carry them; a natively allocated array whose
     /// element type was erased to `object` is accepted, since its elements
     /// are whatever the program stored.
-    fn builtin_implements(&self, actual: TypeId, target: TypeId) -> bool {
+    pub(crate) fn builtin_implements(&self, actual: TypeId, target: TypeId) -> bool {
         let valid = |id: TypeId| id.is_valid() && id.index() < self.types.len();
         if !valid(actual) || !valid(target) {
             return false;
@@ -738,6 +773,10 @@ impl TypeRegistry {
                 }
                 _ => false,
             };
+        }
+        if ns == "System.Runtime.CompilerServices" && iface == "ITuple" {
+            let a = self.ty(actual);
+            return a.namespace == "System" && (a.name.starts_with("ValueTuple`") || a.name.starts_with("Tuple`"));
         }
         let generic = match ns {
             "System.Collections.Generic" => true,

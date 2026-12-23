@@ -84,7 +84,10 @@ use rustclr_metadata::{Image, TableId};
 /// path effects, noise, SkSL, LockBits); still nothing between 376 KiB and 3 MiB.
 /// Raised to 920,000 (measured 902,211) for Reflection.Emit's metadata writer
 /// (image + bind natives).
-pub const FULL_BCL_BYTES: usize = 920_000;
+/// Raised to 1,060,000 for everything unmodified NuGet packages and the C#
+/// compiler ask for (expression trees, `dynamic`, reflection over interfaces,
+/// the coders, sorted collections, ...). Still nothing between 376 KiB and 3 MiB.
+pub const FULL_BCL_BYTES: usize = 1_060_000;
 
 /// Peak allocation with only the bindings a console program needs.
 ///

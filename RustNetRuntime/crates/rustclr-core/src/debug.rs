@@ -656,14 +656,14 @@ impl<'a> Inspector<'a> {
     /// (and write) its fields without touching the stopped frame's copy.
     pub fn struct_this(&self, value: &Value) -> Option<Value> {
         let Value::Struct(s) = value else { return None };
-        let handle = self.heap.alloc(crate::objects::ClrBox { type_id: s.type_id, value: value.clone() });
+        let handle = self.heap.alloc(crate::objects::ClrBox { type_id: s.type_id, shown: crate::TypeId::INVALID, value: value.clone() });
         Some(Value::Ref(crate::value::ByRef::Boxed { object: handle }))
     }
 
     /// `value` boxed as an instance of `ty` (an `int` passed where a method
     /// takes `object`).
     pub fn box_as(&self, value: &Value, ty: crate::types::TypeId) -> Value {
-        Value::Obj(self.heap.alloc(crate::objects::ClrBox { type_id: ty, value: value.clone() }))
+        Value::Obj(self.heap.alloc(crate::objects::ClrBox { type_id: ty, shown: crate::TypeId::INVALID, value: value.clone() }))
     }
 
     /// The text of a managed string (`None` for anything else, null included).

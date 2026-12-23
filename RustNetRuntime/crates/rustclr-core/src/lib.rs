@@ -96,6 +96,7 @@ pub mod loader;
 pub mod monitor;
 #[cfg(feature = "threads")]
 pub mod pool;
+pub mod process;
 pub mod profile;
 pub mod rowmap;
 pub mod sockets;
@@ -116,7 +117,7 @@ pub use interp::{IntrinsicFn,
     CompiledMethod, DevicePoll, ExecutionStats, Frame, Interpreter, Limits, NativeFn, NativeActivation, NativeSite, NativeTier,
 };
 pub use loader::{
-    CoreTypes, CustomAttribute, DynamicFieldSpec, DynamicMemberSpec, DynamicMethodSpec, DynamicToken, DynamicTypeSpec, LoadedAssembly, Loader, DEFAULT_COMPARER_FIELD,
+    CoreTypes, CustomAttribute, DynamicFieldSpec, DynamicMemberSpec, DynamicMethodSpec, DynamicToken, DynamicTypeSpec, FrameworkMember, LoadedAssembly, Loader, DEFAULT_COMPARER_FIELD,
 };
 pub use objects::{
     ArrayStorage, ClrArray, ClrBox, ClrDelegate, ClrException, ClrObject, ClrString, DelegateTarget,

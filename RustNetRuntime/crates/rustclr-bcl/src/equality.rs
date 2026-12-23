@@ -105,7 +105,8 @@ pub(crate) fn equal(interp: &mut Interpreter, x: &Value, y: &Value) -> ExecResul
     }
     if let (Value::Struct(a), Value::Struct(b)) = (&x, &y) {
         if !crate::decimal::is_decimal(interp, &x) {
-            if a.type_id != b.type_id || a.fields.len() != b.fields.len() {
+            // A tuple some native made may not know its type.
+            if !interp.loader.registry.same_type(a.type_id, b.type_id) || a.fields.len() != b.fields.len() {
                 return Ok(false);
             }
             for (p, q) in a.fields.iter().zip(b.fields.iter()) {

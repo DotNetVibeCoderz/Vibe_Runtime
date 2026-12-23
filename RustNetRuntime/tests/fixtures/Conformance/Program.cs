@@ -224,7 +224,7 @@ static partial class Program
         Check(label + " (got " + actual + " want " + expected + ")", actual == expected);
     }
 
-    static void CheckStr(string label, string actual, string expected)
+    internal static void CheckStr(string label, string actual, string expected)
     {
         Check(label + " (got '" + actual + "' want '" + expected + "')", actual == expected);
     }
@@ -1537,6 +1537,12 @@ static partial class Program
         FileAsyncChecks();
         ExplicitGenericChecks();
         StringSearchChecks();
+        Library.LibraryChecks.Run();
+        Iterators.IteratorErrorChecks.Run();
+        Expressions.ExpressionChecks.Run();
+        Reflected.ReflectionCallChecks.Run();
+        Given.GenericArgumentChecks.Run();
+        Printed.PrintedChecks.Run();
         UiToolkitChecks();
         AvaloniaChecks();
         StructReceiverChecks();

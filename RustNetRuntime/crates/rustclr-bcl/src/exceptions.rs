@@ -80,6 +80,7 @@ pub(crate) fn register(interp: &mut Interpreter) {
         "System.OverflowException" => "Arithmetic operation resulted in an overflow.",
         "System.ArithmeticException" => "Overflow or underflow in the arithmetic operation.",
         "System.TimeoutException" => "The operation has timed out.",
+        "System.Threading.SynchronizationLockException" => "Object synchronization method was called from an unsynchronized block of code.",
         "System.UnauthorizedAccessException" => "Attempted to perform an unauthorized operation.",
         "System.IO.IOException" => "I/O error occurred.",
         "System.Collections.Generic.KeyNotFoundException" => "The given key was not present in the dictionary.",

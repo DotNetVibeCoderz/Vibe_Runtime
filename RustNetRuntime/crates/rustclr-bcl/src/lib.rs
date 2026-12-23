@@ -130,6 +130,7 @@ mod net11;
 mod generic_math;
 pub mod format;
 pub mod extras;
+mod members;
 pub mod graphics;
 pub mod media;
 pub mod net;
@@ -165,6 +166,8 @@ pub mod cancellation;
 pub mod paths;
 pub mod files;
 pub mod support;
+mod builder;
+mod compat;
 mod gaps;
 mod compiler;
 mod emit;
@@ -218,6 +221,8 @@ pub fn install(interp: &mut Interpreter) {
     intrinsics::register(interp);
     // Members a UI toolkit (Avalonia) needed; last among the general sets.
     gaps::register(interp);
+    builder::register(interp);
+    compat::register(interp);
     compiler::register(interp);
     emit::register(interp);
     emit_image::register(interp);
@@ -285,6 +290,16 @@ pub static DRAWING: &[u8] = include_bytes!(env!("RUSTBCL_DRAWING_DLL"));
 /// `managed/RustBCL.Skia`.
 #[cfg(managed_skia)]
 pub static SKIA: &[u8] = include_bytes!(env!("RUSTBCL_SKIA_DLL"));
+
+/// `RustBCL.Extras.dll`: BigInteger, TimeZoneInfo and what else NuGet packages
+/// name.
+#[cfg(managed_extras)]
+pub static EXTRAS: &[u8] = include_bytes!(env!("RUSTBCL_EXTRAS_DLL"));
+
+/// `RustBCL.Expressions.dll`: System.Linq.Expressions, compiled to dynamic
+/// methods.
+#[cfg(managed_expressions)]
+pub static EXPRESSIONS: &[u8] = include_bytes!(env!("RUSTBCL_EXPRESSIONS_DLL"));
 
 /// `RustBCL.Framework.dll`: System.Numerics, weak references,
 /// synchronization contexts, timers and the remaining collections a UI
@@ -367,6 +382,14 @@ pub fn offer_managed(interp: &mut Interpreter) {
     if let Err(e) = interp.loader.offer_framework_assembly(FRAMEWORK) {
         panic!("RustBCL.Framework cannot be offered: {e}");
     }
+    #[cfg(managed_extras)]
+    if let Err(e) = interp.loader.offer_framework_assembly(EXTRAS) {
+        panic!("RustBCL.Extras cannot be offered: {e}");
+    }
+    #[cfg(managed_expressions)]
+    if let Err(e) = interp.loader.offer_framework_assembly(EXPRESSIONS) {
+        panic!("RustBCL.Expressions cannot be offered: {e}");
+    }
     #[cfg(managed_core)]
     if let Err(e) = interp.loader.offer_framework_assembly(CORE) {
         panic!("RustBCL.Core cannot be offered: {e}");
@@ -379,7 +402,7 @@ pub fn offer_managed(interp: &mut Interpreter) {
     if let Err(e) = interp.loader.offer_framework_assembly(OBJECT_MODEL) {
         panic!("RustBCL.ObjectModel cannot be offered: {e}");
     }
-    #[cfg(not(any(managed_bcl, managed_immutable, managed_io, managed_objectmodel, managed_annotations, managed_core, managed_net, managed_security, managed_drawing, managed_skia, managed_framework, managed_reflection)))]
+    #[cfg(not(any(managed_bcl, managed_immutable, managed_io, managed_objectmodel, managed_annotations, managed_core, managed_net, managed_security, managed_drawing, managed_skia, managed_framework, managed_extras, managed_expressions, managed_reflection)))]
     let _ = interp;
 }
 

@@ -8,11 +8,6 @@ using System.Runtime.CompilerServices;
 
 namespace System
 {
-    public interface IServiceProvider
-    {
-        object? GetService(Type serviceType);
-    }
-
     public readonly struct DateOnly : IComparable, IComparable<DateOnly>, IEquatable<DateOnly>, IFormattable
     {
         private readonly int _day;
@@ -123,6 +118,15 @@ namespace System
             return ok;
         }
 
+        public static bool TryParseExact(string s, string[] formats, IFormatProvider provider, DateTimeStyles style, out DateOnly result)
+        {
+            foreach (string format in formats) if (TryParseExact(s, format, provider, style, out result)) return true;
+            result = default;
+            return false;
+        }
+        public static DateOnly ParseExact(string s, string[] formats) => ParseExact(s, formats, null, DateTimeStyles.None);
+        public static DateOnly ParseExact(string s, string[] formats, IFormatProvider provider, DateTimeStyles style = DateTimeStyles.None) =>
+            TryParseExact(s, formats, provider, style, out var result) ? result : throw new FormatException($"String '{s}' was not recognized as a valid DateOnly.");
         public static DateOnly ParseExact(string s, string format) => ParseExact(s, format, null, DateTimeStyles.None);
 
         public static DateOnly ParseExact(string s, string format, IFormatProvider provider, DateTimeStyles style = DateTimeStyles.None) =>
@@ -259,6 +263,17 @@ namespace System
             return ok;
         }
 
+        public static bool TryParseExact(string s, string[] formats, IFormatProvider provider, DateTimeStyles style, out TimeOnly result)
+        {
+            foreach (string format in formats) if (TryParseExact(s, format, provider, style, out result)) return true;
+            result = default;
+            return false;
+        }
+        public static TimeOnly ParseExact(string s, string[] formats) => ParseExact(s, formats, null, DateTimeStyles.None);
+        public static TimeOnly ParseExact(string s, string[] formats, IFormatProvider provider, DateTimeStyles style = DateTimeStyles.None) =>
+            TryParseExact(s, formats, provider, style, out var result) ? result : throw new FormatException($"String '{s}' was not recognized as a valid TimeOnly.");
+        public static TimeOnly ParseExact(string s, string format, IFormatProvider provider, DateTimeStyles style = DateTimeStyles.None) =>
+            TryParseExact(s, format, provider, style, out var result) ? result : throw new FormatException($"String '{s}' was not recognized as a valid TimeOnly.");
         public static TimeOnly ParseExact(string s, string format) =>
             TryParseExact(s, format, out var result) ? result : throw new FormatException($"String '{s}' was not recognized as a valid TimeOnly.");
     }
@@ -406,6 +421,47 @@ namespace System.Reflection
 
         public static bool IsDefined(this MemberInfo element, Type attributeType) => Find(element, attributeType, true).Length > 0;
         public static bool IsDefined(this MemberInfo element, Type attributeType, bool inherit) => Find(element, attributeType, inherit).Length > 0;
+
+        public static Attribute GetCustomAttribute(this Assembly element, Type attributeType) => One(element.GetCustomAttributes(attributeType, true));
+        public static T GetCustomAttribute<T>(this Assembly element) where T : Attribute => (T)One(element.GetCustomAttributes(typeof(T), true));
+        public static IEnumerable<Attribute> GetCustomAttributes(this Assembly element) => Cast<Attribute>(element.GetCustomAttributes(typeof(Attribute), true));
+        public static IEnumerable<Attribute> GetCustomAttributes(this Assembly element, Type attributeType) => Cast<Attribute>(element.GetCustomAttributes(attributeType, true));
+        public static IEnumerable<T> GetCustomAttributes<T>(this Assembly element) where T : Attribute => Cast<T>(element.GetCustomAttributes(typeof(T), true));
+        public static bool IsDefined(this Assembly element, Type attributeType) => element.GetCustomAttributes(attributeType, true).Length > 0;
+
+        public static Attribute GetCustomAttribute(this Module element, Type attributeType) => One(element.GetCustomAttributes(attributeType, true));
+        public static T GetCustomAttribute<T>(this Module element) where T : Attribute => (T)One(element.GetCustomAttributes(typeof(T), true));
+        public static IEnumerable<Attribute> GetCustomAttributes(this Module element) => Cast<Attribute>(element.GetCustomAttributes(typeof(Attribute), true));
+        public static IEnumerable<Attribute> GetCustomAttributes(this Module element, Type attributeType) => Cast<Attribute>(element.GetCustomAttributes(attributeType, true));
+        public static IEnumerable<T> GetCustomAttributes<T>(this Module element) where T : Attribute => Cast<T>(element.GetCustomAttributes(typeof(T), true));
+        public static bool IsDefined(this Module element, Type attributeType) => element.GetCustomAttributes(attributeType, true).Length > 0;
+
+        public static Attribute GetCustomAttribute(this ParameterInfo element, Type attributeType) => One(element.GetCustomAttributes(attributeType, true));
+        public static T GetCustomAttribute<T>(this ParameterInfo element) where T : Attribute => (T)One(element.GetCustomAttributes(typeof(T), true));
+        public static IEnumerable<Attribute> GetCustomAttributes(this ParameterInfo element) => Cast<Attribute>(element.GetCustomAttributes(typeof(Attribute), true));
+        public static IEnumerable<Attribute> GetCustomAttributes(this ParameterInfo element, Type attributeType) => Cast<Attribute>(element.GetCustomAttributes(attributeType, true));
+        public static IEnumerable<T> GetCustomAttributes<T>(this ParameterInfo element) where T : Attribute => Cast<T>(element.GetCustomAttributes(typeof(T), true));
+        public static bool IsDefined(this ParameterInfo element, Type attributeType) => element.GetCustomAttributes(attributeType, true).Length > 0;
+
+        public static Attribute GetCustomAttribute(this ParameterInfo element, Type attributeType, bool inherit) => GetCustomAttribute(element, attributeType);
+        public static T GetCustomAttribute<T>(this ParameterInfo element, bool inherit) where T : Attribute => GetCustomAttribute<T>(element);
+        public static IEnumerable<Attribute> GetCustomAttributes(this ParameterInfo element, bool inherit) => GetCustomAttributes(element);
+        public static IEnumerable<Attribute> GetCustomAttributes(this ParameterInfo element, Type attributeType, bool inherit) => GetCustomAttributes(element, attributeType);
+        public static IEnumerable<T> GetCustomAttributes<T>(this ParameterInfo element, bool inherit) where T : Attribute => GetCustomAttributes<T>(element);
+        public static bool IsDefined(this ParameterInfo element, Type attributeType, bool inherit) => IsDefined(element, attributeType);
+
+        private static T[] Cast<T>(object[] found) where T : Attribute
+        {
+            var typed = new T[found.Length];
+            for (int i = 0; i < found.Length; i++) typed[i] = (T)found[i];
+            return typed;
+        }
+    }
+
+    /// <summary>AssemblyName.Version of a loaded assembly.</summary>
+    public static class AssemblyVersions
+    {
+        public static Version Of(string text) => Version.TryParse(text, out var v) ? v : null;
     }
 
     public sealed class AmbiguousMatchException : SystemException

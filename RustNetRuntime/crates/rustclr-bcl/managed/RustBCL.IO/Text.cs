@@ -72,7 +72,7 @@ namespace System.IO
     }
 
     /// <summary>Writes characters. Subclasses supply <see cref="Write(char)"/>.</summary>
-    public abstract class TextWriter : IDisposable
+    public abstract class TextWriter : IDisposable, IAsyncDisposable
     {
         public static readonly TextWriter Null = new NullTextWriter();
 
@@ -111,6 +111,8 @@ namespace System.IO
             for (int i = 0; i < value.Length; i++) Write(value[i]);
         }
 
+        public virtual void Write(ReadOnlySpan<char> buffer) => Write(buffer.ToString());
+        public virtual void Write(StringBuilder value) => Write(value?.ToString());
         public virtual void Write(bool value) => Write(value ? "True" : "False");
         public virtual void Write(int value) => Write(value.ToString());
         public virtual void Write(uint value) => Write(value.ToString());
@@ -155,6 +157,8 @@ namespace System.IO
             WriteLine();
         }
 
+        public virtual void WriteLine(ReadOnlySpan<char> buffer) => WriteLine(buffer.ToString());
+        public virtual void WriteLine(StringBuilder value) => WriteLine(value?.ToString());
         public virtual void WriteLine(bool value) { Write(value); WriteLine(); }
         public virtual void WriteLine(int value) { Write(value); WriteLine(); }
         public virtual void WriteLine(uint value) { Write(value); WriteLine(); }
@@ -175,6 +179,15 @@ namespace System.IO
             Write(value);
             return Task.CompletedTask;
         }
+
+        public virtual Task WriteAsync(char value) { Write(value); return Task.CompletedTask; }
+        public Task WriteAsync(char[] buffer) { Write(buffer); return Task.CompletedTask; }
+        public virtual Task WriteAsync(char[] buffer, int index, int count) { Write(buffer, index, count); return Task.CompletedTask; }
+        public virtual Task WriteAsync(ReadOnlyMemory<char> buffer, System.Threading.CancellationToken cancellationToken = default) { Write(buffer.ToString()); return Task.CompletedTask; }
+        public virtual Task WriteLineAsync() { WriteLine(); return Task.CompletedTask; }
+        public virtual Task WriteLineAsync(char value) { WriteLine(value); return Task.CompletedTask; }
+        public virtual Task FlushAsync(System.Threading.CancellationToken cancellationToken) => FlushAsync();
+        public virtual ValueTask DisposeAsync() { Dispose(); return default; }
 
         public virtual Task WriteLineAsync(string value)
         {
@@ -357,6 +370,20 @@ namespace System.IO
         private bool _started;
         private bool _ended;
         private byte[] _partial = new byte[0];
+
+        public StreamReader(string path) : this(path, Encoding.UTF8, true) { }
+        public StreamReader(string path, bool detectEncodingFromByteOrderMarks) : this(path, Encoding.UTF8, detectEncodingFromByteOrderMarks) { }
+        public StreamReader(string path, Encoding encoding) : this(path, encoding, true) { }
+        public StreamReader(string path, Encoding encoding, bool detectEncodingFromByteOrderMarks) : this(Opened(path, FileMode.Open, FileAccess.Read), encoding, detectEncodingFromByteOrderMarks, -1, false) { }
+        public StreamReader(string path, Encoding encoding, bool detectEncodingFromByteOrderMarks, int bufferSize) : this(path, encoding, detectEncodingFromByteOrderMarks) { }
+
+        /// <summary>The file, or the complaint .NET has about its name.</summary>
+        internal static Stream Opened(string path, FileMode mode, FileAccess access)
+        {
+            if (path == null) throw new ArgumentNullException("path");
+            if (path.Length == 0) throw new ArgumentException("The value cannot be an empty string.", "path");
+            return new FileStream(path, mode, access);
+        }
 
         public StreamReader(Stream stream) : this(stream, Encoding.UTF8, true, -1, false) { }
         public StreamReader(Stream stream, bool detectEncodingFromByteOrderMarks) : this(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks, -1, false) { }
@@ -601,6 +628,11 @@ namespace System.IO
         private readonly Encoding _encoding;
         private readonly bool _leaveOpen;
         private readonly StringBuilder _pending = new StringBuilder();
+
+        public StreamWriter(string path) : this(path, false, null) { }
+        public StreamWriter(string path, bool append) : this(path, append, null) { }
+        public StreamWriter(string path, bool append, Encoding encoding) : this(StreamReader.Opened(path, append ? FileMode.Append : FileMode.Create, FileAccess.Write), encoding, -1, false) { }
+        public StreamWriter(string path, bool append, Encoding encoding, int bufferSize) : this(path, append, encoding) { }
 
         public StreamWriter(Stream stream) : this(stream, null, -1, false) { }
         public StreamWriter(Stream stream, Encoding encoding) : this(stream, encoding, -1, false) { }

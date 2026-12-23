@@ -543,6 +543,13 @@ pub fn encode(i: &Interpreter, d: Dec) -> Value {
     Value::Struct(rustclr_core::StructRef::new(StructValue { type_id, fields: vec![Value::I64(d.mant as u64 as i64), Value::I64(hi as i64)] }))
 }
 
+/// `decimal.GetBits`: low, middle, high and the flags.
+pub(crate) fn bits(i: &mut Interpreter, v: &Value) -> [i32; 4] {
+    let d = to_dec(i, v).unwrap_or(Dec::ZERO);
+    let flags = d.scale << 16 | (d.neg as u32) << 31;
+    [d.mant as u32 as i32, (d.mant >> 32) as u32 as i32, (d.mant >> 64) as u32 as i32, flags as i32]
+}
+
 /// A value as a decimal, converting numbers: what an operator's operand is.
 pub fn to_dec(i: &mut Interpreter, v: &Value) -> ExecResult<Dec> {
     let v = match v {

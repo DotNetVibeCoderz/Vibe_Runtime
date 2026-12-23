@@ -19,6 +19,50 @@ PrimeSieve     IDENTICAL   (written by Jack from a prompt)
 SensorGateway  IDENTICAL   (edited by Jack from a prompt)
 ```
 
+## 2026-12-23 — Packages from NuGet run; expression trees compile
+
+Buitenzorg's `csc` learned project files and packages, so the packages had to
+run. Newtonsoft.Json, Humanizer, CsvHelper, YamlDotNet,
+Microsoft.Extensions.DependencyInjection and Serilog now print on RustCLR what
+they print on .NET, compiled there or by Roslyn running here.
+
+- **`System.Linq.Expressions`** in C# (`managed/RustBCL.Expressions`), each lambda
+  compiled to a `DynamicMethod`.
+- **Members of framework types through reflection**, from a table generated from the
+  reference assemblies (`crates/rustclr-bcl/members/`): `GetMethods`, `GetProperties`,
+  `GetConstructors` and overload lookup on `List<T>`, `string`, `Dictionary<,>`.
+- **Calls through reflection** keep .NET's rules: overrides, `ref`/`out` written back,
+  arguments checked, `TargetInvocationException`; `GetInterfaceMap`; open generic
+  types describe their parameters.
+- **Collections and more, in C#:** `SortedDictionary`, `SortedSet`, `SortedList`,
+  `LinkedList`, `PriorityQueue`, `BitArray`, `ArrayList`, `ReadOnlyDictionary`;
+  `StringBuilder` in Rust with its whole API; `Encoder`/`Decoder`; `BigInteger`;
+  `SerializationInfo`; `Convert.ChangeType`; file attributes and `FileInfo`.
+- **A type nobody has** (`System.Data.DataTable` in an `is`) is a stand-in instead of an
+  error when the method that names it runs.
+- **Framework generics know their arguments.** `List<int>` still runs the methods of
+  `` List`1 ``, but the object says what it was made as: `GetType()`, `is`, casts,
+  dictionary keys of type `Type`, and what boxing an element gives. Newtonsoft's
+  contract cache mixed up every `List<T>` before.
+- **A class constructor runs once per program, not once per thread.** Each thread has its
+  own copy of the loader, and a pool worker started before `static readonly Cache
+  Instance = new()` was first used made a second one. Threads now wait for each other as
+  ECMA-335 describes, a failure is a `TypeInitializationException` with its cause, and
+  literals and `System.Type`s are one object for all threads (`process.rs`).
+- **Wait primitives:** `ManualResetEventSlim`, `CountdownEvent`, `Barrier`,
+  `ReaderWriterLockSlim`, `PeriodicTimer`; `Monitor.Exit` without the lock throws.
+- **Bugs found on the way:** `out char` of U+FFFF read as -1 in the interpreter, which
+  corrupted every string literal Roslyn compiled here; `callvirt` on a value of a
+  generic parameter; explicit implementations of generic interface methods; enum
+  values without `[Flags]` written as combinations; `Assembly.LoadFrom` handing out
+  an in-memory assembly of the same name; an assembly a worker thread loaded missing
+  on the other threads; **every dynamic method and built type took 8 MB per thread**
+  (its signature's rows were numbered from 1,048,576 in a table without holes).
+
+```
+Conformance    checks=1676 failures=0 on .NET and in 9 modes
+```
+
 ## 2026-12-23 — The JIT takes every method that does not suspend
 
 Until now a method was compiled whole or not at all, so one string literal, one
@@ -44,8 +88,8 @@ tier took integers and arrays only.
   swallowed; `throw;` could rethrow the wrong exception after an inner handler; an
   exception filter could be asked twice; any array passed `is X[]` for any `X`;
   `Math.Max/Min/Clamp` compared `uint` and `ulong` as signed.
-- Known gaps: compiled frames are missing from `Exception.StackTrace`;
-  `MethodInfo.MakeGenericMethod` is not implemented (never was).
+- Since then: loops are taken over while they run, `Exception.StackTrace` has the
+  compiled frames, and RISC-V code uses the FPU where there is one.
 
 ```
 Conformance    checks=1188 failures=0 on .NET and in 8 modes: default, --no-inline,

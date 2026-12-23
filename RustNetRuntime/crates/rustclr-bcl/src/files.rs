@@ -242,6 +242,45 @@ pub fn register(interp: &mut Interpreter) {
         Ok(None)
     });
 
+    // One time is kept, of the last write; where the host keeps none it is
+    // 1601, which .NET says of a file that is not there.
+    for kind in ["File", "Directory"] {
+        for what in ["LastWrite", "Creation", "LastAccess"] {
+            interp.register_native(format!("System.IO.{kind}::Get{what}Time(string)"), |i, a| written(i, a, true));
+            interp.register_native(format!("System.IO.{kind}::Get{what}TimeUtc(string)"), |i, a| written(i, a, false));
+        }
+    }
+    interp.register_native("System.IO.Directory::Move(string,string)", |i, a| {
+        let from = path_arg(i, a, 0)?;
+        let to = path_arg(i, a, 1)?;
+        if i.host.path_kind(&from) == PathKind::Missing {
+            return Err(dir_not_found(&from));
+        }
+        if i.host.path_kind(&to) != PathKind::Missing {
+            return Err(io(format!("Cannot create '{to}' because a file or directory with the same name already exists.")));
+        }
+        if !i.host.path_rename(&from, &to) {
+            return Err(io(format!("Could not move '{from}' to '{to}'.")));
+        }
+        Ok(None)
+    });
+    interp.register_native("System.IO.Path::GetTempFileName()", |i, a| {
+        let folder = match i.native("System.IO.Path::GetTempPath()") {
+            Some(f) => f(i, a)?.and_then(|v| v.as_handle()).and_then(|h| i.string_value(h)).unwrap_or_default(),
+            None => String::new(),
+        };
+        i.host.dir_create(&folder);
+        let mut n = i.host.monotonic_nanos() as u32 & 0xFFFF;
+        loop {
+            let path = format!("{folder}tmp{n:X}.tmp");
+            if i.host.path_kind(&path) == PathKind::Missing {
+                write(i, &path, &[], false)?;
+                return Ok(Some(string_value(i, &path)));
+            }
+            n += 1;
+        }
+    });
+
     interp.register_native("System.IO.Directory::Exists(string)", |i, a| exists(i, a, PathKind::Directory));
     // Returns null where .NET returns a DirectoryInfo: there is no
     // DirectoryInfo here, and the result is almost always discarded.
@@ -291,4 +330,20 @@ pub fn register(interp: &mut Interpreter) {
     });
     interp.register_native("System.IO.Directory::GetFiles(string)", |i, a| list(i, a, false));
     interp.register_native("System.IO.Directory::GetDirectories(string)", |i, a| list(i, a, true));
+}
+
+/// When a path was last written, as a `DateTime`.
+fn written(i: &mut Interpreter, a: &[Value], local: bool) -> ExecResult<Option<Value>> {
+    const TICKS_1970: i64 = 621_355_968_000_000_000;
+    const TICKS_1601: i64 = 504_911_232_000_000_000;
+    let path = path_arg(i, a, 0)?;
+    let utc = match i.host.path_written(&path) {
+        Some(millis) => TICKS_1970 + millis * 10_000,
+        None => TICKS_1601,
+    };
+    if local {
+        let here = i.host.utc_offset_minutes() as i64 * 600_000_000;
+        return crate::datetime::date_value(utc + here, 2);
+    }
+    crate::datetime::date_value(utc, 1)
 }

@@ -47,7 +47,7 @@ fn items(i: &mut Interpreter, a: &[Value], n: usize) -> ExecResult<Vec<Value>> {
             format!("Value cannot be null. (Parameter '{name}')"),
         ));
     }
-    Ok(sequence_values(i, &source))
+    Ok(sequence_values(i, &source)?)
 }
 
 /// `selector(v)`, or `v` itself where there is none.
@@ -223,9 +223,9 @@ fn join_rows(i: &mut Interpreter, a: &[Value], kind: JoinKind) -> ExecResult<Opt
         }
     }
     let outer_source = arg(i, a, 0)?;
-    let outer = sequence_values(i, &outer_source);
+    let outer = sequence_values(i, &outer_source)?;
     let inner_source = arg(i, a, 1)?;
-    let inner = sequence_values(i, &inner_source);
+    let inner = sequence_values(i, &inner_source)?;
     let (outer_key, inner_key) = (arg(i, a, 2)?, arg(i, a, 3)?);
     // `default(TOuter)` and `default(TInner)` for the side without a match:
     // `0` for an int, not null.
@@ -318,9 +318,9 @@ fn group_join_groupings(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<V
         }
     }
     let outer_source = arg(i, a, 0)?;
-    let outer = sequence_values(i, &outer_source);
+    let outer = sequence_values(i, &outer_source)?;
     let inner_source = arg(i, a, 1)?;
-    let inner = sequence_values(i, &inner_source);
+    let inner = sequence_values(i, &inner_source)?;
     let (outer_key, inner_key) = (arg(i, a, 2)?, arg(i, a, 3)?);
     let comparer = if a.len() > 4 { arg(i, a, 4)? } else { Value::Null };
     let mut keys = Keys::new(Keying::of(i, &comparer)?);

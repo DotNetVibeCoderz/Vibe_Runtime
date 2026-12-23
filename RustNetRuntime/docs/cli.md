@@ -135,7 +135,7 @@ Load an assembly and report everything that will not work.
 rustnet verify <assembly>
 ```
 
-Two kinds of finding:
+Three kinds of finding:
 
 **IL problems** — a method whose IL fails verification: a branch into the middle
 of an instruction, an evaluation-stack underflow, a stack deeper than the method
@@ -144,6 +144,11 @@ header declared.
 **Unresolved members** — a framework method the assembly references that RustBCL
 does not implement. These are the ones that matter when porting; each is printed
 with the exact binding key.
+
+**Missing types** (`TYPE`) — a framework type the assembly names that is nowhere
+in RustBCL: a base class or an interface among them stops a class from loading
+even when none of its members is called. Attributes are left out, as nothing
+depends on them.
 
 ```console
 $ rustnet verify MyApp.dll

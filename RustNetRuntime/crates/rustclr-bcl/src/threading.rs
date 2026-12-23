@@ -291,6 +291,14 @@ fn invoke_delegate(
 
 // ── Monitor ──────────────────────────────────────────────────────────────────
 
+/// What `Exit`, `Wait` and `Pulse` say to a thread that has not entered.
+fn not_held() -> ExecutionError {
+    ExecutionError::exception(
+        ClrExceptionKind::Managed("System.Threading.SynchronizationLockException".into()),
+        "Object synchronization method was called from an unsynchronized block of code.",
+    )
+}
+
 fn register_monitor(interp: &mut Interpreter) {
     // `lock (x) { … }` compiles to Enter(x, ref taken) / Exit(x) in a finally.
     // The `taken` flag has to be set or the generated `finally` skips the Exit.
@@ -318,8 +326,7 @@ fn register_monitor(interp: &mut Interpreter) {
     for member in ["Exit(object)", "Exit/1"] {
         interp.register_native(key_monitor(member), |i, a| {
             let object = arg_handle(i, a, 0)?;
-            i.monitor_exit(object);
-            Ok(None)
+            if i.monitor_exit(object) { Ok(None) } else { Err(not_held()) }
         });
     }
     // `Monitor.Wait` releases the lock, waits for a pulse, and retakes it at the
@@ -342,16 +349,16 @@ fn register_monitor(interp: &mut Interpreter) {
             match i.monitor_wait(object, timeout) {
                 rustclr_core::monitor::Wait::Pulsed => Ok(Some(Value::I32(1))),
                 rustclr_core::monitor::Wait::TimedOut => Ok(Some(Value::I32(0))),
-                rustclr_core::monitor::Wait::NotHeld => Err(ExecutionError::exception(
-                    ClrExceptionKind::InvalidOperation,
-                    "Object synchronization method was called from an unsynchronized block of code.",
-                )),
+                rustclr_core::monitor::Wait::NotHeld => Err(not_held()),
             }
         });
     }
     for member in ["Pulse(object)", "Pulse/1", "PulseAll(object)", "PulseAll/1"] {
         interp.register_native(key_monitor(member), |i, a| {
             let object = arg_handle(i, a, 0)?;
+            if !i.monitor_held(object) {
+                return Err(not_held());
+            }
             i.monitor_pulse(object);
             Ok(None)
         });

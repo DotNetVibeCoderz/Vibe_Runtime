@@ -69,27 +69,29 @@ impl<'a> GuidHeap<'a> {
 pub struct UserStringHeap<'a>(pub &'a [u8]);
 
 impl<'a> UserStringHeap<'a> {
-    /// Decodes the UTF-16LE literal at `offset` into an owned `String`.
+    /// The literal at `offset` as text; see [`Self::units`].
+    pub fn get(&self, offset: u32) -> Result<String> {
+        Ok(String::from_utf16_lossy(&self.units(offset)?))
+    }
+
+    /// The UTF-16 units of the literal at `offset`, exactly as written: a
+    /// literal may hold half a surrogate pair.
     ///
     /// The stored blob length includes one trailing flag byte that records
     /// whether any character needs special handling; it is not part of the text.
-    pub fn get(&self, offset: u32) -> Result<String> {
+    pub fn units(&self, offset: u32) -> Result<Vec<u16>> {
         let off = offset as usize;
         if off >= self.0.len() {
-            return if off == 0 { Ok(String::new()) } else { Err(MetadataError::MissingHeap("#US")) };
+            return if off == 0 { Ok(Vec::new()) } else { Err(MetadataError::MissingHeap("#US")) };
         }
         let mut r = Reader::at(self.0, off);
         let len = r.compressed_u32()? as usize;
         if len == 0 {
-            return Ok(String::new());
+            return Ok(Vec::new());
         }
         let bytes = r.bytes(len)?;
         let char_bytes = &bytes[..len - 1]; // drop the terminal flag byte
-        let units: Vec<u16> = char_bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        Ok(String::from_utf16_lossy(&units))
+        Ok(char_bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect())
     }
 }
 

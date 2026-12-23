@@ -80,24 +80,12 @@ mengukur tumpang tindih waktu nyata akan gagal.
 
 ---
 
-## Apa yang masih dibayar akibat *erasure*
+## Argumen tipe generic
 
-Argumen tipe generic di-*erase*: `List<int>` dan `List<string>` adalah satu tipe
-runtime yang sama. Dulu itu memblokir semua yang ada di halaman ini. Sekarang
-tidak lagi, karena koleksinya diimplementasikan secara native di atas
-penyimpanan yang mendeskripsikan dirinya sendiri — sebuah nilai runtime sudah
-tahu apakah ia memuat bilangan bulat atau referensi, sehingga satu implementasi
-melayani setiap `T`.
-
-Yang masih terhalang adalah hal yang benar-benar membutuhkan argumennya saat
-runtime. `Task<T>` ternyata juga tidak membutuhkan apa pun dari *erasure* —
-sebuah task membawa hasilnya sebagai nilai runtime, jadi satu tipe `Task`
-melayani setiap `T`. Yang masih terhalang adalah `Span<T>`, sebuah ref struct
-yang harus dimodelkan runtime, dan `Marshal.SizeOf<T>` yang butuh tata letak
-untuk `T` yang tidak dimilikinya.
-
-Untuk kode generic buatan pengguna, dampak *erasure* yang terukur — `typeof(T)`,
-`is T`, static per instansiasi — ada di
+`List<int>` dan `List<string>` menjalankan metode native yang sama di atas
+penyimpanan yang mendeskripsikan dirinya sendiri, dan setiap objek mengingat
+sebagai apa ia dibuat. Karena itu `GetType()`, `is`, cast dan boxing menjawab
+seperti di .NET. Beberapa tempat yang argumennya masih tidak diketahui ada di
 [limitations.md](../limitations.md).
 
 ---

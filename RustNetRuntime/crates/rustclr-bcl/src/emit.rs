@@ -121,7 +121,10 @@ fn token_of(i: &mut Interpreter, me: Handle, v: &Value) -> ExecResult<DynamicTok
     let name = i.loader.registry.ty(ty).name.clone();
     let id = id.ok_or_else(bad)? as u32;
     match name.as_str() {
-        "MethodInfo" | "ConstructorInfo" | "MethodBase" => Ok(DynamicToken::Method(MethodId(id))),
+        "MethodInfo" | "ConstructorInfo" | "MethodBase" => Ok(match crate::reflection::seen_on(i, h, MethodId(id)) {
+            Some(of) => DynamicToken::MethodOf(MethodId(id), of),
+            None => DynamicToken::Method(MethodId(id)),
+        }),
         "FieldInfo" => Ok(DynamicToken::Field(FieldId(id))),
         other => Err(ExecutionError::exception(
             rustclr_core::ClrExceptionKind::Argument,
@@ -166,15 +169,28 @@ fn define(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
 /// `callvirt` on a framework stub reflection made static: use the instance
 /// form, under a token of its own (a `call` elsewhere may keep the other).
 fn patch_callvirt(i: &mut Interpreter, il: &mut [u8], tokens: &mut Vec<DynamicToken>) {
+    use rustclr_core::opcode::Op;
     if let Ok(instructions) = rustclr_core::opcode::decode_all(il) {
         for ins in instructions {
-            if ins.op != rustclr_core::opcode::Op::Callvirt {
+            if !matches!(ins.op, Op::Call | Op::Callvirt | Op::Newobj | Op::Ldftn | Op::Ldvirtftn | Op::Ldtoken) {
                 continue;
             }
             let at = ins.offset as usize + ins.length as usize - 4;
             let raw = u32::from_le_bytes([il[at], il[at + 1], il[at + 2], il[at + 3]]);
             let row = (raw & 0x00FF_FFFF) as usize;
-            let Some(DynamicToken::Method(m)) = tokens.get(row.wrapping_sub(1)).cloned() else { continue };
+            let (m, of) = match tokens.get(row.wrapping_sub(1)) {
+                Some(DynamicToken::Method(m)) => (*m, None),
+                Some(DynamicToken::MethodOf(m, of)) => {
+                    // A construction's member is a MemberRef, as it is in an
+                    // assembly's tables.
+                    il[at + 3] = 0x0A;
+                    (*m, Some(*of))
+                }
+                _ => continue,
+            };
+            if ins.op != Op::Callvirt {
+                continue;
+            }
             let info = i.loader.registry.method(m);
             if info.signature.has_this || !matches!(info.kind, rustclr_core::types::MethodKind::InternalCall) {
                 continue;
@@ -183,8 +199,12 @@ fn patch_callvirt(i: &mut Interpreter, il: &mut [u8], tokens: &mut Vec<DynamicTo
             sig.has_this = true;
             sig.calling_convention |= 0x20;
             let inst = i.loader.intern_internal_call(ty, &name, sig, q);
-            tokens.push(DynamicToken::Method(inst));
-            let new = 0x0600_0000 | tokens.len() as u32;
+            tokens.push(match of {
+                Some(of) => DynamicToken::MethodOf(inst, of),
+                None => DynamicToken::Method(inst),
+            });
+            let table = if of.is_some() { 0x0A00_0000 } else { 0x0600_0000 };
+            let new = table | tokens.len() as u32;
             il[at..at + 4].copy_from_slice(&new.to_le_bytes());
         }
     }

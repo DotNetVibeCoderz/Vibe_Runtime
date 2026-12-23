@@ -134,13 +134,14 @@ impl Monitors {
     /// refused: the generated `finally` of a `lock` runs even on paths where
     /// `Enter` never completed, and throwing there would replace the real
     /// exception with a misleading one.
-    pub fn exit(&self, object: Handle) {
+    /// Whether this thread held it.
+    pub fn exit(&self, object: Handle) -> bool {
         let me = rustclr_thread::thread::current().id();
         let mut state = self.lock();
         let key = object.to_bits();
-        let Some((owner, depth)) = state.held.get_mut(&key) else { return };
+        let Some((owner, depth)) = state.held.get_mut(&key) else { return false };
         if *owner != me {
-            return;
+            return false;
         }
         *depth -= 1;
         if *depth == 0 {
@@ -148,6 +149,7 @@ impl Monitors {
             drop(state);
             self.inner.released.notify_all();
         }
+        true
     }
 
     /// Whether this thread holds the monitor, for `Pulse` and diagnostics.
@@ -274,14 +276,14 @@ impl Monitors {
         *self.inner.borrow_mut().entry(object.to_bits()).or_insert(0) += 1;
     }
 
-    pub fn exit(&self, object: Handle) {
+    pub fn exit(&self, object: Handle) -> bool {
         let mut held = self.inner.borrow_mut();
-        if let Some(depth) = held.get_mut(&object.to_bits()) {
-            *depth -= 1;
-            if *depth == 0 {
-                held.remove(&object.to_bits());
-            }
+        let Some(depth) = held.get_mut(&object.to_bits()) else { return false };
+        *depth -= 1;
+        if *depth == 0 {
+            held.remove(&object.to_bits());
         }
+        true
     }
 
     pub fn holds(&self, object: Handle) -> bool {

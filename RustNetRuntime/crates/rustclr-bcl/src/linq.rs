@@ -117,9 +117,16 @@ fn truthy(v: &Value) -> bool {
 }
 
 /// The source sequence of an operator call, as a vector.
-fn source(interp: &mut Interpreter, args: &[Value], index: usize) -> Vec<Value> {
+fn source(interp: &mut Interpreter, args: &[Value], index: usize) -> ExecResult<Vec<Value>> {
     let v = args.get(index).cloned().unwrap_or(Value::Null);
     sequence_values(interp, &v)
+}
+
+/// The first `limit` elements of a sequence argument, asking an iterator for
+/// no more than those.
+fn first(interp: &mut Interpreter, args: &[Value], limit: usize) -> ExecResult<Vec<Value>> {
+    let v = args.first().cloned().unwrap_or(Value::Null);
+    crate::collections::first_values(interp, &v, limit)
 }
 
 fn empty_sequence(what: &str) -> ExecutionError {
@@ -130,7 +137,7 @@ fn empty_sequence(what: &str) -> ExecutionError {
 
 fn register_filters(interp: &mut Interpreter) {
     interp.register_native(key("Where/2"), |i, a| {
-        let items = source(i, a, 0);
+        let items = source(i, a, 0)?;
         let predicate = a.get(1).cloned().unwrap_or(Value::Null);
         let indexed = delegate_arity(i, &predicate) >= 2;
         let mut out = Vec::new();
@@ -148,7 +155,7 @@ fn register_filters(interp: &mut Interpreter) {
     });
 
     interp.register_native(key("Select/2"), |i, a| {
-        let items = source(i, a, 0);
+        let items = source(i, a, 0)?;
         let selector = a.get(1).cloned().unwrap_or(Value::Null);
         let indexed = delegate_arity(i, &selector) >= 2;
         let mut out = Vec::with_capacity(items.len());
@@ -163,12 +170,12 @@ fn register_filters(interp: &mut Interpreter) {
     });
 
     interp.register_native(key("SelectMany/2"), |i, a| {
-        let items = source(i, a, 0);
+        let items = source(i, a, 0)?;
         let selector = a.get(1).cloned().unwrap_or(Value::Null);
         let mut out = Vec::new();
         for item in items {
             let inner = call(i, &selector, &[item])?;
-            out.extend(sequence_values(i, &inner));
+            out.extend(sequence_values(i, &inner)?);
         }
         Ok(Some(new_list(i, out)))
     });
@@ -176,13 +183,13 @@ fn register_filters(interp: &mut Interpreter) {
     // `SelectMany(source, collectionSelector, resultSelector)`: what a query
     // with two `from` clauses compiles to.
     interp.register_native(key("SelectMany/3"), |i, a| {
-        let items = source(i, a, 0);
+        let items = source(i, a, 0)?;
         let selector = a.get(1).cloned().unwrap_or(Value::Null);
         let result = a.get(2).cloned().unwrap_or(Value::Null);
         let mut out = Vec::new();
         for item in items {
             let inner = call(i, &selector, &[item.clone()])?;
-            for element in sequence_values(i, &inner) {
+            for element in sequence_values(i, &inner)? {
                 out.push(call(i, &result, &[item.clone(), element])?);
             }
         }
@@ -190,21 +197,20 @@ fn register_filters(interp: &mut Interpreter) {
     });
 
     interp.register_native(key("Take/2"), |i, a| {
-        let items = source(i, a, 0);
         let count = arg_i32(i, a, 1)?.max(0) as usize;
-        let out = items.into_iter().take(count).collect();
+        let out = first(i, a, count)?;
         Ok(Some(new_list(i, out)))
     });
 
     interp.register_native(key("Skip/2"), |i, a| {
-        let items = source(i, a, 0);
+        let items = source(i, a, 0)?;
         let count = arg_i32(i, a, 1)?.max(0) as usize;
         let out = items.into_iter().skip(count).collect();
         Ok(Some(new_list(i, out)))
     });
 
     interp.register_native(key("TakeWhile/2"), |i, a| {
-        let items = source(i, a, 0);
+        let items = source(i, a, 0)?;
         let predicate = a.get(1).cloned().unwrap_or(Value::Null);
         let mut out = Vec::new();
         for item in items {
@@ -217,7 +223,7 @@ fn register_filters(interp: &mut Interpreter) {
     });
 
     interp.register_native(key("SkipWhile/2"), |i, a| {
-        let items = source(i, a, 0);
+        let items = source(i, a, 0)?;
         let predicate = a.get(1).cloned().unwrap_or(Value::Null);
         let mut out = Vec::new();
         let mut skipping = true;
@@ -232,32 +238,41 @@ fn register_filters(interp: &mut Interpreter) {
     });
 
     interp.register_native(key("Reverse/1"), |i, a| {
-        let mut items = source(i, a, 0);
+        let mut items = source(i, a, 0)?;
         items.reverse();
         Ok(Some(new_list(i, items)))
     });
 
     interp.register_native(key("Concat/2"), |i, a| {
-        let mut items = source(i, a, 0);
-        items.extend(source(i, a, 1));
+        let mut items = source(i, a, 0)?;
+        items.extend(source(i, a, 1)?);
         Ok(Some(new_list(i, items)))
     });
 
     interp.register_native(key("Append/2"), |i, a| {
-        let mut items = source(i, a, 0);
+        let mut items = source(i, a, 0)?;
         items.push(arg(i, a, 1)?);
         Ok(Some(new_list(i, items)))
     });
 
     interp.register_native(key("Prepend/2"), |i, a| {
-        let mut items = source(i, a, 0);
+        let mut items = source(i, a, 0)?;
         items.insert(0, arg(i, a, 1)?);
         Ok(Some(new_list(i, items)))
     });
 
+    interp.register_native(key("Zip/2"), |i, a| {
+        let left = source(i, a, 0)?;
+        let right = source(i, a, 1)?;
+        let mut out = Vec::new();
+        for (x, y) in left.into_iter().zip(right) {
+            out.extend(crate::ranges::tuple(i, x, y)?);
+        }
+        Ok(Some(new_list(i, out)))
+    });
     interp.register_native(key("Zip/3"), |i, a| {
-        let left = source(i, a, 0);
-        let right = source(i, a, 1);
+        let left = source(i, a, 0)?;
+        let right = source(i, a, 1)?;
         let selector = a.get(2).cloned().unwrap_or(Value::Null);
         let mut out = Vec::new();
         for (x, y) in left.into_iter().zip(right) {
@@ -271,10 +286,10 @@ fn register_filters(interp: &mut Interpreter) {
 
 fn register_aggregates(interp: &mut Interpreter) {
     interp.register_native(key("Count/1"), |i, a| {
-        Ok(Some(Value::I32(source(i, a, 0).len() as i32)))
+        Ok(Some(Value::I32(source(i, a, 0)?.len() as i32)))
     });
     interp.register_native(key("Count/2"), |i, a| {
-        let items = source(i, a, 0);
+        let items = source(i, a, 0)?;
         let predicate = a.get(1).cloned().unwrap_or(Value::Null);
         let mut n = 0;
         for item in items {
@@ -285,14 +300,14 @@ fn register_aggregates(interp: &mut Interpreter) {
         Ok(Some(Value::I32(n)))
     });
     interp.register_native(key("LongCount/1"), |i, a| {
-        Ok(Some(Value::I64(source(i, a, 0).len() as i64)))
+        Ok(Some(Value::I64(source(i, a, 0)?.len() as i64)))
     });
 
     interp.register_native(key("Any/1"), |i, a| {
-        Ok(Some(Value::I32(!source(i, a, 0).is_empty() as i32)))
+        Ok(Some(Value::I32(!first(i, a, 1)?.is_empty() as i32)))
     });
     interp.register_native(key("Any/2"), |i, a| {
-        let items = source(i, a, 0);
+        let items = source(i, a, 0)?;
         let predicate = a.get(1).cloned().unwrap_or(Value::Null);
         for item in items {
             if truthy(&call(i, &predicate, &[item])?) {
@@ -302,7 +317,7 @@ fn register_aggregates(interp: &mut Interpreter) {
         Ok(Some(Value::I32(0)))
     });
     interp.register_native(key("All/2"), |i, a| {
-        let items = source(i, a, 0);
+        let items = source(i, a, 0)?;
         let predicate = a.get(1).cloned().unwrap_or(Value::Null);
         for item in items {
             if !truthy(&call(i, &predicate, &[item])?) {
@@ -313,7 +328,7 @@ fn register_aggregates(interp: &mut Interpreter) {
     });
 
     interp.register_native(key("Sum/1"), |i, a| {
-        let items = source(i, a, 0);
+        let items = source(i, a, 0)?;
         total_of(i, &items)
     });
     interp.register_native(key("Sum/2"), |i, a| {
@@ -322,7 +337,7 @@ fn register_aggregates(interp: &mut Interpreter) {
     });
 
     interp.register_native(key("Average/1"), |i, a| {
-        let items = source(i, a, 0);
+        let items = source(i, a, 0)?;
         average_of(i, &items)
     });
     interp.register_native(key("Average/2"), |i, a| {
@@ -331,7 +346,7 @@ fn register_aggregates(interp: &mut Interpreter) {
     });
 
     interp.register_native(key("Min/1"), |i, a| {
-        let items = source(i, a, 0);
+        let items = source(i, a, 0)?;
         extreme(i, items, true)
     });
     interp.register_native(key("Min/2"), |i, a| {
@@ -339,7 +354,7 @@ fn register_aggregates(interp: &mut Interpreter) {
         extreme(i, projected, true)
     });
     interp.register_native(key("Max/1"), |i, a| {
-        let items = source(i, a, 0);
+        let items = source(i, a, 0)?;
         extreme(i, items, false)
     });
     interp.register_native(key("Max/2"), |i, a| {
@@ -348,7 +363,7 @@ fn register_aggregates(interp: &mut Interpreter) {
     });
 
     interp.register_native(key("Aggregate/2"), |i, a| {
-        let items = source(i, a, 0);
+        let items = source(i, a, 0)?;
         let combine = a.get(1).cloned().unwrap_or(Value::Null);
         let mut iter = items.into_iter();
         let Some(mut acc) = iter.next() else {
@@ -360,7 +375,7 @@ fn register_aggregates(interp: &mut Interpreter) {
         Ok(Some(acc))
     });
     interp.register_native(key("Aggregate/3"), |i, a| {
-        let items = source(i, a, 0);
+        let items = source(i, a, 0)?;
         let mut acc = arg(i, a, 1)?;
         let combine = a.get(2).cloned().unwrap_or(Value::Null);
         for item in items {
@@ -372,7 +387,7 @@ fn register_aggregates(interp: &mut Interpreter) {
 
 /// Applies the selector of a `Sum`/`Min`/`Max`/`Average` overload.
 fn project(interp: &mut Interpreter, args: &[Value]) -> ExecResult<Vec<Value>> {
-    let items = source(interp, args, 0);
+    let items = source(interp, args, 0)?;
     let selector = args.get(1).cloned().unwrap_or(Value::Null);
     let mut out = Vec::with_capacity(items.len());
     for item in items {
@@ -449,16 +464,16 @@ fn extreme(
 
 fn register_element_access(interp: &mut Interpreter) {
     interp.register_native(key("First/1"), |i, a| {
-        source(i, a, 0).into_iter().next().map(Some).ok_or_else(|| empty_sequence("elements"))
+        first(i, a, 1)?.into_iter().next().map(Some).ok_or_else(|| empty_sequence("elements"))
     });
     interp.register_native(key("FirstOrDefault/1"), |i, a| {
-        Ok(Some(source(i, a, 0).into_iter().next().unwrap_or(Value::Null)))
+        Ok(Some(first(i, a, 1)?.into_iter().next().unwrap_or(Value::Null)))
     });
     interp.register_native(key("Last/1"), |i, a| {
-        source(i, a, 0).pop().map(Some).ok_or_else(|| empty_sequence("elements"))
+        source(i, a, 0)?.pop().map(Some).ok_or_else(|| empty_sequence("elements"))
     });
     interp.register_native(key("LastOrDefault/1"), |i, a| {
-        Ok(Some(source(i, a, 0).pop().unwrap_or(Value::Null)))
+        Ok(Some(source(i, a, 0)?.pop().unwrap_or(Value::Null)))
     });
 
     interp.register_native(key("First/2"), |i, a| match matching(i, a)?.into_iter().next() {
@@ -476,22 +491,22 @@ fn register_element_access(interp: &mut Interpreter) {
         Ok(Some(matching(i, a)?.pop().unwrap_or(Value::Null)))
     });
 
-    interp.register_native(key("Single/1"), |i, a| single(source(i, a, 0), false));
-    interp.register_native(key("SingleOrDefault/1"), |i, a| single(source(i, a, 0), true));
+    interp.register_native(key("Single/1"), |i, a| single(first(i, a, 2)?, false));
+    interp.register_native(key("SingleOrDefault/1"), |i, a| single(first(i, a, 2)?, true));
     interp.register_native(key("Single/2"), |i, a| single(matching(i, a)?, false));
     interp.register_native(key("SingleOrDefault/2"), |i, a| single(matching(i, a)?, true));
 
     interp.register_native(key("ElementAt/2"), |i, a| {
-        let items = source(i, a, 0);
         let index = arg_i32(i, a, 1)?;
+        let items = first(i, a, (index.max(0) as usize).saturating_add(1))?;
         if index < 0 || index as usize >= items.len() {
             return Err(out_of_range("index"));
         }
         Ok(Some(items[index as usize].clone()))
     });
     interp.register_native(key("ElementAtOrDefault/2"), |i, a| {
-        let items = source(i, a, 0);
         let index = arg_i32(i, a, 1)?;
+        let items = first(i, a, (index.max(0) as usize).saturating_add(1))?;
         Ok(Some(
             usize::try_from(index).ok().and_then(|n| items.get(n).cloned()).unwrap_or(Value::Null),
         ))
@@ -500,7 +515,7 @@ fn register_element_access(interp: &mut Interpreter) {
 
 /// The elements a predicate accepts.
 fn matching(interp: &mut Interpreter, args: &[Value]) -> ExecResult<Vec<Value>> {
-    let items = source(interp, args, 0);
+    let items = source(interp, args, 0)?;
     let predicate = args.get(1).cloned().unwrap_or(Value::Null);
     let mut out = Vec::new();
     for item in items {
@@ -577,12 +592,13 @@ pub(crate) fn order_by(
             elements(interp, field_handle(interp, h, ORDERED_LEVELS)),
             elements(interp, field_handle(interp, h, ORDERED_DESCENDING)),
         ),
-        None => (source(interp, args, 0), Vec::new(), Vec::new()),
+        None => (source(interp, args, 0)?, Vec::new(), Vec::new()),
     };
 
     let mut keys = Vec::with_capacity(items.len());
     for item in &items {
-        keys.push(call(interp, &selector, &[item.clone()])?);
+        // `Order()` has no selector: an item is its own key.
+        keys.push(if matches!(selector, Value::Null) { item.clone() } else { call(interp, &selector, &[item.clone()])? });
     }
     // Sorting happens when the result is read, where an error has nowhere to
     // go. A key that cannot be ordered shows on the first comparison.
@@ -693,12 +709,12 @@ fn register_conversions(interp: &mut Interpreter) {
     interp.register_native(key("AsEnumerable/1"), |i, a| Ok(Some(arg(i, a, 0)?)));
 
     interp.register_native(key("ToList/1"), |i, a| {
-        let items = source(i, a, 0);
+        let items = source(i, a, 0)?;
         Ok(Some(new_list(i, items)))
     });
 
     interp.register_native(key("ToArray/1"), |i, a| {
-        let items = source(i, a, 0);
+        let items = source(i, a, 0)?;
         let array = i.alloc_value_array(0);
         with_values(i, array, |v| *v = items);
         Ok(Some(Value::Obj(array)))

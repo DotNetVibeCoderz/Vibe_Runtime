@@ -12,6 +12,13 @@ use crate::prelude::*;
 #[derive(Debug)]
 pub struct ClrObject {
     pub type_id: TypeId,
+    /// The construction an object of one of the framework's own generic
+    /// classes is of, which is one class for every `T`: `List<int>`, where
+    /// `type_id` is `List<>`. What was made from another object - a list's
+    /// enumerator, a dictionary's pair - may have that one's, of the same
+    /// arguments; `Interpreter::exact_type_of` answers for both. Invalid for
+    /// all other classes, and when nobody knows.
+    pub shown: TypeId,
     pub fields: Vec<Value>,
     /// Monitor state, for `lock` / `Monitor.Enter`.
     pub monitor: Option<Box<MonitorState>>,
@@ -27,6 +34,7 @@ impl ClrObject {
     pub fn new(type_id: TypeId, field_count: usize) -> Self {
         Self {
             type_id,
+            shown: TypeId::INVALID,
             fields: vec![Value::Null; field_count],
             monitor: None,
         }
@@ -375,6 +383,8 @@ impl GcObject for ClrString {
 #[derive(Debug)]
 pub struct ClrBox {
     pub type_id: TypeId,
+    /// As [`ClrObject::shown`]: a boxed `(int, string)` is a `ValueTuple<,>`.
+    pub shown: TypeId,
     pub value: Value,
 }
 
@@ -405,6 +415,8 @@ impl GcObject for ClrBox {
 #[derive(Debug)]
 pub struct ClrDelegate {
     pub type_id: TypeId,
+    /// As [`ClrObject::shown`]: `Func<int, string>`.
+    pub shown: TypeId,
     /// One entry per target. A unicast delegate has exactly one.
     pub targets: Vec<DelegateTarget>,
 }

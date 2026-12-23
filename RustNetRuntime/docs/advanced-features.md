@@ -84,23 +84,12 @@ this number.
 
 ---
 
-## What erasure still costs
+## Generic type arguments
 
-Generic type arguments are erased: `List<int>` and `List<string>` are one
-runtime type. That used to block everything on this page built on a generic
-type. It no longer does, because the collections are implemented natively over
-storage that is self-describing — a runtime value already knows whether it holds
-an integer or a reference, so one implementation serves every `T`.
-
-`Task<T>` turned out to need nothing from erasure either — a task carries its
-result as a runtime value, so one `Task` type serves every `T`. What remains
-blocked is what genuinely needs the argument at run time: `Span<T>` is a ref
-struct the runtime would have to model, and `Marshal.SizeOf<T>` needs a layout
-for a `T` it does not have.
-
-For user-written generic code, the measured effects of erasure — `typeof(T)`,
-`is T`, statics per instantiation — are tabulated in
-[limitations.md](limitations.md).
+A `List<int>` and a `List<string>` run the same native methods over storage that
+is self-describing, and each object remembers what it was made as, so
+`GetType()`, `is`, casts and boxing answer as on .NET. The few places where an
+argument is still not known are tabulated in [limitations.md](limitations.md).
 
 ---
 
@@ -112,10 +101,9 @@ would, and three behaviours differ: side effects inside a predicate happen at
 the LINQ call rather than at consumption; an infinite sequence never terminates;
 and a source mutated after the call is not reflected in the result.
 
-Ordering compares numbers and strings. Any other key type is **refused** with a
-clear error rather than sorted arbitrarily, and a custom `IComparer<T>` argument
-is accepted but ignored — the erased type argument is what a real comparer
-implementation would need.
+Ordering compares numbers, strings, tuples and any type with a `CompareTo`, or
+by the `IComparer<T>` it is given. Any other key type is **refused** with a clear
+error rather than sorted arbitrarily.
 
 ---
 

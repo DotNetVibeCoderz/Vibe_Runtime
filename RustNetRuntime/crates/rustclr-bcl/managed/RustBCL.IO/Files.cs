@@ -136,6 +136,67 @@ namespace System.IO
         }
     }
 
+    /// <summary>System.IO.Directory's members with a pattern and an option, over the
+    /// two native ones (GetFiles and GetDirectories of one folder).</summary>
+    public static class Folders
+    {
+        public static string[] GetFiles(string path, string searchPattern) => Find(path, searchPattern, false, true, false);
+        public static string[] GetFiles(string path, string searchPattern, SearchOption searchOption) => Find(path, searchPattern, searchOption == SearchOption.AllDirectories, true, false);
+        public static string[] GetDirectories(string path, string searchPattern) => Find(path, searchPattern, false, false, true);
+        public static string[] GetDirectories(string path, string searchPattern, SearchOption searchOption) => Find(path, searchPattern, searchOption == SearchOption.AllDirectories, false, true);
+        public static string[] GetFileSystemEntries(string path) => Find(path, "*", false, true, true);
+        public static string[] GetFileSystemEntries(string path, string searchPattern) => Find(path, searchPattern, false, true, true);
+        public static string[] GetFileSystemEntries(string path, string searchPattern, SearchOption searchOption) => Find(path, searchPattern, searchOption == SearchOption.AllDirectories, true, true);
+        public static IEnumerable<string> EnumerateFiles(string path) => Directory.GetFiles(path);
+        public static IEnumerable<string> EnumerateFiles(string path, string searchPattern) => GetFiles(path, searchPattern);
+        public static IEnumerable<string> EnumerateFiles(string path, string searchPattern, SearchOption searchOption) => GetFiles(path, searchPattern, searchOption);
+        public static IEnumerable<string> EnumerateDirectories(string path) => Directory.GetDirectories(path);
+        public static IEnumerable<string> EnumerateDirectories(string path, string searchPattern) => GetDirectories(path, searchPattern);
+        public static IEnumerable<string> EnumerateDirectories(string path, string searchPattern, SearchOption searchOption) => GetDirectories(path, searchPattern, searchOption);
+        public static IEnumerable<string> EnumerateFileSystemEntries(string path) => GetFileSystemEntries(path);
+        public static IEnumerable<string> EnumerateFileSystemEntries(string path, string searchPattern) => GetFileSystemEntries(path, searchPattern);
+        public static IEnumerable<string> EnumerateFileSystemEntries(string path, string searchPattern, SearchOption searchOption) => GetFileSystemEntries(path, searchPattern, searchOption);
+
+        static string[] Find(string path, string pattern, bool deep, bool files, bool folders)
+        {
+            if (path == null) throw new ArgumentNullException(nameof(path));
+            if (pattern == null) throw new ArgumentNullException(nameof(pattern));
+            if (pattern == "*.*") pattern = "*"; // as .NET, on every system
+            var found = new List<string>();
+            var open = new List<string> { path };
+            for (int i = 0; i < open.Count; i++)
+            {
+                if (files) foreach (string f in Directory.GetFiles(open[i])) if (Matches(Path.GetFileName(f), 0, pattern, 0)) found.Add(f);
+                if (!folders && !deep) continue;
+                foreach (string d in Directory.GetDirectories(open[i]))
+                {
+                    if (folders && Matches(Path.GetFileName(d), 0, pattern, 0)) found.Add(d);
+                    if (deep) open.Add(d);
+                }
+            }
+            return found.ToArray();
+        }
+
+        /// <summary>* is any characters, ? is one; case does not matter (the files a
+        /// program finds must not depend on how a disk spells its names).</summary>
+        static bool Matches(string name, int n, string pattern, int p)
+        {
+            for (; p < pattern.Length; p++, n++)
+            {
+                if (pattern[p] == '*')
+                {
+                    while (p + 1 < pattern.Length && pattern[p + 1] == '*') p++;
+                    if (p + 1 == pattern.Length) return true;
+                    for (int k = n; k <= name.Length; k++) if (Matches(name, k, pattern, p + 1)) return true;
+                    return false;
+                }
+                if (n >= name.Length) return false;
+                if (pattern[p] != '?' && char.ToUpperInvariant(pattern[p]) != char.ToUpperInvariant(name[n])) return false;
+            }
+            return n == name.Length;
+        }
+    }
+
     /// <summary>The stream-returning half of System.IO.File (the rest is native).</summary>
     public static class FileStreams
     {

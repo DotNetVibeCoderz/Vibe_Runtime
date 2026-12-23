@@ -68,7 +68,7 @@ fn register_object(interp: &mut Interpreter) {
         let value = arg(i, a, 0)?;
         // A boxed value reports the type it holds, not `System.Object`.
         let type_id = match &value {
-            Value::Obj(h) if !h.is_null() => i.type_of(*h),
+            Value::Obj(h) if !h.is_null() => i.exact_type_of(*h),
             Value::I32(_) => Some(i.loader.primitive_type(rustclr_core::Primitive::Int32)),
             Value::I64(_) => Some(i.loader.primitive_type(rustclr_core::Primitive::Int64)),
             Value::F(_) => Some(i.loader.primitive_type(rustclr_core::Primitive::Double)),

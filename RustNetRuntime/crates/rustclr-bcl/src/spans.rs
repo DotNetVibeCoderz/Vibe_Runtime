@@ -120,6 +120,9 @@ pub fn register(interp: &mut Interpreter) {
                 }
             }))
         });
+        // The same stretch of the same memory, not the same items.
+        interp.register_native(key(name, "op_Equality/2"), |i, a| Ok(Some(Value::I32(same_stretch(i, a)? as i32))));
+        interp.register_native(key(name, "op_Inequality/2"), |i, a| Ok(Some(Value::I32(!same_stretch(i, a)? as i32))));
         interp.register_native(key(name, "get_Length()"), |i, a| {
             let (_, _, length) = window_of(i, a, 0)?;
             Ok(Some(Value::I32(length)))
@@ -192,25 +195,12 @@ pub fn register(interp: &mut Interpreter) {
         }
 
         interp.register_native(key(name, "CopyTo/1"), |i, a| {
-            let (from, from_start, from_length) = window_of(i, a, 0)?;
-            let (to, to_start, to_length) = window_of(i, a, 1)?;
-            if from_length > to_length {
-                return Err(ExecutionError::exception(
-                    ClrExceptionKind::Argument,
-                    "Destination is too short.",
-                ));
-            }
-            let (Source::Array(to) | Source::Raw { buffer: to, width: 1 }) = to else {
-                return Err(ExecutionError::MissingImplementation(
-                    "copying to a span over stackalloc memory wider than a byte".into(),
-                ));
-            };
-            // Read before writing: the two may overlap.
-            for (n, value) in contents(i, from, from_start, from_length)?.into_iter().enumerate() {
-                i.heap.with_mut::<ClrArray, _>(to, |arr| arr.storage.set(to_start as usize + n, &value));
+            if !copy_window(i, a)? {
+                return Err(ExecutionError::exception(ClrExceptionKind::Argument, "Destination is too short."));
             }
             Ok(None)
         });
+        interp.register_native(key(name, "TryCopyTo/1"), |i, a| Ok(Some(Value::I32(copy_window(i, a)? as i32))));
 
         interp.register_native(key(name, "ToArray()"), |i, a| {
             let (source, start, length) = window_of(i, a, 0)?;
@@ -390,7 +380,7 @@ enum Search {
 }
 
 /// The elements of a span argument, or of the array or string it was made from.
-fn searched(i: &mut Interpreter, v: &Value) -> Option<Vec<Value>> {
+pub(crate) fn searched(i: &mut Interpreter, v: &Value) -> Option<Vec<Value>> {
     if let Some(items) = values(i, v) {
         return Some(items);
     }
@@ -559,6 +549,9 @@ pub(crate) fn span_to_string(i: &mut Interpreter, a: &[Value]) -> ExecResult<Opt
             let is_char = i.heap.with::<ClrArray, _>(array, |x| x.element_type == char_type).unwrap_or(false);
             is_char.then(|| (0..length).map(|n| element(i, array, (start + n) as i32).as_i32().unwrap_or(0) as u16).collect())
         }
+        // `stackalloc char[n]`: the bytes do not say what they are, and two at
+        // a time they are characters far more often than shorts.
+        Source::Raw { width: 2, .. } => Some(char_units(i, a, 0)?),
         _ => None,
     };
     let text = match chars {
@@ -655,6 +648,7 @@ fn span_over_reference(
 }
 
 /// What a span is looking at.
+#[derive(Clone)]
 pub(crate) enum Source {
     /// A typed array; `start` counts elements.
     Array(Handle),
@@ -689,6 +683,148 @@ pub(crate) fn contents(interp: &mut Interpreter, source: Source, start: i32, len
     }
 }
 
+/// Copies the span in argument 0 to the one in argument 1, unless it is too
+/// short.
+fn copy_window(i: &mut Interpreter, a: &[Value]) -> ExecResult<bool> {
+    let (from, from_start, length) = window_of(i, a, 0)?;
+    let (to, to_start, room) = window_of(i, a, 1)?;
+    if length > room {
+        return Ok(false);
+    }
+    // Read before writing: the two may overlap.
+    let values = match (&from, &to) {
+        (Source::Raw { buffer, width }, Source::Raw { buffer: to, width: same }) if width == same => {
+            let bytes: Vec<Value> = (0..length * width).map(|n| element(i, *buffer, from_start + n)).collect();
+            return write_window(i, &Source::Raw { buffer: *to, width: 1 }, to_start, &bytes).map(|()| true);
+        }
+        (Source::Raw { buffer, width }, Source::Array(array)) if *width > 1 => {
+            // The bytes are what the array's elements are.
+            let array = *array;
+            let of = i.heap.with::<ClrArray, _>(array, |a| a.element_type).and_then(|t| i.loader.registry.ty(t).primitive);
+            let (buffer, width) = (*buffer, *width);
+            (0..length)
+                .map(|n| {
+                    let mut raw = [0u8; 8];
+                    for k in 0..width.min(8) {
+                        raw[k as usize] = element(i, buffer, from_start + n * width + k).as_i32().unwrap_or(0) as u8;
+                    }
+                    raw_value(of, width, u64::from_le_bytes(raw))
+                })
+                .collect()
+        }
+        _ => contents(i, from.clone(), from_start, length)?,
+    };
+    write_window(i, &to, to_start, &values).map(|()| true)
+}
+
+/// What `width` bytes are as a value of a primitive type.
+fn raw_value(of: Option<rustclr_core::Primitive>, width: i32, bits: u64) -> Value {
+    use rustclr_core::Primitive as P;
+    match (of, width) {
+        (Some(P::Single), _) => Value::F(f32::from_bits(bits as u32) as f64),
+        (Some(P::Double), _) => Value::F(f64::from_bits(bits)),
+        (Some(P::Int16), _) => Value::I32(bits as i16 as i32),
+        (_, 8) => Value::I64(bits as i64),
+        _ => Value::I32(bits as i32),
+    }
+}
+
+/// Writes `values` into the window `(source, start)`.
+pub(crate) fn write_window(i: &mut Interpreter, source: &Source, start: i32, values: &[Value]) -> ExecResult<()> {
+    let start = start as usize;
+    match *source {
+        Source::Array(array) | Source::Raw { buffer: array, width: 1 } => {
+            i.heap.with_mut::<ClrArray, _>(array, |arr| {
+                for (n, v) in values.iter().enumerate() {
+                    arr.storage.set(start + n, v);
+                }
+            });
+            Ok(())
+        }
+        // `stackalloc int[]`: the value says whether its bytes are a float's.
+        Source::Raw { buffer, width } => {
+            i.heap.with_mut::<ClrArray, _>(buffer, |arr| {
+                for (n, v) in values.iter().enumerate() {
+                    let bits = match v {
+                        Value::F(f) if width == 4 => (*f as f32).to_bits() as u64,
+                        Value::F(f) => f.to_bits(),
+                        v => v.as_i64().unwrap_or(0) as u64,
+                    };
+                    for (k, b) in bits.to_le_bytes().iter().take(width as usize).enumerate() {
+                        arr.storage.set(start + n * width as usize + k, &Value::I32(*b as i32));
+                    }
+                }
+            });
+            Ok(())
+        }
+        Source::Text(_) => Err(ExecutionError::MissingImplementation("writing through a span over a string".into())),
+    }
+}
+
+/// The characters a span or memory shows, `stackalloc char[]` included.
+pub(crate) fn char_units(interp: &mut Interpreter, args: &[Value], index: usize) -> ExecResult<Vec<u16>> {
+    let (source, start, length) = window_of(interp, args, index)?;
+    if let Source::Raw { buffer, width: 2 } = source {
+        return Ok((0..length)
+            .map(|n| {
+                let byte = |i: &mut Interpreter, at: i32| element(i, buffer, at).as_i32().unwrap_or(0) as u8;
+                u16::from_le_bytes([byte(interp, start + 2 * n), byte(interp, start + 2 * n + 1)])
+            })
+            .collect());
+    }
+    Ok(contents(interp, source, start, length)?.iter().map(|v| v.as_i32().unwrap_or(0) as u16).collect())
+}
+
+/// `count` characters from the `start`th on of what a `char*` points at.
+pub(crate) fn units_at(interp: &mut Interpreter, pointer: &Value, start: i32, count: i32) -> ExecResult<Vec<u16>> {
+    let mut units = Vec::with_capacity(count.max(0) as usize);
+    for n in start..start + count {
+        let v = match pointer {
+            Value::Ptr(p) => interp.read_pointer(p.offset_by(2 * n as i64), 2)?,
+            Value::NativeInt(0) | Value::I32(0) | Value::I64(0) | Value::Null => break,
+            other => match advance(other.clone(), n)? {
+                Value::Ref(r) => interp.load_indirect_public(r)?,
+                v => v,
+            },
+        };
+        units.push(v.as_i32().unwrap_or(0) as u16);
+    }
+    Ok(units)
+}
+
+/// Writes characters to the start of the span that is argument `index`.
+pub(crate) fn write_units(interp: &mut Interpreter, args: &[Value], index: usize, units: &[u16]) -> ExecResult<()> {
+    let (source, start, length) = window_of(interp, args, index)?;
+    if units.len() > length.max(0) as usize {
+        return Err(ExecutionError::exception(ClrExceptionKind::Argument, "Destination is too short."));
+    }
+    let start = start as usize;
+    match source {
+        Source::Raw { buffer, width: 2 } => {
+            interp.heap.with_mut::<ClrArray, _>(buffer, |arr| {
+                for (n, b) in units.iter().flat_map(|u| u.to_le_bytes()).enumerate() {
+                    arr.storage.set(start + n, &Value::I32(b as i32));
+                }
+            });
+        }
+        Source::Array(to) | Source::Raw { buffer: to, width: 1 } => {
+            interp.heap.with_mut::<ClrArray, _>(to, |arr| {
+                for (n, u) in units.iter().enumerate() {
+                    arr.storage.set(start + n, &Value::I32(*u as i32));
+                }
+            });
+        }
+        _ => return Err(ExecutionError::MissingImplementation("writing characters to this span".into())),
+    }
+    Ok(())
+}
+
+/// Writes bytes to the start of the span that is argument `index`.
+pub(crate) fn write_bytes(interp: &mut Interpreter, args: &[Value], index: usize, bytes: &[u8]) -> ExecResult<()> {
+    let units: Vec<u16> = bytes.iter().map(|b| *b as u16).collect();
+    write_units(interp, args, index, &units)
+}
+
 /// Reads argument `index` as a span: source, start and length.
 pub(crate) fn window_of(
     interp: &mut Interpreter,
@@ -721,6 +857,21 @@ pub(crate) fn window_of(
         Source::Array(source)
     };
     Ok((source, start, length))
+}
+
+fn same_stretch(i: &mut Interpreter, a: &[Value]) -> ExecResult<bool> {
+    let (x, from_x, n) = window_of(i, a, 0)?;
+    let (y, from_y, m) = window_of(i, a, 1)?;
+    Ok(n == m
+        && match (x, y) {
+            _ if n == 0 => true,
+            (Source::Array(x), Source::Array(y)) => x == y && from_x == from_y,
+            (Source::Raw { buffer: x, .. }, Source::Raw { buffer: y, .. }) => x == y && from_x == from_y,
+            // A string's span is the string itself here, so where it began is
+            // not kept: its characters answer.
+            (Source::Text(x), Source::Text(y)) => x == y,
+            _ => false,
+        })
 }
 
 pub(crate) fn array_length(interp: &mut Interpreter, handle: Handle) -> ExecResult<i32> {

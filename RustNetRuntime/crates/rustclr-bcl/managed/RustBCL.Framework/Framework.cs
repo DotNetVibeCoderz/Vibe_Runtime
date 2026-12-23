@@ -595,11 +595,25 @@ namespace System.Collections
 {
     public class Hashtable : IDictionary
     {
-        readonly Dictionary<object, object> _map = new Dictionary<object, object>();
+        readonly Dictionary<object, object> _map;
 
-        public Hashtable() { }
-        public Hashtable(int capacity) { }
-        public Hashtable(IDictionary d) { foreach (DictionaryEntry e in d) _map[e.Key] = e.Value; }
+        /// <summary>The program's comparer, for the dictionary underneath.</summary>
+        sealed class ByComparer : IEqualityComparer<object>
+        {
+            readonly IEqualityComparer _by;
+            internal ByComparer(IEqualityComparer by) { _by = by; }
+            bool IEqualityComparer<object>.Equals(object x, object y) => _by.Equals(x, y);
+            int IEqualityComparer<object>.GetHashCode(object o) => _by.GetHashCode(o);
+        }
+
+        static Dictionary<object, object> By(IEqualityComparer c) => c == null ? new Dictionary<object, object>() : new Dictionary<object, object>(new ByComparer(c));
+
+        public Hashtable() { _map = By(null); }
+        public Hashtable(int capacity) : this() { }
+        public Hashtable(IEqualityComparer equalityComparer) { _map = By(equalityComparer); }
+        public Hashtable(int capacity, IEqualityComparer equalityComparer) { _map = By(equalityComparer); }
+        public Hashtable(IDictionary d, IEqualityComparer equalityComparer) { _map = By(equalityComparer); foreach (DictionaryEntry e in d) _map[e.Key] = e.Value; }
+        public Hashtable(IDictionary d) : this() { foreach (DictionaryEntry e in d) _map[e.Key] = e.Value; }
 
         public object this[object key]
         {
@@ -754,6 +768,43 @@ namespace System.Buffers.Binary
         public static int ReverseEndianness(int v) => (int)ReverseEndianness((uint)v);
         public static uint ReverseEndianness(uint v) => (v >> 24) | ((v >> 8) & 0xFF00) | ((v << 8) & 0xFF0000) | (v << 24);
         public static ulong ReverseEndianness(ulong v) => ((ulong)ReverseEndianness((uint)v) << 32) | ReverseEndianness((uint)(v >> 32));
+    }
+}
+
+namespace System
+{
+    public interface IProgress<in T>
+    {
+        void Report(T value);
+    }
+
+    /// <summary>Reports on the context it was made on, or on the thread pool.</summary>
+    public class Progress<T> : IProgress<T>
+    {
+        readonly Threading.SynchronizationContext _context = Threading.SynchronizationContext.Current ?? new Threading.SynchronizationContext();
+        readonly Action<T> _handler;
+
+        public Progress() { }
+        public Progress(Action<T> handler)
+        {
+            if (handler == null) throw new ArgumentNullException(nameof(handler));
+            _handler = handler;
+        }
+
+        public event EventHandler<T> ProgressChanged;
+
+        protected virtual void OnReport(T value)
+        {
+            if (_handler == null && ProgressChanged == null) return;
+            _context.Post(v =>
+            {
+                T given = (T)v;
+                _handler?.Invoke(given);
+                ProgressChanged?.Invoke(this, given);
+            }, value);
+        }
+
+        void IProgress<T>.Report(T value) => OnReport(value);
     }
 }
 
@@ -1340,6 +1391,8 @@ namespace System.Diagnostics
         public Activity AddTag(string key, object value) => this;
         public Activity SetTag(string key, object value) => this;
         public static Activity Current { get; set; }
+        public ActivityTraceId TraceId { get; } = ActivityTraceId.CreateRandom();
+        public ActivitySpanId SpanId { get; } = ActivitySpanId.CreateRandom();
         public void Dispose() { }
     }
 }
@@ -1394,138 +1447,6 @@ namespace System.Threading.Tasks
     {
         public static Task Unwrap(this Task<Task> task) => task.ContinueWith(t => t.Result).Result;
         public static Task<TResult> Unwrap<TResult>(this Task<Task<TResult>> task) => task.Result;
-    }
-}
-
-namespace System.IO
-{
-    public class InvalidDataException : SystemException
-    {
-        public InvalidDataException() : base("Found invalid data while decoding.") { }
-        public InvalidDataException(string message) : base(message) { }
-        public InvalidDataException(string message, Exception inner) : base(message, inner) { }
-    }
-
-    public abstract class FileSystemInfo
-    {
-        protected string FullPath;
-        protected string OriginalPath;
-
-        protected FileSystemInfo() { }
-        public virtual string FullName => FullPath;
-        public virtual string Name => Path.GetFileName(FullPath.TrimEnd('/', '\\'));
-        public string Extension => Path.GetExtension(FullPath);
-        public abstract bool Exists { get; }
-        public abstract void Delete();
-        public DateTime CreationTime => LastWriteTime;
-        public DateTime CreationTimeUtc => LastWriteTimeUtc;
-        public DateTime LastWriteTime => File.Exists(FullPath) ? File.GetLastWriteTime(FullPath) : DateTime.MinValue;
-        public DateTime LastWriteTimeUtc => LastWriteTime.ToUniversalTime();
-        public DateTime LastAccessTime => LastWriteTime;
-        public DateTime LastAccessTimeUtc => LastWriteTimeUtc;
-        public FileAttributes Attributes => this is DirectoryInfo ? FileAttributes.Directory : FileAttributes.Normal;
-        public void Refresh() { }
-        public override string ToString() => OriginalPath ?? FullPath;
-    }
-
-    public sealed class FileInfo : FileSystemInfo
-    {
-        public FileInfo(string fileName)
-        {
-            if (fileName == null) throw new ArgumentNullException(nameof(fileName));
-            OriginalPath = fileName;
-            FullPath = Path.GetFullPath(fileName);
-        }
-
-        public override bool Exists => File.Exists(FullPath);
-        public long Length => Exists ? File.ReadAllBytes(FullPath).LongLength : throw new FileNotFoundException("Could not find file '" + FullPath + "'.");
-        public string DirectoryName => Path.GetDirectoryName(FullPath);
-        public DirectoryInfo Directory => new DirectoryInfo(DirectoryName);
-        public bool IsReadOnly { get => false; set { } }
-        public override void Delete() { if (Exists) File.Delete(FullPath); }
-        public FileStream Create() => File.Create(FullPath);
-        public FileStream OpenRead() => File.OpenRead(FullPath);
-        public FileStream OpenWrite() => File.OpenWrite(FullPath);
-        public StreamReader OpenText() => new StreamReader(FullPath);
-        public StreamWriter CreateText() => new StreamWriter(FullPath);
-        public StreamWriter AppendText() => new StreamWriter(FullPath, true);
-        public FileInfo CopyTo(string destFileName) { File.Copy(FullPath, destFileName); return new FileInfo(destFileName); }
-        public FileInfo CopyTo(string destFileName, bool overwrite) { File.Copy(FullPath, destFileName, overwrite); return new FileInfo(destFileName); }
-
-        public void MoveTo(string destFileName)
-        {
-            File.Move(FullPath, destFileName);
-            OriginalPath = destFileName;
-            FullPath = Path.GetFullPath(destFileName);
-        }
-
-        public void MoveTo(string destFileName, bool overwrite)
-        {
-            if (overwrite && File.Exists(destFileName)) File.Delete(destFileName);
-            MoveTo(destFileName);
-        }
-    }
-
-    public sealed class DirectoryInfo : FileSystemInfo
-    {
-        public DirectoryInfo(string path)
-        {
-            if (path == null) throw new ArgumentNullException(nameof(path));
-            OriginalPath = path;
-            FullPath = Path.GetFullPath(path);
-        }
-
-        public override bool Exists => Directory.Exists(FullPath);
-
-        public DirectoryInfo Parent
-        {
-            get
-            {
-                string p = Path.GetDirectoryName(FullPath.TrimEnd('/', '\\'));
-                return string.IsNullOrEmpty(p) ? null : new DirectoryInfo(p);
-            }
-        }
-
-        public DirectoryInfo Root => new DirectoryInfo(Path.GetPathRoot(FullPath) ?? "/");
-        public void Create() => Directory.CreateDirectory(FullPath);
-        public DirectoryInfo CreateSubdirectory(string path)
-        {
-            string p = Path.Combine(FullPath, path);
-            Directory.CreateDirectory(p);
-            return new DirectoryInfo(p);
-        }
-        public override void Delete() => Directory.Delete(FullPath);
-        public void Delete(bool recursive) => Directory.Delete(FullPath, recursive);
-
-        public void MoveTo(string destDirName)
-        {
-            Directory.Move(FullPath, destDirName);
-            OriginalPath = destDirName;
-            FullPath = Path.GetFullPath(destDirName);
-        }
-
-        public FileInfo[] GetFiles() => GetFiles("*");
-        public FileInfo[] GetFiles(string searchPattern)
-        {
-            var list = new List<FileInfo>();
-            foreach (string f in Directory.GetFiles(FullPath, searchPattern)) list.Add(new FileInfo(f));
-            return list.ToArray();
-        }
-
-        public DirectoryInfo[] GetDirectories() => GetDirectories("*");
-        public DirectoryInfo[] GetDirectories(string searchPattern)
-        {
-            var list = new List<DirectoryInfo>();
-            foreach (string d in Directory.GetDirectories(FullPath, searchPattern)) list.Add(new DirectoryInfo(d));
-            return list.ToArray();
-        }
-
-        public IEnumerable<FileInfo> EnumerateFiles() => GetFiles();
-        public IEnumerable<FileInfo> EnumerateFiles(string searchPattern) => GetFiles(searchPattern);
-        public IEnumerable<FileInfo> EnumerateFiles(string searchPattern, SearchOption searchOption) => GetFiles(searchPattern);
-        public IEnumerable<DirectoryInfo> EnumerateDirectories() => GetDirectories();
-        public IEnumerable<DirectoryInfo> EnumerateDirectories(string searchPattern) => GetDirectories(searchPattern);
-        public IEnumerable<DirectoryInfo> EnumerateDirectories(string searchPattern, SearchOption searchOption) => GetDirectories(searchPattern);
     }
 }
 

@@ -421,7 +421,7 @@ impl AllocSink {
 
     fn make_object(&mut self, class: usize) -> Option<i64> {
         let class = self.classes().get(class)?;
-        let object = ClrObject { type_id: class.type_id, fields: class.defaults.clone(), monitor: None };
+        let object = ClrObject { type_id: class.type_id, fields: class.defaults.clone(), shown: rustclr_core::types::TypeId::INVALID, monitor: None };
         let handle = self.heap().try_alloc(object)?;
         self.note_pressure();
         Some(handle.to_bits() as i64)

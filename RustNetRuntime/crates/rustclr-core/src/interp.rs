@@ -653,6 +653,13 @@ pub struct Interpreter {
     /// instruction runs and every thread holds its own copy of it; this is
     /// per-interpreter state and belongs with the other per-interpreter caches.
     trivial_ctors: crate::rowmap::RowMap<bool>,
+    /// What a constructor reference of a framework generic makes, by assembly
+    /// and row, where every frame means the same by it.
+    made_constructions: HashMap<(u32, u32), TypeId>,
+    /// The same for the types casts name, and whether an object told to be
+    /// the first type is the second.
+    tested_constructions: HashMap<(u32, u32), TypeId>,
+    told_answers: HashMap<(TypeId, TypeId), bool>,
     /// Overrides of virtual generic methods, instantiated per call-site
     /// type arguments. See `resolve_virtual_target`.
     ///
@@ -672,14 +679,16 @@ pub struct Interpreter {
     next_frame_id: u32,
     /// `ldstr` results, keyed by assembly index and `#US` offset.
     literal_cache: HashMap<(u32, u32), Handle>,
-    /// Interned strings, which are also GC roots.
-    interned: HashMap<String, Handle>,
     /// One `System.Type` instance per runtime type, so `typeof(T) == typeof(T)`
     /// compares equal by reference the way .NET guarantees. Also GC roots.
     type_objects: HashMap<TypeId, Handle>,
     exit_requested: Option<i32>,
     /// The monitors of this runtime — what `lock (x)` takes.
     monitors: crate::monitor::Monitors,
+    /// Class constructors and identities, of all threads.
+    process: crate::process::Process,
+    /// The class constructors this thread is running.
+    constructing: Vec<TypeId>,
     /// The threads that run `Task.Run` and `Parallel.*`, started on first use.
     ///
     /// Lazily, because building it copies the loader once per core, and a
@@ -712,6 +721,12 @@ pub struct Interpreter {
     /// `new Span<int>(ptr, 4)` spells `int` out in its `TypeSpec`. Set for the
     /// duration of one native call, like `current_native`.
     current_native_type_args: Vec<TypeId>,
+    /// The type arguments of the running native's method where the frame that
+    /// calls it knows more than the instantiation does. See
+    /// [`Self::method_arguments`].
+    native_method_args: Option<Vec<TypeId>>,
+    /// The same for the generic framework method resolved last.
+    open_method_args: Option<(MethodId, Vec<TypeId>)>,
     /// Staged by the call site, taken by the next non-IL call.
     pending_type_args: Vec<TypeId>,
     /// Spent type-argument lists, reused by the next call site that names
@@ -783,6 +798,9 @@ impl Interpreter {
             frame_floor: 0,
             code_cache: Vec::new(),
             trivial_ctors: crate::rowmap::RowMap::new(),
+            made_constructions: HashMap::new(),
+            tested_constructions: HashMap::new(),
+            told_answers: HashMap::new(),
 
             dispatch_cache: HashMap::new(),
             overload_candidates: HashMap::new(),
@@ -812,11 +830,12 @@ impl Interpreter {
             frames: Vec::new(),
             next_frame_id: 1,
             literal_cache: HashMap::new(),
-            interned: HashMap::new(),
             type_objects: HashMap::new(),
             exit_requested: None,
             current_native: None,
             monitors: crate::monitor::Monitors::default(),
+            process: Default::default(),
+            constructing: Vec::new(),
             #[cfg(feature = "threads")]
             pool: None,
             #[cfg(feature = "threads")]
@@ -831,6 +850,8 @@ impl Interpreter {
             next_thread_id: 0,
             loaded_size: 0,
             current_native_type_args: Vec::new(),
+            native_method_args: None,
+            open_method_args: None,
             pending_type_args: Vec::new(),
             type_args_pool: Vec::new(),
             site_cache: Vec::new(),
@@ -914,6 +935,17 @@ impl Interpreter {
         self.current_native
     }
 
+    /// What the running native's method was instantiated with, constructions
+    /// of framework generics included: the `List<int>` of `new T()`, where
+    /// `generic_args` says `List<>`.
+    pub fn method_arguments(&self) -> &[TypeId] {
+        let Some(method) = self.current_native else { return &[] };
+        self.native_method_args
+            .as_ref()
+            .or_else(|| self.loader.native_arguments.get(&method))
+            .unwrap_or(&self.loader.registry.method(method).generic_args)
+    }
+
     /// Type arguments the call site named, for a native on a framework generic.
     ///
     /// Empty when the call site named none — an ordinary method, or a
@@ -974,14 +1006,27 @@ impl Interpreter {
 
     /// Interns a string, returning the shared instance.
     pub fn intern(&mut self, s: &str) -> Handle {
-        if let Some(h) = self.interned.get(s) {
-            if self.heap.is_valid(*h) {
-                return *h;
+        self.intern_string(ClrString::from_str(s))
+    }
+
+    /// [`Self::intern`] for text that need not be valid UTF-16.
+    pub fn intern_string(&mut self, s: ClrString) -> Handle {
+        match self.interned(&s) {
+            Some(h) => h,
+            None => {
+                let made = self.alloc_clr_string(s.clone());
+                self.shared_string(&s, Some(made)).unwrap_or(made)
             }
         }
-        let h = self.alloc_string(s);
-        self.interned.insert(s.to_string(), h);
-        h
+    }
+
+    /// The interned string with this text, if there is one.
+    pub fn interned(&self, s: &ClrString) -> Option<Handle> {
+        self.shared_string(s, None)
+    }
+
+    fn shared_string(&self, s: &ClrString, or: Option<Handle>) -> Option<Handle> {
+        self.process.string(&s.units, |h| self.heap.with::<ClrString, _>(h, |other| other.units == s.units).unwrap_or(false), || or)
     }
 
     /// Allocates an instance of a reference type with fields at their defaults.
@@ -989,7 +1034,7 @@ impl Interpreter {
         // Every instance of a type starts the same way, so the starting values
         // are worked out once and copied thereafter.
         let fields = self.field_defaults(type_id).to_vec();
-        let obj = ClrObject { type_id, fields, monitor: None };
+        let obj = ClrObject { type_id, fields, shown: TypeId::INVALID, monitor: None };
         self.stats.allocations += 1;
         self.attribute(type_id, obj.size_hint());
         self.heap.alloc(obj)
@@ -1242,7 +1287,7 @@ impl Interpreter {
 
     pub fn box_value(&mut self, type_id: TypeId, value: Value) -> Handle {
         self.stats.allocations += 1;
-        let boxed = ClrBox { type_id, value };
+        let boxed = ClrBox { type_id, shown: TypeId::INVALID, value };
         self.attribute(type_id, boxed.size_hint());
         self.heap.alloc(boxed)
     }
@@ -1290,6 +1335,78 @@ impl Interpreter {
         .flatten()
     }
 
+    /// [`Self::type_of`] as the program sees it: a list is a `List<int>`
+    /// when it was made as one.
+    pub fn exact_type_of(&mut self, handle: Handle) -> Option<TypeId> {
+        let own = self.type_of(handle)?;
+        let Some(told) = self.told_type_of(handle) else { return Some(own) };
+        let registry = &self.loader.registry;
+        let made = registry.ty(told);
+        if made.generic_definition == Some(own) {
+            return Some(told);
+        }
+        if !registry.framework_generic(own) || registry.ty(own).generic_param_count as usize != made.generic_args.len() {
+            return Some(own);
+        }
+        let of = made.generic_args.clone();
+        Some(self.loader.construct_generic(own, &of))
+    }
+
+    /// The `n`th type argument of an object of a framework generic, if it knows.
+    pub fn told_argument(&self, handle: Handle, n: usize) -> Option<TypeId> {
+        self.loader.registry.ty(self.told_type_of(handle)?).generic_args.get(n).copied()
+    }
+
+    /// Lets `to`, made from `from`, know the same type arguments.
+    pub fn tell(&mut self, from: Handle, to: Handle) {
+        if let Some(told) = self.told_type_of(from) {
+            self.show_as(to, told);
+        }
+    }
+
+    /// The construction an object of a framework generic was made as, if it knows.
+    pub fn told_type_of(&self, handle: Handle) -> Option<TypeId> {
+        let object = self.heap.with::<ClrObject, _>(handle, |o| o.shown);
+        let shown = object
+            .or_else(|| self.heap.with::<ClrBox, _>(handle, |b| b.shown))
+            .or_else(|| self.heap.with::<ClrDelegate, _>(handle, |d| d.shown));
+        shown.filter(|t| t.is_valid())
+    }
+
+    /// Notes which construction an object of a framework generic class is.
+    pub fn show_as(&mut self, handle: Handle, construction: TypeId) {
+        if self.heap.with_mut::<ClrObject, _>(handle, |o| o.shown = construction).is_none()
+            && self.heap.with_mut::<ClrBox, _>(handle, |b| b.shown = construction).is_none()
+        {
+            self.heap.with_mut::<ClrDelegate, _>(handle, |d| d.shown = construction);
+        }
+    }
+
+    /// [`Self::show_as`] for what a native returned, by what its signature says:
+    /// `ToList<T>()` a `List<T>`, and `Select` some sequence of its result.
+    fn show_result(&mut self, method: MethodId, args: &[Value], result: Handle) {
+        let info = self.loader.registry.method(method);
+        if !matches!(info.signature.return_type.unwrap_modifiers(), rustclr_metadata::TypeSig::GenericInst { .. }) {
+            return;
+        }
+        let unnamed = self.heap.with::<ClrObject, _>(result, |o| (!o.shown.is_valid()).then_some(o.type_id)).flatten();
+        let Some(made) = unnamed.filter(|t| self.loader.registry.framework_generic(*t)) else { return };
+        let (sig, assembly, has_this, of) = (info.signature.return_type.clone(), info.assembly, info.signature.has_this, self.method_arguments().to_vec());
+        let receiver = args.first().filter(|_| has_this).and_then(|v| v.as_handle()).filter(|h| !h.is_null());
+        let class = receiver.and_then(|h| self.told_type_of(h)).map(|t| self.loader.registry.ty(t).generic_args.clone()).unwrap_or_default();
+        let Some(said) = self.loader.reflect_type_sig_with(assembly, &sig, &class, &of) else { return };
+        let ty = self.loader.registry.ty(said);
+        let shown = if ty.generic_definition == Some(made) {
+            said
+        } else if ty.kind == TypeKind::Interface && ty.generic_args.len() == 1 && self.loader.registry.ty(made).generic_param_count == 1 {
+            let args = ty.generic_args.clone();
+            self.loader.construct_generic(made, &args)
+        } else {
+            return;
+        };
+        self.show_as(result, shown);
+    }
+
     /// The `System.Type` instance describing `type_id`, allocated once.
     ///
     /// Reflection identity matters: `typeof(int) == typeof(int)` is reference
@@ -1312,6 +1429,7 @@ impl Interpreter {
                 o.fields[0] = Value::I32(type_id.0 as i32);
             }
         });
+        let handle = self.process.keep_type_object(type_id, handle);
         self.type_objects.insert(type_id, handle);
         handle
     }
@@ -1384,9 +1502,9 @@ impl Interpreter {
         }
         out.extend(self.struct_cells.iter().copied());
         self.loader.static_roots(&mut out);
-        out.extend(self.interned.values().copied());
-        out.extend(self.literal_cache.values().copied());
-        out.extend(self.type_objects.values().copied());
+        // With what `literal_cache` and `type_objects` name, which are this
+        // thread's view of the same objects.
+        self.process.roots(&mut out);
         out
     }
 
@@ -1458,12 +1576,17 @@ impl Interpreter {
 
         // One set of monitors, or `lock` would exclude nothing.
         worker.monitors = self.monitors.clone();
+        worker.process = self.process.clone();
         // The pool is shared so a worker can queue work and help drain it, but
         // it is *not* started by this: a pool building its own workers would
         // recurse forever.
         worker.pool = self.pool.clone();
         worker.loader = self.loader.clone();
         worker.loader.share_statics_with(&self.loader);
+        // Only for this thread may a class be used while its constructor runs.
+        for ty in &self.constructing {
+            worker.loader.registry.ty_mut(*ty).cctor_state = CctorState::NotRun;
+        }
         // The bindings are the same program's, and a native the parent
         // registered has to be reachable from the worker or the two would run
         // different code.
@@ -1476,7 +1599,6 @@ impl Interpreter {
         // `typeof(T) == typeof(T)` and `ReferenceEquals` on an interned string
         // must hold across threads, so the caches come across rather than being
         // rebuilt into different objects.
-        worker.interned = self.interned.clone();
         worker.literal_cache = self.literal_cache.clone();
         worker.type_objects = self.type_objects.clone();
         worker.loaded_size = self.loader.registry.method_count() - self.loader.logged_method_count();
@@ -1740,9 +1862,9 @@ impl Interpreter {
         self.monitors.pulse(object);
     }
 
-    /// Releases one level of the monitor on `object`.
-    pub fn monitor_exit(&mut self, object: Handle) {
-        self.monitors.exit(object);
+    /// Releases one level of the monitor on `object`, if this thread holds it.
+    pub fn monitor_exit(&mut self, object: Handle) -> bool {
+        self.monitors.exit(object)
     }
 
     /// Whether this thread holds the monitor on `object`.
@@ -2633,6 +2755,8 @@ impl Interpreter {
                         let previous_args = core::mem::take(&mut self.pending_type_args);
                         let previous_args =
                             core::mem::replace(&mut self.current_native_type_args, previous_args);
+                        let exact = self.open_method_args.take().filter(|(m, _)| *m == method).map(|(_, exact)| exact);
+                        let previous_exact = core::mem::replace(&mut self.native_method_args, exact);
                         let mark = self.native_roots.len();
                         self.native_roots.extend(args.iter().cloned());
                         self.native_depth += 1;
@@ -2642,6 +2766,10 @@ impl Interpreter {
                         if timed {
                             self.profile_native_end(method, started);
                         }
+                        if let Ok(Some(Value::Obj(h))) = &result {
+                            self.show_result(method, args, *h);
+                        }
+                        self.native_method_args = previous_exact;
                         self.native_depth -= 1;
                         // A void method has nothing to push. A native that
                         // answers one anyway leaves a value on the caller's
@@ -2772,36 +2900,77 @@ impl Interpreter {
         if ty.generic_param_count > 0 && ty.generic_args.is_empty() {
             return Ok(());
         }
-        match ty.cctor_state {
-            CctorState::Done | CctorState::Running => return Ok(()),
-            CctorState::Failed => {
-                return Err(ExecutionError::exception(
-                    ClrExceptionKind::TypeLoad,
-                    format!("The type initializer for '{}' threw an exception.", ty.full_name()),
-                ))
-            }
-            CctorState::NotRun => {}
+        if matches!(ty.cctor_state, CctorState::Done | CctorState::Running) {
+            return Ok(());
         }
+        let Some(cctor) = ty.cctor else {
+            self.loader.registry.ty_mut(type_id).cctor_state = CctorState::Done;
+            return Ok(());
+        };
 
-        let cctor = ty.cctor;
-        self.loader.registry.ty_mut(type_id).cctor_state = CctorState::Running;
-
-        if let Some(cctor) = cctor {
-            // A generic type's static constructor runs once per construction
-            // and has no receiver, so the frame is told which construction it
-            // is initialising -- otherwise `static int N = typeof(T).Name.Length`
-            // has nothing to read `T` from.
-            let construction = (!self.loader.registry.ty(type_id).generic_args.is_empty()).then_some(type_id);
-            match self.invoke_in_construction(cctor, Vec::new(), construction) {
-                Ok(_) => {}
-                Err(e) => {
-                    self.loader.registry.ty_mut(type_id).cctor_state = CctorState::Failed;
-                    return Err(e);
+        use crate::process::Turn;
+        let lock = crate::process::lock_of(type_id);
+        loop {
+            let state = match self.process.construct(type_id) {
+                Turn::Run => break,
+                Turn::Ready => CctorState::Done,
+                Turn::AsItIs => CctorState::Running,
+                Turn::Wait => {
+                    // Whoever runs it holds this until it has.
+                    self.monitor_enter(lock);
+                    self.monitor_exit(lock);
+                    self.process.waited();
+                    continue;
                 }
-            }
+                Turn::Failed(with) => {
+                    self.loader.registry.ty_mut(type_id).cctor_state = CctorState::Failed;
+                    return Err(match with.is_null() {
+                        true => self.failed_initialiser(type_id),
+                        false => self.exception_from_handle(with),
+                    });
+                }
+            };
+            self.loader.registry.ty_mut(type_id).cctor_state = state;
+            return Ok(());
         }
-        self.loader.registry.ty_mut(type_id).cctor_state = CctorState::Done;
-        Ok(())
+
+        self.monitor_enter(lock);
+        self.loader.registry.ty_mut(type_id).cctor_state = CctorState::Running;
+        self.constructing.push(type_id);
+        // A generic type's static constructor runs once per construction
+        // and has no receiver, so the frame is told which construction it
+        // is initialising -- otherwise `static int N = typeof(T).Name.Length`
+        // has nothing to read `T` from.
+        let construction = (!self.loader.registry.ty(type_id).generic_args.is_empty()).then_some(type_id);
+        let outcome = self.invoke_in_construction(cctor, Vec::new(), construction).map(|_| ());
+        self.constructing.retain(|t| *t != type_id);
+        let (state, failed, outcome) = match outcome {
+            Ok(()) => (CctorState::Done, None, Ok(())),
+            Err(mut error) => {
+                let inner = self.materialise_exception(&mut error);
+                if !inner.is_null() {
+                    error = self.failed_initialiser(type_id);
+                    let outer = self.materialise_exception(&mut error);
+                    self.heap.with_mut::<ClrException, _>(outer, |e| e.inner = inner);
+                }
+                let with = match &error {
+                    ExecutionError::Exception { object, .. } => *object,
+                    _ => Handle::NULL,
+                };
+                (CctorState::Failed, Some(with), Err(error))
+            }
+        };
+        self.process.constructed(type_id, failed);
+        self.loader.registry.ty_mut(type_id).cctor_state = state;
+        self.monitor_exit(lock);
+        outcome
+    }
+
+    fn failed_initialiser(&self, type_id: TypeId) -> ExecutionError {
+        ExecutionError::exception(
+            ClrExceptionKind::Managed("System.TypeInitializationException".into()),
+            format!("The type initializer for '{}' threw an exception.", self.loader.registry.ty(type_id).full_name()),
+        )
     }
 
     // -- the loop ------------------------------------------------------------

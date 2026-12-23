@@ -378,8 +378,7 @@ types, `IsAssignableFrom`, member enumeration, `MethodInfo.Invoke`, `FieldInfo`
 get and set, and `Activator.CreateInstance`. Type objects are interned one per
 runtime type, so `typeof(int) == typeof(int)` is reference equality. Custom
 attributes are decoded too — constructor arguments, named fields and named
-properties. `typeof(T)` on an *erased* generic parameter throws rather than
-answering `System.Object`.
+properties.
 
 **Methods are compiled to machine code, whatever is in them.** `rustclr-jit` is
 one code generator for x86-64, AArch64 and RISC-V. Integers, `float` and
@@ -429,25 +428,16 @@ real threading with `lock` and `Interlocked`, primary
 constructors, collection expressions over arrays, extension members, P/Invoke,
 pattern matching, records, LINQ, source generators and interceptors.
 
-The remaining gaps are `Span<T>` and struct marshalling, which need generic type
-arguments the runtime has erased; TPL and `await using`, which are simply
-unimplemented; and unsafe pointers, which structural managed references cannot
-express. Union types and closed hierarchies are not in .NET 10 at all — the
-compiler parses them but the BCL types they need do not exist yet.
+Union types and closed hierarchies are not in .NET 10 at all — the compiler
+parses them but the BCL types they need do not exist yet.
 
 The full matrix, with why each row lands where it does:
 [docs/advanced-features.md](docs/advanced-features.md).
 
 
-**Does not work yet.** Framework generics stay erased by choice: `List<int>`
-and `List<string>` are one runtime type, because every native binding is keyed
-by its declaring type's name, and giving `List<int>` a name of its own would put
-``List`1::Add`` out of reach. User generics are not erased — `Cell<int>` and
-`Cell<string>` are two types with their own static slots. A call site naming the
-*open* definition still refuses: nothing there knows the argument, so the
-runtime says so rather than guessing.
-
-
+**Does not work yet.** LINQ is eager: `Where` over a sequence without an end
+does not return. The other differences, each measured on both runtimes, are in
+[docs/limitations.md](docs/limitations.md).
 
 The AArch64 and RISC-V code runs under QEMU (Buitenzorg) and in the tests' emulator;
 no physical board has run it yet.

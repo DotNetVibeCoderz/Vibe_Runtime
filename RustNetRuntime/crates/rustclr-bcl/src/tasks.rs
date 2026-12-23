@@ -272,9 +272,9 @@ fn run_each_in_parallel(interp: &mut Interpreter, actions: Vec<Value>) -> ExecRe
 /// It can be an array, or a `ReadOnlySpan<Task>` — .NET 10 lowers
 /// `Task.WaitAll(a, b)` through an inline array and a span, so reading only
 /// arrays here made `WaitAll` silently wait for nothing.
-fn awaited_tasks(interp: &mut Interpreter, source: &Value) -> Vec<Value> {
+fn awaited_tasks(interp: &mut Interpreter, source: &Value) -> ExecResult<Vec<Value>> {
     if let Some(values) = crate::spans::values(interp, source) {
-        return values;
+        return Ok(values);
     }
     crate::collections::sequence_values(interp, source)
 }
@@ -311,7 +311,7 @@ fn register_parallel(interp: &mut Interpreter) {
     // `Parallel.ForEach(source, body)`.
     interp.register_native(key(parallel, "ForEach/2"), |i, a| {
         let source = arg(i, a, 0)?;
-        let items = crate::collections::sequence_values(i, &source);
+        let items = crate::collections::sequence_values(i, &source)?;
         let body = arg(i, a, 1)?;
         let work: Vec<Vec<Value>> = items.into_iter().map(|v| alloc::vec![v]).collect();
         run_in_parallel(i, &body, work)?;
@@ -322,7 +322,7 @@ fn register_parallel(interp: &mut Interpreter) {
     // each chunk carries its own rather than sharing one.
     interp.register_native(key(parallel, "Invoke/1"), |i, a| {
         let source = arg(i, a, 0)?;
-        let actions = crate::collections::sequence_values(i, &source);
+        let actions = crate::collections::sequence_values(i, &source)?;
         run_each_in_parallel(i, actions)?;
         Ok(None)
     });
@@ -334,7 +334,7 @@ fn register_parallel(interp: &mut Interpreter) {
     for member in ["WaitAll/1", "WaitAll/2"] {
         interp.register_native(key(task, member), |i, a| {
             let source = arg(i, a, 0)?;
-            for value in awaited_tasks(i, &source) {
+            for value in awaited_tasks(i, &source)? {
                 if let Some(h) = value.as_handle().filter(|h| !h.is_null()) {
                     settle(i, h)?;
                 }
@@ -348,7 +348,7 @@ fn register_parallel(interp: &mut Interpreter) {
     // inspects the tasks and takes longer for one that does not.
     interp.register_native(key(task, "WaitAny/1"), |i, a| {
         let source = arg(i, a, 0)?;
-        for value in awaited_tasks(i, &source) {
+        for value in awaited_tasks(i, &source)? {
             if let Some(h) = value.as_handle().filter(|h| !h.is_null()) {
                 settle(i, h)?;
             }
@@ -527,7 +527,7 @@ fn resume_elsewhere(interp: &mut Interpreter, task: Handle, waiting: Vec<Value>)
 }
 
 /// An exception object of a framework type, built without throwing it.
-fn new_exception(interp: &mut Interpreter, type_name: &str, message: &str, inner: Handle) -> Handle {
+pub(crate) fn new_exception(interp: &mut Interpreter, type_name: &str, message: &str, inner: Handle) -> Handle {
     let mut error = ExecutionError::exception(ClrExceptionKind::Managed(type_name.into()), message);
     let handle = interp.materialise_exception(&mut error);
     if !inner.is_null() {
@@ -968,7 +968,7 @@ fn register_task(interp: &mut Interpreter) {
 
     interp.register_native(key(&format!("{TASKS}.Task"), "WhenAll/1"), |i, a| {
         let source = arg(i, a, 0)?;
-        let tasks = sequence_values(i, &source);
+        let tasks = sequence_values(i, &source)?;
         let mut results = Vec::with_capacity(tasks.len());
         for t in tasks {
             if let Some(h) = t.as_handle().filter(|h| !h.is_null()) {
@@ -1003,7 +1003,7 @@ fn register_task(interp: &mut Interpreter) {
                 match value.as_handle().filter(|h| !h.is_null()) {
                     Some(h) if is_task(i, h) => tasks.push(Value::Obj(h)),
                     // An array, a list or a span of tasks.
-                    _ => tasks.extend(awaited_tasks(i, &value)),
+                    _ => tasks.extend(awaited_tasks(i, &value)?),
                 }
             }
             if tasks.is_empty() {
@@ -1034,6 +1034,7 @@ fn register_task(interp: &mut Interpreter) {
     }
     for member in [
         "Delay(System.TimeSpan)",
+        "Delay/1",
         "Delay(int,System.Threading.CancellationToken)",
         "Delay(System.TimeSpan,System.Threading.CancellationToken)",
         // A value type from another assembly renders as a token in a typed
@@ -1169,6 +1170,12 @@ pub(crate) fn queue_rooted(
 #[cfg(feature = "threads")]
 fn run_delegate(interp: &mut Interpreter, args: &[Value]) -> ExecResult<Option<Value>> {
     let body = args.first().cloned().unwrap_or(Value::Null);
+    start(interp, body, None, true)
+}
+
+/// Queues `body`, called with `state` when there is one.
+#[cfg(feature = "threads")]
+pub(crate) fn start(interp: &mut Interpreter, body: Value, state: Option<Value>, unwrap: bool) -> ExecResult<Option<Value>> {
     let task = new_task(interp, true);
 
     // Queued on the pool rather than given a thread of its own. A thousand
@@ -1177,11 +1184,15 @@ fn run_delegate(interp: &mut Interpreter, args: &[Value]) -> ExecResult<Option<V
     // The task and the delegate are pinned while queued: the closure is the
     // only thing holding the delegate, and nothing a collection can see.
     let mut held = alloc::vec![task];
-    if let Some(h) = body.as_handle().filter(|h| !h.is_null()) {
-        held.push(h);
+    for v in [Some(&body), state.as_ref()].into_iter().flatten() {
+        if let Some(h) = v.as_handle().filter(|h| !h.is_null()) {
+            held.push(h);
+        }
     }
+    let given: Vec<Value> = state.into_iter().collect();
     queue_rooted(interp, core::time::Duration::ZERO, &held, move |worker| {
-        let outcome = match invoke_delegate(worker, &body, &[]) {
+        let outcome = match invoke_delegate(worker, &body, &given) {
+            Ok(value) if !unwrap => complete(worker, task, value),
             Ok(value) => {
                 // `Task.Run(async () => …)` hands back a task, and .NET's
                 // overload unwraps it: the caller gets `Task<int>`, not
@@ -1210,7 +1221,13 @@ fn run_delegate(interp: &mut Interpreter, args: &[Value]) -> ExecResult<Option<V
 #[cfg(not(feature = "threads"))]
 fn run_delegate(interp: &mut Interpreter, args: &[Value]) -> ExecResult<Option<Value>> {
     let body = args.first().cloned().unwrap_or(Value::Null);
-    match invoke_delegate(interp, &body, &[]) {
+    start(interp, body, None, true)
+}
+
+#[cfg(not(feature = "threads"))]
+pub(crate) fn start(interp: &mut Interpreter, body: Value, state: Option<Value>, _unwrap: bool) -> ExecResult<Option<Value>> {
+    let given: Vec<Value> = state.into_iter().collect();
+    match invoke_delegate(interp, &body, &given) {
         Ok(value) => Ok(Some(Value::Obj(completed_task(interp, value)))),
         Err(e) => {
             let task = new_task(interp, true);
@@ -1413,7 +1430,7 @@ fn exception_value(interp: &Interpreter, error: &ExecutionError) -> Value {
     }
 }
 
-fn invoke_delegate(
+pub(crate) fn invoke_delegate(
     interp: &mut Interpreter,
     delegate: &Value,
     args: &[Value],

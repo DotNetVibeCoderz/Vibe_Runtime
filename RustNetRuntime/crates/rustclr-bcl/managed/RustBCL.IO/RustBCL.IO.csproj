@@ -28,6 +28,7 @@
     <NoWarn>$(NoWarn);CS0436;CS1591</NoWarn>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
     <Deterministic>true</Deterministic>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 
 </Project>

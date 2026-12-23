@@ -299,13 +299,25 @@ pub(crate) fn invoke(i: &mut Interpreter, delegate: &Value, args: Vec<Value>) ->
     };
     let mut result = None;
     for t in targets {
+        let is_static = i.loader.registry.method(t.method).is_static();
         let mut call = Vec::with_capacity(args.len() + 1);
-        if !t.receiver.is_null() && !i.loader.registry.method(t.method).is_static() {
+        let mut method = t.method;
+        if !t.receiver.is_null() {
             call.push(Value::Obj(t.receiver));
         }
         call.extend(args.iter().cloned());
-        let call = crate::reflection::as_arguments(i, t.method, call);
-        result = i.invoke(t.method, call)?;
+        // A static method's bound first argument is its first parameter; what
+        // an instance method runs on is none of them.
+        if is_static {
+            call = crate::reflection::as_arguments(i, method, call);
+        } else if !call.is_empty() {
+            let rest = call.split_off(1);
+            call.extend(crate::reflection::as_arguments(i, method, rest));
+            if let Some(h) = call[0].as_handle().filter(|h| !h.is_null()) {
+                method = i.resolve_virtual_target(h, method)?;
+            }
+        }
+        result = i.invoke(method, call)?;
     }
     Ok(result)
 }
@@ -331,11 +343,20 @@ fn register_delegates(interp: &mut Interpreter) {
         });
         interp.register_native(k(format!("{ty}::DynamicInvoke(object[])")), |i, a| {
             let this = arg(i, a, 0)?;
-            let args = match arg(i, a, 1)?.as_handle().filter(|h| !h.is_null()) {
-                Some(h) => array_values(i, h),
-                None => Vec::new(),
-            };
-            let result = invoke(i, &this, args)?;
+            let given = arg(i, a, 1)?.as_handle().filter(|h| !h.is_null());
+            let args = given.map(|h| array_values(i, h)).unwrap_or_default();
+            let Some((_, targets)) = crate::extras::delegate_targets(i, &this) else { return Err(ExecutionError::null_reference()) };
+            let mut result = None;
+            for t in targets {
+                let mut args = args.clone();
+                let mut target = Value::Null;
+                if !i.loader.registry.method(t.method).is_static() {
+                    target = if t.receiver.is_null() && !args.is_empty() { args.remove(0) } else { Value::Obj(t.receiver) };
+                } else if !t.receiver.is_null() {
+                    args.insert(0, Value::Obj(t.receiver));
+                }
+                result = crate::reflection::run_method(i, t.method, target, args, given, true)?;
+            }
             Ok(Some(result.unwrap_or(Value::Null)))
         });
     }
@@ -398,12 +419,16 @@ fn make_delegate(
     target: Value,
     method: rustclr_core::types::MethodId,
 ) -> ExecResult<Option<Value>> {
-    let ty = match i.loader.registry.ty(ty).generic_definition {
-        Some(definition) if i.loader.is_framework_type(definition) => definition,
-        _ => ty,
+    let (ty, shown) = match i.loader.registry.ty(ty).generic_definition {
+        Some(definition) if i.loader.is_framework_type(definition) => (definition, ty),
+        _ => (ty, rustclr_core::types::TypeId::INVALID),
     };
     let receiver = target.as_handle().unwrap_or(Handle::NULL);
-    let d = i.alloc_counted(ty, ClrDelegate { type_id: ty, targets: vec![DelegateTarget { receiver, method }] });
+    let method = match receiver.is_null() || i.loader.registry.method(method).is_static() {
+        true => method,
+        false => i.resolve_virtual_target(receiver, method)?,
+    };
+    let d = i.alloc_counted(ty, ClrDelegate { type_id: ty, shown, targets: vec![DelegateTarget { receiver, method }] });
     Ok(Some(Value::Obj(d)))
 }
 
@@ -416,7 +441,7 @@ fn register_collections(interp: &mut Interpreter) {
             let this = arg(i, a, 0)?;
             let target = arg_handle(i, a, 1)?;
             let index = arg_i32(i, a, 2)?.max(0) as usize;
-            let values = crate::collections::sequence_values(i, &this);
+            let values = crate::collections::sequence_values(i, &this)?;
             let room = i.heap.with::<ClrArray, _>(target, |arr| arr.len()).unwrap_or(0);
             if index + values.len() > room {
                 return Err(ExecutionError::exception(ClrExceptionKind::Argument, "Destination array was not long enough."));
@@ -570,31 +595,6 @@ fn try_take(i: &mut Interpreter, a: &[Value], take: bool, front: bool) -> ExecRe
 
 // -- spans -------------------------------------------------------------------
 
-/// Writes `values` into the window `(source, start)`.
-fn write_window(i: &mut Interpreter, source: &Source, start: i32, values: &[Value]) -> ExecResult<()> {
-    match source {
-        Source::Array(array) => {
-            let array = *array;
-            i.heap.with_mut::<ClrArray, _>(array, |arr| {
-                for (n, v) in values.iter().enumerate() {
-                    arr.storage.set(start as usize + n, v);
-                }
-            });
-            Ok(())
-        }
-        Source::Raw { buffer, width: 1 } => {
-            let buffer = *buffer;
-            i.heap.with_mut::<ClrArray, _>(buffer, |arr| {
-                for (n, v) in values.iter().enumerate() {
-                    arr.storage.set(start as usize + n, v);
-                }
-            });
-            Ok(())
-        }
-        _ => Err(ExecutionError::MissingImplementation("writing through a span over a string or wide stackalloc memory".into())),
-    }
-}
-
 fn span_text(i: &mut Interpreter, a: &[Value], n: usize) -> ExecResult<Vec<u16>> {
     let (source, start, length) = crate::spans::window_of(i, a, n)?;
     Ok(crate::spans::contents(i, source, start, length)?.iter().map(|v| v.as_i32().unwrap_or(0) as u16).collect())
@@ -616,7 +616,7 @@ fn register_spans(interp: &mut Interpreter) {
         let (source, start, length) = crate::spans::window_of(i, a, 0)?;
         let value = arg(i, a, 1)?;
         let values = vec![value; length as usize];
-        write_window(i, &source, start, &values)?;
+        crate::spans::write_window(i, &source, start, &values)?;
         Ok(None)
     });
     interp.register_native("System.Span`1::Clear()", |i, a| {
@@ -629,7 +629,7 @@ fn register_spans(interp: &mut Interpreter) {
             }
             _ => Value::I32(0),
         };
-        write_window(i, &source, start, &vec![zero; length as usize])?;
+        crate::spans::write_window(i, &source, start, &vec![zero; length as usize])?;
         Ok(None)
     });
 
@@ -671,16 +671,16 @@ fn register_spans(interp: &mut Interpreter) {
     });
     interp.register_native(k(format!("{EXT}::Reverse/1")), |i, a| {
         let (source, start, length) = crate::spans::window_of(i, a, 0)?;
-        let mut values = crate::spans::contents(i, source.clone_shape(), start, length)?;
+        let mut values = crate::spans::contents(i, source.clone(), start, length)?;
         values.reverse();
-        write_window(i, &source, start, &values)?;
+        crate::spans::write_window(i, &source, start, &values)?;
         Ok(None)
     });
     // Sort(keys, items): sorts both by the keys.
     interp.register_native(k(format!("{EXT}::Sort/2")), |i, a| {
         let (ks, kstart, klen) = crate::spans::window_of(i, a, 0)?;
         let second = arg(i, a, 1)?;
-        let keys = crate::spans::contents(i, ks.clone_shape(), kstart, klen)?;
+        let keys = crate::spans::contents(i, ks.clone(), kstart, klen)?;
         let mut order: Vec<usize> = (0..keys.len()).collect();
         let mut compare = crate::collections::comparison_from(i, Value::Null)?;
         // Insertion sort through the comparer, stable as Array.Sort's merge sort.
@@ -692,12 +692,12 @@ fn register_spans(interp: &mut Interpreter) {
             }
         }
         let sorted_keys: Vec<Value> = order.iter().map(|n| keys[*n].clone()).collect();
-        write_window(i, &ks, kstart, &sorted_keys)?;
+        crate::spans::write_window(i, &ks, kstart, &sorted_keys)?;
         if !second.is_null() {
             let (vs, vstart, vlen) = crate::spans::window_of(i, a, 1)?;
-            let values = crate::spans::contents(i, vs.clone_shape(), vstart, vlen)?;
+            let values = crate::spans::contents(i, vs.clone(), vstart, vlen)?;
             let sorted: Vec<Value> = order.iter().map(|n| values[*n].clone()).collect();
-            write_window(i, &vs, vstart, &sorted)?;
+            crate::spans::write_window(i, &vs, vstart, &sorted)?;
         }
         Ok(None)
     });
@@ -780,20 +780,6 @@ fn register_spans(interp: &mut Interpreter) {
         let array = arg_handle(i, a, 0)?;
         Ok(Some(Value::Ref(ByRef::ArrayElement { array, index: 0 })))
     });
-}
-
-trait CloneShape {
-    fn clone_shape(&self) -> Source;
-}
-
-impl CloneShape for Source {
-    fn clone_shape(&self) -> Source {
-        match self {
-            Source::Array(h) => Source::Array(*h),
-            Source::Raw { buffer, width } => Source::Raw { buffer: *buffer, width: *width },
-            Source::Text(t) => Source::Text(t.clone()),
-        }
-    }
 }
 
 fn trim(i: &mut Interpreter, a: &[Value], front: bool, back: bool) -> ExecResult<Option<Value>> {
@@ -1117,34 +1103,14 @@ fn register_reflection(interp: &mut Interpreter) {
             let wanted_types: Option<Vec<rustclr_core::types::TypeId>> = wanted.map(|vs| {
                 vs.iter().filter_map(|e| e.as_handle().and_then(|h| i.type_from_object(h))).collect()
             });
-            let mut chosen = None;
-            for m in crate::reflection::declared_methods(i, id, false) {
-                let info = i.loader.registry.method(m);
-                if info.name != name {
-                    continue;
-                }
-                match &wanted_types {
-                    None => { chosen = Some(m); break; }
-                    Some(types) => {
-                        if info.signature.params.len() != types.len() {
-                            continue;
-                        }
-                        let (assembly, params) = (info.assembly, info.signature.params.clone());
-                        let closed = i.loader.registry.ty(id).generic_args.clone();
-                        let same = params.iter().zip(types).all(|(sig, w)| {
-                            i.loader.reflect_type_sig_in(assembly, sig, &closed).map(|t| t == *w).unwrap_or(true)
-                        });
-                        if same { chosen = Some(m); break; }
-                    }
-                }
-            }
+            let flags = a.iter().skip(2).find_map(|v| v.as_i32()).filter(|f| f & 0x3C != 0).unwrap_or(crate::reflection::PUBLIC_MEMBERS);
+            let mut chosen = crate::members::method_for(i, id, &name, wanted_types.as_deref(), flags);
             // A framework type without metadata: an internal-call stub the
             // natives answer, when the parameter types were given. Static
             // unless the flags ask only for instance methods; ILGenerator's
             // `callvirt` asks for the instance form itself.
-            if chosen.is_none() && i.loader.is_framework_type(id) && i.loader.registry.ty(id).methods.is_empty() {
+            if chosen.is_none() && i.loader.is_framework_type(id) && i.loader.registry.ty(id).methods.is_empty() && i.loader.framework_members(id).is_none() {
                 if let Some(types) = &wanted_types {
-                    let flags = a.iter().skip(2).find_map(|v| v.as_i32()).unwrap_or(0x1C);
                     let instance = flags & 4 != 0 && flags & 8 == 0;
                     chosen = Some(i.loader.framework_method(id, &name, types, instance));
                 }
@@ -1172,6 +1138,7 @@ fn register_reflection(interp: &mut Interpreter) {
                 }
             }
             let closed = i.loader.registry.ty(id).generic_args.clone();
+            crate::members::describe(i, id);
             for m in crate::reflection::declared_methods(i, id, true) {
                 let info = i.loader.registry.method(m);
                 if info.is_static() || info.name != ".ctor" || info.signature.params.len() != types.len() {
@@ -1251,21 +1218,37 @@ fn register_reflection(interp: &mut Interpreter) {
     });
 }
 
-/// Allocates `type_id` and runs the constructor whose parameter count matches.
+/// [`construct_with`] for a class whose constructors are natives, found by how
+/// many arguments they take: `CreateInstance(typeof(List<int>), sequence)`.
+fn native_constructor(i: &mut Interpreter, type_id: rustclr_core::types::TypeId, args: Vec<Value>) -> ExecResult<Option<Value>> {
+    let definition = i.loader.registry.ty(type_id).generic_definition.unwrap_or(type_id);
+    let name = i.loader.registry.ty(definition).full_name();
+    let native = i.native(&format!("{name}::.ctor/{}", args.len()));
+    let Some(native) = native.filter(|_| i.loader.is_framework_type(definition) && !i.loader.registry.ty(definition).kind.is_value_like()) else {
+        return Err(ExecutionError::exception(ClrExceptionKind::MissingMethod, "Constructor on type not found."));
+    };
+    let object = i.alloc_object(definition);
+    if definition != type_id {
+        i.show_as(object, type_id);
+    }
+    let mut call = vec![Value::Obj(object)];
+    call.extend(args.iter().map(|v| crate::extras::unbox_value(i, v)));
+    i.with_roots(&call.clone(), |i| native(i, &call))?;
+    Ok(Some(Value::Obj(object)))
+}
+
+/// Allocates `type_id` and runs the constructor that takes `args`.
 fn construct_with(i: &mut Interpreter, type_id: rustclr_core::types::TypeId, args: Vec<Value>) -> ExecResult<Option<Value>> {
-    let ctor = crate::reflection::declared_methods(i, type_id, true).into_iter().find(|m| {
+    let mut candidates = crate::reflection::declared_methods(i, type_id, true);
+    candidates.retain(|m| {
         let info = i.loader.registry.method(*m);
         info.name == ".ctor" && !info.is_static() && info.signature.params.len() == args.len()
     });
+    let ctor = candidates.iter().copied().find(|m| crate::reflection::accepts(i, *m, type_id, &args)).or(candidates.first().copied());
     let Some(ctor) = ctor else {
-        return Err(ExecutionError::exception(ClrExceptionKind::MissingMethod, "Constructor on type not found."));
+        return native_constructor(i, type_id, args);
     };
-    let obj = i.alloc_object(type_id);
-    let mut call = vec![Value::Obj(obj)];
-    call.extend(args);
-    let call = crate::reflection::as_arguments(i, ctor, call);
-    i.invoke(ctor, call)?;
-    Ok(Some(Value::Obj(obj)))
+    crate::reflection::run_constructor(i, ctor, type_id, None, args, true)
 }
 
 // -- everything else ---------------------------------------------------------
@@ -1273,7 +1256,7 @@ fn construct_with(i: &mut Interpreter, type_id: rustclr_core::types::TypeId, arg
 /// Calls the static C# method `type_name::name` whose parameter count is
 /// `args.len()` (the first whose second parameter kind fits, for overloads of
 /// one arity: `prefer_object` picks a reference-typed second parameter).
-fn forward_static(i: &mut Interpreter, type_name: &str, name: &str, args: Vec<Value>, prefer_object: bool) -> ExecResult<Option<Value>> {
+pub(crate) fn forward_static(i: &mut Interpreter, type_name: &str, name: &str, args: Vec<Value>, prefer_object: bool) -> ExecResult<Option<Value>> {
     let Some(t) = i.loader.type_or_offer(type_name)? else {
         return Err(ExecutionError::MissingImplementation(alloc::format!("{type_name} is not available")));
     };
@@ -1354,8 +1337,7 @@ fn call_instance(i: &mut Interpreter, object: Value, name: &str, args: Vec<Value
         })
         .ok_or_else(|| ExecutionError::MissingImplementation(alloc::format!("{name} on a data slot")))?;
     let mut call = vec![object];
-    call.extend(args);
-    let call = crate::reflection::as_arguments(i, m, call);
+    call.extend(crate::reflection::as_arguments(i, m, args));
     i.invoke(m, call)
 }
 
@@ -1412,6 +1394,15 @@ fn register_file_streams(interp: &mut Interpreter) {
             interp.register_native(key, *f);
         }
     }
+    interp.register_native("System.Text.Encoding::GetEncoder()", |i, a| forward_static(i, "System.Text.Coders", "Encoder", a.to_vec(), false));
+    interp.register_native("System.Text.Encoding::GetDecoder()", |i, a| forward_static(i, "System.Text.Coders", "Decoder", a.to_vec(), false));
+    // System.IO.Directory with a pattern: the C# System.IO.Folders.
+    macro_rules! folders {
+        ($($name:literal $($n:literal)+),+) => {$($(
+            interp.register_native(concat!("System.IO.Directory::", $name, "/", $n), |i, a| forward_static(i, "System.IO.Folders", $name, a.to_vec(), false));
+        )+)+};
+    }
+    folders!("GetFiles" 2 3, "GetDirectories" 2 3, "GetFileSystemEntries" 1 2 3, "EnumerateFiles" 1 2 3, "EnumerateDirectories" 1 2 3, "EnumerateFileSystemEntries" 1 2 3);
 }
 
 fn register_misc(interp: &mut Interpreter) {
@@ -1424,25 +1415,17 @@ fn register_misc(interp: &mut Interpreter) {
     // the code met so far).
     interp.register_native("System.Linq.Enumerable::ThenBy/3", |i, a| crate::linq::order_by(i, &a[..2], false, true));
     interp.register_native("System.Linq.Enumerable::ThenByDescending/3", |i, a| crate::linq::order_by(i, &a[..2], true, true));
-    // Enum.ToString(format): "D" the number, "X" hex, otherwise the name.
     interp.register_native("System.Enum::ToString(string)", |i, a| {
-        let this = match a.first() {
-            Some(Value::Ref(r)) => i.load_indirect_public(r.clone())?,
-            Some(v) => v.clone(),
-            None => Value::Null,
-        };
         let format = arg_string_or_empty(i, a, 1)?;
-        let raw = match &this {
-            Value::Obj(h) => i.heap.with::<ClrObject, _>(*h, |o| o.fields.first().cloned()).flatten().unwrap_or(Value::I32(0)),
-            v => v.clone(),
-        };
-        let n = raw.as_i64().unwrap_or(0);
-        let text = match format.as_str() {
-            "D" | "d" => format!("{n}"),
-            "X" | "x" => format!("{:08X}", n as u32),
-            _ => display(i, &this),
-        };
-        Ok(Some(string_value(i, &text)))
+        let boxed = arg(i, a, 0)?.as_handle().and_then(|h| i.heap.with::<rustclr_core::ClrBox, _>(h, |b| (b.type_id, b.value.as_i64().unwrap_or(0))));
+        let Some((ty, n)) = boxed else { return Err(ExecutionError::null_reference()) };
+        match crate::extras::enum_text(i, ty, n, &format) {
+            Some(text) => Ok(Some(string_value(i, &text))),
+            None => Err(ExecutionError::exception(
+                ClrExceptionKind::Format,
+                "Format string can be only \"G\", \"g\", \"X\", \"x\", \"F\", \"f\", \"D\" or \"d\".",
+            )),
+        }
     });
     interp.register_native("System.ArgumentOutOfRangeException::get_ActualValue()", |_i, _a| Ok(Some(Value::Null)));
     // Type.GetMember(name): methods, then properties and fields, of that name.
@@ -1468,6 +1451,18 @@ fn register_misc(interp: &mut Interpreter) {
         interp.register_native(k(format!("{name}::.ctor(string)")), crate::runtime::set_exception_message);
         interp.register_native(k(format!("{name}::.ctor/2")), crate::extras::exception_with_inner);
     }
+    // TypeInitializationException(fullTypeName, innerException).
+    interp.register_native("System.TypeInitializationException::.ctor/2", |i, a| {
+        let name = arg_string_or_empty(i, a, 1)?;
+        let text = string_value(i, &format!("The type initializer for '{name}' threw an exception."));
+        let call = [arg(i, a, 0)?, text.clone(), arg(i, a, 2)?];
+        i.with_roots(&[text], |i| crate::extras::exception_with_inner(i, &call))
+    });
+    interp.register_native("System.TypeInitializationException::get_TypeName()", |i, a| {
+        let this = arg_handle(i, a, 0)?;
+        let text = crate::runtime::exception_message(i, this);
+        Ok(Some(string_value(i, text.split('\'').nth(1).unwrap_or_default())))
+    });
     // ArgumentOutOfRangeException(paramName, actualValue, message).
     interp.register_native("System.ArgumentOutOfRangeException::.ctor(string,object,string)", |i, a| {
         let this = arg_handle(i, a, 0)?;

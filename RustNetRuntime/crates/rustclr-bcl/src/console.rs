@@ -43,8 +43,8 @@ pub fn register(interp: &mut Interpreter) {
         ($key:literal, $render:path) => {
             interp.register_native($key, |i, a| {
                 let text = $render(i, a)?;
-                i.host.write_out(&text);
-                i.host.write_out(NEWLINE);
+                crate::compat::emit(i, &text);
+                crate::compat::emit(i, NEWLINE);
                 Ok(None)
             });
         };
@@ -53,7 +53,7 @@ pub fn register(interp: &mut Interpreter) {
         ($key:literal, $render:path) => {
             interp.register_native($key, |i, a| {
                 let text = $render(i, a)?;
-                i.host.write_out(&text);
+                crate::compat::emit(i, &text);
                 Ok(None)
             });
         };
@@ -87,8 +87,8 @@ pub fn register(interp: &mut Interpreter) {
         let fmt = arg_string_or_empty(i, a, 0)?;
         let v = arg(i, a, 1)?;
         let text = crate::strings::format_composite(&fmt, &[display(i, &v)]);
-        i.host.write_out(&text);
-        i.host.write_out(NEWLINE);
+        crate::compat::emit(i, &text);
+        crate::compat::emit(i, NEWLINE);
         Ok(None)
     });
     interp.register_native("System.Console::WriteLine(string,object,object)", |i, a| {
@@ -99,8 +99,8 @@ pub fn register(interp: &mut Interpreter) {
             rendered.push(display(i, &v));
         }
         let text = crate::strings::format_composite(&fmt, &rendered);
-        i.host.write_out(&text);
-        i.host.write_out(NEWLINE);
+        crate::compat::emit(i, &text);
+        crate::compat::emit(i, NEWLINE);
         Ok(None)
     });
     interp.register_native("System.Console::WriteLine(string,object[])", |i, a| {
@@ -114,15 +114,15 @@ pub fn register(interp: &mut Interpreter) {
             })
             .collect();
         let text = crate::strings::format_composite(&fmt, &rendered);
-        i.host.write_out(&text);
-        i.host.write_out(NEWLINE);
+        crate::compat::emit(i, &text);
+        crate::compat::emit(i, NEWLINE);
         Ok(None)
     });
     interp.register_native("System.Console::Write(string,object)", |i, a| {
         let fmt = arg_string_or_empty(i, a, 0)?;
         let v = arg(i, a, 1)?;
         let text = crate::strings::format_composite(&fmt, &[display(i, &v)]);
-        i.host.write_out(&text);
+        crate::compat::emit(i, &text);
         Ok(None)
     });
 

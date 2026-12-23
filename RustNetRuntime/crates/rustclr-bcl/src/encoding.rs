@@ -17,18 +17,29 @@ const ASCII: i32 = 20127;
 const UTF16: i32 = 1200;
 const UTF16_BE: i32 = 1201;
 const LATIN1: i32 = 28591;
+const UTF32: i32 = 12000;
 
 /// Code pages with the names `GetEncoding` takes; the first is the `WebName`.
-const NAMES: [(i32, &[&str]); 5] = [
+const NAMES: [(i32, &[&str]); 6] = [
     (UTF8, &["utf-8", "utf8"]),
     (ASCII, &["us-ascii", "ascii"]),
     (UTF16, &["utf-16", "utf-16le", "unicode"]),
     (UTF16_BE, &["utf-16be", "unicodefffe"]),
     (LATIN1, &["iso-8859-1", "latin1"]),
+    (UTF32, &["utf-32", "utf-32le"]),
 ];
 
 fn instance(i: &mut Interpreter, code_page: i32) -> ExecResult<Option<Value>> {
-    let Some(ty) = i.loader.registry.find_type_by_name("System.Text.Encoding") else {
+    // `Encoding.Unicode is UnicodeEncoding` holds, as `UTF8Encoding` does.
+    let own = match code_page {
+        UTF8 => "System.Text.UTF8Encoding",
+        UTF16 | UTF16_BE => "System.Text.UnicodeEncoding",
+        ASCII => "System.Text.ASCIIEncoding",
+        UTF32 => "System.Text.UTF32Encoding",
+        _ => "System.Text.Encoding",
+    };
+    let registry = &i.loader.registry;
+    let Some(ty) = registry.find_type_by_name(own).or_else(|| registry.find_type_by_name("System.Text.Encoding")) else {
         return Err(ExecutionError::exception(ClrExceptionKind::TypeLoad, "System.Text.Encoding is not registered"));
     };
     let h = i.alloc_object(ty);
@@ -48,6 +59,7 @@ fn encode(code_page: i32, units: &[u16]) -> Vec<u8> {
     match code_page {
         UTF16 => units.iter().flat_map(|u| u.to_le_bytes()).collect(),
         UTF16_BE => units.iter().flat_map(|u| u.to_be_bytes()).collect(),
+        UTF32 => char::decode_utf16(units.iter().copied()).flat_map(|c| (c.unwrap_or('\u{FFFD}') as u32).to_le_bytes()).collect(),
         // One `?` for each character that has no place, a pair counting once.
         ASCII | LATIN1 => char::decode_utf16(units.iter().copied())
             .map(|c| c.map(|c| c as u32).unwrap_or(u32::MAX))
@@ -68,6 +80,12 @@ fn decode(code_page: i32, bytes: &[u8]) -> Vec<u16> {
     match code_page {
         UTF16 => wide(u16::from_le_bytes),
         UTF16_BE => wide(u16::from_be_bytes),
+        UTF32 => bytes
+            .chunks(4)
+            .map(|b| b.try_into().ok().and_then(|b| char::from_u32(u32::from_le_bytes(b))).unwrap_or('\u{FFFD}'))
+            .collect::<String>()
+            .encode_utf16()
+            .collect(),
         ASCII => bytes.iter().map(|b| if *b < 0x80 { *b as u16 } else { b'?' as u16 }).collect(),
         LATIN1 => bytes.iter().map(|b| *b as u16).collect(),
         _ => String::from_utf8_lossy(bytes).encode_utf16().collect(),
@@ -196,6 +214,44 @@ pub(crate) fn register(interp: &mut Interpreter) {
     register_boxed_equals(interp);
     register_copies(interp);
     let key = |m: &str| k(format!("System.Text.Encoding::{m}"));
+    interp.register_native(key("get_UTF8()"), |i, _| instance(i, UTF8));
+    interp.register_native(key("get_ASCII()"), |i, _| instance(i, ASCII));
+    interp.register_native(key("get_UTF32()"), |i, _| instance(i, UTF32));
+    interp.register_native(key("RegisterProvider/1"), |_i, _a| Ok(None));
+    interp.register_native(key("get_EncodingName()"), |i, a| {
+        let name = match code_page(i, a) {
+            ASCII => "US-ASCII",
+            UTF16 => "Unicode",
+            UTF16_BE => "Unicode (Big-Endian)",
+            LATIN1 => "Western European (ISO)",
+            UTF32 => "Unicode (UTF-32)",
+            _ => "Unicode (UTF-8)",
+        };
+        Ok(Some(string_value(i, name)))
+    });
+    interp.register_native(key("get_IsSingleByte()"), |i, a| Ok(Some(Value::I32(matches!(code_page(i, a), ASCII | LATIN1) as i32))));
+    // The most there could be, half a pair left over from before included.
+    interp.register_native(key("GetMaxByteCount(int)"), |i, a| {
+        let n = arg_i32(i, a, 1)? + 1;
+        Ok(Some(Value::I32(n * match code_page(i, a) { UTF8 => 3, UTF16 | UTF16_BE => 2, UTF32 => 4, _ => 1 })))
+    });
+    interp.register_native(key("GetMaxCharCount(int)"), |i, a| {
+        let n = arg_i32(i, a, 1)?;
+        Ok(Some(Value::I32(match code_page(i, a) { UTF8 => n + 1, UTF16 | UTF16_BE => (n >> 1) + (n & 1) + 1, UTF32 => n / 2 + 2, _ => n })))
+    });
+    // Into the caller's array, or a span.
+    for (name, bytes) in [("GetBytes", true), ("GetChars", false)] {
+        let into: [(&str, rustclr_core::NativeFn); 2] = if bytes {
+            [("/5", |i, a| into_array(i, a, true)), ("/2", |i, a| into_span(i, a, true))]
+        } else {
+            [("/5", |i, a| into_array(i, a, false)), ("/2", |i, a| into_span(i, a, false))]
+        };
+        for (shape, f) in into {
+            interp.register_native(key(&format!("{name}{shape}")), f);
+        }
+    }
+    interp.register_native(key("GetByteCount/3"), |i, a| Ok(Some(Value::I32(encoded(i, a)?.len() as i32))));
+    interp.register_native(key("GetCharCount/3"), |i, a| Ok(Some(Value::I32(decoded(i, a)?.len() as i32))));
     interp.register_native(key("get_Unicode()"), |i, _| instance(i, UTF16));
     interp.register_native(key("get_BigEndianUnicode()"), |i, _| instance(i, UTF16_BE));
     interp.register_native(key("get_Latin1()"), |i, _| instance(i, LATIN1));
@@ -271,14 +327,68 @@ pub(crate) fn register(interp: &mut Interpreter) {
     // `new UTF8Encoding(...)`: the mark is the caller's to write, and invalid
     // bytes become U+FFFD whatever the second argument says.
     for name in [".ctor()", ".ctor/1", ".ctor/2"] {
-        interp.register_native(k(format!("System.Text.UTF8Encoding::{name}")), |i, a| {
-            let h = arg_handle(i, a, 0)?;
-            i.heap.with_mut::<ClrObject, _>(h, |o| {
-                if let Some(first) = o.fields.first_mut() {
-                    *first = Value::I32(UTF8);
-                }
-            });
-            Ok(None)
+        interp.register_native(k(format!("System.Text.UTF8Encoding::{name}")), |i, a| constructed(i, a, UTF8));
+        interp.register_native(k(format!("System.Text.UTF32Encoding::{name}")), |i, a| constructed(i, a, UTF32));
+    }
+    interp.register_native("System.Text.ASCIIEncoding::.ctor()", |i, a| constructed(i, a, ASCII));
+    interp.register_native("System.Text.UnicodeEncoding::.ctor()", |i, a| constructed(i, a, UTF16));
+    // (big-endian, mark[, throw])
+    for name in [".ctor/2", ".ctor/3"] {
+        interp.register_native(k(format!("System.Text.UnicodeEncoding::{name}")), |i, a| {
+            let page = if arg_bool(i, a, 1)? { UTF16_BE } else { UTF16 };
+            constructed(i, a, page)
         });
     }
+}
+
+fn constructed(i: &mut Interpreter, a: &[Value], page: i32) -> ExecResult<Option<Value>> {
+    let h = arg_handle(i, a, 0)?;
+    i.heap.with_mut::<ClrObject, _>(h, |o| {
+        if o.fields.is_empty() {
+            o.fields = vec![Value::Null];
+        }
+        o.fields[0] = Value::I32(page);
+    });
+    Ok(None)
+}
+
+/// `GetBytes(chars, index, count, bytes, at)` and `GetChars` likewise: how
+/// many were written.
+fn into_array(i: &mut Interpreter, a: &[Value], to_bytes: bool) -> ExecResult<Option<Value>> {
+    let made: Vec<i32> = if to_bytes {
+        encoded(i, &a[..4])?.into_iter().map(|b| b as i32).collect()
+    } else {
+        decoded(i, &a[..4])?.into_iter().map(|u| u as i32).collect()
+    };
+    let (target, at) = (arg_handle(i, a, 4)?, arg_i32(i, a, 5)?);
+    let room = i.heap.with::<ClrArray, _>(target, |x| x.len()).ok_or_else(ExecutionError::null_reference)?;
+    if at < 0 || at as usize + made.len() > room {
+        return Err(too_small(to_bytes));
+    }
+    i.heap.with_mut::<ClrArray, _>(target, |x| {
+        for (n, v) in made.iter().enumerate() {
+            x.storage.set(at as usize + n, &Value::I32(*v));
+        }
+    });
+    Ok(Some(Value::I32(made.len() as i32)))
+}
+
+fn into_span(i: &mut Interpreter, a: &[Value], to_bytes: bool) -> ExecResult<Option<Value>> {
+    let (count, written) = if to_bytes {
+        let made = encoded(i, &a[..2])?;
+        (made.len(), crate::spans::write_bytes(i, a, 2, &made))
+    } else {
+        let made = decoded(i, &a[..2])?;
+        (made.len(), crate::spans::write_units(i, a, 2, &made))
+    };
+    written.map_err(|_| too_small(to_bytes))?;
+    Ok(Some(Value::I32(count as i32)))
+}
+
+fn too_small(bytes: bool) -> ExecutionError {
+    let (what, name) = if bytes { ("byte", "bytes") } else { ("char", "chars") };
+    ExecutionError::exception(
+        ClrExceptionKind::Argument,
+        format!("The output {what} buffer is too small to contain the {} data. (Parameter '{name}')", if bytes { "encoded" } else { "decoded" }),
+    )
 }

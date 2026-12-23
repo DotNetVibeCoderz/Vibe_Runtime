@@ -6,11 +6,11 @@ from the runtime itself, so it cannot drift from the code.
 
 ---
 
-## Generic type arguments are known, for user types and methods
+## Generic type arguments are known
 
 **A user generic type gets one runtime type per closed construction.**
 `Cell<int>` and `Cell<string>` are two types. They share one body — generics
-are still erased for *execution*, and one compiled method serves every argument
+share code for *execution*, and one compiled method serves every argument
 — but each carries its own type arguments and its own static storage:
 
 ```csharp
@@ -29,12 +29,15 @@ through the **receiver**: `this` is an instance of `Cell<int>` or of
 `Cell<string>`, and those are different runtime types carrying different
 arguments.
 
-**Framework generics stay erased, deliberately.** `List<int>` and `List<string>`
-remain one runtime type. Every native binding is keyed by its declaring type's
-name, so giving `List<int>` a type of its own would put `List`1::Add` out of
-reach of the implementation behind it — and nothing in the collections needs `T`
-at run time, because their storage is a managed array of runtime *values* and a
-value already carries its own shape.
+**A framework generic has one implementation and remembers its arguments.**
+Every native binding is keyed by its declaring type's name, so a `List<int>`
+runs the methods of `` List`1 ``, and nothing in the collections needs `T` for
+that: their storage holds runtime *values*, and a value already carries its own
+shape. The object still says what it was made as — `list.GetType()`,
+`x is List<int>`, `x is IEnumerable<string>`, a cast, the key of a
+`Dictionary<Type, …>` — and what comes out of it is typed by that:
+`((IList)days)[0]` is a boxed `Day`, and `(true, 'c')` prints as `(True, c)`
+(`GenericArgumentChecks.cs`, `PrintedChecks.cs`).
 
 **A generic method** knows its arguments from a different source. Every call
 site emits a `MethodSpec` carrying them, and each instantiation records them —
@@ -52,7 +55,7 @@ never lost for a method — the `MethodSpec` had it all along and the loader was
 discarding it.
 
 **What still works — nearly everything you would reach for.** The collections
-and LINQ are implemented natively, and erasure costs them nothing, because their
+and LINQ are implemented natively, and sharing code costs them nothing, because their
 storage is a managed array of runtime *values* and a value already carries its
 own shape. One implementation serves every `T`, and a `List<int>` holds unboxed
 integers.
@@ -75,8 +78,9 @@ below was measured on both runtimes, not inferred.
 
 | | |
 | --- | --- |
-| A framework generic — `List<int>` vs `List<string>` | One runtime type, by choice; see above |
-| `GetGenericArguments()` on an **open** definition | .NET returns the type parameter `T`; this runtime has no runtime type for a parameter, so it refuses rather than return the empty array it could |
+| The element type of an array of framework generics | `new List<int>[2].GetType()` prints `` List`1[] ``, and `new int?[2].GetType()` `` Nullable`1[] `` |
+| The class behind an interface | `ToLookup(…).GetType()` names another internal class than .NET's; its arguments and interfaces are the same |
+| `GetGenericArguments()` on an **open framework** definition | The right number of parameters, `IsGenericParameter` true, but their names are not known: `typeof(Func<>).ToString()` has no `[TResult]`. A type of the program answers in full |
 
 `MakeGenericType` **works.** It calls the same loader path a `TypeSpec` does and
 shares its cache, so `typeof(Cell<>).MakeGenericType(typeof(int))` is the
@@ -85,10 +89,6 @@ reliable, and an object made from a type built at run time runs its methods
 normally. `IsGenericType`, `IsGenericTypeDefinition`,
 `ContainsGenericParameters` and `GetGenericTypeDefinition` answer alongside it.
 The wrong-arity, already-closed and not-generic cases throw what .NET throws.
-
-That row above was found by the fixture, not reasoned about: the check asserted
-an open definition had no type arguments, and `dotnet` disagreed by returning
-one. The runtime had been quietly answering zero.
 
 Everything else works. `typeof(T)`, `x is T` and `default(T)` answer for both a
 class type parameter (through the receiver) and a method one (through the
@@ -114,6 +114,9 @@ falls back to refusing when a call site genuinely names the definition.
 
 **What happens:** every `Enumerable` operator materialises its result
 immediately rather than returning an iterator that runs as it is consumed.
+`Take`, `First`, `FirstOrDefault` and `Any` ask an iterator method for no more
+than they need, so `Endless().Take(3)` ends; and what an iterator throws comes
+out of whatever walked it (`IteratorErrorChecks.cs`).
 
 **What breaks:** three things, and only these three.
 
@@ -314,7 +317,9 @@ byte-identical under `RUSTCLR_GC_STRESS=4096` on both schedulers.
 **ordinary C#**, in `crates/rustclr-bcl/managed/RustBCL.Concurrent`. RustBCL's
 build compiles it with the .NET SDK and embeds the DLL. The loader *offers* it
 and loads it the first time a program's references name one of its types, so
-a program that uses none of them pays nothing for it.
+a program that uses none of them pays nothing for it. `ManualResetEventSlim`,
+`CountdownEvent`, `Barrier`, `ReaderWriterLockSlim` and `PeriodicTimer` come the
+same way, from `RustBCL.Extras`.
 
 They are C# because they are made of `lock`, `Monitor.Wait`, `Interlocked` and
 `TaskCompletionSource`, which already work. Native versions would have been a
@@ -765,8 +770,8 @@ three shapes.
 **The element width was the hard part**, and it is worth saying where it comes
 from in each case. Over an array, the array knows. Over raw memory it does not
 — `localloc` allocates bytes — and neither does the type, because framework
-generics are erased here so that native bindings stay reachable by
-declaring-type name. It comes from the **call site**: `new Span<int>(ptr, 4)`
+generics share one implementation here so that native bindings stay reachable
+by declaring-type name. It comes from the **call site**: `new Span<int>(ptr, 4)`
 spells `int` out in its `TypeSpec`, and the loader records the arguments of
 every member reference, framework generics included. Indexing raw memory yields
 a raw pointer rather than a managed reference, and the `ldind`/`stind` that
@@ -926,16 +931,58 @@ An argument this runtime cannot decode — an array, a `Type`, a boxed object �
 omits that attribute from the result rather than building it with an invented
 value. "Not found" is an answer a caller can act on; a wrong value is not.
 
-**`typeof(T)` on a *class* type parameter throws.** A method type parameter
-answers — the instantiation records its arguments. For a class parameter the
-argument was erased, so
-there is no type to name. The two honest options were `System.Object` — a
-plausible-looking wrong answer that nobody would notice — or a clear
-`NotSupportedException`. It throws, and the message says why. The same applies
-to `Activator.CreateInstance<T>()`; pass the type explicitly instead.
+**Calling through reflection** is what .NET does (`ReflectionCallChecks.cs`):
+the override of the object is what runs, `ref` and `out` arguments are written
+back to the array, an argument the parameter cannot hold is an
+`ArgumentException` before the method runs, and what the method throws arrives
+in a `TargetInvocationException` unless `BindingFlags.DoNotWrapExceptions` says
+otherwise. Members, methods and parameters write themselves as .NET writes
+them (`Void Out(Int32, Int32 ByRef, System.String ByRef)`), and
+`GetInterfaceMap` says what runs for each method of an interface.
 
-**Not implemented:** `PropertyInfo` accessors, `MethodInfo` parameter lists,
-`Assembly` and `Module` enumeration, and constructing generic types at run time.
+**The framework's own types have members too.** `typeof(List<int>).GetMethods()`
+or `typeof(string).GetMethod("Split", …)` answer from a table made from .NET's
+reference assemblies (`crates/rustclr-bcl/members/`, `members.txt`), cut to the
+members RustBCL implements. The table is only in builds with the `net11`
+feature; without it (on a board) such a type lists nothing, and
+`GetMethod(name, Type[])` finds a member all the same.
+
+**Not the same:** `GetBaseDefinition` of an override of a framework method
+names the type that overrides it (`ToString` is not traced back to `Object`);
+a record's `EqualityContract` does not report `[CompilerGenerated]`; the
+capacity given to `new List<int>(4)` through a `ConstructorInfo` is not kept.
+
+---
+
+## Expression trees compile
+
+`System.Linq.Expressions` is written in C# (`managed/RustBCL.Expressions`):
+the lambdas the C# compiler turns into trees, trees built by hand with
+`Expression.*`, `ExpressionVisitor`, and `ToString()` in .NET's own notation.
+`Compile()` writes each lambda as a `DynamicMethod`, so a compiled expression
+goes through the JIT like any other method. Closures share their variables,
+`checked` arithmetic, lifted operators on `T?`, `try`/`catch`/`finally`,
+`switch`, loops with `break` and `continue`, `ref` parameters and object,
+collection and nested initializers all work; `ExpressionChecks.cs` runs 69
+cases with the answers .NET gives. AutoMapper-style mappers, CsvHelper's record
+readers and a container's factories use nothing else.
+
+**What breaks:** `dynamic` (`Expression.Dynamic`, `System.Dynamic`),
+`IQueryable` and its providers (Entity Framework translates a tree rather than
+run it), `DebugView`, and `Expression.RuntimeVariables`.
+
+---
+
+## Packages known to run
+
+Unmodified from NuGet, on .NET and here with the same output: **Newtonsoft.Json,
+Humanizer, CsvHelper, YamlDotNet, Microsoft.Extensions.DependencyInjection,
+Serilog** (with its console and file sinks). Each came with library members that
+were missing; those are in `LibraryChecks.cs`. What those packages, Roslyn
+included, still name and RustBCL does not have: `System.Data`, `System.Xml`,
+`System.Dynamic`. A type that is only *named* there -- in an `is`, an
+attribute, a signature -- is a stand-in with no members, so code around it runs;
+calling one of its members says which is missing.
 
 ---
 
@@ -1065,12 +1112,8 @@ every `stackalloc int[]` write to a single byte — invisible for values below
 256, and wrong for everything else.
 
 **What still refuses:** an unaligned pointer into typed storage, a pointer into
-an array of references (its elements are handles, not bytes), `cpblk` between
-anything other than two byte buffers, and a `Span<T>` over `stackalloc` memory
-— that last because the element width lives in `T`, and framework generics are
-erased here by choice, so it cannot be known. Inferring it by dividing the
-buffer size by the length would be right whenever a span covers its whole
-allocation and quietly wrong otherwise.
+an array of references (its elements are handles, not bytes), and `cpblk` between
+anything other than two byte buffers.
 
 ---
 
@@ -1888,10 +1931,8 @@ member.
 ### Two older gaps the fixture found, fixed
 
 A tuple printed as its type name (`System.ValueTuple`2`); it now prints
-`(1, 2)`. Framework generics are erased, so an element whose *type* the tuple
-would need to know — a `bool` or `char` in a tuple literal — prints as its
-number (`(1, 99)` for `(true, 'c')`); tuples a native builds with known types
-print correctly. `StringBuilder.Append(ulong)` above `long.MaxValue` printed
+`(1, 2)`, and `(True, c)` for `(true, 'c')`: a tuple knows the types of its
+elements. `StringBuilder.Append(ulong)` above `long.MaxValue` printed
 a negative number; it does not now. `List<T>.Capacity` still reports `Count`:
 capacity is not modelled.
 

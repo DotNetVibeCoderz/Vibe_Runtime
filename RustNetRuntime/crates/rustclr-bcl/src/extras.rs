@@ -330,7 +330,8 @@ pub fn format_value(interp: &mut Interpreter, value: &Value, type_hint: Option<T
     }
     if let Some(t) = type_hint {
         if interp.loader.registry.ty(t).kind == TypeKind::Enum {
-            return enum_name(interp, t, value.as_i64().unwrap_or(0));
+            let n = value.as_i64().unwrap_or(0);
+            return enum_text(interp, t, n, spec).unwrap_or_else(|| enum_name(interp, t, n));
         }
     }
     match value {
@@ -804,9 +805,47 @@ fn dto_parse(i: &mut Interpreter, text: &str) -> Option<i64> {
     dto_from_clock(i, clock, offset).ok().flatten().and_then(|v| v.as_i64())
 }
 
+/// `DateTimeOffset` read with an exact format, or the first of several: the
+/// offset the text names, or the local one.
+fn dto_exactly(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<i64>> {
+    let text = parse_text(i, a, 0, true)?;
+    let given = arg_handle(i, a, 1)?;
+    let formats = match i.string_value(given) {
+        Some(one) => vec![one],
+        None => array_values(i, given).iter().filter_map(|v| v.as_handle().and_then(|h| i.string_value(h))).collect(),
+    };
+    let _culture = crate::culture::scope(i, a);
+    let universal = a.get(3).and_then(|v| v.as_i32()).is_some_and(|styles| styles & 0x40 != 0);
+    for format in &formats {
+        if let Some(found) = format::parse_exact(&text, format) {
+            let offset = match found.offset {
+                Some(minutes) => minutes * TICKS_PER_MINUTE,
+                None if universal => 0,
+                None => host_offset_ticks(i),
+            };
+            return Ok(dto_from_clock(i, found.ticks, offset)?.and_then(|v| v.as_i64()));
+        }
+    }
+    Ok(None)
+}
+
 fn register_datetimeoffset(interp: &mut Interpreter) {
     const DTO: &str = "System.DateTimeOffset";
     let key = |m: &str| k(format!("{DTO}::{m}"));
+    for name in ["ParseExact/3", "ParseExact/4"] {
+        interp.register_native(key(name), |i, a| {
+            let found = dto_exactly(i, a)?;
+            let text = arg_string_or_empty(i, a, 0)?;
+            found.map(|t| Some(Value::I64(t))).ok_or_else(|| {
+                ExecutionError::exception(ClrExceptionKind::Format, format!("String '{text}' was not recognized as a valid DateTime."))
+            })
+        });
+    }
+    interp.register_native(key("TryParseExact/5"), |i, a| {
+        let found = dto_exactly(i, a)?;
+        store_out(i, a, 4, Value::I64(found.unwrap_or(0)))?;
+        Ok(Some(Value::I32(found.is_some() as i32)))
+    });
 
     interp.register_native(key("get_UtcNow()"), |i, _| {
         let utc = now_ticks(i, false);
@@ -1478,23 +1517,44 @@ fn register_strings(interp: &mut Interpreter) {
     interp.register_native(key("Equals/3"), |i, a| string_equals(i, a));
     interp.register_native(key("Compare/3"), |i, a| {
         let (x, y) = (arg(i, a, 0)?, arg(i, a, 1)?);
-        if x.is_null() || y.is_null() {
-            return Ok(Some(Value::I32(match (x.is_null(), y.is_null()) {
-                (true, true) => 0,
-                (true, false) => -1,
-                _ => 1,
-            })));
-        }
-        let (sx, sy) = (units(i, a, 0)?, units(i, a, 1)?);
         let ignore = match arg(i, a, 2)? {
             Value::I32(c) => ignores_case(c),
             other => other.is_truthy(),
         };
-        Ok(Some(Value::I32(compare_units(&sx, &sy, ignore))))
+        Ok(Some(Value::I32(text_compare(i, &x, &y, ignore))))
     });
     interp.register_native(key("Compare(string,string,bool)"), |i, a| {
-        let (sx, sy) = (units(i, a, 0)?, units(i, a, 1)?);
-        Ok(Some(Value::I32(compare_units(&sx, &sy, arg_bool(i, a, 2)?))))
+        let (x, y, ignore) = (arg(i, a, 0)?, arg(i, a, 1)?, arg_bool(i, a, 2)?);
+        Ok(Some(Value::I32(text_compare(i, &x, &y, ignore))))
+    });
+    // Compare(a, indexA, b, indexB, length[, ignoreCase | comparison[, culture]]):
+    // the parts, each up to `length` long.
+    fn compare_parts(i: &mut Interpreter, a: &[Value], ignore: bool) -> ExecResult<Option<Value>> {
+        let (x, y) = (arg(i, a, 0)?, arg(i, a, 2)?);
+        let (xi, yi, len) = (arg_i32(i, a, 1)?, arg_i32(i, a, 3)?, arg_i32(i, a, 4)?);
+        if x.is_null() || y.is_null() {
+            return Ok(Some(Value::I32(text_compare(i, &x, &y, ignore))));
+        }
+        let (sx, sy) = (string_units(i, &x), string_units(i, &y));
+        if len < 0 || xi < 0 || yi < 0 || xi as usize > sx.len() || yi as usize > sy.len() {
+            return Err(ExecutionError::exception(
+                rustclr_core::ClrExceptionKind::ArgumentOutOfRange,
+                "Specified argument was out of the range of valid values.",
+            ));
+        }
+        let part = |s: &[u16], at: i32| -> Vec<u16> { s[at as usize..].iter().take(len as usize).copied().collect() };
+        Ok(Some(Value::I32(compare_units(&part(&sx, xi), &part(&sy, yi), ignore))))
+    }
+    interp.register_native(key("Compare(string,int,string,int,int)"), |i, a| compare_parts(i, a, false));
+    for name in ["Compare(string,int,string,int,int,bool)", "Compare/7"] {
+        interp.register_native(key(name), |i, a| {
+            let ignore = arg_bool(i, a, 5)?;
+            compare_parts(i, a, ignore)
+        });
+    }
+    interp.register_native(key("Compare/6"), |i, a| {
+        let ignore = matches!(arg(i, a, 5)?, Value::I32(c) if ignores_case(c));
+        compare_parts(i, a, ignore)
     });
     interp.register_native(key("PadLeft(int,char)"), |i, a| pad(i, a, true));
     interp.register_native(key("PadRight(int,char)"), |i, a| pad(i, a, false));
@@ -1577,6 +1637,35 @@ fn register_strings(interp: &mut Interpreter) {
         let n = arg_i32(i, a, 2)?.max(0) as usize;
         Ok(Some(string_from_units(i, vec![c; n])))
     });
+    // `new string(char*)`, to the zero, and `new string(char*, start, length)`.
+    interp.register_native(key(".ctor(char*)"), |i, a| {
+        let p = arg(i, a, 1)?;
+        let mut chars = Vec::new();
+        while let Some(&u) = crate::spans::units_at(i, &p, chars.len() as i32, 1)?.first() {
+            if u == 0 {
+                break;
+            }
+            chars.push(u);
+        }
+        Ok(Some(string_from_units(i, chars)))
+    });
+    interp.register_native(key(".ctor(char*,int,int)"), |i, a| {
+        let p = arg(i, a, 1)?;
+        let (at, len) = (arg_i32(i, a, 2)?, arg_i32(i, a, 3)?);
+        if at < 0 || len < 0 {
+            return Err(out_range(if at < 0 { "startIndex" } else { "length" }));
+        }
+        let chars = crate::spans::units_at(i, &p, at, len)?;
+        Ok(Some(string_from_units(i, chars)))
+    });
+    interp.register_native(key("ToCharArray(int,int)"), |i, a| {
+        let s = units(i, a, 0)?;
+        let (at, len) = (arg_i32(i, a, 1)?, arg_i32(i, a, 2)?);
+        if at < 0 || len < 0 || at as usize + len as usize > s.len() {
+            return Err(out_range(if at < 0 || at as usize > s.len() { "startIndex" } else { "length" }));
+        }
+        Ok(Some(Value::Obj(crate::strings::units_array(i, &s[at as usize..(at + len) as usize]))))
+    });
     interp.register_native(key(".ctor(char[],int,int)"), |i, a| {
         let chars: Vec<u16> = { let h__ = arg_handle(i, a, 1)?; array_values(i, h__) }.iter().map(|v| v.as_i32().unwrap_or(0) as u16).collect();
         let (at, len) = (arg_i32(i, a, 2)?.max(0) as usize, arg_i32(i, a, 3)?.max(0) as usize);
@@ -1601,7 +1690,7 @@ fn register_strings(interp: &mut Interpreter) {
             _ => arg_string_or_empty(i, a, 0)?,
         };
         let source = arg(i, a, 1)?;
-        let items = sequence_values(i, &source);
+        let items = sequence_values(i, &source)?;
         // Join<T> knows its T: an enum prints names, a DateTime a date.
         let hint = type_arg(i, 0);
         let parts: Vec<String> = items.iter().map(|v| format_value(i, v, hint, "")).collect();
@@ -1648,6 +1737,9 @@ fn register_strings(interp: &mut Interpreter) {
                 }
             }
             let provider = arg(i, a, 0)?;
+            if let Some(text) = custom_format(i, &provider, &format_text, &values)? {
+                return Ok(Some(text));
+            }
             let _culture = crate::culture::scope_of(i, &provider);
             let text = composite(i, &format_text, &values);
             Ok(Some(string_value(i, &text)))
@@ -1955,6 +2047,10 @@ fn register_string_builder(interp: &mut Interpreter) {
                     values = spread;
                 }
             }
+            let custom = if at == 2 { custom_format(i, &first, &format_text, &values)? } else { None };
+            if let Some(text) = custom.and_then(|v| v.as_handle()).and_then(|h| i.string_value(h)) {
+                return sb_append(i, a, &text);
+            }
             let _culture = crate::culture::scope_of(i, &first);
             let text = composite(i, &format_text, &values);
             sb_append(i, a, &text)
@@ -2021,7 +2117,7 @@ fn register_string_builder(interp: &mut Interpreter) {
             Some(Value::Obj(h)) if !h.is_null() && at >= 0 => i.heap.with::<ClrString, _>(h, |s| s.units.get(at as usize).copied()).flatten(),
             _ => None,
         };
-        unit.map(|u| Some(Value::I32(u as i32))).ok_or_else(|| out_range("index"))
+        unit.map(|u| Some(Value::I32(u as i32))).ok_or_else(|| ExecutionError::index_out_of_range(at as i64, 0))
     });
     interp.register_native(key("set_Length(int)"), |i, a| {
         let this = arg_handle(i, a, 0)?;
@@ -2135,18 +2231,26 @@ pub fn enum_members(interp: &Interpreter, ty: TypeId) -> Vec<(String, i64)> {
 /// What `ToString()` on an enum value prints: its name, a `[Flags]`
 /// combination joined with `, `, or the number when nothing matches.
 pub fn enum_name(interp: &Interpreter, ty: TypeId, value: i64) -> String {
-    let members = enum_members(interp, ty);
+    let info = interp.loader.registry.ty(ty);
+    // The framework's own have no attributes here.
+    let flags = interp.loader.assembly_opt(info.assembly).filter(|a| !a.type_by_row.is_empty()).is_none_or(|a| a.flags_enums.contains_key(&info.token.row()));
+    named_enum(interp, ty, value, flags)
+}
+
+fn named_enum(interp: &Interpreter, ty: TypeId, value: i64, flags: bool) -> String {
+    let mut members = enum_members(interp, ty);
     if let Some((name, _)) = members.iter().find(|(_, v)| *v == value) {
         return name.clone();
     }
-    // A flags combination: every set bit covered by a named member.
-    if value > 0 {
+    // A combination: every bit covered by a named member, the larger first.
+    if flags && value != 0 {
+        members.sort_by_key(|(_, v)| core::cmp::Reverse(*v as u64));
         let mut remaining = value;
         let mut names = Vec::new();
-        for (name, v) in members.iter().rev() {
-            if *v != 0 && remaining & *v == *v {
-                names.push(name.clone());
-                remaining &= !*v;
+        for (name, v) in members {
+            if v != 0 && remaining & v == v {
+                names.push(name);
+                remaining &= !v;
             }
         }
         if remaining == 0 && !names.is_empty() {
@@ -2154,7 +2258,34 @@ pub fn enum_name(interp: &Interpreter, ty: TypeId, value: i64) -> String {
             return names.join(", ");
         }
     }
-    value.to_string()
+    enum_number(interp, ty, value)
+}
+
+fn enum_number(interp: &Interpreter, ty: TypeId, value: i64) -> String {
+    match crate::runtime::enum_underlying(interp, ty) {
+        Some(Primitive::UInt64) => (value as u64).to_string(),
+        Some(Primitive::UInt32) => (value as u32).to_string(),
+        _ => value.to_string(),
+    }
+}
+
+/// `ToString(format)` on an enum value; none if there is no such format.
+pub(crate) fn enum_text(interp: &Interpreter, ty: TypeId, value: i64, spec: &str) -> Option<String> {
+    Some(match spec {
+        "" | "G" | "g" => enum_name(interp, ty, value),
+        "F" | "f" => named_enum(interp, ty, value, true),
+        "D" | "d" => enum_number(interp, ty, value),
+        "X" | "x" => {
+            let (digits, bits) = match crate::runtime::enum_underlying(interp, ty) {
+                Some(Primitive::Byte | Primitive::SByte) => (2, value as u8 as u64),
+                Some(Primitive::Int16 | Primitive::UInt16) => (4, value as u16 as u64),
+                Some(Primitive::Int64 | Primitive::UInt64) => (16, value as u64),
+                _ => (8, value as u32 as u64),
+            };
+            format!("{bits:0digits$X}")
+        }
+        _ => return None,
+    })
 }
 
 fn parse_enum(interp: &Interpreter, ty: TypeId, text: &str, ignore_case: bool) -> Option<i64> {
@@ -2462,7 +2593,7 @@ fn register_lists(interp: &mut Interpreter) {
         let this = receiver(i, a)?;
         let at = arg_i32(i, a, 1)?.max(0) as usize;
         let source = arg(i, a, 2)?;
-        let added = sequence_values(i, &source);
+        let added = sequence_values(i, &source)?;
         let mut values = list_values(i, this);
         let at = at.min(values.len());
         values.splice(at..at, added);
@@ -2485,7 +2616,21 @@ fn register_lists(interp: &mut Interpreter) {
         }
         Ok(Some(Value::I32(0)))
     });
-    interp.register_native(key("AsReadOnly()"), |i, a| Ok(Some(Value::Obj(receiver(i, a)?))));
+    interp.register_native(key("AsReadOnly()"), |i, a| {
+        let list = receiver(i, a)?;
+        let Some(open) = i.loader.registry.find_type_by_name("System.Collections.ObjectModel.ReadOnlyCollection`1") else {
+            return Ok(Some(Value::Obj(list)));
+        };
+        crate::collections::ensure_list(i, list);
+        let view = i.alloc_object(open);
+        if let Some(of) = i.told_type_of(list) {
+            let of = i.loader.registry.ty(of).generic_args.clone();
+            let shown = i.loader.construct_generic(open, &of);
+            i.show_as(view, shown);
+        }
+        crate::collections::read_only_view(i, view, &Value::Obj(list))?;
+        Ok(Some(Value::Obj(view)))
+    });
     interp.register_native(key("get_Capacity()"), |i, a| {
         let this = receiver(i, a)?;
         Ok(Some(Value::I32(list_values(i, this).len() as i32)))
@@ -2592,7 +2737,10 @@ fn register_reflective_values(interp: &mut Interpreter) {
     });
     interp.register_native("System.Array::SetValue(object,int)", |i, a| {
         let array = array_handle(i, a, 0)?;
-        let value = { let v = arg(i, a, 1)?; unbox_value(i, &v) };
+        let value = arg(i, a, 1)?;
+        let element = i.heap.with::<ClrArray, _>(array, |x| x.element_type);
+        // A slot of an `object[]` keeps the box.
+        let value = if element.is_some_and(|t| i.loader.registry.ty(t).kind.is_value_like()) { unbox_value(i, &value) } else { value };
         let index = arg_i32(i, a, 2)?;
         let len = i.heap.with::<ClrArray, _>(array, |x| x.len()).unwrap_or(0);
         if index < 0 || index as usize >= len {
@@ -2980,7 +3128,7 @@ fn set_rebuild(i: &mut Interpreter, this: Handle, items: Vec<Value>) -> ExecResu
 /// The distinct values of another sequence, by the set's own equality.
 fn others_of(i: &mut Interpreter, this: Handle, other: &Value) -> ExecResult<crate::equality::Keys> {
     let mut keys = crate::equality::Keys::new(crate::collections::keying_of(i, this)?);
-    for v in sequence_values(i, other) {
+    for v in sequence_values(i, other)? {
         keys.add(i, v)?;
     }
     Ok(keys)
@@ -3007,7 +3155,7 @@ fn register_sets_and_dictionaries(interp: &mut Interpreter) {
         let this = receiver(i, a)?;
         let other = arg(i, a, 1)?;
         let mut items = set_items(i, this);
-        items.extend(sequence_values(i, &other));
+        items.extend(sequence_values(i, &other)?);
         set_rebuild(i, this, items)?;
         Ok(None)
     });
@@ -3129,7 +3277,7 @@ fn register_linq(interp: &mut Interpreter) {
             return Err(out_range("size"));
         }
         let element = type_arg(i, 0).unwrap_or(i.loader.core().object);
-        let values = sequence_values(i, &source);
+        let values = sequence_values(i, &source)?;
         let mut chunks = Vec::new();
         for piece in values.chunks(size as usize) {
             let array = i.alloc_array(element, piece.len());
@@ -3145,12 +3293,9 @@ fn register_linq(interp: &mut Interpreter) {
         let mut out = Vec::new();
         // Elements held unboxed (an `int[]`, a list of structs) carry no type
         // of their own: they have the array's element type, or a struct's own.
-        let element_type = source
-            .as_handle()
-            .filter(|h| !h.is_null())
-            .and_then(|h| i.heap.with::<ClrArray, _>(h, |arr| arr.element_type))
-            .filter(|t| t.is_valid());
-        for v in sequence_values(i, &source) {
+        let element_type = source.as_handle().and_then(|h| crate::collections::element_type(i, h));
+        let bare = i.loader.registry.ty(wanted).kind.is_value_like();
+        for v in sequence_values(i, &source)? {
             let unboxed_type = match &v {
                 Value::Obj(_) | Value::Null => None,
                 Value::Struct(s) => Some(s.type_id),
@@ -3158,7 +3303,7 @@ fn register_linq(interp: &mut Interpreter) {
             };
             if let Some(actual) = unboxed_type {
                 if i.loader.registry.is_assignable_to(actual, wanted) {
-                    out.push(v);
+                    out.push(if bare { v } else { crate::collections::box_for_object(i, v, Some(actual)) });
                 }
                 continue;
             }
@@ -3169,7 +3314,7 @@ fn register_linq(interp: &mut Interpreter) {
                 if let Some(actual) = i.type_of(h) {
                     if i.loader.registry.is_assignable_to(actual, wanted) {
                         // A boxed value type comes out unboxed, as a T.
-                        let inner = i.heap.with::<ClrBox, _>(h, |b| b.value.clone());
+                        let inner = i.heap.with::<ClrBox, _>(h, |b| b.value.clone()).filter(|_| bare);
                         out.push(inner.unwrap_or(Value::Obj(h)));
                     }
                 }
@@ -3179,7 +3324,12 @@ fn register_linq(interp: &mut Interpreter) {
     });
     interp.register_native(key("Cast/1"), |i, a| {
         let source = arg(i, a, 0)?;
-        let values: Vec<Value> = sequence_values(i, &source).iter().map(|v| unbox_value(i, v)).collect();
+        let mut values = sequence_values(i, &source)?;
+        let element = source.as_handle().and_then(|h| crate::collections::element_type(i, h));
+        let bare = type_arg(i, 0).is_none_or(|t| i.loader.registry.ty(t).kind.is_value_like());
+        for v in &mut values {
+            *v = if bare { unbox_value(i, v) } else { crate::collections::box_for_object(i, v.clone(), element) };
+        }
         Ok(Some(new_list(i, values)))
     });
     // *OrDefault for value types: the default of T, not null.
@@ -3194,7 +3344,7 @@ fn register_linq(interp: &mut Interpreter) {
     for name in ["SingleOrDefault/1", "SingleOrDefault/2"] {
         interp.register_native(key(name), |i, a| {
             let source = arg(i, a, 0)?;
-            let values = sequence_values(i, &source);
+            let values = sequence_values(i, &source)?;
             let mut found = Vec::new();
             for v in values {
                 if a.len() == 2 {
@@ -3215,44 +3365,44 @@ fn register_linq(interp: &mut Interpreter) {
     interp.register_native(key("ElementAtOrDefault/2"), |i, a| {
         let source = arg(i, a, 0)?;
         let at = arg_i32(i, a, 1)?;
-        let values = sequence_values(i, &source);
+        let values = sequence_values(i, &source)?;
         Ok(Some(if at >= 0 && (at as usize) < values.len() { values[at as usize].clone() } else { default_of_arg(i, 0) }))
     });
     interp.register_native(key("DefaultIfEmpty/1"), |i, a| {
         let source = arg(i, a, 0)?;
-        let values = sequence_values(i, &source);
+        let values = sequence_values(i, &source)?;
         let values = if values.is_empty() { vec![default_of_arg(i, 0)] } else { values };
         Ok(Some(new_list(i, values)))
     });
     interp.register_native(key("DefaultIfEmpty/2"), |i, a| {
         let source = arg(i, a, 0)?;
-        let values = sequence_values(i, &source);
+        let values = sequence_values(i, &source)?;
         let values = if values.is_empty() { vec![arg(i, a, 1)?] } else { values };
         Ok(Some(new_list(i, values)))
     });
     interp.register_native(key("Append/2"), |i, a| {
         let source = arg(i, a, 0)?;
-        let mut values = sequence_values(i, &source);
+        let mut values = sequence_values(i, &source)?;
         values.push(arg(i, a, 1)?);
         Ok(Some(new_list(i, values)))
     });
     interp.register_native(key("Prepend/2"), |i, a| {
         let source = arg(i, a, 0)?;
-        let mut values = sequence_values(i, &source);
+        let mut values = sequence_values(i, &source)?;
         values.insert(0, arg(i, a, 1)?);
         Ok(Some(new_list(i, values)))
     });
     interp.register_native(key("TakeLast/2"), |i, a| {
         let source = arg(i, a, 0)?;
         let n = arg_i32(i, a, 1)?.max(0) as usize;
-        let values = sequence_values(i, &source);
+        let values = sequence_values(i, &source)?;
         let start = values.len().saturating_sub(n);
         Ok(Some(new_list(i, values[start..].to_vec())))
     });
     interp.register_native(key("SkipLast/2"), |i, a| {
         let source = arg(i, a, 0)?;
         let n = arg_i32(i, a, 1)?.max(0) as usize;
-        let values = sequence_values(i, &source);
+        let values = sequence_values(i, &source)?;
         let end = values.len().saturating_sub(n);
         Ok(Some(new_list(i, values[..end].to_vec())))
     });
@@ -3265,7 +3415,7 @@ fn register_linq(interp: &mut Interpreter) {
 
 fn or_default(i: &mut Interpreter, a: &[Value], last: bool, with_predicate: bool) -> ExecResult<Option<Value>> {
     let source = arg(i, a, 0)?;
-    let values = sequence_values(i, &source);
+    let values = sequence_values(i, &source)?;
     let pred = if with_predicate { Some(arg(i, a, 1)?) } else { None };
     let ordered: Vec<Value> = if last { values.into_iter().rev().collect() } else { values };
     for v in ordered {
@@ -3285,7 +3435,7 @@ fn extreme_by(i: &mut Interpreter, a: &[Value], max: bool) -> ExecResult<Option<
     let source = arg(i, a, 0)?;
     let selector = arg(i, a, 1)?;
     let mut best: Option<(Value, Value)> = None;
-    for v in sequence_values(i, &source) {
+    for v in sequence_values(i, &source)? {
         let key = crate::linq::call(i, &selector, &[v.clone()])?;
         let better = match &best {
             None => true,
@@ -3305,7 +3455,7 @@ fn order_with_comparer(i: &mut Interpreter, a: &[Value], descending: bool) -> Ex
     let source = arg(i, a, 0)?;
     let selector = arg(i, a, 1)?;
     let comparer = arg(i, a, 2)?;
-    let values = sequence_values(i, &source);
+    let values = sequence_values(i, &source)?;
     let mut keyed = Vec::with_capacity(values.len());
     for v in values {
         let key = crate::linq::call(i, &selector, &[v.clone()])?;
@@ -3353,6 +3503,11 @@ pub(crate) fn delegate_targets(i: &Interpreter, v: &Value) -> Option<(TypeId, Ve
     i.heap.with::<ClrDelegate, _>(h, |d| (d.type_id, d.targets.clone()))
 }
 
+/// What a delegate made from another one is shown as.
+fn shown_delegate(i: &Interpreter, v: &Value) -> TypeId {
+    v.as_handle().and_then(|h| i.told_type_of(h)).unwrap_or(TypeId::INVALID)
+}
+
 fn register_delegates(interp: &mut Interpreter) {
     // `a += b` on a delegate, and every `event` accessor.
     interp.register_native("System.Delegate::Combine/2", |i, a| {
@@ -3362,7 +3517,8 @@ fn register_delegates(interp: &mut Interpreter) {
             return Ok(Some(if x.is_null() || delegate_targets(i, &x).is_none() { y } else { x }));
         };
         targets.extend(more);
-        Ok(Some(Value::Obj(i.alloc_counted(ty, ClrDelegate { type_id: ty, targets }))))
+        let shown = shown_delegate(i, &x);
+        Ok(Some(Value::Obj(i.alloc_counted(ty, ClrDelegate { type_id: ty, shown, targets }))))
     });
     interp.register_native("System.Delegate::Remove/2", |i, a| {
         let (source, value) = (arg(i, a, 0)?, arg(i, a, 1)?);
@@ -3386,7 +3542,8 @@ fn register_delegates(interp: &mut Interpreter) {
         if kept.len() == targets.len() {
             return Ok(Some(source));
         }
-        Ok(Some(Value::Obj(i.alloc_counted(ty, ClrDelegate { type_id: ty, targets: kept }))))
+        let shown = shown_delegate(i, &source);
+        Ok(Some(Value::Obj(i.alloc_counted(ty, ClrDelegate { type_id: ty, shown, targets: kept }))))
     });
     for name in ["System.Delegate::op_Equality/2", "System.MulticastDelegate::op_Equality/2"] {
         interp.register_native(name, |i, a| {
@@ -3404,9 +3561,10 @@ fn register_delegates(interp: &mut Interpreter) {
     interp.register_native("System.Delegate::GetInvocationList()", |i, a| {
         let this = arg(i, a, 0)?;
         let Some((ty, targets)) = delegate_targets(i, &this) else { return Ok(Some(Value::Null)) };
+        let shown = shown_delegate(i, &this);
         let array = i.alloc_array(ty, targets.len());
         for (n, t) in targets.into_iter().enumerate() {
-            let single = i.alloc_counted(ty, ClrDelegate { type_id: ty, targets: vec![t] });
+            let single = i.alloc_counted(ty, ClrDelegate { type_id: ty, shown, targets: vec![t] });
             i.heap.with_mut::<ClrArray, _>(array, |arr| {
                 arr.storage.set(n, &Value::Obj(single));
             });
@@ -3536,6 +3694,17 @@ pub(crate) fn text_equal(i: &Interpreter, x: &Value, y: &Value, ignore_case: boo
     }
     let (x, y) = (string_units(i, x), string_units(i, y));
     x.len() == y.len() && compare_units(&x, &y, ignore_case) == 0
+}
+
+/// `StringComparer.Compare`: null comes before everything.
+pub(crate) fn text_compare(i: &Interpreter, x: &Value, y: &Value, ignore_case: bool) -> i32 {
+    let null = |v: &Value| v.as_handle().is_none_or(|h| h.is_null());
+    match (null(x), null(y)) {
+        (true, true) => 0,
+        (true, false) => -1,
+        (false, true) => 1,
+        _ => compare_units(&string_units(i, x), &string_units(i, y), ignore_case),
+    }
 }
 
 /// `StringComparer.GetHashCode`.
@@ -3842,7 +4011,7 @@ fn register_misc(interp: &mut Interpreter) {
     interp.register_native("System.StringComparer::Compare/2", |i, a| {
         let ignore = { let v__ = arg(i, a, 0)?; string_comparer_ignores_case(i, &v__) }.unwrap_or(false);
         let (x, y) = (arg(i, a, 1)?, arg(i, a, 2)?);
-        Ok(Some(Value::I32(compare_units(&string_units(i, &x), &string_units(i, &y), ignore))))
+        Ok(Some(Value::I32(text_compare(i, &x, &y, ignore))))
     });
     interp.register_native("System.StringComparer::Equals/2", |i, a| {
         let ignore = { let v__ = arg(i, a, 0)?; string_comparer_ignores_case(i, &v__) }.unwrap_or(false);
@@ -3855,36 +4024,6 @@ fn register_misc(interp: &mut Interpreter) {
         Ok(Some(Value::I32(text_hash(i, &x, ignore))))
     });
 
-    // ConstructorInfo.Invoke(args): allocate, then run the constructor, as
-    // `newobj` would. Dependency injection builds services this way.
-    interp.register_native("System.Reflection.ConstructorInfo::Invoke(object[])", |i, a| {
-        let this = arg_handle(i, a, 0)?;
-        let ctor = MethodId(field(i, this, 0).as_i32().unwrap_or(0) as u32);
-        let declaring = i.loader.registry.method(ctor).declaring_type;
-        let params = i.loader.registry.method(ctor).signature.params.clone();
-        let supplied = match arg(i, a, 1)? {
-            Value::Obj(h) if !h.is_null() => array_values(i, h),
-            _ => Vec::new(),
-        };
-        if supplied.len() != params.len() {
-            return Err(ExecutionError::exception(ClrExceptionKind::Argument, "Parameter count mismatch."));
-        }
-        let instance = i.alloc_object(declaring);
-        let mut call_args = vec![Value::Obj(instance)];
-        for (value, param) in supplied.into_iter().zip(params.iter()) {
-            // A boxed value-type argument arrives as an object; the
-            // constructor takes the value.
-            let boxed_value = !matches!(
-                param.unwrap_modifiers(),
-                rustclr_core::metadata::TypeSig::Class(_) | rustclr_core::metadata::TypeSig::Object
-                    | rustclr_core::metadata::TypeSig::String | rustclr_core::metadata::TypeSig::SzArray(_)
-                    | rustclr_core::metadata::TypeSig::GenericInst { is_value_type: false, .. }
-            );
-            call_args.push(if boxed_value { unbox_value(i, &value) } else { value });
-        }
-        i.invoke(ctor, call_args)?;
-        Ok(Some(Value::Obj(instance)))
-    });
     interp.register_native("System.String::Join(string,string[],int,int)", |i, a| {
         let separator = arg_string_or_empty(i, a, 0)?;
         let items = { let h__ = arg_handle(i, a, 1)?; array_values(i, h__) };
@@ -4094,14 +4233,14 @@ fn register_collection_interfaces(interp: &mut Interpreter) {
     for iface in ["IReadOnlyCollection`1", "ICollection`1", "IReadOnlyList`1", "IList`1", "IReadOnlyDictionary`2", "IDictionary`2"] {
         interp.register_native(k(format!("{G}.{iface}::get_Count()")), |i, a| {
             let this = arg(i, a, 0)?;
-            Ok(Some(Value::I32(sequence_values(i, &this).len() as i32)))
+            Ok(Some(Value::I32(sequence_values(i, &this)?.len() as i32)))
         });
     }
     for iface in ["IReadOnlyList`1", "IList`1"] {
         interp.register_native(k(format!("{G}.{iface}::get_Item(int)")), |i, a| {
             let this = arg(i, a, 0)?;
             let index = arg_i32(i, a, 1)?;
-            let values = sequence_values(i, &this);
+            let values = sequence_values(i, &this)?;
             values
                 .get(index.max(0) as usize)
                 .cloned()
@@ -4112,7 +4251,7 @@ fn register_collection_interfaces(interp: &mut Interpreter) {
         interp.register_native(k(format!("{G}.{iface}::IndexOf(!0)")), |i, a| {
             let this = arg(i, a, 0)?;
             let item = arg(i, a, 1)?;
-            let values = sequence_values(i, &this);
+            let values = sequence_values(i, &this)?;
             Ok(Some(Value::I32(crate::equality::position(i, &values, &item)?.map(|p| p as i32).unwrap_or(-1))))
         });
     }
@@ -4127,7 +4266,7 @@ fn register_collection_interfaces(interp: &mut Interpreter) {
     interp.register_native(k(format!("{G}.ICollection`1::Contains(!0)")), |i, a| {
         let this = arg(i, a, 0)?;
         let item = arg(i, a, 1)?;
-        let values = sequence_values(i, &this);
+        let values = sequence_values(i, &this)?;
         Ok(Some(Value::I32(crate::equality::position(i, &values, &item)?.is_some() as i32)))
     });
     // `IEnumerable<T>.GetEnumerator()` on a receiver with no enumerator of its
@@ -4140,19 +4279,22 @@ fn register_collection_interfaces(interp: &mut Interpreter) {
         let source = if i.heap.with::<ClrArray, _>(this, |_| ()).is_some() {
             this
         } else {
-            let values = sequence_values(i, &Value::Obj(this));
+            let values = sequence_values(i, &Value::Obj(this))?;
             let copy = i.alloc_value_array(0);
             with_values(i, copy, |v| *v = values);
             copy
         };
-        Ok(Some(crate::collections::new_enumerator(i, "List`1+Enumerator", source)))
+        let made = crate::collections::new_enumerator(i, "List`1+Enumerator", source);
+        // `OrderedEnumerable<T>` and what else has one argument, the element.
+        let single = i.told_type_of(this).is_some_and(|t| i.loader.registry.ty(t).generic_args.len() == 1);
+        Ok(Some(if single { crate::collections::told_by(made, i, this) } else { made }))
     }
     interp.register_native(k(format!("{G}.IEnumerable`1::GetEnumerator()")), enumerate);
     interp.register_native("System.Collections.IEnumerable::GetEnumerator()", enumerate);
     interp.register_native("System.Array::GetEnumerator()", enumerate);
     interp.register_native("System.Collections.ICollection::get_Count()", |i, a| {
         let this = arg(i, a, 0)?;
-        Ok(Some(Value::I32(sequence_values(i, &this).len() as i32)))
+        Ok(Some(Value::I32(sequence_values(i, &this)?.len() as i32)))
     });
 
     // `IDictionary.GetEnumerator()` yields `DictionaryEntry`, where the
@@ -4163,15 +4305,16 @@ fn register_collection_interfaces(interp: &mut Interpreter) {
         let Some(entry_type) = i.loader.registry.find_type_by_name("System.Collections.DictionaryEntry") else {
             return Ok(Some(Value::Null));
         };
-        let pairs = sequence_values(i, &this);
+        let pairs = sequence_values(i, &this)?;
         let mut entries = Vec::with_capacity(pairs.len());
         for pair in pairs {
             let Some(p) = pair.as_handle().filter(|h| !h.is_null()) else { continue };
             let (key, value) = (field(i, p, 0), field(i, p, 1));
             // `DictionaryEntry` holds objects: a `double` value is read back
             // through `case double d`, which only a boxed one satisfies.
-            let key = crate::collections::box_for_object(i, key, None);
-            let value = crate::collections::box_for_object(i, value, None);
+            let (of_key, of_value) = (i.told_argument(p, 0), i.told_argument(p, 1));
+            let key = crate::collections::box_for_object(i, key, of_key);
+            let value = crate::collections::box_for_object(i, value, of_value);
             let entry = i.alloc_object(entry_type);
             set_field(i, entry, 0, key);
             set_field(i, entry, 1, value);
@@ -4237,11 +4380,17 @@ fn register_collection_interfaces(interp: &mut Interpreter) {
     fn fixed_size(i: &Interpreter, a: &[Value]) -> bool {
         a.first().and_then(|v| v.as_handle()).map(|h| i.heap.with::<ClrArray, _>(h, |_| ()).is_some()).unwrap_or(false)
     }
-    fn not_supported() -> ExecutionError {
-        ExecutionError::exception(ClrExceptionKind::NotSupported, "Collection was of a fixed size.")
+    fn view(i: &Interpreter, a: &[Value]) -> bool {
+        a.first().and_then(|v| v.as_handle()).is_some_and(|h| is_read_only_view(i, h))
+    }
+    fn changeable(i: &Interpreter, a: &[Value]) -> ExecResult<()> {
+        if fixed_size(i, a) {
+            return Err(ExecutionError::exception(ClrExceptionKind::NotSupported, "Collection was of a fixed size."));
+        }
+        if view(i, a) { Err(crate::collections::read_only()) } else { Ok(()) }
     }
     interp.register_native("System.Collections.IList::Add(object)", |i, a| {
-        if fixed_size(i, a) { return Err(not_supported()); }
+        changeable(i, a)?;
         let items = list_values(i, a)?;
         let value = { let v = arg(i, a, 1)?; unbox_value(i, &v) };
         let mut index = 0;
@@ -4249,7 +4398,7 @@ fn register_collection_interfaces(interp: &mut Interpreter) {
         Ok(Some(Value::I32(index as i32)))
     });
     interp.register_native("System.Collections.IList::Insert(int,object)", |i, a| {
-        if fixed_size(i, a) { return Err(not_supported()); }
+        changeable(i, a)?;
         let items = list_values(i, a)?;
         let index = arg_i32(i, a, 1)?;
         let value = { let v = arg(i, a, 2)?; unbox_value(i, &v) };
@@ -4260,7 +4409,7 @@ fn register_collection_interfaces(interp: &mut Interpreter) {
         if ok { Ok(None) } else { Err(out_range("index")) }
     });
     interp.register_native("System.Collections.IList::RemoveAt(int)", |i, a| {
-        if fixed_size(i, a) { return Err(not_supported()); }
+        changeable(i, a)?;
         let items = list_values(i, a)?;
         let index = arg_i32(i, a, 1)?;
         let mut ok = false;
@@ -4270,19 +4419,25 @@ fn register_collection_interfaces(interp: &mut Interpreter) {
         if ok { Ok(None) } else { Err(out_range("index")) }
     });
     interp.register_native("System.Collections.IList::Clear()", |i, a| {
-        if fixed_size(i, a) { return Err(not_supported()); }
+        changeable(i, a)?;
         let items = list_values(i, a)?;
         with_values(i, items, |v| v.clear());
         Ok(None)
     });
-    interp.register_native("System.Collections.IList::get_Item(int)", |i, a| {
+    fn item(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
         let this = arg(i, a, 0)?;
         let index = arg_i32(i, a, 1)?;
-        let values = sequence_values(i, &this);
+        let values = sequence_values(i, &this)?;
         let value = values.get(index.max(0) as usize).cloned().filter(|_| index >= 0).ok_or_else(|| out_range("index"))?;
-        Ok(Some(crate::collections::box_for_object(i, value, None)))
-    });
+        // A `List<Day>` knows that its numbers are days.
+        let element = this.as_handle().and_then(|h| i.told_type_of(h)).and_then(|t| i.loader.registry.ty(t).generic_args.first().copied());
+        Ok(Some(crate::collections::box_for_object(i, value, element)))
+    }
+    interp.register_native("System.Collections.IList::get_Item(int)", item);
+    // Or the call would reach the list's own, which answers a bare `T`.
+    interp.register_native(k(format!("{G}.List`1::System.Collections.IList.get_Item(int)")), item);
     interp.register_native("System.Collections.IList::set_Item(int,object)", |i, a| {
+        if view(i, a) { return Err(crate::collections::read_only()); }
         let items = list_values(i, a)?;
         let index = arg_i32(i, a, 1)?;
         let value = { let v = arg(i, a, 2)?; unbox_value(i, &v) };
@@ -4295,16 +4450,16 @@ fn register_collection_interfaces(interp: &mut Interpreter) {
     interp.register_native("System.Collections.IList::Contains(object)", |i, a| {
         let this = arg(i, a, 0)?;
         let item = { let v = arg(i, a, 1)?; unbox_value(i, &v) };
-        let values = sequence_values(i, &this);
+        let values = sequence_values(i, &this)?;
         Ok(Some(Value::I32(crate::equality::position(i, &values, &item)?.is_some() as i32)))
     });
     interp.register_native("System.Collections.IList::IndexOf(object)", |i, a| {
         let this = arg(i, a, 0)?;
         let item = { let v = arg(i, a, 1)?; unbox_value(i, &v) };
-        let values = sequence_values(i, &this);
+        let values = sequence_values(i, &this)?;
         Ok(Some(Value::I32(crate::equality::position(i, &values, &item)?.map(|p| p as i32).unwrap_or(-1))))
     });
-    interp.register_native("System.Collections.IList::get_IsFixedSize()", |i, a| Ok(Some(Value::I32(fixed_size(i, a) as i32))));
+    interp.register_native("System.Collections.IList::get_IsFixedSize()", |i, a| Ok(Some(Value::I32((fixed_size(i, a) || view(i, a)) as i32))));
 
     // The non-generic `IDictionary`, for the same reason. A dictionary made by
     // `Activator` from a `Type` may not have run its native constructor yet.
@@ -4339,7 +4494,10 @@ fn register_collection_interfaces(interp: &mut Interpreter) {
         let this = dictionary(i, a)?;
         let key = { let v = arg(i, a, 1)?; unbox_value(i, &v) };
         match crate::collections::dict_get(i, this, &key)? {
-            Some(value) => Ok(Some(crate::collections::box_for_object(i, value, None))),
+            Some(value) => {
+                let of = i.told_argument(this, 1);
+                Ok(Some(crate::collections::box_for_object(i, value, of)))
+            }
             None => Ok(Some(Value::Null)),
         }
     });
@@ -4348,12 +4506,21 @@ fn register_collection_interfaces(interp: &mut Interpreter) {
         let key = { let v = arg(i, a, 1)?; unbox_value(i, &v) };
         Ok(Some(Value::I32(crate::collections::dict_contains(i, this, &key)? as i32)))
     });
-    interp.register_native("System.Collections.IList::get_IsReadOnly()", |_i, _a| Ok(Some(Value::I32(0))));
+    interp.register_native("System.Collections.IList::get_IsReadOnly()", |i, a| {
+        let this = arg_handle(i, a, 0)?;
+        Ok(Some(Value::I32(is_read_only_view(i, this) as i32)))
+    });
 
     interp.register_native(k(format!("{G}.ICollection`1::get_IsReadOnly()")), |i, a| {
         let this = arg_handle(i, a, 0)?;
-        Ok(Some(Value::I32(i.heap.with::<ClrArray, _>(this, |_| ()).is_some() as i32)))
+        let array = i.heap.with::<ClrArray, _>(this, |_| ()).is_some();
+        Ok(Some(Value::I32((array || is_read_only_view(i, this)) as i32)))
     });
+}
+
+/// Whether it is a `ReadOnlyCollection<T>`, a list by another name here.
+pub(crate) fn is_read_only_view(i: &Interpreter, h: Handle) -> bool {
+    i.type_of(h).is_some_and(|t| i.loader.registry.ty(t).name == "ReadOnlyCollection`1")
 }
 
 fn same_assembly(i: &Interpreter, x: &Value, y: &Value) -> bool {
@@ -4474,6 +4641,10 @@ fn register_framework_gaps(interp: &mut Interpreter) {
     fn append_any(i: &mut Interpreter, a: &[Value], newline: bool) -> ExecResult<Option<Value>> {
         let this = arg_handle(i, a, 0)?;
         let value = a.get(1).cloned().unwrap_or(Value::Null);
+        if let Some(units) = crate::builder::span_units(i, &value)? {
+            crate::strings::builder_append_units(i, this, &units);
+            return Ok(Some(Value::Obj(this)));
+        }
         let mut text = match &value {
             Value::Ref(_) => crate::interpolation::take_handler_text(i, &value)?,
             other => display(i, other),
@@ -4519,12 +4690,6 @@ fn register_framework_gaps(interp: &mut Interpreter) {
         let copy = i.heap.with::<ClrArray, _>(this, |arr| arr.clone()).ok_or_else(ExecutionError::null_reference)?;
         Ok(Some(Value::Obj(i.alloc_counted_array(copy))))
     });
-    fn parse_radix(i: &mut Interpreter, a: &[Value]) -> ExecResult<i64> {
-        let s = arg_string(i, a, 0)?;
-        let base = arg_i32(i, a, 1)? as u32;
-        let digits = s.trim().trim_start_matches("0x").trim_start_matches("0X");
-        i64::from_str_radix(digits, base).map_err(|_| bad_format(&s))
-    }
     interp.register_native("System.Convert::ToByte(string,int)", |i, a| Ok(Some(Value::I32(parse_radix(i, a)? as u8 as i32))));
     interp.register_native("System.Convert::ToInt16(string,int)", |i, a| Ok(Some(Value::I32(parse_radix(i, a)? as i16 as i32))));
     interp.register_native("System.Convert::ToInt64(string,int)", |i, a| Ok(Some(Value::I64(parse_radix(i, a)?))));
@@ -4968,4 +5133,32 @@ mod net11_text {
         }
         Ok(Some(string_from_units(i, s[start..end].to_vec())))
     }
+}
+
+pub(crate) fn parse_radix(i: &mut Interpreter, a: &[Value]) -> ExecResult<i64> {
+    let s = arg_string(i, a, 0)?;
+    let base = arg_i32(i, a, 1)? as u32;
+    let digits = s.trim().trim_start_matches("0x").trim_start_matches("0X");
+    i64::from_str_radix(digits, base).map_err(|_| bad_format(&s))
+}
+
+/// The text a program's own `ICustomFormatter` makes, when the provider is a
+/// class of the program's: a culture never has one.
+fn custom_format(i: &mut Interpreter, provider: &Value, format: &str, values: &[Value]) -> ExecResult<Option<Value>> {
+    let Some(h) = provider.as_handle().filter(|h| !h.is_null()) else { return Ok(None) };
+    let own = i.type_of(h).is_some_and(|t| !i.loader.is_framework_type(t));
+    if !own || i.loader.type_or_offer("System.ICustomFormatter")?.is_none() {
+        return Ok(None);
+    }
+    let object = i.loader.core().object;
+    let text = string_value(i, format);
+    let array = i.alloc_array(object, values.len());
+    i.with_roots(&[text.clone(), Value::Obj(array)], |i| {
+        for (n, v) in values.iter().enumerate() {
+            let v = crate::collections::box_for_object(i, v.clone(), None);
+            i.heap.with_mut::<ClrArray, _>(array, |x| x.storage.set(n, &v));
+        }
+        crate::gaps::forward_static(i, "System.ConvertObjects", "Custom", vec![provider.clone(), text.clone(), Value::Obj(array)], false)
+    })
+    .map(|v| v.filter(|v| !matches!(v, Value::Null)))
 }
