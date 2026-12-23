@@ -1534,6 +1534,7 @@ static partial class Program
         SortChecks();
         HexChecks();
         PathChecks();
+        FileAsyncChecks();
         ExplicitGenericChecks();
         StringSearchChecks();
         UiToolkitChecks();

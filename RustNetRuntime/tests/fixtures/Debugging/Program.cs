@@ -2,6 +2,7 @@
 // auto-properties, and a second thread with a breakpoint of its own.
 // tests/rustnet-cli/tests/dap.rs finds lines by the marker comments.
 using System;
+using System.Diagnostics;
 using System.Threading;
 
 public struct Spot
@@ -31,6 +32,35 @@ public class Plant
     public override string ToString() => Name + "/" + Height;
 }
 
+// Types that say how a debugger shows them: text and expressions with the
+// object as `this` -- fields, getters, calls, a static, a nested object, a
+// format after the comma -- and an expression that cannot be read.
+[DebuggerDisplay("{Name,nq} #{Number} ({Rows * Columns} petak, {Label()}) {Kind}")]
+public class Bed
+{
+    public string Name { get; set; }
+    public int Number;
+    public int Rows, Columns;
+    public char Kind = 'S';
+    public static int Beds = 2;
+    [DebuggerBrowsable(DebuggerBrowsableState.Never)]
+    public int Hidden = 99;
+    [DebuggerBrowsable(DebuggerBrowsableState.Never)]
+    public int Unlisted { get; set; }
+    public string Label() => Name + "!";
+    public int Wilted => throw new InvalidOperationException("layu");
+}
+
+[DebuggerDisplay(@"\{ {Beds} bedengan, {Flags,h}, {Nope}, {Wilted}, {Tree}, {Empty}, {(Flags > 3 ? ""ya"" : ""tidak""),nq} }")]
+public class RaisedBed : Bed
+{
+    public int Flags = 31;
+    public Plant Tree = new Plant { Name = "Jati", Height = 9 };
+    public string Empty;
+}
+
+public class PlainBed : Bed { }
+
 public static class Program
 {
     static int s_total;
@@ -57,6 +87,12 @@ public static class Program
         }
     }
 
+    static int Show(Bed bed, Bed raised, Bed[] all)
+    {
+        var born = new { Name = "Melati", Age = 3 };
+        return all.Length + born.Age; // BREAK-SHOW
+    }
+
     public static int Main(string[] args)
     {
         var fern = new Plant { Name = "Pakis", Height = 40, Flowering = false, Grade = 'B', Leaves = new[] { 3, 5, 8 } };
@@ -64,6 +100,8 @@ public static class Program
         string label = "kebun";
         Grow(orchid, 5);
         s_total += Twice(Math.Max(0, Rows - 4));
+        var bed = new Bed { Name = "Utara", Number = 7, Rows = 3, Columns = 4 };
+        Show(bed, new RaisedBed { Name = "Teras" }, new[] { bed, new PlainBed { Name = "Selatan", Number = 8 } });
         var thread = new Thread(Worker);
         thread.Start(3);
         thread.Join();

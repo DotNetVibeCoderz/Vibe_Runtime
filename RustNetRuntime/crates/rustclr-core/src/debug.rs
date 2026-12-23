@@ -267,16 +267,28 @@ impl<'a> Inspector<'a> {
         }
     }
 
+    /// The instance fields of a type in the order an object holds them: a
+    /// base class's first, as [`crate::Interpreter::instance_fields`] lays
+    /// them out. (A field's own `slot` counts within the class it is from.)
+    fn all_fields(&self, ty: crate::types::TypeId) -> Vec<crate::types::FieldId> {
+        let mut chain: Vec<crate::types::TypeId> = self.registry.base_chain(ty).collect();
+        chain.reverse();
+        chain.into_iter().filter_map(|t| self.ty(t)).flat_map(|t| t.instance_fields.iter().copied()).collect()
+    }
+
     /// The instance fields of a type over `values` (slot order), named as the
     /// source wrote them: `<Name>k__BackingField` reads `Name`.
     fn fields_of(&self, ty: crate::types::TypeId, values: &[Value]) -> Vec<(String, Value)> {
-        let Some(t) = self.ty(ty) else { return Vec::new() };
-        t.instance_fields
-            .iter()
-            .filter_map(|f| {
-                let field = self.registry.field(*f);
-                let value = values.get(field.slot as usize)?.clone();
-                Some((source_name(&field.name), value))
+        self.all_fields(ty)
+            .into_iter()
+            .zip(values)
+            .filter_map(|(f, value)| {
+                let field = self.registry.field(f);
+                let value = value.clone();
+                let name = source_name(&field.name);
+                // `[DebuggerBrowsable(DebuggerBrowsableState.Never)]`
+                let hidden = self.statics.is_some_and(|l| l.is_debugger_hidden(field.declaring_type, &name));
+                (!hidden).then_some((name, value))
             })
             .collect()
     }
@@ -360,8 +372,8 @@ impl<'a> Inspector<'a> {
                     Value::Obj(h) => self.heap.with::<ClrObject, _>(*h, |o| o.type_id),
                     _ => None,
                 };
-                let field = ty.and_then(|ty| self.ty(ty)).and_then(|t| {
-                    t.instance_fields.iter().map(|f| self.registry.field(*f)).find(|f| source_name(&f.name) == name)
+                let field = ty.and_then(|ty| {
+                    self.all_fields(ty).into_iter().rev().map(|f| self.registry.field(f)).find(|f| source_name(&f.name) == name)
                 });
                 match field {
                     Some(f) if self.ty(f.field_type).is_some() => self.shown(f.field_type),
@@ -375,6 +387,25 @@ impl<'a> Inspector<'a> {
             }
         };
         self.describe_as(value, shown)
+    }
+
+    /// The `[DebuggerDisplay]` string of the type of `value`, its own or one
+    /// it inherits.
+    pub fn debugger_display(&self, value: &Value) -> Option<&'a str> {
+        let loader = self.statics?;
+        self.registry.base_chain(self.runtime_type(value)?).find_map(|id| {
+            let t = self.ty(id)?;
+            loader.debugger_displays(t.assembly)?.get(&t.token.raw()).map(String::as_str)
+        })
+    }
+
+    /// The `ToString` the program wrote for the type of `value`: `None` when
+    /// it only has the one every object has.
+    pub fn own_to_string(&self, value: &Value) -> Option<MethodId> {
+        let m = self.find_instance_method(value, "ToString", 0)?;
+        let owner = self.ty(self.registry.method(m).declaring_type)?;
+        let everyones = owner.namespace == "System" && matches!(owner.name.as_str(), "Object" | "ValueType" | "Enum");
+        (!everyones).then_some(m)
     }
 
     /// The type of the object or struct `value` holds, for finding a method
@@ -484,7 +515,25 @@ impl<'a> Inspector<'a> {
                 }
             }
         }
+        // Hidden or not, and a class's own field before a base's of its name.
+        if let Some((ty, values)) = self.held(value) {
+            let at = self.all_fields(ty).iter().rposition(|f| source_name(&self.registry.field(*f).name) == name)?;
+            return values.get(at).cloned();
+        }
         self.describe(value).children.into_iter().find(|(n, _)| n == name).map(|(_, v)| v)
+    }
+
+    /// The type and the field values of an object or a struct, boxed or not.
+    fn held(&self, value: &Value) -> Option<(crate::types::TypeId, Vec<Value>)> {
+        use crate::objects::{ClrBox, ClrObject};
+        match value {
+            Value::Struct(s) => Some((s.type_id, s.fields.to_vec())),
+            Value::Obj(h) => self
+                .heap
+                .with::<ClrObject, _>(*h, |o| (o.type_id, o.fields.to_vec()))
+                .or_else(|| self.heap.with::<ClrBox, _>(*h, |b| b.value.clone()).and_then(|v| self.held(&v))),
+            _ => None,
+        }
     }
 
     /// Element `index` of an array (or the char of a string).

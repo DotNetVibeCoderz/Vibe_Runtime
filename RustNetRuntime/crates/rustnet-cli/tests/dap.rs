@@ -569,3 +569,44 @@ fn a_breakpoint_on_another_thread_stops_that_thread() {
     let rest = session.read_until(r#""event":"terminated""#).expect("ran to the end");
     let _ = rest;
 }
+
+#[test]
+fn a_debugger_display_says_how_a_type_is_shown() {
+    let Some(mut session) = debugging_session(&[debugging_line("BREAK-SHOW")]) else { return };
+    session.read_until(r#""event":"stopped""#).expect("stopped in Show");
+    let bed = r#"Utara #7 (12 petak, \"Utara!\") 'S'"#;
+    session.request("variables", r#"{"variablesReference":1}"#);
+    let args = session.read_until(r#""command":"variables""#).unwrap();
+    assert!(args.contains(&format!(r#""name":"bed","type":"Bed","value":"{bed}""#)), "{args}");
+    // text and escapes, a static, hex, a member that is not there, a getter
+    // that throws, an object with a ToString, null, an operator
+    let raised = r#"{ 2 bedengan, 0x0000001f, <'Nope' is not a member of RaisedBed or a type>, <the call threw: InvalidOperationException: layu>, {Jati/9}, null, ya }"#;
+    assert!(args.contains(&format!(r#""name":"raised","type":"RaisedBed","value":"{raised}""#)), "{args}");
+    // an evaluate answers the same way, and the object still opens
+    session.request("evaluate", r#"{"expression":"all[1]","frameId":0}"#);
+    let answer = session.read_until(r#""command":"evaluate""#).unwrap();
+    assert!(answer.contains(r#""result":"Selatan #8 (0 petak, \"Selatan!\") 'S'""#) && answer.contains("PlainBed"), "{answer}");
+    let opened = reference_of(&args, "bed");
+    session.request("variables", &format!(r#"{{"variablesReference":{opened}}}"#));
+    let fields = session.read_until(r#""command":"variables""#).unwrap();
+    assert!(fields.contains(r#""name":"Number","value":"7""#), "{fields}");
+    // [DebuggerBrowsable(Never)] is not listed, and still answers by name
+    assert!(!fields.contains("Hidden") && !fields.contains("Unlisted"), "{fields}");
+    session.request("evaluate", r#"{"expression":"bed.Hidden + bed.Unlisted","frameId":0}"#);
+    assert!(session.read_until(r#""command":"evaluate""#).unwrap().contains(r#""result":"99""#));
+    // elements of an array, and the anonymous type the compiler annotates
+    let all = reference_of(&args, "all");
+    session.request("variables", &format!(r#"{{"variablesReference":{all}}}"#));
+    let items = session.read_until(r#""command":"variables""#).unwrap();
+    assert!(items.contains(bed) && items.contains("Selatan #8"), "{items}");
+    session.request("variables", r#"{"variablesReference":2}"#);
+    let locals = session.read_until(r#""command":"variables""#).unwrap();
+    // a derived class's own fields come after its base's
+    let teras = reference_of(&args, "raised");
+    session.request("variables", &format!(r#"{{"variablesReference":{teras}}}"#));
+    let own = session.read_until(r#""command":"variables""#).unwrap();
+    assert!(own.contains(r#""name":"Flags","value":"31""#) && own.contains(r#""value":"\"Teras\"""#), "{own}");
+    assert!(locals.contains(r#""value":"{ Name = \"Melati\", Age = 3 }""#), "{locals}");
+    session.request("continue", r#"{"threadId":1}"#);
+    session.read_until(r#""event":"terminated""#).expect("ran to the end");
+}

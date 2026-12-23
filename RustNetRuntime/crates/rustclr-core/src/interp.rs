@@ -2957,6 +2957,7 @@ impl Interpreter {
         // `Call` comes back here: the debugger asked for a method to run while
         // the program stays stopped (a getter, a `ToString`), and is asked
         // again, at the same place, once it has the answer.
+        let kept = self.native_roots.len();
         let command = loop {
         let frames: Vec<crate::debug::DebugFrame<'_>> = self
             .frames
@@ -2998,10 +2999,17 @@ impl Interpreter {
             break command;
         }
         if let Some(call) = debugger.take_call() {
+            // Only the debugger holds what it passes and what comes back, and
+            // the next call may collect: both stay alive until it moves on.
+            self.native_roots.extend(call.args.iter().cloned());
             let result = self.run_debug_call(call);
+            if let Ok(Some(value)) = &result {
+                self.native_roots.push(value.clone());
+            }
             debugger.call_finished(result);
         }
         };
+        self.native_roots.truncate(kept);
 
         self.stepping = match command {
             crate::debug::DebugCommand::Run => None,

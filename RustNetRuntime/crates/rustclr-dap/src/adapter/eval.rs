@@ -26,7 +26,7 @@ enum Ev {
 }
 
 /// Why evaluation stopped before an answer.
-enum Stop {
+pub(super) enum Stop {
     /// Run this call; its answer goes into the memo under `key`.
     Call { key: u32, call: DebugCall, returns: TypeSig },
     Error(String),
@@ -38,17 +38,45 @@ fn err<T>(m: impl Into<String>) -> R<T> {
     Err(Stop::Error(m.into()))
 }
 
+/// The type a call's answer was declared to have, and the answer.
+type Answer = (Result<Option<Value>, String>, TypeSig);
+
+/// A value as evaluation found it: its declared type when known, and the
+/// parent and name it was read from.
+pub(super) type Found = (Value, Option<TypeSig>, Option<(Value, String)>);
+
 /// An `evaluate` waiting for its call(s).
 pub(super) struct Pending {
-    pub request: Json,
+    request: Json,
     parsed: Parsed,
     frame: usize,
+    /// What `this` and bare names are read from, when it is an object and
+    /// not a frame (a `DebuggerDisplay` string).
+    this: Option<Value>,
     /// Calls made so far: node key -> (answer, its declared type).
-    memo: BTreeMap<u32, (Result<Option<Value>, String>, TypeSig)>,
+    memo: BTreeMap<u32, Answer>,
     /// The call running now.
     key: u32,
     returns: TypeSig,
 }
+
+impl Pending {
+    /// `parsed`, to be read with `this` as the object.
+    pub(super) fn on(this: Value, parsed: Parsed) -> Self {
+        Pending { request: Json::obj(), parsed, frame: 0, this: Some(this), memo: BTreeMap::new(), key: 0, returns: TypeSig::Void }
+    }
+
+    pub(super) fn waiting_for(self, key: u32, returns: TypeSig) -> Self {
+        Pending { key, returns, ..self }
+    }
+
+    pub(super) fn answered(&mut self, result: Result<Option<Value>, String>) {
+        self.memo.insert(self.key, (result, self.returns.clone()));
+    }
+}
+
+/// The memo's key of a `ToString()` made of the whole expression's value.
+const WHOLE_TEXT: u32 = u32::MAX;
 
 /// A number as the operators see it.
 #[derive(Clone, Copy, PartialEq)]
@@ -83,7 +111,7 @@ fn is_bool(sig: &Option<TypeSig>) -> bool {
     matches!(sig.as_ref().map(|s| s.unwrap_modifiers()), Some(TypeSig::Boolean))
 }
 
-fn is_char(sig: &Option<TypeSig>) -> bool {
+pub(super) fn is_char(sig: &Option<TypeSig>) -> bool {
     matches!(sig.as_ref().map(|s| s.unwrap_modifiers()), Some(TypeSig::Char))
 }
 
@@ -106,7 +134,7 @@ impl Adapter {
         self.eval_frame = frame;
         match parse(&expression) {
             Ok(parsed) => {
-                let pending = Pending { request: request.clone(), parsed, frame, memo: BTreeMap::new(), key: 0, returns: TypeSig::Void };
+                let pending = Pending { request: request.clone(), parsed, frame, this: None, memo: BTreeMap::new(), key: 0, returns: TypeSig::Void };
                 self.run_evaluate(pending, inspect)
             }
             Err(message) => {
@@ -133,12 +161,7 @@ impl Adapter {
                     (None, Some((p, name))) => self.shown(inspect, &value, Some((p, name.as_str()))),
                     _ => self.shown(inspect, &value, None),
                 };
-                let mut body = Json::obj().set("result", Json::str(text)).set("variablesReference", Json::num(reference as f64));
-                if !type_name.is_empty() {
-                    body = body.set("type", Json::str(type_name));
-                }
-                self.respond(&pending.request, body);
-                None
+                self.answer_rows(pending.request, alloc::vec![Row { name: None, text, type_name, reference, value }], inspect)
             }
             Ok(Ev::Type(t)) => {
                 let name = inspect.type_display_name(t);
@@ -155,7 +178,7 @@ impl Adapter {
             }
             Err(Stop::Call { key, call, returns }) => {
                 self.call = Some(call);
-                self.pending = Some(Pending { key, returns, ..pending });
+                self.pending = Some(pending.waiting_for(key, returns));
                 Some(DebugCommand::Call)
             }
         }
@@ -165,9 +188,37 @@ impl Adapter {
     pub(super) fn resume_evaluate(&mut self, inspect: &Inspector<'_>) -> Option<DebugCommand> {
         let mut pending = self.pending.take()?;
         let result = self.call_result.take().unwrap_or_else(|| Err(String::from("the call did not run")));
-        pending.memo.insert(pending.key, (result, pending.returns.clone()));
+        pending.answered(result);
         self.eval_frame = pending.frame;
         self.run_evaluate(pending, inspect)
+    }
+
+    /// The whole expression's value.
+    pub(super) fn root_value(&self, p: &Pending, inspect: &Inspector<'_>) -> R<Found> {
+        match self.node(p, p.parsed.root, inspect)? {
+            Ev::Val(v, sig, parent) => Ok((v, sig, parent)),
+            Ev::Type(t) => err(format!("'{}' is a type, not a value", inspect.type_display_name(t))),
+            Ev::Ns(ns) => err(format!("'{ns}' is a namespace, not a value")),
+        }
+    }
+
+    /// What `to_string` answers for `value`.
+    pub(super) fn call_text(&self, p: &Pending, to_string: MethodId, value: &Value, inspect: &Inspector<'_>) -> R<Option<String>> {
+        match self.call(p, WHOLE_TEXT, to_string, alloc::vec![receiver(value, inspect)], inspect)? {
+            Ev::Val(v, _, _) => Ok(inspect.string_text(&v)),
+            _ => Ok(None),
+        }
+    }
+
+    /// The object an expression is read in, and the class whose statics it
+    /// sees: a display string's object, else the frame's.
+    fn context(&self, p: &Pending, inspect: &Inspector<'_>) -> R<(Option<Value>, Option<TypeId>)> {
+        if let Some(this) = &p.this {
+            return Ok((Some(this.clone()), inspect.runtime_type(this)));
+        }
+        let frame = self.frames.get(p.frame).ok_or_else(|| Stop::Error(String::from("no frame")))?;
+        let this = frame.arguments.iter().find(|(n, _)| n == "this").map(|(_, v)| v.clone());
+        Ok((this, Some(inspect.declaring_type(frame.method))))
     }
 
     /// A call's answer from the memo, or a request to make it.
@@ -208,15 +259,10 @@ impl Adapter {
                 Lit::Bool(b) => bool_ev(*b),
                 Lit::Null => Ev::Val(Value::Null, None, None),
             }),
-            Node::This => {
-                let frame = self.frames.get(p.frame).ok_or_else(|| Stop::Error(String::from("no frame")))?;
-                frame
-                    .arguments
-                    .iter()
-                    .find(|(name, _)| name == "this")
-                    .map(|(_, v)| Ev::Val(v.clone(), None, None))
-                    .ok_or_else(|| Stop::Error(String::from("a static method has no 'this'")))
-            }
+            Node::This => match self.context(p, inspect)?.0 {
+                Some(this) => Ok(Ev::Val(this, None, None)),
+                None => err("a static method has no 'this'"),
+            },
             Node::Name(name) => self.name(p, key, name, inspect),
             Node::Member(base, name) => {
                 // a dotted name may be a type or a namespace (`System.Math`)
@@ -267,30 +313,39 @@ impl Adapter {
     /// A bare name: a local, an argument, a member of `this`, a static of
     /// the frame's class, a type, a namespace.
     fn name(&self, p: &Pending, key: u32, name: &str, inspect: &Inspector<'_>) -> R<Ev> {
-        let frame = self.frames.get(p.frame).ok_or_else(|| Stop::Error(String::from("no frame")))?;
-        if let Some(i) = frame.locals.iter().position(|(n, _)| n == name) {
-            let sig = inspect.local_types(frame.method).get(i).cloned();
-            return Ok(Ev::Val(frame.locals[i].1.clone(), sig, None));
+        if let (None, Some(frame)) = (&p.this, self.frames.get(p.frame)) {
+            if let Some(i) = frame.locals.iter().position(|(n, _)| n == name) {
+                let sig = inspect.local_types(frame.method).get(i).cloned();
+                return Ok(Ev::Val(frame.locals[i].1.clone(), sig, None));
+            }
+            if let Some(i) = frame.arguments.iter().position(|(n, _)| n == name) {
+                return Ok(Ev::Val(frame.arguments[i].1.clone(), argument_type(inspect, frame.method, i), None));
+            }
         }
-        if let Some(i) = frame.arguments.iter().position(|(n, _)| n == name) {
-            return Ok(Ev::Val(frame.arguments[i].1.clone(), argument_type(inspect, frame.method, i), None));
-        }
-        if let Some(this) = frame.arguments.iter().find(|(n, _)| n == "this").map(|(_, v)| v.clone()) {
+        let (this, own) = self.context(p, inspect)?;
+        if let Some(this) = this {
             match self.member(p, key, Ev::Val(this, None, None), name, inspect) {
+                // a getter that threw is the answer; no such member is not
+                Err(Stop::Error(message)) if message.starts_with("the call threw") => return Err(Stop::Error(message)),
                 Err(Stop::Error(_)) => {}
                 other => return other,
             }
         }
-        let own = inspect.declaring_type(frame.method);
-        match self.member(p, key, Ev::Type(own), name, inspect) {
-            Err(Stop::Error(_)) => {}
-            other => return other,
+        if let Some(own) = own {
+            match self.member(p, key, Ev::Type(own), name, inspect) {
+                Err(Stop::Error(_)) => {}
+                other => return other,
+            }
         }
         if let Some(t) = inspect.find_type(name) {
             return Ok(Ev::Type(t));
         }
         if inspect.is_namespace(name) {
             return Ok(Ev::Ns(String::from(name)));
+        }
+        if let Some(this) = &p.this {
+            let of = inspect.runtime_type(this).map(|t| inspect.type_display_name(t)).unwrap_or_default();
+            return err(format!("'{name}' is not a member of {of} or a type"));
         }
         err(format!("'{name}' is not a local, an argument, a member of this or a type"))
     }
@@ -349,12 +404,11 @@ impl Adapter {
         for a in args {
             values.push(self.val(p, *a, inspect)?);
         }
-        let frame = self.frames.get(p.frame).ok_or_else(|| Stop::Error(String::from("no frame")))?;
         // `Helper(x)` inside a class: an instance method of `this`, else a static of the class
         let (receiver_value, ty, is_static) = match target {
             None => {
-                let own = inspect.declaring_type(frame.method);
-                let this = frame.arguments.iter().find(|(n, _)| n == "this").map(|(_, v)| v.clone());
+                let (this, own) = self.context(p, inspect)?;
+                let Some(own) = own else { return err(format!("no method '{name}'")) };
                 match this {
                     Some(t) if !inspect.methods_named(inspect.runtime_type(&t).unwrap_or(own), name, args.len(), false).is_empty() => {
                         let rt = inspect.runtime_type(&t).unwrap_or(own);
@@ -539,7 +593,7 @@ impl Adapter {
     }
 }
 
-fn is_null(v: &Value) -> bool {
+pub(super) fn is_null(v: &Value) -> bool {
     matches!(v, Value::Null) || matches!(v, Value::Obj(h) if h.is_null())
 }
 

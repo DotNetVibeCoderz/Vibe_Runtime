@@ -1,3 +1,8 @@
+using System.Collections.Generic;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+
 namespace System.IO
 {
     public enum FileMode { CreateNew = 1, Create = 2, Open = 3, OpenOrCreate = 4, Truncate = 5, Append = 6 }
@@ -146,5 +151,129 @@ namespace System.IO
         public static StreamReader OpenText(string path) => new StreamReader(OpenRead(path));
         public static StreamWriter CreateText(string path) => new StreamWriter(Create(path));
         public static StreamWriter AppendText(string path) => new StreamWriter(new FileStream(path, FileMode.Append, FileAccess.Write));
+
+        // Lines and bytes added, lines read one at a time.
+        public static IEnumerable<string> ReadLines(string path)
+        {
+            Require(path);
+            return File.ReadAllLines(path);
+        }
+        public static IEnumerable<string> ReadLines(string path, Encoding encoding) => ReadLines(path);
+        public static void AppendAllLines(string path, IEnumerable<string> contents)
+        {
+            Require(path);
+            if (contents == null) throw new ArgumentNullException(nameof(contents));
+            File.AppendAllText(path, Joined(contents));
+        }
+        public static void AppendAllLines(string path, IEnumerable<string> contents, Encoding encoding) => AppendAllLines(path, contents);
+        public static void WriteAllLines(string path, IEnumerable<string> contents)
+        {
+            Require(path);
+            File.WriteAllText(path, Joined(contents));
+        }
+        public static void WriteAllLines(string path, IEnumerable<string> contents, Encoding encoding) => WriteAllLines(path, contents);
+        public static void AppendAllBytes(string path, byte[] bytes)
+        {
+            Require(path);
+            if (bytes == null) throw new ArgumentNullException(nameof(bytes));
+            if (!File.Exists(path)) { File.WriteAllBytes(path, bytes); return; }
+            byte[] old = File.ReadAllBytes(path);
+            byte[] all = new byte[old.Length + bytes.Length];
+            Array.Copy(old, 0, all, 0, old.Length);
+            Array.Copy(bytes, 0, all, old.Length, bytes.Length);
+            File.WriteAllBytes(path, all);
+        }
+
+        // The Async members: the same work on a pool thread, so the caller
+        // goes on while the disk is read. A file that is not there faults the
+        // task; a null path or content throws at the call, as in .NET.
+        public static Task<byte[]> ReadAllBytesAsync(string path) => ReadAllBytesAsync(path, CancellationToken.None);
+        public static Task<byte[]> ReadAllBytesAsync(string path, CancellationToken cancellationToken)
+        {
+            Require(path);
+            return cancellationToken.IsCancellationRequested ? Task.FromCanceled<byte[]>(cancellationToken) : Task.Run(() => File.ReadAllBytes(path));
+        }
+        public static Task<string> ReadAllTextAsync(string path) => ReadAllTextAsync(path, CancellationToken.None);
+        public static Task<string> ReadAllTextAsync(string path, CancellationToken cancellationToken)
+        {
+            Require(path);
+            return cancellationToken.IsCancellationRequested ? Task.FromCanceled<string>(cancellationToken) : Task.Run(() => File.ReadAllText(path));
+        }
+        public static Task<string> ReadAllTextAsync(string path, Encoding encoding) => ReadAllTextAsync(path, CancellationToken.None);
+        public static Task<string> ReadAllTextAsync(string path, Encoding encoding, CancellationToken cancellationToken) => ReadAllTextAsync(path, cancellationToken);
+        public static Task<string[]> ReadAllLinesAsync(string path) => ReadAllLinesAsync(path, CancellationToken.None);
+        public static Task<string[]> ReadAllLinesAsync(string path, CancellationToken cancellationToken)
+        {
+            Require(path);
+            return cancellationToken.IsCancellationRequested ? Task.FromCanceled<string[]>(cancellationToken) : Task.Run(() => File.ReadAllLines(path));
+        }
+        public static Task<string[]> ReadAllLinesAsync(string path, Encoding encoding) => ReadAllLinesAsync(path, CancellationToken.None);
+        public static Task<string[]> ReadAllLinesAsync(string path, Encoding encoding, CancellationToken cancellationToken) => ReadAllLinesAsync(path, cancellationToken);
+        public static IAsyncEnumerable<string> ReadLinesAsync(string path) => ReadLinesAsync(path, CancellationToken.None);
+        public static IAsyncEnumerable<string> ReadLinesAsync(string path, CancellationToken cancellationToken)
+        {
+            Require(path);
+            return LinesOf(path, cancellationToken);
+        }
+        public static IAsyncEnumerable<string> ReadLinesAsync(string path, Encoding encoding) => ReadLinesAsync(path, CancellationToken.None);
+        public static IAsyncEnumerable<string> ReadLinesAsync(string path, Encoding encoding, CancellationToken cancellationToken) => ReadLinesAsync(path, cancellationToken);
+        static async IAsyncEnumerable<string> LinesOf(string path, CancellationToken cancellationToken)
+        {
+            foreach (string line in await ReadAllLinesAsync(path, cancellationToken)) yield return line;
+        }
+
+        public static Task WriteAllBytesAsync(string path, byte[] bytes) => WriteAllBytesAsync(path, bytes, CancellationToken.None);
+        public static Task WriteAllBytesAsync(string path, byte[] bytes, CancellationToken cancellationToken)
+        {
+            Require(path);
+            if (bytes == null) throw new ArgumentNullException(nameof(bytes));
+            return cancellationToken.IsCancellationRequested ? Task.FromCanceled(cancellationToken) : Task.Run(() => File.WriteAllBytes(path, bytes));
+        }
+        public static Task WriteAllTextAsync(string path, string contents) => Write(path, contents, false, CancellationToken.None);
+        public static Task WriteAllTextAsync(string path, string contents, CancellationToken cancellationToken) => Write(path, contents, false, cancellationToken);
+        public static Task WriteAllTextAsync(string path, string contents, Encoding encoding) => Write(path, contents, false, CancellationToken.None);
+        public static Task WriteAllTextAsync(string path, string contents, Encoding encoding, CancellationToken cancellationToken) => Write(path, contents, false, cancellationToken);
+        public static Task WriteAllLinesAsync(string path, IEnumerable<string> contents) => Write(path, Joined(contents), false, CancellationToken.None);
+        public static Task WriteAllLinesAsync(string path, IEnumerable<string> contents, CancellationToken cancellationToken) => Write(path, Joined(contents), false, cancellationToken);
+        public static Task WriteAllLinesAsync(string path, IEnumerable<string> contents, Encoding encoding) => Write(path, Joined(contents), false, CancellationToken.None);
+        public static Task WriteAllLinesAsync(string path, IEnumerable<string> contents, Encoding encoding, CancellationToken cancellationToken) => Write(path, Joined(contents), false, cancellationToken);
+        public static Task AppendAllTextAsync(string path, string contents) => Write(path, contents, true, CancellationToken.None);
+        public static Task AppendAllTextAsync(string path, string contents, CancellationToken cancellationToken) => Write(path, contents, true, cancellationToken);
+        public static Task AppendAllTextAsync(string path, string contents, Encoding encoding) => Write(path, contents, true, CancellationToken.None);
+        public static Task AppendAllTextAsync(string path, string contents, Encoding encoding, CancellationToken cancellationToken) => Write(path, contents, true, cancellationToken);
+        public static Task AppendAllLinesAsync(string path, IEnumerable<string> contents) => Write(path, Joined(contents), true, CancellationToken.None);
+        public static Task AppendAllLinesAsync(string path, IEnumerable<string> contents, CancellationToken cancellationToken) => Write(path, Joined(contents), true, cancellationToken);
+        public static Task AppendAllLinesAsync(string path, IEnumerable<string> contents, Encoding encoding) => Write(path, Joined(contents), true, CancellationToken.None);
+        public static Task AppendAllLinesAsync(string path, IEnumerable<string> contents, Encoding encoding, CancellationToken cancellationToken) => Write(path, Joined(contents), true, cancellationToken);
+        public static Task AppendAllBytesAsync(string path, byte[] bytes) => AppendAllBytesAsync(path, bytes, CancellationToken.None);
+        public static Task AppendAllBytesAsync(string path, byte[] bytes, CancellationToken cancellationToken)
+        {
+            Require(path);
+            if (bytes == null) throw new ArgumentNullException(nameof(bytes));
+            return cancellationToken.IsCancellationRequested ? Task.FromCanceled(cancellationToken) : Task.Run(() => AppendAllBytes(path, bytes));
+        }
+
+        static Task Write(string path, string contents, bool append, CancellationToken cancellationToken)
+        {
+            Require(path);
+            if (cancellationToken.IsCancellationRequested) return Task.FromCanceled(cancellationToken);
+            string text = contents ?? "";
+            if (append) return Task.Run(() => File.AppendAllText(path, text));
+            return Task.Run(() => File.WriteAllText(path, text));
+        }
+
+        static string Joined(IEnumerable<string> lines)
+        {
+            if (lines == null) throw new ArgumentNullException("contents");
+            var text = new StringBuilder();
+            foreach (string line in lines) text.Append(line).Append(Environment.NewLine);
+            return text.ToString();
+        }
+
+        static void Require(string path)
+        {
+            if (path == null) throw new ArgumentNullException(nameof(path));
+            if (path.Length == 0) throw new ArgumentException("The value cannot be an empty string.", nameof(path));
+        }
     }
 }

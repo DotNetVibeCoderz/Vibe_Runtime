@@ -19,7 +19,9 @@ use rustclr_thread::sync::Mutex;
 
 use crate::json::{parse, Json};
 
+mod display;
 mod eval;
+use display::{Listing, Row};
 use eval::Pending;
 
 /// Everything the adapter needs that only the loader could have told it.
@@ -350,6 +352,8 @@ pub struct Adapter {
     shared: Arc<Shared>,
     /// An `evaluate` waiting for a call, the call, and what it returned.
     pending: Option<Pending>,
+    /// An answer waiting for a call one of its `DebuggerDisplay`s needs.
+    listing: Option<Box<Listing>>,
     call: Option<DebugCall>,
     call_result: Option<Result<Option<Value>, String>>,
     /// The frame the current `evaluate` reads names in.
@@ -372,6 +376,7 @@ impl Adapter {
             thread: 1,
             shared: Arc::new(Shared::new()),
             pending: None,
+            listing: None,
             call: None,
             call_result: None,
             eval_frame: 0,
@@ -607,7 +612,7 @@ impl Adapter {
         (described.text, described.type_name, reference)
     }
 
-    fn variables(&mut self, request: &Json, inspect: &Inspector<'_>) {
+    fn variables(&mut self, request: &Json, inspect: &Inspector<'_>) -> Option<DebugCommand> {
         let reference = request.path("arguments.variablesReference").and_then(Json::as_i64).unwrap_or(0);
         // (name, value), and what they are the children of
         let parent = if reference >= VALUE_BASE { self.values.get((reference - VALUE_BASE) as usize).cloned() } else { None };
@@ -632,22 +637,15 @@ impl Adapter {
                 None => Vec::new(),
             }
         };
-        let mut variables = Vec::new();
+        let mut rows = Vec::new();
         for (name, value, sig) in items {
             let (text, type_name, reference) = match &sig {
                 Some(sig) => self.shown_sig(inspect, &value, sig),
                 None => self.shown(inspect, &value, parent.as_ref().map(|p| (p, name.as_str()))),
             };
-            let mut entry = Json::obj()
-                .set("name", Json::str(name))
-                .set("value", Json::str(text))
-                .set("variablesReference", Json::num(reference as f64));
-            if !type_name.is_empty() {
-                entry = entry.set("type", Json::str(type_name));
-            }
-            variables.push(entry);
+            rows.push(Row { name: Some(name), text, type_name, reference, value });
         }
-        self.respond(request, Json::obj().set("variables", Json::Arr(variables)));
+        self.answer_rows(request.clone(), rows, inspect)
     }
 
 
@@ -698,10 +696,11 @@ impl Debugger for Adapter {
     ) -> DebugCommand {
         // Back from a call an `evaluate` needed: answer it (or ask for the
         // next call) and go on answering, without announcing the stop again.
-        let resuming = self.pending.is_some();
+        let resuming = self.pending.is_some() || self.listing.is_some();
         if resuming {
             let inspect = control.inspect;
-            if let Some(command) = self.resume_evaluate(&inspect) {
+            let next = if self.listing.is_some() { self.resume_listing(&inspect) } else { self.resume_evaluate(&inspect) };
+            if let Some(command) = next {
                 return command;
             }
         }
@@ -810,7 +809,9 @@ impl Debugger for Adapter {
                 "scopes" => self.scopes(&request),
                 "variables" => {
                     let inspect = control.inspect;
-                    self.variables(&request, &inspect);
+                    if let Some(command) = self.variables(&request, &inspect) {
+                        return command;
+                    }
                 }
                 "evaluate" => {
                     let inspect = control.inspect;
@@ -896,7 +897,7 @@ impl Debugger for ThreadHook {
         };
         adapter.thread = self.id;
         let command = adapter.stopped(reason, frames, control);
-        adapter.pending_thread = adapter.pending.as_ref().map(|_| self.id);
+        adapter.pending_thread = (adapter.pending.is_some() || adapter.listing.is_some()).then_some(self.id);
         self.seen = self.shared.generation.load(Ordering::Acquire);
         command
     }

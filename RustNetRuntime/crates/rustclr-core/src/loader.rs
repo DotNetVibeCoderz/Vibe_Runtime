@@ -158,6 +158,11 @@ pub struct LoadedAssembly {
     /// The classes the compiler turned `async` methods and iterators into, by
     /// name: the method each was, and whether it was an iterator.
     pub state_machines: HashMap<String, (Token, bool)>,
+    /// `[DebuggerDisplay]` strings by the token of the type that has one.
+    pub debugger_displays: HashMap<u32, String>,
+    /// Fields and properties a debugger is asked not to list
+    /// (`[DebuggerBrowsable(DebuggerBrowsableState.Never)]`).
+    pub debugger_hidden: Vec<(TypeId, String)>,
     /// `TypeSpec` rows that name a closed construction of a generic type
     /// declared in this assembly, mapped to the type built for it.
     ///
@@ -483,6 +488,16 @@ impl Loader {
         self.assemblies.iter().map(|a| &**a)
     }
 
+    /// The `[DebuggerDisplay]` strings of an assembly, by type token.
+    pub fn debugger_displays(&self, id: AssemblyId) -> Option<&HashMap<u32, String>> {
+        self.assemblies.get(id.index()).map(|a| &a.debugger_displays)
+    }
+
+    /// Whether the author asked debuggers not to list this member.
+    pub fn is_debugger_hidden(&self, owner: TypeId, name: &str) -> bool {
+        self.assemblies.iter().any(|a| a.debugger_hidden.iter().any(|(t, n)| *t == owner && n == name))
+    }
+
     pub fn assembly(&self, id: AssemblyId) -> &LoadedAssembly {
         &self.assemblies[id.index()]
     }
@@ -652,6 +667,8 @@ impl Loader {
             param_defaults: HashMap::new(),
             generic_param_names: HashMap::new(),
             state_machines: HashMap::new(),
+            debugger_displays: HashMap::new(),
+            debugger_hidden: Vec::new(),
             generic_instances: HashMap::new(),
             member_ref_owner: RowMap::new(),
             member_ref_open_class: RowMap::new(),
@@ -1890,6 +1907,8 @@ impl Loader {
             param_defaults: HashMap::new(),
             generic_param_names: HashMap::new(),
             state_machines: HashMap::new(),
+            debugger_displays: HashMap::new(),
+            debugger_hidden: Vec::new(),
             generic_instances: HashMap::new(),
             member_ref_owner: RowMap::new(),
             member_ref_open_class: RowMap::new(),
@@ -2762,16 +2781,44 @@ impl Loader {
                     Some("System.Runtime.CompilerServices.IteratorStateMachineAttribute") => Some(true),
                     _ => None,
                 };
-                let name = match ca.value.get(2) {
-                    Some(&short) if short < 0x80 => ca.value.get(3..3 + short as usize),
-                    Some(&high) => ca.value.get(3).and_then(|low| {
-                        ca.value.get(4..4 + ((high as usize & 0x3F) << 8 | *low as usize))
-                    }),
-                    None => None,
-                };
-                if let (Some(iterator), Some(Ok(name))) = (iterator, name.map(core::str::from_utf8)) {
+                if let (Some(iterator), Some(name)) = (iterator, first_string(ca.value)) {
                     assembly.state_machines.insert(name.to_string(), (ca.parent, iterator));
                 }
+            }
+            // How a debugger is asked to show a type, and what to leave out.
+            match ca.parent.table() {
+                Some(TableId::TypeDef)
+                    if attribute_type_name(&md, ca.constructor).as_deref()
+                        == Some("System.Diagnostics.DebuggerDisplayAttribute") =>
+                {
+                    if let Some(text) = first_string(ca.value) {
+                        assembly.debugger_displays.insert(ca.parent.raw(), text.to_string());
+                    }
+                }
+                Some(table @ (TableId::Field | TableId::Property))
+                    // the prolog, then the enum's value: 0 is `Never`
+                    if ca.value.get(2..6) == Some(&[0, 0, 0, 0])
+                        && attribute_type_name(&md, ca.constructor).as_deref()
+                            == Some("System.Diagnostics.DebuggerBrowsableAttribute") =>
+                {
+                    let member = if table == TableId::Field {
+                        assembly.field_by_row.get(&ca.parent.row()).map(|f| {
+                            let f = self.registry.field(*f);
+                            (f.declaring_type, f.name.clone())
+                        })
+                    } else {
+                        assembly.property_by_row.get(&ca.parent.row()).map(|p| {
+                            let p = self.registry.property(*p);
+                            (p.declaring_type, p.name.clone())
+                        })
+                    };
+                    // The compiler hides every auto-property's backing field;
+                    // it is listed as the property.
+                    if let Some(member) = member.filter(|(_, name)| !name.starts_with('<')) {
+                        assembly.debugger_hidden.push(member);
+                    }
+                }
+                _ => {}
             }
             let Some(constructor) = constructor else { continue };
             assembly
@@ -4803,6 +4850,20 @@ impl DepsJson<'_, '_> {
     }
 }
 
+/// The first constructor argument of an attribute, when it is a string: after
+/// a two-byte prolog, its length and its UTF-8.
+fn first_string(value: &[u8]) -> Option<&str> {
+    let text = match *value.get(2)? {
+        short if short < 0x80 => value.get(3..3 + short as usize)?,
+        high if high < 0xC0 => {
+            let low = *value.get(3)?;
+            value.get(4..4 + ((high as usize & 0x3F) << 8 | low as usize))?
+        }
+        _ => return None,
+    };
+    core::str::from_utf8(text).ok()
+}
+
 /// The full name of the type a custom attribute's constructor belongs to.
 fn attribute_type_name(md: &rustclr_metadata::Metadata<'_>, constructor: Token) -> Option<String> {
     let class = match constructor.table()? {
@@ -5519,6 +5580,8 @@ fn emit_assembly(id: AssemblyId) -> LoadedAssembly {
         param_defaults: HashMap::new(),
         generic_param_names: HashMap::new(),
         state_machines: HashMap::new(),
+            debugger_displays: HashMap::new(),
+            debugger_hidden: Vec::new(),
         generic_instances: HashMap::new(),
         member_ref_owner: RowMap::new(),
         member_ref_open_class: RowMap::new(),
