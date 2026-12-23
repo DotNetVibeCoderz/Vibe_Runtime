@@ -21,7 +21,7 @@ static class PrintedChecks
     static string Plain(string line) =>
         line.TrimEnd().Replace("Conformance.Printed.Elements.", "").Replace("Conformance.Printed.Views.", "").Replace("Conformance.Printed.Waiting.", "").Replace("Conformance.Printed.Interned.", "");
 
-    static void Compare(string name, Action passage, string expected)
+    internal static void Compare(string name, Action passage, string expected)
     {
         s_said.Clear();
         try { passage(); }

@@ -71,7 +71,7 @@ mengukur tumpang tindih waktu nyata akan gagal.
 
 | Fitur | RustCLR | Alasan |
 | --- | --- | --- |
-| LINQ | ⚠️ **jalan, eager** | ~40 operator `Enumerable` secara native; lihat catatan di bawah |
+| LINQ | ✅ **jalan, lazy** | semua operator `Enumerable` .NET 10 secara native; lihat catatan di bawah |
 | Koleksi generic | ✅ | `List`, `Dictionary`, `HashSet`, `Queue`, `Stack`, secara native |
 | `foreach` atas `IEnumerable<T>` | ✅ | Termasuk iterator `yield return` dan enumerator buatan pengguna |
 | Pattern Matching, switch expression | ✅ | Pattern tipe, relasional, logis, dan property |
@@ -90,17 +90,17 @@ seperti di .NET. Beberapa tempat yang argumennya masih tidak diketahui ada di
 
 ---
 
-## LINQ bersifat eager
+## LINQ bersifat lazy
 
-Setiap operator langsung mematerialkan hasilnya, bukan mengembalikan iterator
-yang malas. Tiga perilaku berbeda dari .NET: efek samping di dalam predikat
-terjadi saat pemanggilan LINQ, bukan saat konsumsi; sequence tak hingga tidak
-pernah berhenti; dan sumber yang diubah setelah pemanggilan tidak tercermin di
-hasilnya.
+Sebuah operator hanya mencatat apa yang diminta; elemen diambil satu per satu
+saat hasilnya dibaca. Jadi efek samping di dalam predikat terjadi di `foreach`,
+sequence tak hingga bisa diambil sebagian, dan query melihat isi sumbernya pada
+saat dibaca. `finally` sebuah iterator tetap jalan bila pembacaan berhenti lebih
+awal.
 
-Pengurutan membandingkan angka dan string. Tipe kunci lain **ditolak** dengan
-pesan yang jelas alih-alih diurutkan sembarangan, dan argumen `IComparer<T>`
-kustom diterima tetapi diabaikan.
+Pengurutan membandingkan angka, string, tuple, dan tipe apa pun yang punya
+`CompareTo`, atau memakai `IComparer<T>` yang diberikan. Tipe kunci lain
+**ditolak** dengan pesan yang jelas alih-alih diurutkan sembarangan.
 
 ---
 

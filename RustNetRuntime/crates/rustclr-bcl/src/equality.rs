@@ -226,12 +226,11 @@ pub(crate) struct Keys {
     keying: Keying,
     buckets: BTreeMap<u64, Vec<usize>>,
     pub(crate) items: Vec<Value>,
-    taken: Vec<bool>,
 }
 
 impl Keys {
     pub(crate) fn new(keying: Keying) -> Keys {
-        Keys { keying, buckets: BTreeMap::new(), items: Vec::new(), taken: Vec::new() }
+        Keys { keying, buckets: BTreeMap::new(), items: Vec::new() }
     }
 
     fn find_hashed(&self, interp: &mut Interpreter, hash: u64, k: &Value) -> ExecResult<Option<usize>> {
@@ -257,11 +256,5 @@ impl Keys {
         self.buckets.entry(hash).or_default().push(self.items.len());
         self.items.push(k);
         Ok((self.items.len() - 1, true))
-    }
-
-    /// Marks key `n` as used; false if it already was.
-    pub(crate) fn take(&mut self, n: usize) -> bool {
-        self.taken.resize(self.items.len(), false);
-        !core::mem::replace(&mut self.taken[n], true)
     }
 }

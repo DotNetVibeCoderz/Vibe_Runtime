@@ -12,8 +12,8 @@
 //! * **String and `StringBuilder` overloads**: comparisons, `char` and
 //!   `startIndex` variants, padding, trimming, splitting with options.
 //! * **Enums by name**: `ToString`, `Parse`, `TryParse`, `GetValues`.
-//! * **Collections and LINQ**: `Find`/`RemoveAll`/`GetRange`, `Array.Sort`,
-//!   `MaxBy`, `Chunk`, `DistinctBy`, `OfType`, `Join`, `ToLookup`.
+//! * **Collections**: `Find`/`RemoveAll`/`GetRange`, `Array.Sort`, set
+//!   operations. LINQ is in `linq.rs`.
 //! * **Events**: `Delegate.Combine`/`Remove`, `EventArgs`, `EventHandler<T>`.
 //! * Small types: `Lazy<T>`, `Guid.NewGuid`, `HashCode`, `Uri` escaping,
 //!   `CultureInfo`, `StringComparer`.
@@ -22,8 +22,8 @@
 //! binding with the same key where the older one was wrong.
 
 use crate::collections::{
-    elements, field, field_handle, list_items, new_list, receiver, sequence_values, set_field, values_equal,
-    with_values, HASHSET_BUCKETS, HASHSET_ITEMS, HASHSET_NEXT, LIST_ITEMS,
+    elements, field, list_items, new_list, receiver, sequence_values, set_field, values_equal,
+    with_values, LIST_ITEMS,
 };
 use crate::format::{self, TICKS_PER_DAY, TICKS_PER_HOUR, TICKS_PER_MINUTE, TICKS_PER_MS, TICKS_PER_SECOND};
 use crate::support::*;
@@ -56,7 +56,6 @@ pub fn register(interp: &mut Interpreter) {
     register_lists(interp);
     register_arrays(interp);
     register_sets_and_dictionaries(interp);
-    register_linq(interp);
     register_delegates(interp);
     register_misc(interp);
     crate::paths::register(interp);
@@ -2465,10 +2464,20 @@ fn predicate(i: &mut Interpreter, delegate: &Value, item: &Value) -> ExecResult<
     Ok(crate::linq::call(i, delegate, &[item.clone()])?.is_truthy())
 }
 
+/// `default(T)` for the running generic method's `index`th argument.
 pub(crate) fn default_of_arg(i: &mut Interpreter, index: usize) -> Value {
-    match type_arg(i, index) {
+    // `generic_args` says `ValueTuple<,>` where the call said `(int, string)`.
+    match i.method_arguments().get(index).copied().or_else(|| type_arg(i, index)) {
         Some(t) => i.zero_of(t),
         None => Value::Null,
+    }
+}
+
+/// `default(T)` for a type argument of `this`, an object of a framework generic.
+pub(crate) fn default_in(i: &mut Interpreter, this: Handle, index: usize) -> Value {
+    match i.told_argument(this, index) {
+        Some(t) => i.zero_of(t),
+        None => default_of_arg(i, index),
     }
 }
 
@@ -2483,7 +2492,7 @@ fn register_lists(interp: &mut Interpreter) {
                 return Ok(Some(v));
             }
         }
-        Ok(Some(default_of_arg(i, 0)))
+        Ok(Some(default_in(i, this, 0)))
     });
     interp.register_native(key("FindLast/1"), |i, a| {
         let this = receiver(i, a)?;
@@ -2493,7 +2502,7 @@ fn register_lists(interp: &mut Interpreter) {
                 return Ok(Some(v));
             }
         }
-        Ok(Some(default_of_arg(i, 0)))
+        Ok(Some(default_in(i, this, 0)))
     });
     interp.register_native(key("FindIndex/1"), |i, a| {
         let this = receiver(i, a)?;
@@ -2555,8 +2564,13 @@ fn register_lists(interp: &mut Interpreter) {
     interp.register_native(key("ForEach/1"), |i, a| {
         let this = receiver(i, a)?;
         let action = arg(i, a, 1)?;
-        for v in list_values(i, this) {
+        let items = list_values(i, this);
+        let count = items.len();
+        for v in items {
             crate::linq::call(i, &action, &[v])?;
+            if list_values(i, this).len() != count {
+                return Err(crate::collections::modified());
+            }
         }
         Ok(None)
     });
@@ -3114,85 +3128,78 @@ fn clear_array(i: &mut Interpreter, array: Handle, at: usize, len: usize) {
 // ── HashSet and Dictionary ───────────────────────────────────────────────────
 
 fn set_items(i: &mut Interpreter, this: Handle) -> Vec<Value> {
-    elements(i, field_handle(i, this, HASHSET_ITEMS))
-}
-
-fn set_rebuild(i: &mut Interpreter, this: Handle, items: Vec<Value>) -> ExecResult<()> {
-    crate::collections::reset_table(i, this, HASHSET_BUCKETS, HASHSET_NEXT, &[HASHSET_ITEMS]);
-    for item in items {
-        crate::collections::set_add(i, this, item)?;
-    }
-    Ok(())
+    crate::table::column(i, this, crate::table::KEYS)
 }
 
 /// The distinct values of another sequence, by the set's own equality.
 fn others_of(i: &mut Interpreter, this: Handle, other: &Value) -> ExecResult<crate::equality::Keys> {
-    let mut keys = crate::equality::Keys::new(crate::collections::keying_of(i, this)?);
+    let mut keys = crate::equality::Keys::new(crate::table::keying(i, this)?);
     for v in sequence_values(i, other)? {
         keys.add(i, v)?;
     }
     Ok(keys)
 }
 
-/// Keeps the items whose presence in `other` is `wanted`.
-fn set_keep(i: &mut Interpreter, a: &[Value], wanted: bool) -> ExecResult<Option<Value>> {
+/// Whether argument 1 is the set itself, which a loop over it could not change.
+fn is_itself(i: &mut Interpreter, a: &[Value]) -> ExecResult<bool> {
     let this = receiver(i, a)?;
-    let other = arg(i, a, 1)?;
-    let others = others_of(i, this, &other)?;
-    let mut kept = Vec::new();
-    for v in set_items(i, this) {
-        if others.find(i, &v)?.is_some() == wanted {
-            kept.push(v);
-        }
-    }
-    set_rebuild(i, this, kept)?;
-    Ok(None)
+    Ok(arg(i, a, 1)?.as_handle() == Some(this))
 }
 
 fn register_sets_and_dictionaries(interp: &mut Interpreter) {
+    use crate::collections::{set_add, set_remove};
     const HS: &str = "System.Collections.Generic.HashSet`1";
     interp.register_native(k(format!("{HS}::UnionWith/1")), |i, a| {
-        let this = receiver(i, a)?;
-        let other = arg(i, a, 1)?;
-        let mut items = set_items(i, this);
-        items.extend(sequence_values(i, &other)?);
-        set_rebuild(i, this, items)?;
+        let (this, other) = (receiver(i, a)?, arg(i, a, 1)?);
+        for v in sequence_values(i, &other)? {
+            set_add(i, this, v)?;
+        }
         Ok(None)
     });
-    interp.register_native(k(format!("{HS}::IntersectWith/1")), |i, a| set_keep(i, a, true));
-    interp.register_native(k(format!("{HS}::ExceptWith/1")), |i, a| set_keep(i, a, false));
-    interp.register_native(k(format!("{HS}::SymmetricExceptWith/1")), |i, a| {
-        let this = receiver(i, a)?;
-        let other = arg(i, a, 1)?;
+    interp.register_native(k(format!("{HS}::IntersectWith/1")), |i, a| {
+        let (this, other) = (receiver(i, a)?, arg(i, a, 1)?);
         let others = others_of(i, this, &other)?;
-        let mut items = Vec::new();
         for v in set_items(i, this) {
             if others.find(i, &v)?.is_none() {
-                items.push(v);
+                set_remove(i, this, &v)?;
             }
         }
+        Ok(None)
+    });
+    interp.register_native(k(format!("{HS}::ExceptWith/1")), |i, a| {
+        let (this, other) = (receiver(i, a)?, arg(i, a, 1)?);
+        if is_itself(i, a)? {
+            crate::table::reset(i, this, false);
+            return Ok(None);
+        }
+        for v in sequence_values(i, &other)? {
+            set_remove(i, this, &v)?;
+        }
+        Ok(None)
+    });
+    interp.register_native(k(format!("{HS}::SymmetricExceptWith/1")), |i, a| {
+        let (this, other) = (receiver(i, a)?, arg(i, a, 1)?);
+        if is_itself(i, a)? {
+            crate::table::reset(i, this, false);
+            return Ok(None);
+        }
+        let others = others_of(i, this, &other)?;
         for v in others.items {
-            if crate::collections::set_find(i, this, &v)?.is_none() {
-                items.push(v);
+            if !set_remove(i, this, &v)? {
+                set_add(i, this, v)?;
             }
         }
-        set_rebuild(i, this, items)?;
         Ok(None)
     });
     interp.register_native(k(format!("{HS}::RemoveWhere/1")), |i, a| {
-        let this = receiver(i, a)?;
-        let pred = arg(i, a, 1)?;
-        let items = set_items(i, this);
-        let before = items.len();
-        let mut kept = Vec::new();
-        for v in items {
-            if !predicate(i, &pred, &v)? {
-                kept.push(v);
+        let (this, pred) = (receiver(i, a)?, arg(i, a, 1)?);
+        let mut removed = 0;
+        for v in set_items(i, this) {
+            if predicate(i, &pred, &v)? {
+                removed += set_remove(i, this, &v)? as i32;
             }
         }
-        let removed = before - kept.len();
-        set_rebuild(i, this, kept)?;
-        Ok(Some(Value::I32(removed as i32)))
+        Ok(Some(Value::I32(removed)))
     });
     for (name, op) in [("IsSubsetOf/1", 0), ("IsSupersetOf/1", 1), ("Overlaps/1", 2), ("SetEquals/1", 3), ("IsProperSubsetOf/1", 4), ("IsProperSupersetOf/1", 5)] {
         let f: rustclr_core::NativeFn = match op {
@@ -3211,11 +3218,12 @@ fn register_sets_and_dictionaries(interp: &mut Interpreter) {
         let this = receiver(i, a)?;
         let key = arg(i, a, 1)?;
         let value = arg(i, a, 2)?;
-        if crate::collections::dict_contains(i, this, &key)? {
-            return Ok(Some(Value::I32(0)));
+        let place = crate::table::locate(i, this, &key)?;
+        let new = place.index.is_none();
+        if new {
+            crate::table::insert(i, this, place, key, Some(value))?;
         }
-        crate::collections::dictionary_set(i, this, key, value)?;
-        Ok(Some(Value::I32(1)))
+        Ok(Some(Value::I32(new as i32)))
     });
     // CollectionExtensions.GetValueOrDefault(dictionary, key[, default]).
     for name in ["GetValueOrDefault/2", "GetValueOrDefault/3"] {
@@ -3258,235 +3266,6 @@ fn set_relation(i: &mut Interpreter, a: &[Value], op: u8) -> ExecResult<Option<V
         _ => all_others && !all_mine,
     };
     Ok(Some(Value::I32(result as i32)))
-}
-
-// ── LINQ ─────────────────────────────────────────────────────────────────────
-
-fn register_linq(interp: &mut Interpreter) {
-    const E: &str = "System.Linq.Enumerable";
-    let key = |m: &str| k(format!("{E}::{m}"));
-
-    for (name, take_max) in [("MaxBy/2", true), ("MinBy/2", false)] {
-        let f: rustclr_core::NativeFn = if take_max { |i, a| extreme_by(i, a, true) } else { |i, a| extreme_by(i, a, false) };
-        interp.register_native(key(name), f);
-    }
-    interp.register_native(key("Chunk/2"), |i, a| {
-        let source = arg(i, a, 0)?;
-        let size = arg_i32(i, a, 1)?;
-        if size < 1 {
-            return Err(out_range("size"));
-        }
-        let element = type_arg(i, 0).unwrap_or(i.loader.core().object);
-        let values = sequence_values(i, &source)?;
-        let mut chunks = Vec::new();
-        for piece in values.chunks(size as usize) {
-            let array = i.alloc_array(element, piece.len());
-            write_array(i, array, piece);
-            chunks.push(Value::Obj(array));
-        }
-        Ok(Some(new_list(i, chunks)))
-    });
-    // OfType<T> filters by type; Cast<T> passes everything through.
-    interp.register_native(key("OfType/1"), |i, a| {
-        let source = arg(i, a, 0)?;
-        let Some(wanted) = type_arg(i, 0) else { return Ok(Some(new_list(i, Vec::new()))) };
-        let mut out = Vec::new();
-        // Elements held unboxed (an `int[]`, a list of structs) carry no type
-        // of their own: they have the array's element type, or a struct's own.
-        let element_type = source.as_handle().and_then(|h| crate::collections::element_type(i, h));
-        let bare = i.loader.registry.ty(wanted).kind.is_value_like();
-        for v in sequence_values(i, &source)? {
-            let unboxed_type = match &v {
-                Value::Obj(_) | Value::Null => None,
-                Value::Struct(s) => Some(s.type_id),
-                _ => element_type,
-            };
-            if let Some(actual) = unboxed_type {
-                if i.loader.registry.is_assignable_to(actual, wanted) {
-                    out.push(if bare { v } else { crate::collections::box_for_object(i, v, Some(actual)) });
-                }
-                continue;
-            }
-            if let Value::Obj(h) = v {
-                if h.is_null() {
-                    continue;
-                }
-                if let Some(actual) = i.type_of(h) {
-                    if i.loader.registry.is_assignable_to(actual, wanted) {
-                        // A boxed value type comes out unboxed, as a T.
-                        let inner = i.heap.with::<ClrBox, _>(h, |b| b.value.clone()).filter(|_| bare);
-                        out.push(inner.unwrap_or(Value::Obj(h)));
-                    }
-                }
-            }
-        }
-        Ok(Some(new_list(i, out)))
-    });
-    interp.register_native(key("Cast/1"), |i, a| {
-        let source = arg(i, a, 0)?;
-        let mut values = sequence_values(i, &source)?;
-        let element = source.as_handle().and_then(|h| crate::collections::element_type(i, h));
-        let bare = type_arg(i, 0).is_none_or(|t| i.loader.registry.ty(t).kind.is_value_like());
-        for v in &mut values {
-            *v = if bare { unbox_value(i, v) } else { crate::collections::box_for_object(i, v.clone(), element) };
-        }
-        Ok(Some(new_list(i, values)))
-    });
-    // *OrDefault for value types: the default of T, not null.
-    for (name, last) in [("FirstOrDefault/1", false), ("LastOrDefault/1", true)] {
-        let f: rustclr_core::NativeFn = if last { |i, a| or_default(i, a, true, false) } else { |i, a| or_default(i, a, false, false) };
-        interp.register_native(key(name), f);
-    }
-    for (name, last) in [("FirstOrDefault/2", false), ("LastOrDefault/2", true)] {
-        let f: rustclr_core::NativeFn = if last { |i, a| or_default(i, a, true, true) } else { |i, a| or_default(i, a, false, true) };
-        interp.register_native(key(name), f);
-    }
-    for name in ["SingleOrDefault/1", "SingleOrDefault/2"] {
-        interp.register_native(key(name), |i, a| {
-            let source = arg(i, a, 0)?;
-            let values = sequence_values(i, &source)?;
-            let mut found = Vec::new();
-            for v in values {
-                if a.len() == 2 {
-                    let pred = arg(i, a, 1)?;
-                    if !predicate(i, &pred, &v)? {
-                        continue;
-                    }
-                }
-                found.push(v);
-            }
-            match found.len() {
-                0 => Ok(Some(default_of_arg(i, 0))),
-                1 => Ok(Some(found.remove(0))),
-                _ => Err(crate::collections::invalid_operation("Sequence contains more than one matching element")),
-            }
-        });
-    }
-    interp.register_native(key("ElementAtOrDefault/2"), |i, a| {
-        let source = arg(i, a, 0)?;
-        let at = arg_i32(i, a, 1)?;
-        let values = sequence_values(i, &source)?;
-        Ok(Some(if at >= 0 && (at as usize) < values.len() { values[at as usize].clone() } else { default_of_arg(i, 0) }))
-    });
-    interp.register_native(key("DefaultIfEmpty/1"), |i, a| {
-        let source = arg(i, a, 0)?;
-        let values = sequence_values(i, &source)?;
-        let values = if values.is_empty() { vec![default_of_arg(i, 0)] } else { values };
-        Ok(Some(new_list(i, values)))
-    });
-    interp.register_native(key("DefaultIfEmpty/2"), |i, a| {
-        let source = arg(i, a, 0)?;
-        let values = sequence_values(i, &source)?;
-        let values = if values.is_empty() { vec![arg(i, a, 1)?] } else { values };
-        Ok(Some(new_list(i, values)))
-    });
-    interp.register_native(key("Append/2"), |i, a| {
-        let source = arg(i, a, 0)?;
-        let mut values = sequence_values(i, &source)?;
-        values.push(arg(i, a, 1)?);
-        Ok(Some(new_list(i, values)))
-    });
-    interp.register_native(key("Prepend/2"), |i, a| {
-        let source = arg(i, a, 0)?;
-        let mut values = sequence_values(i, &source)?;
-        values.insert(0, arg(i, a, 1)?);
-        Ok(Some(new_list(i, values)))
-    });
-    interp.register_native(key("TakeLast/2"), |i, a| {
-        let source = arg(i, a, 0)?;
-        let n = arg_i32(i, a, 1)?.max(0) as usize;
-        let values = sequence_values(i, &source)?;
-        let start = values.len().saturating_sub(n);
-        Ok(Some(new_list(i, values[start..].to_vec())))
-    });
-    interp.register_native(key("SkipLast/2"), |i, a| {
-        let source = arg(i, a, 0)?;
-        let n = arg_i32(i, a, 1)?.max(0) as usize;
-        let values = sequence_values(i, &source)?;
-        let end = values.len().saturating_sub(n);
-        Ok(Some(new_list(i, values[..end].to_vec())))
-    });
-    // OrderBy/ThenBy with an IComparer<TKey>, typically a StringComparer.
-    for (name, descending) in [("OrderBy/3", false), ("OrderByDescending/3", true)] {
-        let f: rustclr_core::NativeFn = if descending { |i, a| order_with_comparer(i, a, true) } else { |i, a| order_with_comparer(i, a, false) };
-        interp.register_native(key(name), f);
-    }
-}
-
-fn or_default(i: &mut Interpreter, a: &[Value], last: bool, with_predicate: bool) -> ExecResult<Option<Value>> {
-    let source = arg(i, a, 0)?;
-    let values = sequence_values(i, &source)?;
-    let pred = if with_predicate { Some(arg(i, a, 1)?) } else { None };
-    let ordered: Vec<Value> = if last { values.into_iter().rev().collect() } else { values };
-    for v in ordered {
-        match &pred {
-            Some(p) => {
-                if predicate(i, p, &v)? {
-                    return Ok(Some(v));
-                }
-            }
-            None => return Ok(Some(v)),
-        }
-    }
-    Ok(Some(default_of_arg(i, 0)))
-}
-
-fn extreme_by(i: &mut Interpreter, a: &[Value], max: bool) -> ExecResult<Option<Value>> {
-    let source = arg(i, a, 0)?;
-    let selector = arg(i, a, 1)?;
-    let mut best: Option<(Value, Value)> = None;
-    for v in sequence_values(i, &source)? {
-        let key = crate::linq::call(i, &selector, &[v.clone()])?;
-        let better = match &best {
-            None => true,
-            Some((_, current)) => {
-                let c = crate::collections::compare_values(i, &key, current)?;
-                if max { c > 0 } else { c < 0 }
-            }
-        };
-        if better {
-            best = Some((v, key));
-        }
-    }
-    Ok(Some(best.map(|(v, _)| v).unwrap_or_else(|| default_of_arg(i, 0))))
-}
-
-fn order_with_comparer(i: &mut Interpreter, a: &[Value], descending: bool) -> ExecResult<Option<Value>> {
-    let source = arg(i, a, 0)?;
-    let selector = arg(i, a, 1)?;
-    let comparer = arg(i, a, 2)?;
-    let values = sequence_values(i, &source)?;
-    let mut keyed = Vec::with_capacity(values.len());
-    for v in values {
-        let key = crate::linq::call(i, &selector, &[v.clone()])?;
-        keyed.push((key, v));
-    }
-    let ignore_case = string_comparer_ignores_case(i, &comparer);
-    let pairs: Vec<Value> = keyed.into_iter().map(|(k2, v)| crate::collections::new_key_value_pair(i, k2, v)).collect();
-    let mut custom = match ignore_case {
-        Some(_) => None,
-        None => Some(crate::collections::comparison_from(i, comparer.clone())?),
-    };
-    let sorted = crate::collections::merge_sort_by(i, pairs, &mut |i, x, y| {
-        let kx = crate::collections::field(i, x.as_handle().unwrap_or(Handle::NULL), 0);
-        let ky = crate::collections::field(i, y.as_handle().unwrap_or(Handle::NULL), 0);
-        let ord = match (&mut custom, ignore_case) {
-            (Some(cmp), _) => cmp(i, &kx, &ky)?,
-            (None, Some(ignore)) => {
-                let ux = string_units(i, &kx);
-                let uy = string_units(i, &ky);
-                match compare_units(&ux, &uy, ignore) {
-                    n if n < 0 => core::cmp::Ordering::Less,
-                    0 => core::cmp::Ordering::Equal,
-                    _ => core::cmp::Ordering::Greater,
-                }
-            }
-            _ => core::cmp::Ordering::Equal,
-        };
-        Ok(if descending { ord.reverse() } else { ord })
-    })?;
-    let out: Vec<Value> = sorted.iter().map(|p| crate::collections::field(i, p.as_handle().unwrap_or(Handle::NULL), 1)).collect();
-    Ok(Some(new_list(i, out)))
 }
 
 fn string_units(i: &Interpreter, v: &Value) -> Vec<u16> {
@@ -4469,7 +4248,7 @@ fn register_collection_interfaces(interp: &mut Interpreter) {
             return Err(ExecutionError::null_reference());
         }
         if field(i, this, 0).as_handle().map(|h| h.is_null()).unwrap_or(true) {
-            crate::collections::reset_dictionary(i, this);
+            crate::table::reset(i, this, true);
         }
         Ok(this)
     }

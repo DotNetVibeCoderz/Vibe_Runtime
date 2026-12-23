@@ -33,6 +33,52 @@ pub fn register(interp: &mut Interpreter) {
         }
     });
 
+    interp.register_native("System.String::GetEnumerator()", |i, a| {
+        let text = arg_handle(i, a, 0)?;
+        let Some(ty) = i.loader.registry.find_type_by_name("System.CharEnumerator") else { return Ok(Some(Value::Null)) };
+        let made = i.alloc_object(ty);
+        crate::collections::set_field(i, made, 0, Value::Obj(text));
+        crate::collections::set_field(i, made, 1, Value::I32(-1));
+        Ok(Some(Value::Obj(made)))
+    });
+    interp.register_native("System.CharEnumerator::MoveNext()", |i, a| {
+        let this = arg_handle(i, a, 0)?;
+        let text = crate::collections::field_handle(i, this, 0);
+        let length = i.heap.with::<ClrString, _>(text, |s| s.units.len()).unwrap_or(0) as i32;
+        let next = crate::collections::field(i, this, 1).as_i32().unwrap_or(-1).saturating_add(1).min(length);
+        crate::collections::set_field(i, this, 1, Value::I32(next));
+        Ok(Some(Value::I32((next < length) as i32)))
+    });
+    fn current(i: &mut Interpreter, a: &[Value]) -> ExecResult<i32> {
+        let this = arg_handle(i, a, 0)?;
+        let (text, at) = (crate::collections::field_handle(i, this, 0), crate::collections::field(i, this, 1).as_i32().unwrap_or(-1));
+        match usize::try_from(at).ok().and_then(|n| i.heap.with::<ClrString, _>(text, |s| s.char_at(n)).flatten()) {
+            Some(unit) => Ok(unit as i32),
+            None => Err(crate::collections::invalid_operation(if at < 0 { "Enumeration has not started. Call MoveNext." } else { "Enumeration already finished." })),
+        }
+    }
+    interp.register_native("System.CharEnumerator::get_Current()", |i, a| Ok(Some(Value::I32(current(i, a)?))));
+    interp.register_native("System.CharEnumerator::System.Collections.IEnumerator.get_Current()", |i, a| {
+        let unit = current(i, a)?;
+        let char_type = i.loader.primitive_type(rustclr_core::Primitive::Char);
+        Ok(Some(crate::collections::box_for_object(i, Value::I32(unit), Some(char_type))))
+    });
+    interp.register_native("System.CharEnumerator::Reset()", |i, a| {
+        let this = arg_handle(i, a, 0)?;
+        crate::collections::set_field(i, this, 1, Value::I32(-1));
+        Ok(None)
+    });
+    interp.register_native("System.CharEnumerator::Dispose()", |_, _| Ok(None));
+    interp.register_native("System.CharEnumerator::Clone()", |i, a| {
+        let this = arg_handle(i, a, 0)?;
+        let (text, at) = (crate::collections::field(i, this, 0), crate::collections::field(i, this, 1));
+        let Some(ty) = i.loader.registry.find_type_by_name("System.CharEnumerator") else { return Ok(Some(Value::Null)) };
+        let made = i.alloc_object(ty);
+        crate::collections::set_field(i, made, 0, text);
+        crate::collections::set_field(i, made, 1, at);
+        Ok(Some(Value::Obj(made)))
+    });
+
     interp.register_native("System.String::Concat(string,string)", |i, a| {
         let x = arg_string_or_empty(i, a, 0)?;
         let y = arg_string_or_empty(i, a, 1)?;

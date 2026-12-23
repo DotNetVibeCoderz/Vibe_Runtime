@@ -32,7 +32,7 @@
 
 use crate::support::*;
 use rustclr_core::{
-    ArrayStorage, ClrArray, ClrBox, ClrDelegate, ClrExceptionKind, ClrObject, ClrString, ExecResult,
+    ClrArray, ClrBox, ClrDelegate, ClrExceptionKind, ClrObject, ClrString, ExecResult,
     ExecutionError, Interpreter, MethodId, MethodKind, TypeId, Value, DEFAULT_COMPARER_FIELD,
 };
 use rustclr_gc::Handle;
@@ -748,7 +748,11 @@ pub(crate) fn comparison_from(
             interp.loader.registry.ty(t).name == "Comparer`1"
         });
         if framework {
-            return Ok(natural());
+            // One from `Comparer<T>.Create` holds what it compares with.
+            return match comparison_of(interp, &comparer) {
+                Some(comparison) => comparison_from(interp, comparison),
+                None => Ok(natural()),
+            };
         }
         return Err(invalid_operation("Sort was given a comparer with no Compare(T, T) method."));
     };
@@ -836,113 +840,7 @@ pub fn sequence_values(interp: &mut Interpreter, source: &Value) -> ExecResult<V
 /// The first `limit` values of a sequence, or all there are: no more is asked
 /// of an iterator than that, so one without an end can be taken from.
 pub(crate) fn first_values(interp: &mut Interpreter, source: &Value, limit: usize) -> ExecResult<Vec<Value>> {
-    let mut values = all_values(interp, source, limit)?;
-    values.truncate(limit);
-    Ok(values)
-}
-
-fn all_values(interp: &mut Interpreter, source: &Value, limit: usize) -> ExecResult<Vec<Value>> {
-    let Some(h) = source.as_handle().filter(|h| !h.is_null()) else {
-        return Ok(Vec::new());
-    };
-    // A plain array.
-    if interp.heap.with::<ClrArray, _>(h, |_| ()).is_some() {
-        return Ok(elements(interp, h));
-    }
-    // A string is a sequence of its UTF-16 code units: `"abc".Select(...)`.
-    if let Some(units) = interp.heap.with::<rustclr_core::ClrString, _>(h, |s| s.units.clone()) {
-        return Ok(units.into_iter().map(|u| Value::I32(u as i32)).collect());
-    }
-    let Some(type_id) = interp.type_of(h) else { return Ok(Vec::new()) };
-    // A program's own `class Props : Dictionary<string, object>` stores its
-    // entries in the slots its native base laid out, so it reads as that base.
-    let registry = &interp.loader.registry;
-    let native_base = registry.base_chain(type_id).find(|t| {
-        let ty = registry.ty(*t);
-        ty.namespace == GENERIC && matches!(ty.name.as_str(), "List`1" | "Queue`1" | "Stack`1" | "HashSet`1" | "Dictionary`2")
-    });
-    let name = registry.ty(native_base.unwrap_or(type_id)).full_name();
-    Ok(match name.rsplit_once('.').map(|(_, n)| n).unwrap_or(&name) {
-        "List`1" | "Queue`1" | "Stack`1" => elements(interp, field_handle(interp, h, 0)),
-        "HashSet`1" => elements(interp, field_handle(interp, h, HASHSET_ITEMS)),
-        "Grouping`2" => elements(interp, field_handle(interp, h, 1)),
-        // `System.Text.RegularExpressions`: an array of matches or groups.
-        "MatchCollection" | "GroupCollection" => elements(interp, field_handle(interp, h, 0)),
-        "Dictionary`2" => {
-            let keys = elements(interp, field_handle(interp, h, DICT_KEYS));
-            let values = elements(interp, field_handle(interp, h, DICT_VALUES));
-            keys.into_iter()
-                .zip(values)
-                .map(|(k, v)| told_by(new_key_value_pair(interp, k, v), interp, h))
-                .collect()
-        }
-        "OrderedEnumerable`1" => crate::linq::ordered_values(interp, h),
-        // .NET 9 binds `params` to `ReadOnlySpan<T>` overloads, so
-        // `Task.WhenAll(a, b)` and `string.Join(",", x, y)` arrive as one.
-        "Span`1" | "ReadOnlySpan`1" => crate::spans::values(interp, source).unwrap_or_default(),
-        _ => drive_enumerator(interp, h, limit)?.unwrap_or_default(),
-    })
-}
-
-/// Walks an arbitrary `IEnumerable` by calling its own enumerator.
-///
-/// Bounded by [`ENUMERATION_LIMIT`]: an enumerator whose `MoveNext` never
-/// returns false would otherwise hang the process with no diagnosis. The limit
-/// is high enough that no honest sequence reaches it.
-fn drive_enumerator(interp: &mut Interpreter, source: Handle, limit: usize) -> ExecResult<Option<Vec<Value>>> {
-    let Some(type_id) = interp.type_of(source) else { return Ok(None) };
-    let Some(get_enumerator) = find_get_enumerator(interp, type_id) else { return Ok(None) };
-    let receiver = receiver_for(interp, get_enumerator, source);
-    let Some(enumerator) = interp.invoke(get_enumerator, vec![receiver])? else { return Ok(None) };
-    // The usual .NET shape — `List<T>.Enumerator`, `ImmutableArray<T>.Enumerator`,
-    // most hand-written collections — is a *struct* enumerator. It is boxed
-    // here so that `MoveNext`'s writes to its fields land somewhere the next
-    // call can see; calling it on a copy each time would never advance, and
-    // reading it as a handle at all used to answer "empty", silently.
-    let enumerator_handle = match enumerator {
-        Value::Struct(s) => {
-            let ty = s.type_id;
-            interp.box_value(ty, Value::Struct(s))
-        }
-        other => match other.as_handle().filter(|h| !h.is_null()) {
-            Some(h) => h,
-            None => return Ok(None),
-        },
-    };
-    interp.with_roots(&[Value::Obj(source), Value::Obj(enumerator_handle)], |interp| walk(interp, enumerator_handle, limit))
-}
-
-/// `MoveNext` and `Current` until it stops or `limit` is reached, then
-/// `Dispose`, as `foreach` does it: an iterator's `finally` runs there when it
-/// was not read to its end.
-fn walk(interp: &mut Interpreter, enumerator_handle: Handle, limit: usize) -> ExecResult<Option<Vec<Value>>> {
-    let Some(enumerator_type) = interp.type_of(enumerator_handle) else { return Ok(None) };
-    let Some(move_next) = find_member(interp, enumerator_type, "MoveNext", 0) else { return Ok(None) };
-    let Some(current) = find_member(interp, enumerator_type, "get_Current", 0) else { return Ok(None) };
-    let advance_this = receiver_for(interp, move_next, enumerator_handle);
-    let current_this = receiver_for(interp, current, enumerator_handle);
-
-    let mut out = Vec::new();
-    let mut read = || -> ExecResult<()> {
-        for _ in 0..limit {
-            let advanced = interp.invoke(move_next, vec![advance_this.clone()])?;
-            if advanced.and_then(|v| v.as_i32()).unwrap_or(0) == 0 {
-                break;
-            }
-            if let Some(item) = interp.invoke(current, vec![current_this.clone()])? {
-                out.push(item);
-            }
-        }
-        Ok(())
-    };
-    let outcome = read();
-    // Only a type of the program's has something to give back.
-    let own = matches!(interp.loader.registry.method(move_next).kind, rustclr_core::MethodKind::Il(_));
-    if let Some(dispose) = find_member(interp, enumerator_type, "Dispose", 0).filter(|_| own) {
-        let this = receiver_for(interp, dispose, enumerator_handle);
-        interp.invoke(dispose, vec![this])?;
-    }
-    outcome.map(|()| Some(out))
+    crate::sequence::first(interp, source, limit)
 }
 
 /// The `GetEnumerator` an interface call on `type_id` would reach.
@@ -954,7 +852,7 @@ fn walk(interp: &mut Interpreter, enumerator_handle: Handle, limit: usize) -> Ex
 /// convenience that implements nothing (`ImmutableArray<T>`'s does not), so
 /// preferring it would walk a different enumerator than `foreach` over the
 /// interface does.
-fn find_get_enumerator(interp: &mut Interpreter, type_id: TypeId) -> Option<MethodId> {
+pub(crate) fn find_get_enumerator(interp: &mut Interpreter, type_id: TypeId) -> Option<MethodId> {
     for qualifier in ["IEnumerable<", "System.Collections.IEnumerable."] {
         for t in interp.loader.registry.base_chain(type_id).collect::<Vec<_>>() {
             for &m in &interp.loader.registry.ty(t).methods {
@@ -974,7 +872,7 @@ fn find_get_enumerator(interp: &mut Interpreter, type_id: TypeId) -> Option<Meth
 /// instance is boxed that pointer is into the box — the same rule `call`
 /// applies (ECMA-335 I.8.9.7). [`Interpreter::invoke`] passes arguments as
 /// given, so the unwrapping is done here.
-fn receiver_for(interp: &mut Interpreter, method: MethodId, h: Handle) -> Value {
+pub(crate) fn receiver_for(interp: &mut Interpreter, method: MethodId, h: Handle) -> Value {
     let declaring = interp.loader.registry.method(method).declaring_type;
     if !interp.loader.registry.ty(declaring).kind.is_value_like() {
         return Value::Obj(h);
@@ -1052,26 +950,7 @@ pub(crate) fn new_list(interp: &mut Interpreter, values: Vec<Value>) -> Value {
 
 // -- Dictionary<K,V> ---------------------------------------------------------
 
-const DICT_BUCKETS: usize = 0;
-const DICT_NEXT: usize = 1;
-const DICT_KEYS: usize = 2;
-pub(crate) const DICT_VALUES: usize = 4;
-
-/// Slot of the `IEqualityComparer<T>` both hashed collections keep; null is
-/// the default one. It survives `Clear`.
-const TABLE_COMPARER: usize = 3;
-
-/// Keeps `comparer`, refusing one that has no `Equals` and `GetHashCode`.
-pub(crate) fn set_comparer(interp: &mut Interpreter, this: Handle, comparer: Value) -> ExecResult<()> {
-    crate::equality::Keying::of(interp, &comparer)?;
-    set_field(interp, this, TABLE_COMPARER, comparer);
-    Ok(())
-}
-
-pub(crate) fn keying_of(interp: &Interpreter, this: Handle) -> ExecResult<crate::equality::Keying> {
-    let comparer = field(interp, this, TABLE_COMPARER);
-    crate::equality::Keying::of(interp, &comparer)
-}
+use crate::table;
 
 /// What the constructor arguments after `this` hold: a collection to copy
 /// and a comparer, either of which may be missing. A capacity is neither.
@@ -1092,21 +971,22 @@ pub(crate) fn dictionary_add(interp: &mut Interpreter, this: Handle, k: Value, v
     if k.is_null() || k.as_handle().is_some_and(|h| h.is_null()) {
         return Err(ExecutionError::exception(ClrExceptionKind::ArgumentNull, "Value cannot be null. (Parameter 'key')"));
     }
-    if dict_find(interp, this, &k)?.is_some() {
+    let place = table::locate(interp, this, &k)?;
+    if place.index.is_some() {
         let rendered = display(interp, &k);
         return Err(ExecutionError::exception(
             ClrExceptionKind::Argument,
             format!("An item with the same key has already been added. Key: {rendered}"),
         ));
     }
-    dict_insert(interp, this, k, v)
+    table::insert(interp, this, place, k, Some(v)).map(|_| ())
 }
 
 fn register_dictionary(interp: &mut Interpreter) {
     for ctor in [".ctor()", ".ctor(int)", ".ctor/0"] {
         interp.register_native(key("Dictionary`2", ctor), |i, a| {
             let this = receiver(i, a)?;
-            reset_table(i, this, DICT_BUCKETS, DICT_NEXT, &[DICT_KEYS, DICT_VALUES]);
+            table::reset(i, this, true);
             Ok(None)
         });
     }
@@ -1116,9 +996,9 @@ fn register_dictionary(interp: &mut Interpreter) {
     for ctor in [".ctor/1", ".ctor/2"] {
         interp.register_native(key("Dictionary`2", ctor), |i, a| {
             let this = receiver(i, a)?;
-            reset_table(i, this, DICT_BUCKETS, DICT_NEXT, &[DICT_KEYS, DICT_VALUES]);
+            table::reset(i, this, true);
             let (source, comparer) = source_and_comparer(i, a);
-            set_comparer(i, this, comparer)?;
+            table::set_comparer(i, this, comparer)?;
             let Some(source) = source else { return Ok(None) };
             for pair in sequence_values(i, &source)? {
                 let Some(p) = pair.as_handle().filter(|p| !p.is_null()) else { continue };
@@ -1151,10 +1031,9 @@ fn register_dictionary(interp: &mut Interpreter) {
     interp.register_native(key("Dictionary`2", "get_Item(!0)"), |i, a| {
         let this = receiver(i, a)?;
         let k = arg(i, a, 1)?;
-        match dict_find(i, this, &k)? {
+        match table::find(i, this, &k)? {
             Some(index) => {
-                let values = field_handle(i, this, DICT_VALUES);
-                Ok(Some(element_at(i, values, index).unwrap_or(Value::Null)))
+                Ok(Some(table::cell(i, this, table::VALUES, index)))
             }
             None => Err(key_not_found(i, &k)),
         }
@@ -1163,14 +1042,13 @@ fn register_dictionary(interp: &mut Interpreter) {
     interp.register_native(key("Dictionary`2", "TryGetValue(!0,!1&)"), |i, a| {
         let this = receiver(i, a)?;
         let k = arg(i, a, 1)?;
-        let found = dict_find(i, this, &k)?;
+        let found = table::find(i, this, &k)?;
         let result = match found {
             Some(index) => {
-                let values = field_handle(i, this, DICT_VALUES);
-                element_at(i, values, index).unwrap_or(Value::Null)
+                table::cell(i, this, table::VALUES, index)
             }
             // `out int v` is 0, not null.
-            None => crate::extras::default_of_arg(i, 1),
+            None => crate::extras::default_in(i, this, 1),
         };
         if let Some(Value::Ref(target)) = a.get(2) {
             let target = target.clone();
@@ -1182,13 +1060,13 @@ fn register_dictionary(interp: &mut Interpreter) {
     interp.register_native(key("Dictionary`2", "ContainsKey(!0)"), |i, a| {
         let this = receiver(i, a)?;
         let k = arg(i, a, 1)?;
-        Ok(Some(Value::I32(dict_find(i, this, &k)?.is_some() as i32)))
+        Ok(Some(Value::I32(table::find(i, this, &k)?.is_some() as i32)))
     });
 
     interp.register_native(key("Dictionary`2", "ContainsValue(!1)"), |i, a| {
         let this = receiver(i, a)?;
         let needle = arg(i, a, 1)?;
-        let values = elements(i, field_handle(i, this, DICT_VALUES));
+        let values = table::column(i, this, table::VALUES);
         Ok(Some(Value::I32(
             crate::equality::position(i, &values, &needle)?.is_some() as i32,
         )))
@@ -1196,46 +1074,36 @@ fn register_dictionary(interp: &mut Interpreter) {
 
     interp.register_native(key("Dictionary`2", "get_Count()"), |i, a| {
         let this = receiver(i, a)?;
-        let keys = field_handle(i, this, DICT_KEYS);
-        Ok(Some(Value::I32(element_count(i, keys) as i32)))
+        Ok(Some(Value::I32(table::count(i, this) as i32)))
     });
 
     interp.register_native(key("Dictionary`2", "Remove(!0)"), |i, a| {
         let this = receiver(i, a)?;
         let k = arg(i, a, 1)?;
-        let Some(index) = dict_find(i, this, &k)? else {
-            return Ok(Some(Value::I32(0)));
-        };
-        table_remove(i, this, DICT_KEYS, index);
-        let values = field_handle(i, this, DICT_VALUES);
-        with_values(i, values, |vs| vs.remove(index));
-        Ok(Some(Value::I32(1)))
+        let place = table::locate(i, this, &k)?;
+        table::remove(i, this, &place, true);
+        Ok(Some(Value::I32(place.index.is_some() as i32)))
     });
 
     // `Remove(key, out value)`: the value it held, or the default, as `TryGetValue` gives it.
     interp.register_native(key("Dictionary`2", "Remove(!0,!1&)"), |i, a| {
         let this = receiver(i, a)?;
         let k = arg(i, a, 1)?;
-        let found = dict_find(i, this, &k)?;
-        let values = field_handle(i, this, DICT_VALUES);
-        let removed = match found {
-            Some(index) => {
-                let value = element_at(i, values, index).unwrap_or(Value::Null);
-                table_remove(i, this, DICT_KEYS, index);
-                with_values(i, values, |vs| vs.remove(index));
-                value
-            }
-            None => crate::extras::default_of_arg(i, 1),
+        let place = table::locate(i, this, &k)?;
+        let removed = match place.index {
+            Some(index) => table::cell(i, this, table::VALUES, index),
+            None => crate::extras::default_in(i, this, 1),
         };
+        table::remove(i, this, &place, true);
         if let Some(Value::Ref(target)) = a.get(2) {
             i.store_indirect_public(target.clone(), removed)?;
         }
-        Ok(Some(Value::I32(found.is_some() as i32)))
+        Ok(Some(Value::I32(place.index.is_some() as i32)))
     });
 
     interp.register_native(key("Dictionary`2", "Clear()"), |i, a| {
         let this = receiver(i, a)?;
-        reset_table(i, this, DICT_BUCKETS, DICT_NEXT, &[DICT_KEYS, DICT_VALUES]);
+        table::reset(i, this, true);
         Ok(None)
     });
 
@@ -1253,40 +1121,21 @@ fn register_dictionary(interp: &mut Interpreter) {
         Ok(Some(told_by(new_view(i, "Dictionary`2+ValueCollection", this), i, this)))
     });
 
-    // `Keys` and `Values` differ only in which entry array they expose. Native
-    // bindings are plain function pointers, so each shape gets its own thin
-    // entry point rather than a captured slot index.
-    interp.register_native(key("Dictionary`2+KeyCollection", "get_Count()"), |i, a| {
-        view_count(i, a, DICT_KEYS)
-    });
-    interp.register_native(key("Dictionary`2+ValueCollection", "get_Count()"), |i, a| {
-        view_count(i, a, DICT_VALUES)
-    });
-    interp.register_native(key("Dictionary`2+KeyCollection", "GetEnumerator()"), |i, a| {
-        view_enumerator(i, a, DICT_KEYS, "Dictionary`2+KeyCollection+Enumerator")
-    });
-    interp.register_native(key("Dictionary`2+ValueCollection", "GetEnumerator()"), |i, a| {
-        view_enumerator(i, a, DICT_VALUES, "Dictionary`2+ValueCollection+Enumerator")
-    });
+    for view in ["Dictionary`2+KeyCollection", "Dictionary`2+ValueCollection"] {
+        interp.register_native(key(view, "get_Count()"), |i, a| {
+            let this = receiver(i, a)?;
+            let dict = field_handle(i, this, 0);
+            Ok(Some(Value::I32(table::count(i, dict) as i32)))
+        });
+    }
+    interp.register_native(key("Dictionary`2+KeyCollection", "GetEnumerator()"), |i, a| view_enumerator(i, a, "Dictionary`2+KeyCollection+Enumerator"));
+    interp.register_native(key("Dictionary`2+ValueCollection", "GetEnumerator()"), |i, a| view_enumerator(i, a, "Dictionary`2+ValueCollection+Enumerator"));
 }
 
-fn view_count(interp: &mut Interpreter, args: &[Value], slot: usize) -> ExecResult<Option<Value>> {
+fn view_enumerator(interp: &mut Interpreter, args: &[Value], enumerator_type: &str) -> ExecResult<Option<Value>> {
     let this = receiver(interp, args)?;
-    let source = field_handle(interp, this, 0);
-    let array = field_handle(interp, source, slot);
-    Ok(Some(Value::I32(element_count(interp, array) as i32)))
-}
-
-fn view_enumerator(
-    interp: &mut Interpreter,
-    args: &[Value],
-    slot: usize,
-    enumerator_type: &str,
-) -> ExecResult<Option<Value>> {
-    let this = receiver(interp, args)?;
-    let source = field_handle(interp, this, 0);
-    let array = field_handle(interp, source, slot);
-    Ok(Some(told_by(new_enumerator(interp, enumerator_type, array), interp, this)))
+    let dict = field_handle(interp, this, 0);
+    Ok(Some(told_by(new_enumerator(interp, enumerator_type, dict), interp, this)))
 }
 
 /// Appends to a `Values`-backed array.
@@ -1294,240 +1143,48 @@ pub(crate) fn push_value(interp: &mut Interpreter, array: Handle, value: Value) 
     with_values(interp, array, |v| v.push(value));
 }
 
-/// Resets a dictionary to empty storage. Used by `Enumerable.ToDictionary`,
-/// which builds one without going through a managed constructor.
-pub(crate) fn reset_dictionary(interp: &mut Interpreter, this: Handle) {
-    reset_table(interp, this, DICT_BUCKETS, DICT_NEXT, &[DICT_KEYS, DICT_VALUES]);
-}
-
 /// Adds or replaces an entry, as the indexer does.
 pub(crate) fn dictionary_set(interp: &mut Interpreter, this: Handle, k: Value, v: Value) -> ExecResult<()> {
-    match dict_find(interp, this, &k)? {
+    let place = table::locate(interp, this, &k)?;
+    match place.index {
         Some(index) => {
-            let values = field_handle(interp, this, DICT_VALUES);
+            let values = field_handle(interp, this, table::VALUES);
             with_values(interp, values, |vs| vs[index] = v);
-            Ok(())
         }
-        None => dict_insert(interp, this, k, v),
-    }
-}
-
-/// Installs empty bucket, chain and entry arrays on a hash-backed collection.
-pub(crate) fn reset_table(
-    interp: &mut Interpreter,
-    this: Handle,
-    buckets_slot: usize,
-    next_slot: usize,
-    entry_slots: &[usize],
-) {
-    let int_type = interp.loader.primitive_type(rustclr_core::Primitive::Int32);
-    let buckets = interp.alloc_array(int_type, INITIAL_BUCKETS);
-    set_field(interp, this, buckets_slot, Value::Obj(buckets));
-    let next = interp.alloc_array(int_type, 0);
-    set_field(interp, this, next_slot, Value::Obj(next));
-    for slot in entry_slots {
-        let array = interp.alloc_value_array(0);
-        set_field(interp, this, *slot, Value::Obj(array));
-    }
-}
-
-const INITIAL_BUCKETS: usize = 8;
-
-fn bucket_of(interp: &mut Interpreter, keying: &crate::equality::Keying, buckets: Handle, k: &Value) -> ExecResult<usize> {
-    let hash = keying.hash(interp, k)?;
-    let n = element_count(interp, buckets).max(1);
-    Ok((hash % n as u64) as usize)
-}
-
-fn int_at(interp: &Interpreter, array: Handle, index: usize) -> i32 {
-    element_at(interp, array, index).and_then(|v| v.as_i32()).unwrap_or(0)
-}
-
-fn set_int(interp: &mut Interpreter, array: Handle, index: usize, value: i32) {
-    interp.heap.with_mut::<ClrArray, _>(array, |a| {
-        a.storage.set(index, &Value::I32(value));
-    });
-}
-
-fn push_int(interp: &mut Interpreter, array: Handle, value: i32) {
-    interp.heap.with_mut::<ClrArray, _>(array, |a| {
-        if let ArrayStorage::I32(v) = &mut a.storage {
-            v.push(value);
-            a.dimensions = vec![v.len() as u32];
+        None => {
+            table::insert(interp, this, place, k, Some(v))?;
         }
-    });
+    }
+    Ok(())
 }
 
 /// Whether a dictionary holds `k`.
 pub(crate) fn dict_contains(interp: &mut Interpreter, this: Handle, k: &Value) -> ExecResult<bool> {
-    Ok(dict_find(interp, this, k)?.is_some())
+    Ok(table::find(interp, this, k)?.is_some())
 }
 
 /// The value stored under `k`, if any.
 pub(crate) fn dict_get(interp: &mut Interpreter, this: Handle, k: &Value) -> ExecResult<Option<Value>> {
-    let index = dict_find(interp, this, k)?;
-    Ok(index.and_then(|n| element_at(interp, field_handle(interp, this, DICT_VALUES), n)))
-}
-
-/// Finds the entry index for `k`, or `None`.
-pub(crate) fn dict_find(interp: &mut Interpreter, this: Handle, k: &Value) -> ExecResult<Option<usize>> {
-    table_find(interp, this, DICT_BUCKETS, DICT_NEXT, DICT_KEYS, k)
-}
-
-fn table_find(
-    interp: &mut Interpreter,
-    this: Handle,
-    buckets_slot: usize,
-    next_slot: usize,
-    keys_slot: usize,
-    k: &Value,
-) -> ExecResult<Option<usize>> {
-    let buckets = field_handle(interp, this, buckets_slot);
-    if buckets.is_null() {
-        return Ok(None);
-    }
-    let keying = keying_of(interp, this)?;
-    let next = field_handle(interp, this, next_slot);
-    let keys = field_handle(interp, this, keys_slot);
-    let bucket = bucket_of(interp, &keying, buckets, k)?;
-    let entries = element_count(interp, keys);
-
-    let mut current = int_at(interp, buckets, bucket) - 1;
-    // Bounded by the entry count: a corrupted chain cannot loop forever.
-    for _ in 0..=entries {
-        if current < 0 {
-            break;
-        }
-        let index = current as usize;
-        let Some(candidate) = element_at(interp, keys, index) else { break };
-        if keying.equal(interp, &candidate, k)? {
-            return Ok(Some(index));
-        }
-        current = int_at(interp, next, index) - 1;
-    }
-    Ok(None)
+    Ok(table::find(interp, this, k)?.map(|n| table::cell(interp, this, table::VALUES, n)))
 }
 
 /// `Comparer` of either hashed collection.
 fn table_comparer(interp: &mut Interpreter, args: &[Value]) -> ExecResult<Option<Value>> {
     let this = receiver(interp, args)?;
-    let comparer = field(interp, this, TABLE_COMPARER);
+    let comparer = table::comparer(interp, this);
     let default = comparer.as_handle().is_none_or(|h| h.is_null());
     Ok(Some(if default { default_comparer(interp, "EqualityComparer`1") } else { comparer }))
 }
 
-/// Takes entry `index` out of the key array and its chain. Entries keep their
-/// order, so the links past it move down by one; no key is hashed again.
-fn table_remove(interp: &mut Interpreter, this: Handle, keys_slot: usize, index: usize) {
-    let removed = index as i32 + 1;
-    let next = field_handle(interp, this, DICT_NEXT);
-    let after = int_at(interp, next, index);
-    for array in [field_handle(interp, this, DICT_BUCKETS), next] {
-        interp.heap.with_mut::<ClrArray, _>(array, |a| {
-            if let ArrayStorage::I32(links) = &mut a.storage {
-                for link in links.iter_mut() {
-                    if *link == removed {
-                        *link = after;
-                    }
-                    if *link > removed {
-                        *link -= 1;
-                    }
-                }
-            }
-        });
-    }
-    interp.heap.with_mut::<ClrArray, _>(next, |a| {
-        if let ArrayStorage::I32(links) = &mut a.storage {
-            links.remove(index);
-            a.dimensions = vec![links.len() as u32];
-        }
-    });
-    let keys = field_handle(interp, this, keys_slot);
-    with_values(interp, keys, |ks| ks.remove(index));
-}
-
-/// Appends a new entry and links it into its bucket. The caller has already
-/// established that the key is absent.
-pub(crate) fn dict_insert(interp: &mut Interpreter, this: Handle, k: Value, v: Value) -> ExecResult<()> {
-    table_insert(interp, this, DICT_BUCKETS, DICT_NEXT, DICT_KEYS, k)?;
-    let values = field_handle(interp, this, DICT_VALUES);
-    with_values(interp, values, |vs| vs.push(v));
-    Ok(())
-}
-
-/// Appends `k` to the key array and links it into the bucket table, growing
-/// the table when the load factor passes one.
-pub(crate) fn table_insert(
-    interp: &mut Interpreter,
-    this: Handle,
-    buckets_slot: usize,
-    next_slot: usize,
-    keys_slot: usize,
-    k: Value,
-) -> ExecResult<()> {
-    let keying = keying_of(interp, this)?;
-    // Hashing may throw, and must leave the table as it was.
-    let bucket = bucket_of(interp, &keying, field_handle(interp, this, buckets_slot), &k)?;
-    let buckets = field_handle(interp, this, buckets_slot);
-    let next = field_handle(interp, this, next_slot);
-    let keys = field_handle(interp, this, keys_slot);
-    let index = element_count(interp, keys);
-    with_values(interp, keys, |vs| vs.push(k));
-    let head = int_at(interp, buckets, bucket);
-    push_int(interp, next, head);
-    set_int(interp, buckets, bucket, index as i32 + 1);
-
-    if index + 1 > element_count(interp, buckets) {
-        rehash(interp, this, &keying, buckets_slot, next_slot, keys_slot)?;
-    }
-    Ok(())
-}
-
-/// Doubles the bucket table and rebuilds every chain.
-fn rehash(
-    interp: &mut Interpreter,
-    this: Handle,
-    keying: &crate::equality::Keying,
-    buckets_slot: usize,
-    next_slot: usize,
-    keys_slot: usize,
-) -> ExecResult<()> {
-    let keys = field_handle(interp, this, keys_slot);
-    let all = elements(interp, keys);
-    let size = (all.len() * 2).max(INITIAL_BUCKETS);
-
-    let mut places = Vec::with_capacity(all.len());
-    for k in &all {
-        places.push((keying.hash(interp, k)? % size as u64) as usize);
-    }
-    let int_type = interp.loader.primitive_type(rustclr_core::Primitive::Int32);
-    let buckets = interp.alloc_array(int_type, size);
-    let next = interp.alloc_array(int_type, all.len());
-
-    for (index, bucket) in places.into_iter().enumerate() {
-        let head = int_at(interp, buckets, bucket);
-        set_int(interp, next, index, head);
-        set_int(interp, buckets, bucket, index as i32 + 1);
-    }
-
-    set_field(interp, this, buckets_slot, Value::Obj(buckets));
-    set_field(interp, this, next_slot, Value::Obj(next));
-    Ok(())
-}
-
 // -- HashSet<T> --------------------------------------------------------------
-
-pub(crate) const HASHSET_BUCKETS: usize = 0;
-pub(crate) const HASHSET_NEXT: usize = 1;
-pub(crate) const HASHSET_ITEMS: usize = 2;
 
 fn register_hash_set(interp: &mut Interpreter) {
     for ctor in [".ctor()", ".ctor(int)", ".ctor/0", ".ctor/1", ".ctor/2"] {
         interp.register_native(key("HashSet`1", ctor), |i, a| {
             let this = receiver(i, a)?;
-            reset_table(i, this, HASHSET_BUCKETS, HASHSET_NEXT, &[HASHSET_ITEMS]);
+            table::reset(i, this, false);
             let (source, comparer) = source_and_comparer(i, a);
-            set_comparer(i, this, comparer)?;
+            table::set_comparer(i, this, comparer)?;
             if let Some(source) = source {
                 for item in sequence_values(i, &source)? {
                     set_add(i, this, item)?;
@@ -1548,49 +1205,47 @@ fn register_hash_set(interp: &mut Interpreter) {
     interp.register_native(key("HashSet`1", "Contains(!0)"), |i, a| {
         let this = receiver(i, a)?;
         let item = arg(i, a, 1)?;
-        Ok(Some(Value::I32(set_find(i, this, &item)?.is_some() as i32)))
+        Ok(Some(Value::I32(table::find(i, this, &item)?.is_some() as i32)))
     });
 
     interp.register_native(key("HashSet`1", "Remove(!0)"), |i, a| {
         let this = receiver(i, a)?;
         let item = arg(i, a, 1)?;
-        let Some(index) = set_find(i, this, &item)? else {
-            return Ok(Some(Value::I32(0)));
-        };
-        table_remove(i, this, HASHSET_ITEMS, index);
-        Ok(Some(Value::I32(1)))
+        Ok(Some(Value::I32(set_remove(i, this, &item)? as i32)))
     });
 
     interp.register_native(key("HashSet`1", "get_Count()"), |i, a| {
         let this = receiver(i, a)?;
-        let items = field_handle(i, this, HASHSET_ITEMS);
-        Ok(Some(Value::I32(element_count(i, items) as i32)))
+        Ok(Some(Value::I32(table::count(i, this) as i32)))
     });
 
     interp.register_native(key("HashSet`1", "Clear()"), |i, a| {
         let this = receiver(i, a)?;
-        reset_table(i, this, HASHSET_BUCKETS, HASHSET_NEXT, &[HASHSET_ITEMS]);
+        table::reset(i, this, false);
         Ok(None)
     });
 
     interp.register_native(key("HashSet`1", "GetEnumerator()"), |i, a| {
         let this = receiver(i, a)?;
-        let items = field_handle(i, this, HASHSET_ITEMS);
-        Ok(Some(told_by(new_enumerator(i, "HashSet`1+Enumerator", items), i, this)))
+        Ok(Some(told_by(new_enumerator(i, "HashSet`1+Enumerator", this), i, this)))
     });
 }
 
 /// Adds `item` unless an equal one is there; whether it was added.
 pub(crate) fn set_add(interp: &mut Interpreter, this: Handle, item: Value) -> ExecResult<bool> {
-    if set_find(interp, this, &item)?.is_some() {
+    let place = table::locate(interp, this, &item)?;
+    if place.index.is_some() {
         return Ok(false);
     }
-    table_insert(interp, this, HASHSET_BUCKETS, HASHSET_NEXT, HASHSET_ITEMS, item)?;
+    table::insert(interp, this, place, item, None)?;
     Ok(true)
 }
 
-pub(crate) fn set_find(interp: &mut Interpreter, this: Handle, item: &Value) -> ExecResult<Option<usize>> {
-    table_find(interp, this, HASHSET_BUCKETS, HASHSET_NEXT, HASHSET_ITEMS, item)
+/// Takes `item` out; whether it was there.
+pub(crate) fn set_remove(interp: &mut Interpreter, this: Handle, item: &Value) -> ExecResult<bool> {
+    let place = table::locate(interp, this, item)?;
+    table::remove(interp, this, &place, false);
+    Ok(place.index.is_some())
 }
 
 // -- Queue<T> and Stack<T> ---------------------------------------------------
@@ -1606,7 +1261,7 @@ fn register_queue(interp: &mut Interpreter) {
     interp.register_native(key("Queue`1", "Peek()"), |i, a| linear_peek(i, a, true));
     interp.register_native(key("Queue`1", "ToArray()"), |i, a| linear_to_array(i, a, true));
     interp.register_native(key("Queue`1", "GetEnumerator()"), |i, a| {
-        linear_enumerator(i, a, true, "Queue`1+Enumerator")
+        linear_enumerator(i, a, "Queue`1+Enumerator")
     });
 }
 
@@ -1617,19 +1272,24 @@ fn register_stack(interp: &mut Interpreter) {
     interp.register_native(key("Stack`1", "Peek()"), |i, a| linear_peek(i, a, false));
     interp.register_native(key("Stack`1", "ToArray()"), |i, a| linear_to_array(i, a, false));
     interp.register_native(key("Stack`1", "GetEnumerator()"), |i, a| {
-        linear_enumerator(i, a, false, "Stack`1+Enumerator")
+        linear_enumerator(i, a, "Stack`1+Enumerator")
     });
 }
 
 /// The members a queue and a stack implement identically.
+/// Where a queue starts in its array: what was taken before that leaves empty
+/// places, closed when they are half of it, so that taking one moves nothing.
+const LINEAR_HEAD: usize = 1;
+const LINEAR_VERSION: usize = 2;
+
 fn register_linear_shared(interp: &mut Interpreter, type_name: &str) {
     for ctor in [".ctor()", ".ctor(int)", ".ctor/0", ".ctor/1"] {
         interp.register_native(key(type_name, ctor), |i, a| {
             let this = receiver(i, a)?;
-            let array = i.alloc_value_array(0);
-            set_field(i, this, 0, Value::Obj(array));
+            linear_reset(i, this);
             if let Some(source) = a.get(1) {
                 let seed = sequence_values(i, source)?;
+                let array = field_handle(i, this, 0);
                 with_values(i, array, |v| *v = seed);
             }
             Ok(None)
@@ -1638,23 +1298,43 @@ fn register_linear_shared(interp: &mut Interpreter, type_name: &str) {
 
     interp.register_native(key(type_name, "get_Count()"), |i, a| {
         let this = receiver(i, a)?;
-        let array = field_handle(i, this, 0);
-        Ok(Some(Value::I32(element_count(i, array) as i32)))
+        let (array, head) = linear(i, this);
+        Ok(Some(Value::I32((element_count(i, array) - head) as i32)))
     });
 
     interp.register_native(key(type_name, "Contains(!0)"), |i, a| {
         let this = receiver(i, a)?;
-        let array = field_handle(i, this, 0);
         let item = arg(i, a, 1)?;
-        Ok(Some(Value::I32(index_of(i, array, &item)?.is_some() as i32)))
+        let values = linear_order(i, this, true);
+        Ok(Some(Value::I32(crate::equality::position(i, &values, &item)?.is_some() as i32)))
     });
 
     interp.register_native(key(type_name, "Clear()"), |i, a| {
         let this = receiver(i, a)?;
-        let array = field_handle(i, this, 0);
-        with_values(i, array, |v| v.clear());
+        linear_reset(i, this);
+        linear_changed(i, this);
         Ok(None)
     });
+}
+
+fn linear_reset(interp: &mut Interpreter, this: Handle) {
+    let array = interp.alloc_value_array(0);
+    set_field(interp, this, 0, Value::Obj(array));
+    set_field(interp, this, LINEAR_HEAD, Value::I32(0));
+}
+
+fn linear_changed(interp: &mut Interpreter, this: Handle) {
+    let version = linear_version(interp, this);
+    set_field(interp, this, LINEAR_VERSION, Value::I32(version.wrapping_add(1)));
+}
+
+fn linear_version(interp: &Interpreter, this: Handle) -> i32 {
+    field(interp, this, LINEAR_VERSION).as_i32().unwrap_or(0)
+}
+
+/// The array of a queue or a stack, and where its elements start in it.
+pub(crate) fn linear(interp: &Interpreter, this: Handle) -> (Handle, usize) {
+    (field_handle(interp, this, 0), field(interp, this, LINEAR_HEAD).as_i32().unwrap_or(0) as usize)
 }
 
 /// `Enqueue` and `Push` both append; only the removing end differs.
@@ -1663,6 +1343,7 @@ fn linear_add(interp: &mut Interpreter, args: &[Value]) -> ExecResult<Option<Val
     let array = field_handle(interp, this, 0);
     let item = arg(interp, args, 1)?;
     with_values(interp, array, |v| v.push(item));
+    linear_changed(interp, this);
     Ok(None)
 }
 
@@ -1670,56 +1351,52 @@ fn empty_error(from_front: bool) -> ExecutionError {
     invalid_operation(if from_front { "Queue empty." } else { "Stack empty." })
 }
 
-fn linear_take(
-    interp: &mut Interpreter,
-    args: &[Value],
-    from_front: bool,
-) -> ExecResult<Option<Value>> {
+pub(crate) fn linear_take(interp: &mut Interpreter, args: &[Value], from_front: bool) -> ExecResult<Option<Value>> {
     let this = receiver(interp, args)?;
-    let array = field_handle(interp, this, 0);
-    if element_count(interp, array) == 0 {
+    let (array, head) = linear(interp, this);
+    if element_count(interp, array) == head {
         return Err(empty_error(from_front));
     }
+    linear_changed(interp, this);
+    if !from_front {
+        return Ok(with_values(interp, array, |v| v.pop()).flatten());
+    }
+    let mut start = head + 1;
     let taken = with_values(interp, array, |v| {
-        if from_front {
-            v.remove(0)
-        } else {
-            v.pop().expect("checked non-empty")
+        let taken = core::mem::replace(&mut v[head], Value::Null);
+        if start * 2 >= v.len() {
+            v.drain(..start);
+            start = 0;
         }
+        taken
     });
-    Ok(Some(taken.unwrap_or(Value::Null)))
+    set_field(interp, this, LINEAR_HEAD, Value::I32(start as i32));
+    Ok(taken)
 }
 
-fn linear_peek(
-    interp: &mut Interpreter,
-    args: &[Value],
-    from_front: bool,
-) -> ExecResult<Option<Value>> {
+pub(crate) fn linear_peek(interp: &mut Interpreter, args: &[Value], from_front: bool) -> ExecResult<Option<Value>> {
     let this = receiver(interp, args)?;
-    let array = field_handle(interp, this, 0);
+    let (array, head) = linear(interp, this);
     let count = element_count(interp, array);
-    if count == 0 {
+    if count == head {
         return Err(empty_error(from_front));
     }
-    let index = if from_front { 0 } else { count - 1 };
+    let index = if from_front { head } else { count - 1 };
     Ok(Some(element_at(interp, array, index).unwrap_or(Value::Null)))
 }
 
 /// A queue yields front-first, a stack top-first — so a stack reverses.
 fn linear_order(interp: &mut Interpreter, this: Handle, from_front: bool) -> Vec<Value> {
-    let array = field_handle(interp, this, 0);
+    let (array, head) = linear(interp, this);
     let mut values = elements(interp, array);
+    values.drain(..head);
     if !from_front {
         values.reverse();
     }
     values
 }
 
-fn linear_to_array(
-    interp: &mut Interpreter,
-    args: &[Value],
-    from_front: bool,
-) -> ExecResult<Option<Value>> {
+fn linear_to_array(interp: &mut Interpreter, args: &[Value], from_front: bool) -> ExecResult<Option<Value>> {
     let this = receiver(interp, args)?;
     let values = linear_order(interp, this, from_front);
     let copy = interp.alloc_value_array(0);
@@ -1727,21 +1404,10 @@ fn linear_to_array(
     Ok(Some(Value::Obj(copy)))
 }
 
-/// Enumerates a snapshot, so a queue's enumerator is not disturbed by the
-/// `Dequeue` that a loop body might perform.
-fn linear_enumerator(
-    interp: &mut Interpreter,
-    args: &[Value],
-    from_front: bool,
-    enumerator_type: &str,
-) -> ExecResult<Option<Value>> {
+fn linear_enumerator(interp: &mut Interpreter, args: &[Value], enumerator_type: &str) -> ExecResult<Option<Value>> {
     let this = receiver(interp, args)?;
-    let values = linear_order(interp, this, from_front);
-    let snapshot = interp.alloc_value_array(0);
-    with_values(interp, snapshot, |v| *v = values);
-    Ok(Some(told_by(new_enumerator(interp, enumerator_type, snapshot), interp, this)))
+    Ok(Some(told_by(new_enumerator(interp, enumerator_type, this), interp, this)))
 }
-
 
 // -- KeyValuePair<K,V> -------------------------------------------------------
 
@@ -1806,6 +1472,8 @@ pub(crate) fn new_key_value_pair(interp: &mut Interpreter, k: Value, v: Value) -
 const ENUM_SOURCE: usize = 0;
 const ENUM_INDEX: usize = 1;
 const ENUM_CURRENT: usize = 2;
+/// What [`version_of`] said of the source when the enumerator was made.
+const ENUM_VERSION: usize = 3;
 
 pub(crate) fn named_type(interp: &Interpreter, name: &str) -> Option<TypeId> {
     // Built on the stack: every `foreach` over a collection asks this.
@@ -1824,9 +1492,8 @@ pub(crate) fn named_type(interp: &Interpreter, name: &str) -> Option<TypeId> {
 
 /// Allocates an enumerator positioned before the first element.
 ///
-/// `source` is whatever the enumerator walks: a values array for the
-/// sequence-shaped collections, or the dictionary itself, whose enumerator
-/// pairs the parallel key and value arrays.
+/// `source` is whatever the enumerator walks: a list's values array, or any
+/// other collection itself.
 pub(crate) fn new_enumerator(interp: &mut Interpreter, type_name: &str, source: Handle) -> Value {
     let Some(type_id) = named_type(interp, type_name) else {
         return Value::Null;
@@ -1835,7 +1502,55 @@ pub(crate) fn new_enumerator(interp: &mut Interpreter, type_name: &str, source: 
     set_field(interp, handle, ENUM_SOURCE, Value::Obj(source));
     set_field(interp, handle, ENUM_INDEX, Value::I32(-1));
     set_field(interp, handle, ENUM_CURRENT, Value::Null);
+    let version = version_of(interp, source);
+    set_field(interp, handle, ENUM_VERSION, Value::I32(version));
     Value::Obj(handle)
+}
+
+/// A number that changes when a collection does so that a `foreach` over it
+/// has to end. For a list it is how many elements there are, which misses one
+/// put in the place of another.
+fn version_of(interp: &Interpreter, source: Handle) -> i32 {
+    if let Some(n) = interp.heap.with::<ClrArray, _>(source, |a| a.len()) {
+        return n as i32;
+    }
+    let registry = &interp.loader.registry;
+    let linear = interp.type_of(source).is_some_and(|t| {
+        registry.base_chain(t).any(|t| registry.ty(t).namespace == GENERIC && matches!(registry.ty(t).name.as_str(), "Queue`1" | "Stack`1"))
+    });
+    if linear { linear_version(interp, source) } else { table::version(interp, source) }
+}
+
+pub(crate) fn modified() -> ExecutionError {
+    invalid_operation("Collection was modified; enumeration operation may not execute.")
+}
+
+/// `MoveNext`: `item` finds the next element at a place or after it, `version`
+/// what [`version_of`] would say now.
+fn step(
+    interp: &mut Interpreter,
+    args: &[Value],
+    version: fn(&Interpreter, Handle) -> i32,
+    item: fn(&mut Interpreter, Handle, usize) -> Option<(usize, Value)>,
+) -> ExecResult<Option<Value>> {
+    let this = receiver(interp, args)?;
+    let source = field_handle(interp, this, ENUM_SOURCE);
+    if version(interp, source) != field(interp, this, ENUM_VERSION).as_i32().unwrap_or(0) {
+        return Err(modified());
+    }
+    let at = field(interp, this, ENUM_INDEX).as_i32().unwrap_or(-1) + 1;
+    let found = item(interp, source, at as usize);
+    let more = found.is_some();
+    // It stays where it ended.
+    let (at, current) = found.map_or((at - 1, Value::Null), |(n, v)| (n as i32, v));
+    set_field(interp, this, ENUM_INDEX, Value::I32(at));
+    set_field(interp, this, ENUM_CURRENT, current);
+    Ok(Some(Value::I32(more as i32)))
+}
+
+fn entry(interp: &Interpreter, table: Handle, at: usize, slot: usize) -> Option<(usize, Value)> {
+    let n = table::entry_at(interp, table, at)?;
+    Some((n, table::cell(interp, table, slot, n)))
 }
 
 /// `made`, knowing the type arguments of what it was made from.
@@ -1878,51 +1593,38 @@ fn new_view(interp: &mut Interpreter, type_name: &str, source: Handle) -> Value 
 }
 
 fn register_enumerators(interp: &mut Interpreter) {
-    // Every sequence-shaped enumerator walks a values array directly.
-    for type_name in [
-        "List`1+Enumerator",
-        "HashSet`1+Enumerator",
-        "Queue`1+Enumerator",
-        "Stack`1+Enumerator",
-        "Dictionary`2+KeyCollection+Enumerator",
-        "Dictionary`2+ValueCollection+Enumerator",
-    ] {
-        interp.register_native(key(type_name, "MoveNext()"), |i, a| {
-            let this = receiver(i, a)?;
-            let source = field_handle(i, this, ENUM_SOURCE);
-            let next = field(i, this, ENUM_INDEX).as_i32().unwrap_or(-1) + 1;
-            let count = element_count(i, source) as i32;
-            set_field(i, this, ENUM_INDEX, Value::I32(next));
-            if next >= count {
-                set_field(i, this, ENUM_CURRENT, Value::Null);
-                return Ok(Some(Value::I32(0)));
-            }
-            let current = element_at(i, source, next as usize).unwrap_or(Value::Null);
-            set_field(i, this, ENUM_CURRENT, current);
-            Ok(Some(Value::I32(1)))
-        });
-        register_enumerator_tail(interp, type_name);
-    }
-
-    // The dictionary enumerator yields a pair, so it reads two arrays at once.
-    interp.register_native(key("Dictionary`2+Enumerator", "MoveNext()"), |i, a| {
-        let this = receiver(i, a)?;
-        let dict = field_handle(i, this, ENUM_SOURCE);
-        let keys = field_handle(i, dict, DICT_KEYS);
-        let values = field_handle(i, dict, DICT_VALUES);
-        let next = field(i, this, ENUM_INDEX).as_i32().unwrap_or(-1) + 1;
-        set_field(i, this, ENUM_INDEX, Value::I32(next));
-        if next >= element_count(i, keys) as i32 {
-            set_field(i, this, ENUM_CURRENT, Value::Null);
-            return Ok(Some(Value::I32(0)));
-        }
-        let k = element_at(i, keys, next as usize).unwrap_or(Value::Null);
-        let v = element_at(i, values, next as usize).unwrap_or(Value::Null);
-        let pair = told_by(new_key_value_pair(i, k, v), i, this);
-        set_field(i, this, ENUM_CURRENT, pair);
-        Ok(Some(Value::I32(1)))
+    interp.register_native(key("List`1+Enumerator", "MoveNext()"), |i, a| step(i, a, |i, array| element_count(i, array) as i32, |i, array, n| Some((n, element_at(i, array, n)?))));
+    interp.register_native(key("Queue`1+Enumerator", "MoveNext()"), |i, a| {
+        step(i, a, linear_version, |i, queue, n| {
+            let (array, head) = linear(i, queue);
+            Some((n, element_at(i, array, head + n)?))
+        })
     });
-    register_enumerator_tail(interp, "Dictionary`2+Enumerator");
+    interp.register_native(key("Stack`1+Enumerator", "MoveNext()"), |i, a| {
+        let moved = step(i, a, linear_version, |i, stack, n| {
+            let (array, _) = linear(i, stack);
+            Some((n, element_at(i, array, element_count(i, array).checked_sub(n + 1)?)?))
+        });
+        moved.map_err(|_| invalid_operation("Collection was modified after the enumerator was instantiated."))
+    });
+    interp.register_native(key("HashSet`1+Enumerator", "MoveNext()"), |i, a| step(i, a, table::version, |i, t, n| entry(i, t, n, table::KEYS)));
+    interp.register_native(key("Dictionary`2+KeyCollection+Enumerator", "MoveNext()"), |i, a| {
+        step(i, a, table::version, |i, t, n| entry(i, t, n, table::KEYS))
+    });
+    interp.register_native(key("Dictionary`2+ValueCollection+Enumerator", "MoveNext()"), |i, a| {
+        step(i, a, table::version, |i, t, n| entry(i, t, n, table::VALUES))
+    });
+    interp.register_native(key("Dictionary`2+Enumerator", "MoveNext()"), |i, a| step(i, a, table::version, pair_at));
+    for owner in ["List`1", "HashSet`1", "Queue`1", "Stack`1", "Dictionary`2+KeyCollection", "Dictionary`2+ValueCollection", "Dictionary`2"] {
+        register_enumerator_tail(interp, &format!("{owner}+Enumerator"));
+    }
+}
+
+/// The entry of a dictionary at a place or after it, as a pair.
+pub(crate) fn pair_at(interp: &mut Interpreter, dict: Handle, at: usize) -> Option<(usize, Value)> {
+    let n = table::entry_at(interp, dict, at)?;
+    let (k, v) = (table::cell(interp, dict, table::KEYS, n), table::cell(interp, dict, table::VALUES, n));
+    Some((n, told_by(new_key_value_pair(interp, k, v), interp, dict)))
 }
 
 /// `value` as it must look where the signature says `object`: a primitive or a
@@ -2345,7 +2047,7 @@ pub(crate) fn compare_values(interp: &mut Interpreter, x: &Value, y: &Value) -> 
             return Ok(interp.invoke(method, vec![this, other])?.and_then(|v| v.as_i32()).unwrap_or(0));
         }
     }
-    Err(invalid_operation("Failed to compare two elements: at least one object must implement IComparable."))
+    Err(ExecutionError::exception(ClrExceptionKind::Argument, "At least one object must implement IComparable."))
 }
 
 /// A type's own `CompareTo`, the typed one if it has both.

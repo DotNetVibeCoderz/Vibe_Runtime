@@ -124,6 +124,8 @@ mod encoding;
 mod equality;
 mod exceptions;
 mod linq_keys;
+mod sequence;
+mod table;
 #[cfg(feature = "net11")]
 mod net11;
 #[cfg(feature = "net11")]

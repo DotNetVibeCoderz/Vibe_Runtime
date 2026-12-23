@@ -108,11 +108,11 @@ fn register_range(interp: &mut Interpreter) {
         Ok(Some(Value::I32(range_bounds(i, a, 1)?)))
     });
 
-    interp.register_native("System.Range::StartAt(#0)", |i, a| {
+    interp.register_native("System.Range::StartAt/1", |i, a| {
         let start = arg_i32(i, a, 0)?;
         Ok(Some(make_range(i, start, encode(0, true))))
     });
-    interp.register_native("System.Range::EndAt(#0)", |i, a| {
+    interp.register_native("System.Range::EndAt/1", |i, a| {
         let end = arg_i32(i, a, 0)?;
         Ok(Some(make_range(i, 0, end)))
     });

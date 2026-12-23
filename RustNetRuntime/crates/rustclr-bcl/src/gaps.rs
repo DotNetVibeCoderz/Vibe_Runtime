@@ -462,27 +462,26 @@ fn register_collections(interp: &mut Interpreter) {
     interp.register_native(k(format!("{MARSHAL}::GetValueRefOrAddDefault/3")), |i, a| {
         let dict = arg_handle(i, a, 0)?;
         let key = arg(i, a, 1)?;
-        let (index, existed) = match crate::collections::dict_find(i, dict, &key)? {
+        let place = crate::table::locate(i, dict, &key)?;
+        let (index, existed) = match place.index {
             Some(n) => (n, true),
             None => {
                 let default = crate::extras::default_of_arg(i, 2);
-                crate::collections::dict_insert(i, dict, key.clone(), default)?;
-                let n = crate::collections::dict_find(i, dict, &key)?.unwrap_or(0);
-                (n, false)
+                (crate::table::insert(i, dict, place, key, Some(default))?, false)
             }
         };
         if let Some(Value::Ref(r)) = a.get(2) {
             i.store_indirect_public(r.clone(), Value::I32(existed as i32))?;
         }
-        let values = field_handle(i, dict, crate::collections::DICT_VALUES);
+        let values = field_handle(i, dict, crate::table::VALUES);
         Ok(Some(Value::Ref(ByRef::ArrayElement { array: values, index: index as u32 })))
     });
     interp.register_native(k(format!("{MARSHAL}::GetValueRefOrNullRef/2")), |i, a| {
         let dict = arg_handle(i, a, 0)?;
         let key = arg(i, a, 1)?;
-        match crate::collections::dict_find(i, dict, &key)? {
+        match crate::table::find(i, dict, &key)? {
             Some(n) => {
-                let values = field_handle(i, dict, crate::collections::DICT_VALUES);
+                let values = field_handle(i, dict, crate::table::VALUES);
                 Ok(Some(Value::Ref(ByRef::ArrayElement { array: values, index: n as u32 })))
             }
             None => Ok(Some(Value::Null)),
@@ -499,15 +498,24 @@ fn register_collections(interp: &mut Interpreter) {
         interp.register_native(member, |i, a| Ok(Some(Value::I32(arg_i32(i, a, 1)?))));
     }
     for member in [
-        "System.Collections.Generic.Dictionary`2::TrimExcess()",
-        "System.Collections.Generic.Dictionary`2::TrimExcess(int)",
         "System.Collections.Generic.List`1::TrimExcess()",
-        "System.Collections.Generic.HashSet`1::TrimExcess()",
         "System.Collections.Generic.Queue`1::TrimExcess()",
         "System.Collections.Generic.Stack`1::TrimExcess()",
     ] {
         interp.register_native(member, |_i, _a| Ok(None));
     }
+    // A table closes the holes its removals left, which shows in where the
+    // next entry goes.
+    for member in ["Dictionary`2::TrimExcess()", "Dictionary`2::TrimExcess(int)"] {
+        interp.register_native(k(format!("System.Collections.Generic.{member}")), |i, a| {
+            let this = arg_handle(i, a, 0)?;
+            crate::table::trim(i, this, true).map(|()| None)
+        });
+    }
+    interp.register_native("System.Collections.Generic.HashSet`1::TrimExcess()", |i, a| {
+        let this = arg_handle(i, a, 0)?;
+        crate::table::trim(i, this, false).map(|()| None)
+    });
     // Queue/Stack TryDequeue / TryPeek / TryPop: the item, or the default.
     for (member, take, front) in [
         ("System.Collections.Generic.Queue`1::TryDequeue(!0&)", true, true),
@@ -577,16 +585,13 @@ fn register_collections(interp: &mut Interpreter) {
 
 fn try_take(i: &mut Interpreter, a: &[Value], take: bool, front: bool) -> ExecResult<Option<Value>> {
     let this = receiver(i, a)?;
-    let items = field_handle(i, this, 0);
-    let values = crate::collections::elements(i, items);
-    let picked = if front { values.first().cloned() } else { values.last().cloned() };
-    let found = picked.is_some();
-    let value = picked.unwrap_or_else(|| crate::extras::default_of_arg(i, 1));
-    if found && take {
-        crate::collections::with_values(i, items, |v| {
-            if front { v.remove(0); } else { v.pop(); }
-        });
-    }
+    let (items, head) = crate::collections::linear(i, this);
+    let found = crate::collections::element_count(i, items) > head;
+    let value = match (found, take) {
+        (false, _) => crate::extras::default_in(i, this, 0),
+        (true, true) => crate::collections::linear_take(i, a, front)?.unwrap_or(Value::Null),
+        (true, false) => crate::collections::linear_peek(i, a, front)?.unwrap_or(Value::Null),
+    };
     if let Some(Value::Ref(r)) = a.get(1) {
         i.store_indirect_public(r.clone(), value)?;
     }
@@ -1410,11 +1415,6 @@ fn register_misc(interp: &mut Interpreter) {
     interp.register_native("System.Threading.CancellationToken::Register/3", |i, a| {
         crate::cancellation::register_callback(i, &a[..3], true)
     });
-    // ThenBy / ThenByDescending with a comparer: ordered by the keys' own
-    // ordering (the comparer is a StringComparer or Comparer<T>.Default in
-    // the code met so far).
-    interp.register_native("System.Linq.Enumerable::ThenBy/3", |i, a| crate::linq::order_by(i, &a[..2], false, true));
-    interp.register_native("System.Linq.Enumerable::ThenByDescending/3", |i, a| crate::linq::order_by(i, &a[..2], true, true));
     interp.register_native("System.Enum::ToString(string)", |i, a| {
         let format = arg_string_or_empty(i, a, 1)?;
         let boxed = arg(i, a, 0)?.as_handle().and_then(|h| i.heap.with::<rustclr_core::ClrBox, _>(h, |b| (b.type_id, b.value.as_i64().unwrap_or(0))));

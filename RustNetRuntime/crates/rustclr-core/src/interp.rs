@@ -2177,6 +2177,24 @@ impl Interpreter {
         out
     }
 
+    /// Keeps `v` reachable until the running native returns, or until
+    /// [`Self::release`] lets go of it.
+    pub fn keep(&mut self, v: Value) {
+        if self.native_depth > 0 {
+            self.native_roots.push(v);
+        }
+    }
+
+    /// How many values are kept now.
+    pub fn kept(&self) -> usize {
+        self.native_roots.len()
+    }
+
+    /// Lets go of what was kept since there were `mark` of them.
+    pub fn release(&mut self, mark: usize) {
+        self.native_roots.truncate(mark);
+    }
+
     /// A value managed code hands back to a running native lives only in that
     /// native's Rust locals until it returns, so it is kept as a root until then.
     fn root_callback_result(&mut self, result: &ExecResult<Option<Value>>) {
@@ -2244,7 +2262,9 @@ impl Interpreter {
             Vec::new()
         };
 
-        let result = self.invoke(method, args);
+        let module = self.loader.module_initialisers.iter().find(|m| m.0 == assembly).map(|m| m.1);
+        let ready = module.map_or(Ok(()), |module| self.ensure_cctor_holding(module, &args));
+        let result = ready.and_then(|()| self.invoke(method, args));
         // A failure on a pool thread outranks however `Main` itself ended:
         // it is usually *why* `Main` ended — a continuation that never ran.
         #[cfg(feature = "threads")]
@@ -2903,7 +2923,11 @@ impl Interpreter {
         if matches!(ty.cctor_state, CctorState::Done | CctorState::Running) {
             return Ok(());
         }
-        let Some(cctor) = ty.cctor else {
+        let (cctor, assembly) = (ty.cctor, ty.assembly);
+        if let Some(&(_, module)) = self.loader.module_initialisers.iter().find(|m| m.0 == assembly && m.1 != type_id) {
+            self.ensure_cctor(module)?;
+        }
+        let Some(cctor) = cctor else {
             self.loader.registry.ty_mut(type_id).cctor_state = CctorState::Done;
             return Ok(());
         };

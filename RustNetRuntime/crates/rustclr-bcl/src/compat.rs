@@ -730,9 +730,6 @@ fn register_values(interp: &mut Interpreter) {
             None => Value::Null,
         }))
     });
-    // Order() is OrderBy without a key.
-    interp.register_native("System.Linq.Enumerable::Order/1", |i, a| crate::linq::order_by(i, a, false, false));
-    interp.register_native("System.Linq.Enumerable::OrderDescending/1", |i, a| crate::linq::order_by(i, a, true, false));
     interp.register_native("System.ArgumentException::.ctor/3", |i, a| match i.native("System.ArgumentException::.ctor/2") {
         Some(f) => {
             f(i, &a[..3])?;

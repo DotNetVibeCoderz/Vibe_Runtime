@@ -346,6 +346,9 @@ pub struct Loader {
     /// What a framework method's type arguments are where its natives are told
     /// less: the `List<int>` of `Select<string, List<int>>`, given as `List<>`.
     pub native_arguments: HashMap<MethodId, Vec<TypeId>>,
+    /// `<Module>` of the assemblies whose module initializers have to run
+    /// before anything else of theirs.
+    pub(crate) module_initialisers: Vec<(AssemblyId, TypeId)>,
     /// Methods and constructors of framework types reflection has asked about.
     framework_members: HashMap<TypeId, Vec<MethodId>>,
     /// The assembly their signatures' tokens belong to.
@@ -482,6 +485,7 @@ impl Loader {
             interface_method_opens: HashMap::new(),
             native_arguments: HashMap::new(),
             framework_members: HashMap::new(),
+            module_initialisers: Vec::new(),
             framework_tokens: None,
             #[cfg(feature = "threads")]
             growth: Default::default(),
@@ -1135,10 +1139,10 @@ impl Loader {
         // collection's state on the traced heap.
         for (name, arity, fields) in [
             ("List`1", 1u32, &["_items"][..]),
-            ("Queue`1", 1, &["_items"]),
-            ("Stack`1", 1, &["_items"]),
-            ("HashSet`1", 1, &["_buckets", "_next", "_items", "_comparer"]),
-            ("Dictionary`2", 2, &["_buckets", "_next", "_keys", "_comparer", "_values"]),
+            ("Queue`1", 1, &["_items", "_head", "_version"]),
+            ("Stack`1", 1, &["_items", "_head", "_version"]),
+            ("HashSet`1", 1, &["_buckets", "_next", "_items", "_comparer", "_free", "_holes", "_version"]),
+            ("Dictionary`2", 2, &["_buckets", "_next", "_keys", "_comparer", "_free", "_holes", "_version", "_values"]),
         ] {
             let id = self.add_native_type_with_fields_of_kind(
                 GENERIC,
@@ -1207,7 +1211,7 @@ impl Loader {
                 TypeKind::Class,
                 Some(object),
                 synth(),
-                &["_source", "_index", "_current"],
+                &["_source", "_index", "_current", "_version"],
                 bcl,
             );
         }
@@ -1718,7 +1722,20 @@ impl Loader {
         );
         self.registry.ty_mut(grouping).generic_param_count = 2;
 
-        // Ordering keys are kept per level rather than folded into one sort, so
+        // What an operator returns: what to do, and to what. `Walk` is its
+        // enumerator.
+        for (name, fields) in [
+            ("Enumerable+Sequence`1", &["_step", "_count", "_type", "_source", "_1", "_2", "_3", "_4", "_5"][..]),
+            ("Enumerable+Walk`1", &["_stage", "_current"][..]),
+            ("Lookup`2", &["_table", "_groups", "_null"][..]),
+        ] {
+            let id = self.add_native_type_with_fields_of_kind("System.Linq", name, TypeKind::Class, Some(object), synth(), fields, self.bcl);
+            self.registry.ty_mut(id).generic_param_count = if name.ends_with('2') { 2 } else { 1 };
+        }
+
+        self.add_native_type_with_fields_of_kind("System", "CharEnumerator", TypeKind::Class, Some(object), synth(), &["_text", "_index"], self.bcl);
+
+        // What each level sorts by is kept rather than folded into one sort, so
         // `ThenBy` refines the previous ordering instead of replacing it.
         let ordered = self.add_native_type_with_fields_of_kind(
             "System.Linq",
@@ -1726,7 +1743,7 @@ impl Loader {
             TypeKind::Class,
             Some(object),
             synth(),
-            &["_items", "_levels", "_descending"],
+            &["_source", "_levels"],
             self.bcl,
         );
         self.registry.ty_mut(ordered).generic_param_count = 1;
@@ -2412,6 +2429,9 @@ impl Loader {
 
                 if m.name == ".cctor" {
                     self.registry.ty_mut(type_id).cctor = Some(method_id);
+                    if type_row == 1 {
+                        self.module_initialisers.push((id, type_id));
+                    }
                 }
             }
 
@@ -4148,6 +4168,7 @@ impl Loader {
             "System.Collections.Generic.IList`1", "System.Collections.Generic.ICollection`1",
             "System.Collections.Generic.IReadOnlyList`1", "System.Collections.Generic.IReadOnlyCollection`1",
             "System.Collections.Generic.IEnumerable`1",
+            "System.Linq.IGrouping`2", "System.Linq.ILookup`2", "System.Linq.IOrderedEnumerable`1",
             "System.Collections.IDictionary", "System.Collections.IList", "System.Collections.ICollection", "System.Collections.IEnumerable",
         ];
         for name in NAMES {
@@ -4155,7 +4176,17 @@ impl Loader {
             if !self.registry.builtin_implements(ty, interface) {
                 continue;
             }
-            let own = if name.starts_with("System.I") { alloc::vec![ty] } else { args.clone() };
+            let mut own = if name.starts_with("System.I") { alloc::vec![ty] } else { args.clone() };
+            // The elements of a group are of its second argument, and those of
+            // a lookup are groups.
+            if let ([_, element], true) = (&args[..], name.ends_with("IEnumerable`1")) {
+                let definition = self.registry.ty(self.registry.ty(ty).generic_definition.unwrap_or(ty)).name.as_str();
+                match (definition, self.registry.find_type_by_name("System.Linq.IGrouping`2")) {
+                    ("Grouping`2", _) => own = alloc::vec![*element],
+                    ("Lookup`2", Some(group)) => own = alloc::vec![self.construct_generic(group, &args)],
+                    _ => {}
+                }
+            }
             let closed = match (name.rsplit_once('`').map(|(_, n)| n), own.as_slice(), pair) {
                 (None, _, _) => interface,
                 (Some("1"), [one], _) => self.construct_generic(interface, &[*one]),

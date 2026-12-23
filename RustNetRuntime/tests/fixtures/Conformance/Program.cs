@@ -1543,6 +1543,8 @@ static partial class Program
         Reflected.ReflectionCallChecks.Run();
         Given.GenericArgumentChecks.Run();
         Printed.PrintedChecks.Run();
+        Printed.SequenceChecks.Run();
+        Printed.SmallChecks.Run();
         UiToolkitChecks();
         AvaloniaChecks();
         StructReceiverChecks();

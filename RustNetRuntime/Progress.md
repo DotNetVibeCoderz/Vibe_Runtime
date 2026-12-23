@@ -19,6 +19,33 @@ PrimeSieve     IDENTICAL   (written by Jack from a prompt)
 SensorGateway  IDENTICAL   (edited by Jack from a prompt)
 ```
 
+## 2026-12-23 — LINQ is lazy; hash tables laid out as .NET's
+
+- **LINQ pulls one element at a time** (`sequence.rs`). What an operator asks of its
+  source, and when it opens and closes it, is .NET's: `SequenceChecks.cs` compares
+  every call, line by line. An iterator without an end can be queried, side effects
+  happen where the result is read, and an iterator's `finally` runs when reading stops
+  early. `Any` and `Take` over a long list no longer read the list: 540 ms became 0.3.
+- **All operators of .NET 10's `Enumerable`**, among them `Shuffle`, `InfiniteSequence`,
+  `AggregateBy`, the overloads with a comparer and with a default value.
+- **`ILookup`** is a type of its own: a key that is not there gives an empty sequence.
+- **`Dictionary` and `HashSet` keep .NET's order after removals** (`table.rs`): a removal
+  leaves a hole that the next entry fills. A loop may remove what it is looking at;
+  before, it silently went past an element. Removing no longer moves anything (9 times
+  faster on 5000 entries), and a key is hashed once per operation instead of twice.
+- **A collection added to during `foreach`** throws `InvalidOperationException`; adding to
+  a `List` inside its own `foreach` used to go on forever.
+- `Queue.Dequeue` no longer moves the rest of the queue. `Comparer<T>.Create` was ignored
+  by sorts. The elements of a `T?[]` nobody assigned are null in LINQ, not 0. `Sum`
+  overflows as on .NET.
+
+- `[ModuleInitializer]` methods run: a program's before `Main`, a library's before the
+  first of its types is used. They were never called.
+- `foreach` over a string's own enumerator (`CharEnumerator`), and strings spread into a
+  collection expression. The default of a tuple type prints `(0, )`, not `(, )`.
+
+Conformance: 1994 checks, 0 failures on .NET and in nine modes.
+
 ## 2026-12-23 — Packages from NuGet run; expression trees compile
 
 Buitenzorg's `csc` learned project files and packages, so the packages had to
@@ -2874,10 +2901,9 @@ time — `default(T)`, `typeof(T)`, a static field per instantiation. Real
 instantiation is still the eventual answer; it is now a smaller job, because
 nothing in the collections depends on it.
 
-**LINQ is eager.** Every operator materialises a `List<T>` immediately rather
-than returning a lazy iterator. Results match .NET for ordinary code; the three
-cases where they do not — side-effect timing, infinite sequences, and a source
-mutated after the call — are named in `capabilities` and `docs/limitations.md`.
+**LINQ was eager here, and is lazy since December 2026.** Every operator used to
+materialise a `List<T>` at once; now it returns a description that is read one
+element at a time (`sequence.rs`), as on .NET.
 
 **Ordering keeps its levels.** `OrderBy(...).ThenBy(...)` stores one key array
 per level and applies them in order when the result is read. Sorting eagerly at

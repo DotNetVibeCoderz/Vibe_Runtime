@@ -75,7 +75,7 @@ this number.
 
 | Feature | RustCLR | Why |
 | --- | --- | --- |
-| LINQ | ⚠️ **works, eager** | ~40 `Enumerable` operators natively; see the note below |
+| LINQ | ✅ **works, lazy** | every `Enumerable` operator of .NET 10, natively; see the note below |
 | Generic collections | ✅ | `List`, `Dictionary`, `HashSet`, `Queue`, `Stack`, natively |
 | `foreach` over `IEnumerable<T>` | ✅ | Including `yield return` iterators and user enumerators |
 | Pattern matching, switch expressions | ✅ | Type, relational, logical and property patterns |
@@ -93,13 +93,13 @@ argument is still not known are tabulated in [limitations.md](limitations.md).
 
 ---
 
-## LINQ is eager
+## LINQ is lazy
 
-Every operator materialises its result at once instead of returning a lazy
-iterator. `Where(…).Select(…).ToList()` walks the source twice more than .NET
-would, and three behaviours differ: side effects inside a predicate happen at
-the LINQ call rather than at consumption; an infinite sequence never terminates;
-and a source mutated after the call is not reflected in the result.
+An operator returns a description of what it was asked, and the elements are
+pulled one at a time as the result is read. So side effects inside a predicate
+happen at the `foreach`, a query over a sequence without an end can be taken
+from, and a query sees what its source holds when it is read. An iterator's
+`finally` runs when reading stops early.
 
 Ordering compares numbers, strings, tuples and any type with a `CompareTo`, or
 by the `IComparer<T>` it is given. Any other key type is **refused** with a clear

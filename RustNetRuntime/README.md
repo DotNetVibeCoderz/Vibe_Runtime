@@ -349,10 +349,9 @@ That runs, byte-identically to .NET. So does `foreach` over `IEnumerable<T>`,
 over a `yield return` iterator, and over any type implementing the enumerator
 pattern.
 
-Two caveats, both stated by `rustnet capabilities`: **LINQ is eager**, not lazy,
-so side effects in a predicate happen at the call rather than at consumption;
-and ordering compares numbers and strings, refusing any other key type rather
-than sorting it arbitrarily.
+LINQ is lazy, as on .NET: elements are pulled one at a time when the result is
+read. Ordering compares numbers, strings, tuples and any type with a
+`CompareTo`, and refuses any other key type rather than sorting it arbitrarily.
 
 **async and await.** `Task`, `Task<T>`, `TaskCompletionSource`, `Task.Run`,
 `Task.WhenAll` and the awaiter pattern are implemented, so `async` methods run —
@@ -435,8 +434,7 @@ The full matrix, with why each row lands where it does:
 [docs/advanced-features.md](docs/advanced-features.md).
 
 
-**Does not work yet.** LINQ is eager: `Where` over a sequence without an end
-does not return. The other differences, each measured on both runtimes, are in
+**What differs from .NET**, each measured on both runtimes, is in
 [docs/limitations.md](docs/limitations.md).
 
 The AArch64 and RISC-V code runs under QEMU (Buitenzorg) and in the tests' emulator;

@@ -110,24 +110,20 @@ falls back to refusing when a call site genuinely names the definition.
 
 ---
 
-## LINQ is eager, not lazy
+## LINQ: what still differs
 
-**What happens:** every `Enumerable` operator materialises its result
-immediately rather than returning an iterator that runs as it is consumed.
-`Take`, `First`, `FirstOrDefault` and `Any` ask an iterator method for no more
-than they need, so `Endless().Take(3)` ends; and what an iterator throws comes
-out of whatever walked it (`IteratorErrorChecks.cs`).
+**LINQ is lazy**, as on .NET: an operator writes down what it was asked, and
+elements are pulled one at a time when the result is read
+(`crates/rustclr-bcl/src/sequence.rs`). Some 250 cases that print every call an
+operator makes, to `MoveNext`, `Dispose`, a predicate or a selector, give the
+same lines in the same order on both runtimes (`SequenceChecks.cs`).
 
-**What breaks:** three things, and only these three.
+What is left:
 
 | | |
 | --- | --- |
-| Side-effect timing | A `Console.WriteLine` inside a predicate runs at the LINQ call, not at the `foreach` that consumes it |
-| Infinite sequences | `Enumerable.Range(0, int.MaxValue).Where(…).First()` never returns; on .NET it stops at the first match |
-| Mutating the source afterwards | The result was taken as a snapshot and does not see the change |
-
-For everything else the results are identical, which is what the conformance
-suite checks.
+| Type names | `query.GetType()` answers ``Enumerable+Sequence`1`` for every operator, where .NET has a class for each |
+| A list changed during `foreach` | Adding or removing throws "Collection was modified", as on .NET. Replacing an element (`list[0] = x`) or sorting does not: a list's enumerator remembers how many elements there were, not a version |
 
 **Ordering** compares numbers numerically, strings ordinally, tuples field by
 field and any other type by its own `CompareTo`. A type without one is *refused*

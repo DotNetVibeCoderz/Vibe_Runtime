@@ -5,7 +5,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Status: milestones 1-3 and 5 complete, 4 and 6 partly done, and it works
 
 The runtime executes real Roslyn-compiled assemblies. `cargo test --workspace` runs 537 tests;
-the conformance fixture prints `checks=1676 failures=0` on RustCLR, byte-identical to `dotnet`,
+the conformance fixture prints `checks=1994 failures=0` on RustCLR, byte-identical to `dotnet`,
 `ModernSyntax` prints `checks=35 failures=0`, and `Net11` — the one `net11.0` fixture, built
 with `runtime-async=on` — prints `checks=96 failures=0`. Generic collections, LINQ and
 `async`/`await` all run, `Span<T>` and `unsafe` pointers work, and reflection works on
@@ -278,7 +278,7 @@ Before claiming a runtime change works, run a real assembly through both runtime
 
 ```bash
 cd tests/fixtures/Conformance && dotnet build -c Release
-dotnet bin/Release/net10.0/Conformance.dll                    # expect: checks=1676 failures=0
+dotnet bin/Release/net10.0/Conformance.dll                    # expect: checks=1994 failures=0
 ../../../target/debug/rustnet.exe run bin/Release/net10.0/Conformance.dll
 ```
 

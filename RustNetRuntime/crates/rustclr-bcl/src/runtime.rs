@@ -1447,7 +1447,7 @@ fn clock_seed(i: &mut Interpreter, h: Handle) -> i32 {
 /// `Random` objects share a stream. That is a simplification, documented here
 /// rather than hidden: it keeps sequences reproducible without adding a heap
 /// object kind purely for RNG state.
-fn next_random(seed: u64) -> u64 {
+pub(crate) fn next_random(seed: u64) -> u64 {
     let mut x = load_random_state() ^ seed.rotate_left(17);
     x ^= x << 13;
     x ^= x >> 7;

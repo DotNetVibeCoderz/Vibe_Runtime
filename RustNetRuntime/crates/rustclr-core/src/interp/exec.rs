@@ -645,6 +645,13 @@ impl Interpreter {
                 }
                 let element = self.resolve_vector_or_type(token)?;
                 let h = self.alloc_array(element, count as usize);
+                // An element nobody wrote is `(0, null)`, and only the site
+                // says which tuple.
+                if self.loader.registry.ty(element).name.starts_with("ValueTuple`") {
+                    if let Some(made) = self.boxed_construction(token, element) {
+                        self.heap.with_mut::<ClrArray, _>(h, |a| a.element_type = made);
+                    }
+                }
                 self.push(Value::Obj(h));
                 self.maybe_collect();
             }
@@ -3274,23 +3281,28 @@ impl Interpreter {
         if i < 0 || i as usize >= len {
             return Err(ExecutionError::index_out_of_range(i, len));
         }
-        let (v, element) = self
+        self.element(h, i as usize).1.ok_or_else(|| ExecutionError::index_out_of_range(i, len))
+    }
+
+    /// How many elements an array has, and the one at `n`.
+    ///
+    /// A struct array's slots start as a placeholder `I32(0)` and become
+    /// struct values when first written (or taken by address); one never
+    /// written is the struct's zero value -- `(h, e) = table[i]` on a fresh
+    /// `(int, T)[]` (Roslyn's TextKeyedCache) read a field of the placeholder
+    /// and threw NullReferenceException.
+    pub fn element(&self, array: Handle, n: usize) -> (usize, Option<Value>) {
+        let (count, v, element) = self
             .heap
-            .with::<ClrArray, _>(h, |a| (a.storage.get(i as usize), a.element_type))
-            .ok_or_else(|| ExecutionError::index_out_of_range(i, len))?;
-        let v = v.ok_or_else(|| ExecutionError::index_out_of_range(i, len))?;
-        // A struct array's slots start as a placeholder `I32(0)` and become
-        // struct values when first written (or taken by address); `ldelem`
-        // of one never written is the struct's zero value -- `(h, e) =
-        // table[i]` on a fresh `(int, T)[]` (Roslyn's TextKeyedCache) read a
-        // field of the placeholder and threw NullReferenceException.
-        if matches!(v, Value::Null | Value::I32(0)) && element != TypeId::INVALID {
+            .with::<ClrArray, _>(array, |a| (a.len(), a.storage.get(n), a.element_type))
+            .unwrap_or((0, None, TypeId::INVALID));
+        if matches!(v, Some(Value::Null | Value::I32(0))) && element != TypeId::INVALID {
             let ty = self.loader.registry.ty(element);
             if ty.kind.is_value_like() && ty.primitive.is_none() {
-                return Ok(self.zero_of(element));
+                return (count, Some(self.zero_of(element)));
             }
         }
-        Ok(v)
+        (count, v)
     }
 
     fn store_element(&mut self, array: &Value, index: &Value, value: Value) -> ExecResult<()> {
@@ -3454,6 +3466,11 @@ impl Interpreter {
                 Some(Primitive::Int64) | Some(Primitive::UInt64) => Value::I64(0),
                 _ => Value::I32(0),
             };
+        }
+        // A `T?` without a value.
+        if let ([of], true) = (&ty.generic_args[..], ty.name == "Nullable`1") {
+            let fields = vec![Value::I32(0), self.zero_of(*of)];
+            return Value::Struct(crate::value::StructRef::new(StructValue { type_id, fields }));
         }
         let fields = self.instance_fields(type_id);
         if fields.is_empty() {

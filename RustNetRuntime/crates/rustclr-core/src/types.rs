@@ -771,6 +771,7 @@ impl TypeRegistry {
                 _ if system_value => {
                     matches!(iface, "IComparable" | "IComparable`1" | "IEquatable`1" | "IFormattable")
                 }
+                _ if a.namespace == "System" && a.name == "CharEnumerator" => matches!(iface, "ICloneable" | "IDisposable"),
                 _ => false,
             };
         }
@@ -781,6 +782,11 @@ impl TypeRegistry {
         let generic = match ns {
             "System.Collections.Generic" => true,
             "System.Collections" => false,
+            "System.Linq" => {
+                let a = self.ty(actual);
+                let a = a.generic_definition.filter(|d| valid(*d)).map(|d| self.ty(d)).unwrap_or(a);
+                return a.namespace == "System.Linq" && matches!((a.name.as_str(), iface), ("Grouping`2", "IGrouping`2") | ("Lookup`2", "ILookup`2") | ("OrderedEnumerable`1", "IOrderedEnumerable`1"));
+            }
             _ => return false,
         };
         let a = self.ty(actual);
@@ -806,6 +812,15 @@ impl TypeRegistry {
                 "IEnumerable`1" => (&[], &["IEnumerable"]),
                 "IList" | "IDictionary" => (&[], &["IEnumerable", "ICollection"]),
                 "ICollection" => (&[], &["IEnumerable"]),
+                _ => return false,
+            },
+            _ if a.namespace == "System" && a.name == "CharEnumerator" => return matches!(iface, "IEnumerator" | "IEnumerator`1"),
+            _ if adef.namespace == "System.Linq" => match adef.name.as_str() {
+                "Enumerable+Sequence`1" | "OrderedEnumerable`1" => (&["IEnumerable`1"], &["IEnumerable"]),
+                "Enumerable+Walk`1" => (&["IEnumerator`1"], &["IEnumerator"]),
+                "Grouping`2" => (&["IEnumerable`1"], &["IEnumerable"]),
+                // Its elements are groups, which one type argument does not say.
+                "Lookup`2" => return matches!(iface, "IEnumerable" | "IEnumerable`1"),
                 _ => return false,
             },
             _ if adef.namespace == "System.Collections.Generic" => match adef.name.as_str() {
@@ -842,6 +857,8 @@ impl TypeRegistry {
                 }
                 return true;
             }
+            // The elements of a group come second.
+            _ if adef.name == "Grouping`2" => a.generic_args.get(1).copied(),
             _ => a.generic_args.first().copied(),
         };
         let (Some(element), Some(&wanted)) = (element, t.generic_args.first()) else {
