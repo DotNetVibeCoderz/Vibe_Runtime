@@ -27,8 +27,8 @@ tier took integers and arrays only.
 
 - **One translation, three machines.** `translate.rs` serves x86-64, AArch64
   and RISC-V; `LeafTier` is gone. RISC-V code uses no FPU instructions
-  (`double` goes through helpers), because an embedder's kernel may not save
-  FPU state.
+  (`double` goes through helpers), so it runs on RV64IMAC too, at a price in
+  floating-point speed.
 - **The interpreter runs what compiled code cannot**, one instruction at a time
   in a frame lent to the method (`host.rs`). Over 29 assemblies (Conformance, two
   applications, all of Avalonia and SkiaSharp) 34,811 methods compile and none is
