@@ -30,15 +30,16 @@ namespace SkiaSharp
     }
 
     /// <summary>
-    /// A multi-page document. PDF pages are drawn with the normal raster
-    /// canvas and stored as one image per page (FlateDecode, with an alpha
-    /// mask where the page is not opaque): the PDF looks like what was drawn,
-    /// but its text is not selectable and it does not scale like vectors.
-    /// The raster resolution is twice <see cref="SKDocumentPdfMetadata.RasterDpi"/>
-    /// (144 dpi by default).
-    /// XPS documents are the same idea in XPS's own form: an OPC package
-    /// (a ZIP) whose fixed pages each fill their area with one PNG of what
-    /// was drawn, rendered at twice the given dpi. Page sizes are in points,
+    /// A multi-page document. A PDF page keeps what is drawn as what it is
+    /// (Pdf.cs): paths, gradients, pictures at their own resolution, and text
+    /// in embedded fonts that can be selected and searched. Blurs and other
+    /// effects PDF has no operator for become pictures of the area they cover,
+    /// at twice <see cref="SKDocumentPdfMetadata.RasterDpi"/> (144 dpi by
+    /// default). Pictures without transparency are stored as JPEG when
+    /// <see cref="SKDocumentPdfMetadata.EncodingQuality"/> is 100 or less.
+    /// XPS documents hold pixels only: an OPC package (a ZIP) whose fixed
+    /// pages each fill their area with one PNG of what was drawn, rendered at
+    /// twice the given dpi. Page sizes are in points,
     /// as for PDF, and become XPS's 1/96-inch units.
     /// </summary>
     public class SKDocument : SKObject
@@ -46,8 +47,11 @@ namespace SkiaSharp
         readonly SKWStream output;
         readonly SKDocumentPdfMetadata meta;
         readonly float scale;
-        readonly List<byte[]> objects = new List<byte[]>();
+        readonly PdfWriter file;
+        readonly int pages;
         readonly List<int> pageIds = new List<int>();
+        readonly StringBuilder destinations = new StringBuilder();
+        PdfPage sheet;
         readonly bool xps;
         readonly List<(byte[] png, int w, int h, float pw, float ph)> xpsPages = new List<(byte[], int, int, float, float)>();
         SKBitmap page;
@@ -62,6 +66,7 @@ namespace SkiaSharp
             this.xps = xps;
             float dpi = meta.RasterDpi > 0 ? meta.RasterDpi : SKDocumentPdfMetadata.DefaultRasterDpi;
             scale = Math.Max(1f, Math.Min(8f, 2f * dpi / 72f));
+            if (!xps) { file = new PdfWriter(scale, meta.EncodingQuality == 0 ? SKDocumentPdfMetadata.DefaultEncodingQuality : meta.EncodingQuality); pages = file.Reserve(); }
         }
 
         public static SKDocument CreatePdf(SKWStream stream) => CreatePdf(stream, SKDocumentPdfMetadata.Default);
@@ -95,6 +100,14 @@ namespace SkiaSharp
             if (closed) throw new InvalidOperationException("The document is closed.");
             if (canvas != null) EndPage();
             pageW = width; pageH = height;
+            if (!xps)
+            {
+                sheet = new PdfPage(file, width, height);
+                canvas = new SKCanvas(sheet);
+                canvas.Translate(content.Left, content.Top);
+                canvas.ClipRect(SKRect.Create(content.Width, content.Height));
+                return canvas;
+            }
             int w = Math.Max(1, (int)Math.Ceiling(width * scale)), h = Math.Max(1, (int)Math.Ceiling(height * scale));
             page = new SKBitmap(new SKImageInfo(w, h, SKColorType.Rgba8888, SKAlphaType.Premul));
             canvas = new SKCanvas(page);
@@ -104,72 +117,24 @@ namespace SkiaSharp
             return canvas;
         }
 
-        int Add(string text) => Add(Encoding.ASCII.GetBytes(text));
-        int Add(byte[] body) { objects.Add(body); return objects.Count; }
-        int Reserve() { objects.Add(null); return objects.Count; }
-
-        static byte[] Stream(string dict, byte[] data)
-        {
-            byte[] head = Encoding.ASCII.GetBytes("<< " + dict + " /Length " + data.Length + " >>\nstream\n");
-            byte[] tail = Encoding.ASCII.GetBytes("\nendstream");
-            byte[] r = new byte[head.Length + data.Length + tail.Length];
-            Array.Copy(head, r, head.Length);
-            Array.Copy(data, 0, r, head.Length, data.Length);
-            Array.Copy(tail, 0, r, head.Length + data.Length, tail.Length);
-            return r;
-        }
-
-        static string F(float v) => v.ToString("0.###", CultureInfo.InvariantCulture);
-
         public void EndPage()
         {
             if (canvas == null) return;
-            int w = page.Width, h = page.Height;
             if (xps)
             {
                 canvas.Dispose();
-                byte[] png = page.Encode(SKEncodedImageFormat.Png, 100).ToArray();
-                xpsPages.Add((png, w, h, pageW, pageH));
+                xpsPages.Add((page.Encode(SKEncodedImageFormat.Png, 100).ToArray(), page.Width, page.Height, pageW, pageH));
                 canvas = null; page = null;
                 return;
             }
-            byte[] rgb = new byte[w * h * 3];
-            byte[] alpha = new byte[w * h];
-            bool opaque = true;
-            int[] argb = new int[w * h];
-            CanvasPal.ToArgb(page.Px, argb, argb.Length);
-            for (int i = 0; i < argb.Length; i++)
-            {
-                uint c = (uint)argb[i];
-                rgb[i * 3] = (byte)(c >> 16); rgb[i * 3 + 1] = (byte)(c >> 8); rgb[i * 3 + 2] = (byte)c;
-                byte a = (byte)(c >> 24);
-                alpha[i] = a;
-                if (a != 255) opaque = false;
-            }
-            int smask = 0;
-            if (!opaque)
-                smask = Add(Stream("/Type /XObject /Subtype /Image /Width " + w + " /Height " + h + " /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode", CanvasPal.Zlib(alpha)));
-            int image = Add(Stream("/Type /XObject /Subtype /Image /Width " + w + " /Height " + h + " /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode" + (smask != 0 ? " /SMask " + smask + " 0 R" : ""), CanvasPal.Zlib(rgb)));
-            byte[] content = Encoding.ASCII.GetBytes("q " + F(pageW) + " 0 0 " + F(pageH) + " 0 0 cm /Im0 Do Q\n");
-            int contents = Add(Stream("", content));
-            int pageId = Add("<< /Type /Page /Parent PAGES /MediaBox [0 0 " + F(pageW) + " " + F(pageH) + "] /Resources << /XObject << /Im0 " + image + " 0 R >> >> /Contents " + contents + " 0 R >>");
-            pageIds.Add(pageId);
+            canvas.RestoreToCount(1);
+            int id = sheet.Finish(pages);
+            pageIds.Add(id);
+            foreach (var (name, at) in sheet.Destinations)
+                destinations.Append(name).Append(" [").Append(id).Append(" 0 R /XYZ ").Append(PdfWriter.F(at.X, sheet.Height - at.Y)).Append(" null] ");
             canvas.Dispose();
-            canvas = null; page = null;
+            canvas = null; sheet = null;
         }
-
-        static string Text(string s)
-        {
-            if (s == null) return "()";
-            bool ascii = true;
-            foreach (char ch in s) if (ch > 126) ascii = false;
-            if (ascii) return "(" + s.Replace("\\", "\\\\").Replace("(", "\\(").Replace(")", "\\)") + ")";
-            StringBuilder b = new StringBuilder("<FEFF");
-            foreach (char ch in s) b.Append(((int)ch).ToString("X4"));
-            return b.Append('>').ToString();
-        }
-
-        static string Date(DateTime d) => "(D:" + d.ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture) + "Z)";
 
         public void Close()
         {
@@ -183,39 +148,16 @@ namespace SkiaSharp
                 output.Flush();
                 return;
             }
-            int pages = Reserve();
             StringBuilder kids = new StringBuilder();
             foreach (int p in pageIds) kids.Append(p).Append(" 0 R ");
-            objects[pages - 1] = Encoding.ASCII.GetBytes("<< /Type /Pages /Kids [" + kids + "] /Count " + pageIds.Count + " >>");
-            foreach (int p in pageIds)
-                objects[p - 1] = Encoding.ASCII.GetBytes(Encoding.ASCII.GetString(objects[p - 1]).Replace("/Parent PAGES", "/Parent " + pages + " 0 R"));
-            int catalog = Add("<< /Type /Catalog /Pages " + pages + " 0 R >>");
-            StringBuilder info = new StringBuilder("<< /Producer " + Text(meta.Producer ?? "RustBCL SkiaSharp"));
-            if (meta.Title != null) info.Append(" /Title ").Append(Text(meta.Title));
-            if (meta.Author != null) info.Append(" /Author ").Append(Text(meta.Author));
-            if (meta.Subject != null) info.Append(" /Subject ").Append(Text(meta.Subject));
-            if (meta.Keywords != null) info.Append(" /Keywords ").Append(Text(meta.Keywords));
-            if (meta.Creator != null) info.Append(" /Creator ").Append(Text(meta.Creator));
-            if (meta.Creation.HasValue) info.Append(" /CreationDate ").Append(Date(meta.Creation.Value));
-            if (meta.Modified.HasValue) info.Append(" /ModDate ").Append(Date(meta.Modified.Value));
-            int infoId = Add(info.Append(" >>").ToString());
-
-            MemoryStream ms = new MemoryStream();
-            void Put(string s) { byte[] b = Encoding.ASCII.GetBytes(s); ms.Write(b, 0, b.Length); }
-            Put("%PDF-1.4\n"); ms.Write(new byte[] { 37, 0xE2, 0xE3, 0xCF, 0xD3, 10 }, 0, 6);
-            long[] offsets = new long[objects.Count];
-            for (int i = 0; i < objects.Count; i++)
-            {
-                offsets[i] = ms.Position;
-                Put((i + 1) + " 0 obj\n");
-                ms.Write(objects[i], 0, objects[i].Length);
-                Put("\nendobj\n");
-            }
-            long xref = ms.Position;
-            Put("xref\n0 " + (objects.Count + 1) + "\n0000000000 65535 f \n");
-            foreach (long o in offsets) Put(o.ToString("D10", CultureInfo.InvariantCulture) + " 00000 n \n");
-            Put("trailer\n<< /Size " + (objects.Count + 1) + " /Root " + catalog + " 0 R /Info " + infoId + " 0 R >>\nstartxref\n" + xref + "\n%%EOF\n");
-            byte[] all = ms.ToArray();
+            file.Set(pages, "<< /Type /Pages /Kids [" + kids + "] /Count " + pageIds.Count + " >>");
+            int catalog = file.Add("<< /Type /Catalog /Pages " + pages + " 0 R" + (destinations.Length > 0 ? " /Dests << " + destinations + ">>" : "") + " >>");
+            StringBuilder info = new StringBuilder("<< /Producer " + PdfWriter.Text(meta.Producer ?? "RustBCL SkiaSharp"));
+            void Say(string key, string value) { if (value != null) info.Append(" /").Append(key).Append(' ').Append(PdfWriter.Text(value)); }
+            Say("Title", meta.Title); Say("Author", meta.Author); Say("Subject", meta.Subject); Say("Keywords", meta.Keywords); Say("Creator", meta.Creator);
+            if (meta.Creation.HasValue) info.Append(" /CreationDate ").Append(PdfWriter.Date(meta.Creation.Value));
+            if (meta.Modified.HasValue) info.Append(" /ModDate ").Append(PdfWriter.Date(meta.Modified.Value));
+            byte[] all = file.Finish(catalog, file.Add(info.Append(" >>").ToString()));
             output.WriteBytes(all, 0, all.Length);
             output.Flush();
         }
@@ -312,7 +254,7 @@ namespace SkiaSharp
             return ~crc;
         }
 
-        public void Abort() { closed = true; canvas = null; page = null; }
+        public void Abort() { closed = true; canvas = null; page = null; sheet = null; }
 
         protected override void Dispose(bool disposing)
         {

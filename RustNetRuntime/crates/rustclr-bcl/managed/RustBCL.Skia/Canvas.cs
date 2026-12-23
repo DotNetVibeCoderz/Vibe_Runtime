@@ -568,6 +568,8 @@ namespace SkiaSharp
             internal int[] Layer;          // SaveLayer: the layer this state started
             internal int[] LayerParent;
             internal SKPaint LayerPaint;
+            internal PdfClip PdfClip;
+            internal bool PdfLayer, PdfPixels;
         }
 
         readonly SKBitmap target;
@@ -585,8 +587,142 @@ namespace SkiaSharp
             clipBounds = SKRect.Create(bitmap.Width, bitmap.Height);
         }
 
-        int W => target.Width;
-        int H => target.Height;
+        int W => target != null ? target.Width : (int)Math.Ceiling(pdf.Width);
+        int H => target != null ? target.Height : (int)Math.Ceiling(pdf.Height);
+
+        // ---- a page of a PDF (Pdf.cs) ----------------------------------------
+        //
+        // A canvas over a page has no pixels: what is drawn goes to the page as
+        // operators. A layer with a filter is drawn on a second canvas that has
+        // them (`pixels`), which follows this one until the layer ends.
+
+        readonly PdfPage pdf;
+        SKCanvas pixels;
+        PdfClip pdfClip;
+        // For such a second canvas: from the page to its pixels, and the part
+        // of the page it covers.
+        readonly SKMatrix basis;
+        readonly float device = 1;
+        internal readonly SKRect PdfArea;
+
+        internal SKCanvas(PdfPage page) { pdf = page; clipBounds = page.Area; }
+        internal SKCanvas(SKBitmap bitmap, SKMatrix basis, SKRect area) : this(bitmap) { this.basis = basis; device = basis.ScaleX; PdfArea = area; }
+
+        internal PdfClip PdfClip => pdfClip;
+        internal SKRect PdfClipBounds => clipBounds;
+        internal int[] PdfPixels => target.Px;
+        internal int PdfWidth => target.Width;
+        internal int PdfHeight => target.Height;
+        internal void PdfFollow(SKMatrix m) => matrix = basis.PreConcat(m);
+        internal void PdfShape(float[] path, bool evenOdd, SKPaint paint, SKPaintStyle style, float[] stroke) => Outline(path, evenOdd, paint, style, stroke);
+        internal void PdfPicture(int[] src, int sw, int sh, SKRect s, SKRect d, SKPaint paint, int quality) => Pixels(src, sw, sh, s, d, paint, quality);
+
+        /// <summary>The second canvas, about to draw as this one would; null
+        /// when there is none.</summary>
+        SKCanvas Following()
+        {
+            pixels?.PdfFollow(matrix);
+            return pixels;
+        }
+
+        int PdfSaveLayer(SKPaint paint)
+        {
+            State s = new State { Matrix = matrix, ClipBounds = clipBounds, PdfClip = pdfClip, LayerPaint = paint?.Clone() };
+            if (pixels != null) Following().SaveLayer(paint);
+            else if (paint != null && (paint.ImageFilter != null || paint.ColorFilter != null))
+            {
+                float reach = paint.ImageFilter?.Reach(Scale()) ?? 0;
+                bool all = float.IsInfinity(reach);
+                pdf.Pixels(this, pdf.Area, all ? 0 : reach, out pixels);
+                SKPaint alone = paint.Clone();
+                alone.BlendMode = SKBlendMode.SrcOver; alone.Blender = null;
+                pixels.SaveLayer(alone);
+                s.PdfPixels = true;
+            }
+            else { pdf.PushLayer(); s.PdfLayer = true; }
+            saved.Push(s);
+            return saved.Count;
+        }
+
+        void PdfRestore(State s)
+        {
+            if (s.PdfPixels)
+            {
+                SKCanvas k = Following();
+                k.RestoreToCount(1);
+                pixels = null;
+                pdf.Place(s.PdfClip, k, 1, s.LayerPaint.Mode);
+            }
+            else if (pixels != null) Following().Restore();
+            else if (s.PdfLayer) pdf.PopLayer(s.PdfClip, s.LayerPaint == null ? 1 : s.LayerPaint.Color.Alpha / 255f, s.LayerPaint?.Mode ?? 3);
+            matrix = s.Matrix; clipBounds = s.ClipBounds; pdfClip = s.PdfClip;
+        }
+
+        void PdfClipTo(float[] path, bool evenOdd, SKClipOperation op, bool aa)
+        {
+            Following()?.Clip(path, evenOdd, op, aa);
+            float[] xf = matrix.ToXf();
+            if (op == SKClipOperation.Difference)
+            {
+                SKRect all = SKRect.Inflate(clipBounds, 1, 1);
+                path = CanvasPal.PathOp(new float[] { 7, all.Left, all.Top, all.Width, all.Height }, false, CanvasPal.PathTransform(path, xf), evenOdd, (int)SKPathOp.Difference, 0.02f);
+                pdfClip = Within(CanvasPal.PdfPath(path, null, 3), false);
+                return;
+            }
+            float[] b = CanvasPal.PathBounds(CanvasPal.PathTransform(path, xf));
+            SKRect box = SKRect.Create(b[0], b[1], b[2], b[3]);
+            clipBounds = SKRect.Intersect(clipBounds, box);
+            bool upright = matrix.SkewX == 0 && matrix.SkewY == 0 || matrix.ScaleX == 0 && matrix.ScaleY == 0;
+            if (path.Length != 5 || path[0] != 7 || !upright) pdfClip = Within(CanvasPal.PdfPath(path, xf, 3), evenOdd);
+            else if (box.Left > 0 || box.Top > 0 || box.Right < pdf.Width || box.Bottom < pdf.Height)
+                pdfClip = pdfClip != null && pdfClip.Path == null
+                    ? new PdfClip { Parent = pdfClip.Parent, Rect = SKRect.Intersect(pdfClip.Rect, box) }
+                    : new PdfClip { Parent = pdfClip, Rect = box };
+        }
+        PdfClip Within(string path, bool evenOdd) => path.Length == 0 ? new PdfClip { Parent = pdfClip } : new PdfClip { Parent = pdfClip, Path = path, EvenOdd = evenOdd };
+
+        /// <summary>Text as text: true when the page took it.</summary>
+        bool PdfText(string text, float x, float y, SKTextAlign align, SKFont font, SKPaint paint, bool hidden)
+        {
+            float[] g = CanvasPal.TextGlyphs(font.Id, text, font.Size, new float[] { x, y, 0, 0, (int)align, 0, 1, 0, 0, 0 });
+            int n = (g.Length - 2) / 4;
+            if (n == 0) return true;
+            int[] glyphs = new int[n], from = new int[n];
+            float[] places = new float[n * 2];
+            for (int i = 0; i < n; i++) { glyphs[i] = (int)g[2 + i * 4]; places[i * 2] = g[3 + i * 4]; places[i * 2 + 1] = g[4 + i * 4]; from[i] = (int)g[5 + i * 4]; }
+            // what a glyph stands for: the text up to where the next one starts
+            int[] starts = (int[])from.Clone();
+            Array.Sort(starts);
+            HashSet<int> given = new HashSet<int>();
+            string[] texts = new string[n];
+            for (int i = 0; i < n; i++)
+            {
+                if (!given.Add(from[i])) { texts[i] = ""; continue; }
+                int k = 0;
+                while (k < n && starts[k] <= from[i]) k++;
+                texts[i] = text.Substring(from[i], (k < n ? starts[k] : text.Length) - from[i]).Trim('\r', '\n', '\t');
+            }
+            SKMatrix shape = new SKMatrix(font.ScaleX, font.SkewX, x - font.ScaleX * x - font.SkewX * y, 0, 1, 0, 0, 0, 1);
+            return pdf.Glyphs(this, font.Id, font.Size, shape, glyphs, places, texts, g[1] != 0, paint, hidden);
+        }
+
+        static byte[] Named(SKData value)
+        {
+            byte[] b = value?.ToArray() ?? new byte[0];
+            int n = b.Length;
+            while (n > 0 && b[n - 1] == 0) n--;
+            byte[] r = new byte[n];
+            Array.Copy(b, r, n);
+            return r;
+        }
+        static SKData Said(string value) => value == null ? SKData.Empty : SKData.CreateCopy(System.Text.Encoding.UTF8.GetBytes(value));
+        static string Name(string s)
+        {
+            var b = new System.Text.StringBuilder("/");
+            foreach (byte c in System.Text.Encoding.UTF8.GetBytes(s))
+                if (c > 32 && c < 127 && "()<>[]{}/%#".IndexOf((char)c) < 0) b.Append((char)c); else b.Append('#').Append(c.ToString("X2"));
+            return b.ToString();
+        }
 
         public SKSurface Surface => Owner;
         public SKMatrix TotalMatrix => matrix;
@@ -611,7 +747,8 @@ namespace SkiaSharp
 
         public int Save()
         {
-            saved.Push(new State { Matrix = matrix, Mask = mask, ClipBounds = clipBounds });
+            Following()?.Save();
+            saved.Push(new State { Matrix = matrix, Mask = mask, ClipBounds = clipBounds, PdfClip = pdfClip });
             return saved.Count;
         }
 
@@ -619,6 +756,7 @@ namespace SkiaSharp
         public int SaveLayer() => SaveLayer(null);
         public int SaveLayer(SKPaint paint)
         {
+            if (pdf != null) return PdfSaveLayer(paint);
             int[] layer = new int[W * H];
             saved.Push(new State { Matrix = matrix, Mask = mask, ClipBounds = clipBounds, Layer = layer, LayerParent = px, LayerPaint = paint });
             px = layer;
@@ -629,16 +767,17 @@ namespace SkiaSharp
         {
             if (saved.Count == 0) return;
             State s = saved.Pop();
+            if (pdf != null) { PdfRestore(s); return; }
             if (s.Layer != null)
             {
                 // Composite the layer onto its parent with the layer paint's alpha, blend and filters.
                 int[] layer = px;
                 px = s.LayerParent;
                 SKPaint p = s.LayerPaint;
-                if (p?.ImageFilter != null) p.ImageFilter.Apply(layer, W, H, Scale());
+                if (p?.ImageFilter != null) p.ImageFilter.Apply(layer, W, H, Scale(), device);
                 p?.ColorFilter?.ApplyTo(layer, layer.Length);
                 float opacity = p == null ? 1f : p.Color.Alpha / 255f;
-                int blend = p == null ? 3 : (int)p.BlendMode;
+                int blend = p?.Mode ?? 3;
                 CanvasPal.DrawImage(px, W, H, layer, W, H, new float[] { 0, 0, W, H, 0, 0, W, H }, null, opacity, 0, blend, s.Mask);
             }
             matrix = s.Matrix; mask = s.Mask; clipBounds = s.ClipBounds;
@@ -670,6 +809,7 @@ namespace SkiaSharp
 
         void Clip(float[] path, bool evenOdd, SKClipOperation op, bool aa)
         {
+            if (pdf != null) { PdfClipTo(path, evenOdd, op, aa); return; }
             float[] xf = matrix.ToXf();
             int combine = op == SKClipOperation.Difference ? 4 : 1;
             mask = CanvasPal.Mask(W, H, mask, path, evenOdd, xf, aa, combine);
@@ -706,6 +846,7 @@ namespace SkiaSharp
         void Shape(float[] path, bool evenOdd, SKPaint paint, bool forceFill = false)
         {
             if (paint == null) throw new ArgumentNullException(nameof(paint));
+            if (pixels != null) { Following().Shape(path, evenOdd, paint, forceFill); return; }
             SKPaintStyle style = forceFill ? SKPaintStyle.Fill : paint.Style;
             float[] strokeRec = paint.StrokeRecord();
             if (paint.PathEffect != null && !paint.PathEffect.IsDashOnly && !forceFill)
@@ -720,6 +861,12 @@ namespace SkiaSharp
                 }
                 if (path.Length == 0) return;
             }
+            if (pdf != null) pdf.Shape(this, path, evenOdd, paint, style, strokeRec);
+            else Outline(path, evenOdd, paint, style, strokeRec);
+        }
+
+        void Outline(float[] path, bool evenOdd, SKPaint paint, SKPaintStyle style, float[] strokeRec)
+        {
             float[] xf = matrix.ToXf();
             bool runtimeBlend = paint.Blender?.Effect != null;
             bool filterLayer = paint.ColorFilter != null && !paint.ColorFilter.IsMatrix;
@@ -741,6 +888,7 @@ namespace SkiaSharp
                 use.Shader = SKShader.Image(img, W, H, SKShaderTileMode.Clamp, SKShaderTileMode.Clamp, 0, inv);
             }
             use.Build(out float[] pf, out int[] colors, out int[] image);
+            if (layered) pf[2] = 3; // the blend mode is for the layer as a whole
             if (style == SKPaintStyle.Fill || style == SKPaintStyle.StrokeAndFill)
                 CanvasPal.Fill(dst, W, H, path, evenOdd, xf, pf, colors, image, m);
             if (style == SKPaintStyle.Stroke || style == SKPaintStyle.StrokeAndFill)
@@ -802,7 +950,7 @@ namespace SkiaSharp
         {
             if (paint.MaskFilter != null && paint.MaskFilter.Sigma > 0)
             {
-                float s = paint.MaskFilter.Sigma * (paint.MaskFilter.RespectCtm ? Scale() : 1f);
+                float s = paint.MaskFilter.Sigma * (paint.MaskFilter.RespectCtm ? Scale() : device);
                 int[] sharp = paint.MaskFilter.Style == SKBlurStyle.Solid || paint.MaskFilter.Style == SKBlurStyle.Outer ? (int[])layer.Clone() : null;
                 CanvasPal.Blur(layer, W, H, s, s);
                 if (paint.MaskFilter.Style == SKBlurStyle.Solid)
@@ -815,7 +963,7 @@ namespace SkiaSharp
                 }
             }
             if (paint.ColorFilter != null && !paint.ColorFilter.IsMatrix) paint.ColorFilter.ApplyTo(layer, layer.Length);
-            paint.ImageFilter?.Apply(layer, W, H, Scale());
+            paint.ImageFilter?.Apply(layer, W, H, Scale(), device);
             if (paint.Blender?.Effect != null)
             {
                 if (mask != null)
@@ -829,7 +977,7 @@ namespace SkiaSharp
                 if (err != null) throw new InvalidOperationException("SkSL blender: " + err);
                 return;
             }
-            int blend = paint.Blender != null ? (int)paint.Blender.Mode : 3;
+            int blend = paint.Mode;
             CanvasPal.DrawImage(px, W, H, layer, W, H, new float[] { 0, 0, W, H, 0, 0, W, H }, null, 1, 0, blend, mask);
         }
 
@@ -837,6 +985,7 @@ namespace SkiaSharp
         public void Clear(SKColorF color) => Clear((SKColor)color);
         public void Clear(SKColor color)
         {
+            if (pdf != null) { DrawColorFill(color, SKBlendMode.Src); return; }
             uint c = (uint)color;
             if (target.Opaque && px == target.Px) c |= 0xFF000000;
             if (mask == null) { CanvasPal.Clear(px, W, H, unchecked((int)c)); return; }
@@ -848,8 +997,12 @@ namespace SkiaSharp
             if (mode == SKBlendMode.Src && mask != null) { CanvasPal.ClearMasked(px, W, H, unchecked((int)(uint)color), mask); return; }
             DrawColorFill(color, mode);
         }
-        void DrawColorFill(SKColor color, SKBlendMode mode) =>
+        void DrawColorFill(SKColor color, SKBlendMode mode)
+        {
+            if (pixels != null) { Following().DrawColor(color, mode); return; }
+            if (pdf != null) { pdf.Color(pdfClip, color, (int)mode); return; }
             CanvasPal.Fill(px, W, H, new float[] { 7, 0, 0, W, H }, false, null, new float[] { 0, 0, (int)mode, 0, 1, 1 }, new int[] { unchecked((int)(uint)color) }, null, mask);
+        }
         public void DrawColor(SKColorF color, SKBlendMode mode = SKBlendMode.Src) => DrawColor((SKColor)color, mode);
 
         public void DrawPaint(SKPaint paint)
@@ -941,15 +1094,17 @@ namespace SkiaSharp
 
         void Pixels(int[] src, int sw, int sh, SKRect s, SKRect d, SKPaint paint, int quality)
         {
+            if (pixels != null) { Following().Pixels(src, sw, sh, s, d, paint, quality); return; }
             float[] xf = matrix.ToXf();
             float opacity = paint == null ? 1f : paint.Color.Alpha / 255f;
-            int blend = paint == null ? 3 : (int)paint.BlendMode;
+            int blend = paint?.Mode ?? 3;
             if (paint?.ColorFilter != null)
             {
                 src = (int[])src.Clone();
                 paint.ColorFilter.ApplyTo(src, src.Length);
             }
             if (quality < 0) quality = paint == null || paint.FilterQuality == SKFilterQuality.None ? 0 : paint.FilterQuality == SKFilterQuality.High ? 2 : 1;
+            if (pdf != null) { pdf.Picture(this, src, sw, sh, s, d, paint, quality); return; }
             bool layered = paint != null && (paint.MaskFilter != null && paint.MaskFilter.Sigma > 0 || paint.ImageFilter != null);
             float[] rects = { s.Left, s.Top, s.Width, s.Height, d.Left, d.Top, d.Width, d.Height };
             if (!layered) { CanvasPal.DrawImage(px, W, H, src, sw, sh, rects, xf, opacity, quality, blend, mask); return; }
@@ -1021,6 +1176,8 @@ namespace SkiaSharp
             if (paint == null) throw new ArgumentNullException(nameof(paint));
             if (font == null) throw new ArgumentNullException(nameof(font));
             if (string.IsNullOrEmpty(text)) return;
+            bool page = pdf != null && pixels == null;
+            if (page && PdfText(text, x, y, align, font, paint, false)) return;
             float[] place = { x, y, 0, 0, (int)align, 0, 1, 0, 0, 0 };
             float[] path = CanvasPal.TextPath(font.Id, text, font.Size, place);
             if (path.Length == 0) return;
@@ -1034,18 +1191,39 @@ namespace SkiaSharp
             paint.IsAntialias = keepAa || font.Edging != SKFontEdging.Alias;
             try { Shape(path, false, paint); }
             finally { paint.IsAntialias = keepAa; }
+            // drawn as outlines: the text goes along, unseen, to be found
+            if (page && paint.MaskFilter == null && (paint.ImageFilter == null || paint.ImageFilter.KeepsSource)) PdfText(text, x, y, align, font, paint, true);
         }
 
         public void DrawText(SKTextBlob text, float x, float y, SKPaint paint)
         {
             if (text == null) throw new ArgumentNullException(nameof(text));
             if (paint == null) throw new ArgumentNullException(nameof(paint));
+            if (pdf != null && pixels == null && PdfBlob(text, x, y, paint)) return;
             float[] path = text.Path(x, y);
             if (path.Length == 0) return;
             bool keepAa = paint.IsAntialias;
             paint.IsAntialias = true;
             try { Shape(path, false, paint); }
             finally { paint.IsAntialias = keepAa; }
+        }
+
+        bool PdfBlob(SKTextBlob text, float x, float y, SKPaint paint)
+        {
+            foreach (TextRun run in text.Runs)
+            {
+                SKPoint[] p = run.Points();
+                ushort[] of = run.Buffer.Glyphs;
+                int n = Math.Min(p.Length, of.Length);
+                int[] glyphs = new int[n];
+                float[] places = new float[n * 2];
+                for (int i = 0; i < n; i++) { glyphs[i] = of[i]; places[i * 2] = x + p[i].X; places[i * 2 + 1] = y + p[i].Y; }
+                bool slanted = CanvasPal.TextGlyphs(run.Font.Id, "", run.Font.Size, new float[10])[1] != 0;
+                if (pdf.Glyphs(this, run.Font.Id, run.Font.Size, SKMatrix.Identity, glyphs, places, null, slanted, paint, false)) continue;
+                float[] path = run.Font.GlyphsPath(of, p, x, y);
+                if (path.Length > 0) Shape(path, false, paint);
+            }
+            return true;
         }
 
         public void DrawPicture(SKPicture picture, SKPaint paint = null)
@@ -1162,13 +1340,19 @@ namespace SkiaSharp
             }
         }
 
-        public void DrawAnnotation(SKRect rect, string key, SKData value) { }
-        public void DrawUrlAnnotation(SKRect rect, SKData value) { }
-        public SKData DrawUrlAnnotation(SKRect rect, string value) => SKData.Empty;
-        public void DrawNamedDestinationAnnotation(SKPoint point, SKData value) { }
-        public SKData DrawNamedDestinationAnnotation(SKPoint point, string value) => SKData.Empty;
-        public void DrawLinkDestinationAnnotation(SKRect rect, SKData value) { }
-        public SKData DrawLinkDestinationAnnotation(SKRect rect, string value) => SKData.Empty;
+        // Links: only a page of a PDF has a place for them.
+        public void DrawAnnotation(SKRect rect, string key, SKData value)
+        {
+            if (key == "SkAnnotationKey_URL") DrawUrlAnnotation(rect, value);
+            else if (key == "SkAnnotationKey_Define_Named_Dest") DrawNamedDestinationAnnotation(rect.Location, value);
+            else if (key == "SkAnnotationKey_Link_Named_Dest") DrawLinkDestinationAnnotation(rect, value);
+        }
+        public void DrawUrlAnnotation(SKRect rect, SKData value) => pdf?.Link(this, rect, "/A << /S /URI /URI " + PdfWriter.Text(System.Text.Encoding.UTF8.GetString(Named(value))) + " >>");
+        public SKData DrawUrlAnnotation(SKRect rect, string value) { SKData d = Said(value); DrawUrlAnnotation(rect, d); return d; }
+        public void DrawNamedDestinationAnnotation(SKPoint point, SKData value) => pdf?.Destinations.Add((Name(System.Text.Encoding.UTF8.GetString(Named(value))), matrix.MapPoint(point)));
+        public SKData DrawNamedDestinationAnnotation(SKPoint point, string value) { SKData d = Said(value); DrawNamedDestinationAnnotation(point, d); return d; }
+        public void DrawLinkDestinationAnnotation(SKRect rect, SKData value) => pdf?.Link(this, rect, "/Dest " + Name(System.Text.Encoding.UTF8.GetString(Named(value))));
+        public SKData DrawLinkDestinationAnnotation(SKRect rect, string value) { SKData d = Said(value); DrawLinkDestinationAnnotation(rect, d); return d; }
     }
 
     public class SKAutoCanvasRestore : IDisposable

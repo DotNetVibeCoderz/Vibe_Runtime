@@ -40,6 +40,13 @@ namespace SkiaSharp
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern string SkslBlend(int id, int[] src, int[] dst, int count, float[] uniforms);
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern bool ColorTable(int[] px, int count, byte[] tables);
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern byte[] Zlib(byte[] data);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern string PdfPath(float[] path, float[] xf, int decimals);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern byte[] Plane(int[] px, bool alpha);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern long PictureKey(int[] px);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern float[] TextGlyphs(int font, string text, float size, float[] place);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern int[] GlyphCharacters(int font, int[] glyphs);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern byte[] FontSubset(int font, int[] glyphs);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern int FontKind(int font);
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern bool Morphology(int[] px, int w, int h, int rx, int ry, bool dilate);
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern long ImageInfo(byte[] data);
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern bool ImageDecode(byte[] data, int frame, int[] px);

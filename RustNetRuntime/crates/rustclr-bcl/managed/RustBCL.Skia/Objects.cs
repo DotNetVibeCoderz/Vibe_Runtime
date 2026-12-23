@@ -458,6 +458,8 @@ namespace SkiaSharp
         public SKImageFilter ImageFilter { get; set; }
         public SKBlendMode BlendMode { get; set; } = SKBlendMode.SrcOver;
         public SKBlender Blender { get; set; }
+        /// <summary>The blend mode in force: a blender goes first.</summary>
+        internal int Mode => (int)(Blender != null && Blender.Effect == null ? Blender.Mode : BlendMode);
         public SKFilterQuality FilterQuality { get; set; }
         public SKTypeface Typeface { get; set; }
         public float TextSize { get; set; } = 12f;
@@ -555,7 +557,7 @@ namespace SkiaSharp
         /// <summary>The engine paint: [kind, aa, blend, spread, opacity, quality, ...].</summary>
         internal void Build(out float[] pf, out int[] colors, out int[] image)
         {
-            int blend = (int)BlendMode;
+            int blend = Mode;
             float[] cf = ColorFilter != null && ColorFilter.IsMatrix ? ColorFilter.Matrix : null;
             image = null;
             if (Shader == null || Shader.Kind == 0 || Shader.Kind >= 5)
@@ -876,6 +878,8 @@ namespace SkiaSharp
         internal SKRuntimeEffect Effect;     // runtime colour filter
         internal float[] Uniforms;
         internal SKColorFilter Outer, Inner; // a composition with a non-matrix part
+        SKBlendMode? blend;                  // a colour blended over the pixels
+        SKColor blendColor;
         SKColorFilter(float[] m) { Matrix = m; }
         SKColorFilter() { }
 
@@ -888,6 +892,11 @@ namespace SkiaSharp
         {
             if (Matrix != null) { CanvasPal.ColorMatrix(px, count, ToEngine(Matrix)); return; }
             if (Tables != null) { CanvasPal.ColorTable(px, count, Tables); return; }
+            if (blend != null)
+            {
+                CanvasPal.Fill(px, count, 1, new float[] { 7, 0, 0, count, 1 }, false, null, new float[] { 0, 0, (int)blend, 0, 1, 1 }, new int[] { unchecked((int)(uint)blendColor) }, null, null);
+                return;
+            }
             if (Effect != null)
             {
                 string err = CanvasPal.SkslFilter(Effect.Id, px, count, Uniforms ?? new float[0]);
@@ -923,17 +932,20 @@ namespace SkiaSharp
             float r = c.Red / 255f, g = c.Green / 255f, b = c.Blue / 255f, a = c.Alpha / 255f;
             switch (mode)
             {
+                // these are colour matrices (which work on colours without their alpha)
                 case SKBlendMode.SrcIn:
+                    return new SKColorFilter(new float[] { 0, 0, 0, 0, r, 0, 0, 0, 0, g, 0, 0, 0, 0, b, 0, 0, 0, a, 0 });
                 case SKBlendMode.SrcATop:
-                    // colour everywhere the content is, with the content's alpha
-                    return new SKColorFilter(new float[] { 0, 0, 0, r, 0, 0, 0, 0, g, 0, 0, 0, 0, b, 0, 0, 0, 0, a, 0 });
+                    float keep = 1 - a;
+                    return new SKColorFilter(new float[] { keep, 0, 0, 0, a * r, 0, keep, 0, 0, a * g, 0, 0, keep, 0, a * b, 0, 0, 0, 1, 0 });
                 case SKBlendMode.Modulate:
-                case SKBlendMode.Multiply:
-                    return new SKColorFilter(new float[] { r, 0, 0, 0, 0, 0, g, 0, 0, 0, 0, 0, b, 0, 0, 0, 0, 0, mode == SKBlendMode.Modulate ? a : 1, 0 });
+                    return new SKColorFilter(new float[] { r, 0, 0, 0, 0, 0, g, 0, 0, 0, 0, 0, b, 0, 0, 0, 0, 0, a, 0 });
+                case SKBlendMode.Dst:
+                    return new SKColorFilter(Identity());
                 case SKBlendMode.Src:
                     return new SKColorFilter(new float[] { 0, 0, 0, 0, r, 0, 0, 0, 0, g, 0, 0, 0, 0, b, 0, 0, 0, 0, a });
                 default:
-                    return new SKColorFilter(Identity());
+                    return new SKColorFilter { blend = mode, blendColor = c };
             }
         }
 
@@ -1039,6 +1051,8 @@ namespace SkiaSharp
     /// applied; the others pass the image through (a documented limit).</summary>
     public sealed class SKImageFilter : SKObject
     {
+        /// <summary>What was drawn shows next to its shadow.</summary>
+        internal bool KeepsSource => Kind == K.Shadow;
         internal enum K { Pass, Blur, Shadow, ShadowOnly, Offset, Color, Dilate, Erode, Merge, Blend, Matrix }
         internal SKImageFilter Second;
         internal SKBlendMode BlendMode;
@@ -1101,20 +1115,22 @@ namespace SkiaSharp
             new SKImageFilter { Kind = K.Blend, BlendMode = mode, Input = background, Second = foreground };
 
         /// <summary>Applies the filter chain to a layer (premultiplied pixels) in place.</summary>
-        internal void Apply(int[] layer, int w, int h, float scale)
+        /// <param name="scale">Of the canvas: sizes of the filter are in its units.</param>
+        /// <param name="device">Pixels per unit of a page drawn as pixels, else 1.</param>
+        internal void Apply(int[] layer, int w, int h, float scale, float device = 1)
         {
             if (Kind == K.Merge || Kind == K.Blend)
             {
                 // two inputs from the same source, combined
                 int[] first = (int[])layer.Clone(), second = (int[])layer.Clone();
-                Input?.Apply(first, w, h, scale);
-                Second?.Apply(second, w, h, scale);
+                Input?.Apply(first, w, h, scale, device);
+                Second?.Apply(second, w, h, scale, device);
                 int mode = Kind == K.Merge ? 3 : (int)BlendMode;
                 CanvasPal.DrawImage(first, w, h, second, w, h, new float[] { 0, 0, w, h, 0, 0, w, h }, null, 1, 0, mode, null);
                 Array.Copy(first, layer, layer.Length);
                 return;
             }
-            Input?.Apply(layer, w, h, scale);
+            Input?.Apply(layer, w, h, scale, device);
             switch (Kind)
             {
                 case K.Dilate:
@@ -1125,7 +1141,8 @@ namespace SkiaSharp
                     {
                         int[] src = (int[])layer.Clone();
                         Array.Clear(layer, 0, layer.Length);
-                        CanvasPal.DrawImage(layer, w, h, src, w, h, new float[] { 0, 0, w, h, 0, 0, w, h }, Transform.ToXf(), 1, 1, 3, null);
+                        CanvasPal.DrawImage(layer, w, h, src, w, h, new float[] { 0, 0, w, h, 0, 0, w, h },
+                            new SKMatrix(Transform.ScaleX, Transform.SkewX, Transform.TransX * device, Transform.SkewY, Transform.ScaleY, Transform.TransY * device, 0, 0, 1).ToXf(), 1, 1, 3, null);
                         break;
                     }
                 case K.Blur:
@@ -1151,6 +1168,22 @@ namespace SkiaSharp
                         break;
                     }
             }
+        }
+
+        /// <summary>How far outside a shape the filter draws; infinite when
+        /// it moves things about.</summary>
+        internal float Reach(float scale)
+        {
+            float own = Kind switch
+            {
+                K.Blur => 3 * Math.Max(A, B),
+                K.Shadow or K.ShadowOnly => 3 * Math.Max(C, D) + Math.Max(Math.Abs(A), Math.Abs(B)),
+                K.Offset => Math.Max(Math.Abs(A), Math.Abs(B)),
+                K.Dilate => Math.Max(A, B),
+                K.Matrix => float.PositiveInfinity,
+                _ => 0,
+            };
+            return own * scale + 1 + Math.Max(Input?.Reach(scale) ?? 0, Second?.Reach(scale) ?? 0);
         }
 
         static void Shift(int[] px, int w, int h, int dx, int dy)

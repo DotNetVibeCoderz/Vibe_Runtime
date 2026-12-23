@@ -72,6 +72,11 @@ impl FontStore {
         self.entries.get(id)
     }
 
+    /// The font file's bytes.
+    pub(crate) fn data(&self, id: usize) -> Option<&[u8]> {
+        self.entries.get(id).map(|e| e.data.as_slice())
+    }
+
     /// The family name the font file itself declares.
     pub fn real_family(&self, id: usize) -> Option<String> {
         let e = self.entries.get(id)?;
@@ -546,7 +551,7 @@ pub fn layout_path(store: &mut FontStore, id: usize, lay: &Layout, at: &Placemen
 }
 
 /// Top of the laid-out block in pixels (the box's vertical alignment).
-fn block_top(lay: &Layout, at: &Placement) -> f32 {
+pub(crate) fn block_top(lay: &Layout, at: &Placement) -> f32 {
     let block_h = lay.height();
     if at.baseline {
         at.y - lay.metrics.ascent * lay.size
@@ -562,7 +567,7 @@ fn block_top(lay: &Layout, at: &Placement) -> f32 {
 }
 
 /// Left edge of a line in pixels (the box's horizontal alignment).
-fn line_x(line: &Line, at: &Placement) -> f32 {
+pub(crate) fn line_x(line: &Line, at: &Placement) -> f32 {
     if at.baseline && at.w <= 0.0 {
         // Skia: x is the alignment point.
         match at.align {

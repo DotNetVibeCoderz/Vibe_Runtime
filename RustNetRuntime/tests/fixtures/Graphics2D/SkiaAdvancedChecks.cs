@@ -235,6 +235,65 @@ half4 main(float2 p) {
         string text = System.Text.Encoding.ASCII.GetString(bytes);
         Check(text.StartsWith("%PDF-") && text.TrimEnd().EndsWith("%%EOF") && text.Contains("/Count 2"), "PDF of two pages (" + bytes.Length + " bytes)");
 
+        // What is drawn stays what it is: text in an embedded font that says
+        // which characters its glyphs are, shapes as operators.
+        var vector = new MemoryStream();
+        using (var doc = SKDocument.CreatePdf(vector))
+        {
+            var c = doc.BeginPage(200, 100);
+            using var p = new SKPaint { Color = SKColors.Blue, IsAntialias = true };
+            using var f = new SKFont(SKTypeface.Default, 20);
+            c.DrawText("Buitenzorg", 10, 30, SKTextAlign.Left, f, p);
+            c.DrawCircle(100, 60, 20, p);
+            doc.EndPage();
+            doc.Close();
+        }
+        byte[] made = vector.ToArray();
+        string whole = System.Text.Encoding.Latin1.GetString(made), operators = "";
+        for (int at = whole.IndexOf("stream\n", StringComparison.Ordinal); at >= 0; at = whole.IndexOf("stream\n", at + 1, StringComparison.Ordinal))
+        {
+            if (at > 2 && whole.Substring(at - 3, 3) == "end") continue;
+            try
+            {
+                using var z = new System.IO.Compression.ZLibStream(new MemoryStream(made, at + 7, made.Length - at - 7), System.IO.Compression.CompressionMode.Decompress);
+                byte[] some = new byte[20000];
+                int n = 0, got;
+                while (n < some.Length && (got = z.Read(some, n, some.Length - n)) > 0) n += got;
+                operators += System.Text.Encoding.Latin1.GetString(some, 0, n) + "\n";
+            }
+            catch (InvalidDataException) { }
+        }
+        Check(whole.Contains("/Type0") && whole.Contains("/ToUnicode"), "PDF text has a font with characters");
+        Check(operators.Contains(" Tf") && operators.Contains("beginbfchar") && operators.Contains(" c\n"), "PDF page has text and curves (" + operators.Length + " characters of operators)");
+
+        // ---- colour filters that blend, and blenders with a mask filter -----
+        SKColor Through(SKBlendMode mode, SKColor filter, SKColor content)
+        {
+            using var b = new SKBitmap(new SKImageInfo(4, 4, SKColorType.Rgba8888, SKAlphaType.Premul));
+            using var c = new SKCanvas(b);
+            c.Clear(SKColors.White);
+            using var p = new SKPaint { Color = content, ColorFilter = SKColorFilter.CreateBlendMode(filter, mode) };
+            c.DrawRect(0, 0, 4, 4, p);
+            c.Flush();
+            return b.GetPixel(1, 1);
+        }
+        bool Near(SKColor a, SKColor b) => Math.Abs(a.Red - b.Red) < 4 && Math.Abs(a.Green - b.Green) < 4 && Math.Abs(a.Blue - b.Blue) < 4;
+        var half = new SKColor(0, 200, 100, 128);
+        foreach (var (mode, filter, want) in new[]
+        {
+            (SKBlendMode.SrcATop, SKColors.Red, new SKColor(255, 127, 127)), (SKBlendMode.SrcIn, new SKColor(255, 0, 0, 128), new SKColor(255, 191, 191)),
+            (SKBlendMode.Multiply, new SKColor(128, 128, 255), new SKColor(64, 114, 177)), (SKBlendMode.SrcOver, new SKColor(255, 0, 0, 128), new SKColor(191, 113, 88)),
+            (SKBlendMode.Screen, new SKColor(100, 0, 0), new SKColor(100, 100, 50)), (SKBlendMode.Dst, SKColors.Red, new SKColor(127, 227, 177)),
+        })
+            Check(Near(Through(mode, filter, half), want), "colour filter " + mode + " " + Through(mode, filter, half) + ", want " + want);
+        using (var dark = Draw(20, 20, c =>
+        {
+            c.Clear(new SKColor(255, 255, 0));
+            using var p = new SKPaint { Color = new SKColor(0, 255, 255), BlendMode = SKBlendMode.Multiply, MaskFilter = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 1) };
+            c.DrawRect(0, 0, 20, 20, p);
+        }))
+            Check(Near(dark.GetPixel(10, 10), new SKColor(0, 255, 0)), "a blurred shape blends with its mode " + dark.GetPixel(10, 10));
+
         // ---- XPS -----------------------------------------------------------
         // Real SkiaSharp makes XPS only on Windows (null elsewhere). The
         // part names in a ZIP's headers are never compressed, so they are
@@ -262,7 +321,7 @@ half4 main(float2 p) {
                 && latin.Contains("[Content_Types].xml") && latin.Contains("FixedDocumentSequence.fdseq")
                 && latin.Contains("Pages/1.fpage") && latin.Contains("Pages/2.fpage"), "XPS package of two pages (" + xps.Length + " bytes)");
             // the first stored PNG part, if any: page 1, blue at (35, 35) points
-            for (int at = latin.IndexOf("PK\u0003\u0004"); at >= 0; at = latin.IndexOf("PK\u0003\u0004", at + 4))
+            for (int at = latin.IndexOf("PK\u0003\u0004", StringComparison.Ordinal); at >= 0; at = latin.IndexOf("PK\u0003\u0004", at + 4, StringComparison.Ordinal))
             {
                 int method = xps[at + 8] | xps[at + 9] << 8;
                 int size = BitConverter.ToInt32(xps, at + 18);

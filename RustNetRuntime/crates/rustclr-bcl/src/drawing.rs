@@ -829,6 +829,67 @@ fn zlib(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
     Ok(Some(bytes_value(i, &z)))
 }
 
+// ---- vector PDF (rustclr-canvas pdf.rs) ---------------------------------------------
+
+// PdfPath(float[] path, float[] xf, int decimals) -> string: PDF path operators
+fn pdf_path(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
+    let p = f32s(i, a, 0)?;
+    let xf = f32s(i, a, 1)?;
+    let s = rustclr_canvas::pdf::path_ops(&p, &xf, arg_i32(i, a, 2)?.clamp(0, 9) as u32);
+    Ok(Some(string_value(i, &s)))
+}
+
+// Plane(int[] px, bool alpha) -> byte[]: the RGB bytes, or the alpha (null when all are opaque)
+fn plane(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
+    let px = i32s(i, a, 0)?.unwrap_or_default();
+    let b = if arg_bool(i, a, 1)? { rustclr_canvas::pdf::alpha_plane(&px) } else { Some(rustclr_canvas::pdf::rgb_plane(&px)) };
+    Ok(Some(b.map_or(Value::Null, |b| bytes_value(i, &b))))
+}
+
+// PictureKey(int[] px) -> long
+fn picture_key(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
+    let px = i32s(i, a, 0)?.unwrap_or_default();
+    Ok(Some(Value::I64(rustclr_canvas::pdf::picture_key(&px) as i64)))
+}
+
+// TextGlyphs(int font, string text, float size, float[] place) -> float[]
+// units per em, faked italics, then glyph, x, y, UTF-16 index per glyph
+fn text_glyphs(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
+    let id = font_index(arg_i32(i, a, 0)?);
+    let s = arg_string_or_empty(i, a, 1)?;
+    let size = f32(i, a, 2)?;
+    let pl = place(&f32s(i, a, 3)?);
+    let v = with_fonts(|f| rustclr_canvas::pdf::placed_glyphs(&f.store, id, &s, size, &pl));
+    Ok(Some(float_array(i, &v)))
+}
+
+// FontKind(int font) -> int: 1 TrueType outlines, 2 CFF, 0 neither
+fn font_kind(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
+    let id = font_index(arg_i32(i, a, 0)?);
+    Ok(Some(Value::I32(with_fonts(|f| rustclr_canvas::pdf::font_kind(&f.store, id)))))
+}
+
+fn glyph_ids(i: &mut Interpreter, a: &[Value], at: usize) -> ExecResult<Vec<u16>> {
+    Ok(i32s(i, a, at)?.unwrap_or_default().into_iter().map(|g| g as u16).collect())
+}
+
+// GlyphCharacters(int font, int[] glyphs) -> int[]
+fn glyph_characters(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
+    let id = font_index(arg_i32(i, a, 0)?);
+    let glyphs = glyph_ids(i, a, 1)?;
+    let v = with_fonts(|f| rustclr_canvas::pdf::characters_of(&f.store, id, &glyphs));
+    let v: Vec<i32> = v.into_iter().map(|c| c as i32).collect();
+    Ok(Some(int_array(i, &v)))
+}
+
+// FontSubset(int font, int[] glyphs) -> byte[], or null when it has no TrueType outlines
+fn font_subset(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
+    let id = font_index(arg_i32(i, a, 0)?);
+    let glyphs = glyph_ids(i, a, 1)?;
+    let b = with_fonts(|f| rustclr_canvas::pdf::subset(&f.store, id, &glyphs));
+    Ok(Some(b.map_or(Value::Null, |b| bytes_value(i, &b))))
+}
+
 /// The last decode, so `ImageInfo` + `ImageDecode` cost one decode.
 static DECODED: Locked<Option<(u64, (usize, usize, Vec<(Vec<i32>, u32)>))>> = Locked::new(None);
 
@@ -1299,6 +1360,13 @@ const NATIVES: &[(&str, rustclr_core::interp::NativeFn)] = &[
     ("SkslBlend(int,int[],int[],int,float[])", sksl_blend),
     ("ColorTable(int[],int,byte[])", color_table),
     ("Zlib(byte[])", zlib),
+    ("PdfPath(float[],float[],int)", pdf_path),
+    ("Plane(int[],bool)", plane),
+    ("PictureKey(int[])", picture_key),
+    ("TextGlyphs(int,string,float,float[])", text_glyphs),
+    ("GlyphCharacters(int,int[])", glyph_characters),
+    ("FontSubset(int,int[])", font_subset),
+    ("FontKind(int)", font_kind),
     ("Morphology(int[],int,int,int,int,bool)", morphology),
     ("ImageInfo(byte[])", image_info),
     ("ImageDecode(byte[],int,int[])", image_decode),
