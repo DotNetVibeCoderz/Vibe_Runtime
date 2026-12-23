@@ -443,8 +443,8 @@ pub struct ClrException {
     pub type_id: TypeId,
     pub message: String,
     pub inner: Handle,
-    /// Frames captured when the exception was thrown.
-    pub stack_trace: Vec<String>,
+    /// Where it has been since it was thrown.
+    pub stack_trace: crate::trace::StackTrace,
 }
 
 impl GcObject for ClrException {
@@ -453,7 +453,7 @@ impl GcObject for ClrException {
     }
 
     fn size_hint(&self) -> usize {
-        64 + self.message.len() + self.stack_trace.iter().map(|s| s.len() + 16).sum::<usize>()
+        64 + self.message.len() + self.stack_trace.size_hint()
     }
 
     fn type_name(&self) -> &str {

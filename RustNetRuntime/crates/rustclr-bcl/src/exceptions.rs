@@ -10,8 +10,8 @@ use rustclr_gc::Handle;
 #[allow(unused_imports)]
 use crate::prelude::*;
 
-/// `_cancellationToken`, after `Exception`'s own two fields.
-const TOKEN: usize = 2;
+/// `_cancellationToken`, after `Exception`'s own three fields.
+const TOKEN: usize = 3;
 
 const CANCELED: &str = "System.OperationCanceledException";
 const TASK_CANCELED: &str = "System.Threading.Tasks.TaskCanceledException";

@@ -152,6 +152,12 @@ pub struct LoadedAssembly {
     /// `(MethodDef row, position)` to the default of an optional parameter, as
     /// an element type and its bytes.
     pub param_defaults: HashMap<(u32, u16), (u8, Vec<u8>)>,
+    /// What the author called the type parameters of a generic type or method,
+    /// by its token.
+    pub generic_param_names: HashMap<u32, Vec<String>>,
+    /// The classes the compiler turned `async` methods and iterators into, by
+    /// name: the method each was, and whether it was an iterator.
+    pub state_machines: HashMap<String, (Token, bool)>,
     /// `TypeSpec` rows that name a closed construction of a generic type
     /// declared in this assembly, mapped to the type built for it.
     ///
@@ -644,6 +650,8 @@ impl Loader {
             vector_specs: RowMap::new(),
             interface_specs: HashMap::new(),
             param_defaults: HashMap::new(),
+            generic_param_names: HashMap::new(),
+            state_machines: HashMap::new(),
             generic_instances: HashMap::new(),
             member_ref_owner: RowMap::new(),
             member_ref_open_class: RowMap::new(),
@@ -702,7 +710,7 @@ impl Loader {
             TypeKind::Class,
             Some(object),
             synth(),
-            &["_message", "_innerException"],
+            &["_message", "_innerException", "_stackTrace"],
             bcl,
         );
         let type_handle = self.add_native_type(
@@ -1880,6 +1888,8 @@ impl Loader {
             vector_specs: RowMap::new(),
             interface_specs: HashMap::new(),
             param_defaults: HashMap::new(),
+            generic_param_names: HashMap::new(),
+            state_machines: HashMap::new(),
             generic_instances: HashMap::new(),
             member_ref_owner: RowMap::new(),
             member_ref_open_class: RowMap::new(),
@@ -1976,6 +1986,11 @@ impl Loader {
         let mut generic_counts: HashMap<u32, u32> = HashMap::new();
         for row in 1..=md.row_count(TableId::GenericParam) {
             let gp = md.generic_param(row).map_err(ExecutionError::Metadata)?;
+            let names = assembly.generic_param_names.entry(gp.owner.raw()).or_default();
+            if names.len() <= gp.number as usize {
+                names.resize(gp.number as usize + 1, String::new());
+            }
+            names[gp.number as usize] = gp.name.to_string();
             if gp.owner.table() == Some(TableId::TypeDef) {
                 let e = generic_counts.entry(gp.owner.row()).or_insert(0);
                 *e = (*e).max(gp.number as u32 + 1);
@@ -2735,6 +2750,27 @@ impl Loader {
                         };
                         self.thread_static_defaults.insert(field_id.index() as u32, initial);
                     }
+                }
+            }
+            // Which method a state machine was, for a stack trace to name. The
+            // attribute's one argument is the class: after a two-byte prolog,
+            // its length and its name.
+            if ca.parent.table() == Some(TableId::MethodDef) {
+                let iterator = match attribute_type_name(&md, ca.constructor).as_deref() {
+                    Some("System.Runtime.CompilerServices.AsyncStateMachineAttribute")
+                    | Some("System.Runtime.CompilerServices.AsyncIteratorStateMachineAttribute") => Some(false),
+                    Some("System.Runtime.CompilerServices.IteratorStateMachineAttribute") => Some(true),
+                    _ => None,
+                };
+                let name = match ca.value.get(2) {
+                    Some(&short) if short < 0x80 => ca.value.get(3..3 + short as usize),
+                    Some(&high) => ca.value.get(3).and_then(|low| {
+                        ca.value.get(4..4 + ((high as usize & 0x3F) << 8 | *low as usize))
+                    }),
+                    None => None,
+                };
+                if let (Some(iterator), Some(Ok(name))) = (iterator, name.map(core::str::from_utf8)) {
+                    assembly.state_machines.insert(name.to_string(), (ca.parent, iterator));
                 }
             }
             let Some(constructor) = constructor else { continue };
@@ -5481,6 +5517,8 @@ fn emit_assembly(id: AssemblyId) -> LoadedAssembly {
         vector_specs: RowMap::new(),
         interface_specs: HashMap::new(),
         param_defaults: HashMap::new(),
+        generic_param_names: HashMap::new(),
+        state_machines: HashMap::new(),
         generic_instances: HashMap::new(),
         member_ref_owner: RowMap::new(),
         member_ref_open_class: RowMap::new(),

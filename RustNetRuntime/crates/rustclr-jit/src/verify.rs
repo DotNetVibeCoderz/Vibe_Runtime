@@ -213,6 +213,11 @@ pub fn analyse(
     // measured depth and reports methods as exceeding their declared maximum
     // when they do not.
     for clause in clauses {
+        // Even if the first thing a handler does is to drop the exception, it
+        // takes a slot until then.
+        if matches!(clause.kind, HandlerKind::Catch(_) | HandlerKind::Filter(_)) {
+            analysis.max_stack_observed = 1;
+        }
         match clause.kind {
             HandlerKind::Catch(_) => worklist.push((clause.handler_offset, 1)),
             HandlerKind::Filter(filter_offset) => {

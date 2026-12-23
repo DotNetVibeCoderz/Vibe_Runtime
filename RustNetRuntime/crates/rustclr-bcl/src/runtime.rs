@@ -266,24 +266,16 @@ fn register_exceptions(interp: &mut Interpreter) {
     });
     interp.register_native("System.Exception::get_StackTrace()", |i, a| {
         let h = arg_handle(i, a, 0)?;
-        let trace = i
-            .heap.with::<ClrException, _>(h, |e| e.stack_trace.join("\n"))
-            .unwrap_or_default();
-        Ok(Some(string_value(i, &trace)))
+        let trace = i.exception_trace(h, false);
+        // Null, until it is thrown.
+        Ok(Some(if trace.is_empty() { Value::Null } else { string_value(i, &trace.join(NEWLINE)) }))
     });
     // "Type: message", then the stack where it was thrown, as .NET prints it.
     // A page logging an unhandled exception is often all there is to go on.
     interp.register_native("System.Exception::ToString()", |i, a| {
-        let v = arg(i, a, 0)?;
-        let mut s = display(i, &v);
-        if let Some(h) = v.as_handle().filter(|h| !h.is_null()) {
-            let trace = i.heap.with::<ClrException, _>(h, |e| e.stack_trace.join("\n")).unwrap_or_default();
-            if !trace.is_empty() {
-                s.push('\n');
-                s.push_str(&trace);
-            }
-        }
-        Ok(Some(string_value(i, &s)))
+        let h = arg_handle(i, a, 0)?;
+        let text = exception_text(i, h);
+        Ok(Some(string_value(i, &text)))
     });
 
     argument_ctors!(interp, "System.ArgumentException", "Value does not fall within the expected range.", false);
@@ -365,9 +357,9 @@ Object name: '{object}'.")
 }
 
 /// Slot of a framework exception built with `newobj` that holds an
-/// `AggregateException`'s list. Slot 0 is the message and slot 1 the inner
-/// exception — see `exception_with_inner`.
-const AGGREGATE_LIST: usize = 2;
+/// `AggregateException`'s list. Slot 0 is the message, slot 1 the inner
+/// exception — see `exception_with_inner` — and slot 2 the stack trace.
+const AGGREGATE_LIST: usize = 3;
 
 /// `AggregateException`: one exception standing for several.
 ///
@@ -615,8 +607,48 @@ pub fn exception_message(interp: &Interpreter, handle: Handle) -> String {
         .with::<rustclr_core::ClrObject, _>(handle, |o| o.fields.first().cloned());
     match first {
         Some(Some(Value::Obj(text))) => read_string(interp, text),
-        _ => String::new(),
+        // Nobody said what went wrong.
+        _ => match interp.type_of(handle) {
+            Some(t) => format!("Exception of type '{}' was thrown.", crate::reflection::type_text(interp, t)),
+            None => String::new(),
+        },
     }
+}
+
+/// `Exception.ToString()`: the type and the message, the exceptions behind it,
+/// and where it has been.
+pub(crate) fn exception_text(interp: &mut Interpreter, handle: Handle) -> String {
+    let Some(ty) = interp.type_of(handle) else { return String::new() };
+    let mut text = crate::reflection::type_text(interp, ty);
+    // `Message` is virtual.
+    let own = find_override(interp, ty, "get_Message");
+    let own = own.and_then(|m| match interp.invoke(m, alloc::vec![Value::Obj(handle)]) {
+        Ok(Some(Value::Obj(h))) => interp.string_value(h),
+        _ => None,
+    });
+    let message = own.unwrap_or_else(|| exception_message(interp, handle));
+    if !message.is_empty() {
+        text.push_str(": ");
+        text.push_str(&message);
+    }
+    let inner = crate::extras::inner_exception(interp, handle);
+    if !inner.is_null() {
+        let inner = display(interp, &Value::Obj(inner));
+        text.push_str(&format!("{NEWLINE} ---> {inner}{NEWLINE}   --- End of inner exception stack trace ---"));
+    }
+    for line in interp.exception_trace(handle, false) {
+        text.push_str(NEWLINE);
+        text.push_str(&line);
+    }
+    if interp.loader.registry.ty(ty).full_name() == "System.AggregateException" {
+        for (n, other) in aggregate_inner(interp, handle).into_iter().enumerate() {
+            if other != inner {
+                let other = display(interp, &Value::Obj(other));
+                text.push_str(&format!("{NEWLINE} ---> (Inner Exception #{n}) {other}<---{NEWLINE}"));
+            }
+        }
+    }
+    text
 }
 
 /// Records the message on a freshly constructed exception object.
@@ -628,8 +660,11 @@ pub(crate) fn set_exception_message(
     args: &[Value],
 ) -> rustclr_core::ExecResult<Option<Value>> {
     let this = arg_handle(interp, args, 0)?;
-    let message = arg_string_or_empty(interp, args, 1)?;
-    store_exception_message(interp, this, message);
+    // `null` is no message, and an empty one is.
+    if !matches!(arg(interp, args, 1)?, Value::Null) {
+        let message = arg_string_or_empty(interp, args, 1)?;
+        store_exception_message(interp, this, message);
+    }
     Ok(None)
 }
 

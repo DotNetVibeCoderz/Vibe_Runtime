@@ -15,9 +15,15 @@ pub enum Label {
     Start,
     /// The code of the instruction at an IL offset.
     Il(u32),
-    /// The stub that records a trap raised in a protected region -- see
-    /// [`crate::eh::Regions::pads`] -- and goes on to [`Label::Leave`] there.
-    Trap(i64, u32),
+    /// The stub that says what went wrong, in a protected region -- see
+    /// [`crate::eh::Regions::pads`] -- and at which position, and goes on to
+    /// [`Label::Raise`] there.
+    Trap(i64, u32, u32),
+    /// Where a region's stubs meet: it makes the exception, and goes on to
+    /// [`Label::Leave`].
+    Raise(u32),
+    /// The way out of a method that found no room to run.
+    Deep,
     /// Where an instruction in a region goes when a trap has been recorded: out
     /// of the method, or to the region's landing pad.
     Leave(u32),
@@ -62,11 +68,16 @@ impl Code {
     }
 
     /// Which trap stubs the code branches to.
-    pub fn traps(&self) -> BTreeSet<(i64, u32)> {
+    pub fn traps(&self) -> BTreeSet<(i64, u32, u32)> {
         self.fixups
             .iter()
-            .filter_map(|(_, l, _)| if let Label::Trap(code, pad) = l { Some((*code, *pad)) } else { None })
+            .filter_map(|(_, l, _)| if let Label::Trap(code, pad, at) = l { Some((*code, *pad, *at)) } else { None })
             .collect()
+    }
+
+    /// Whether anything branches to `label`.
+    pub fn leads_to(&self, label: Label) -> bool {
+        self.fixups.iter().any(|(_, l, _)| *l == label)
     }
 
     /// Fills in every branch: `patch` gets the code, where the displacement

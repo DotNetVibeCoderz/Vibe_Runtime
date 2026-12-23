@@ -28,6 +28,7 @@
 
 use crate::alloc::{self, AllocSink, FrameRecord};
 use crate::kinds::K;
+use crate::host::Host;
 #[allow(unused_imports)]
 use crate::prelude::*;
 use rustclr_core::gc::Handle;
@@ -150,6 +151,13 @@ pub struct Pad {
     pub clauses: Vec<(usize, Handles)>,
 }
 
+/// A [`Pad`], as emitted code names it.
+#[derive(Debug)]
+pub struct Landing {
+    pub pad: Pad,
+    pub host: Arc<Host>,
+}
+
 impl Regions {
     pub fn new(clauses: Vec<Clause>, instructions: &[Instruction], reachable: impl Fn(u32) -> bool) -> Self {
         let mut r = Regions { onward: vec![Vec::new(); clauses.len()], clauses, pads: vec![Pad::default()] };
@@ -223,7 +231,7 @@ const PASSES: i64 = 2;
 /// one, or zero if the exception goes on to the caller.
 ///
 /// `hosted` is where the hosted frame is, plus one, if the pad has filters and
-/// there is a frame to run them in, and `record` the compiled frame's.
+/// there is a frame to run them in, and `record` is the compiled frame's.
 ///
 /// # Safety
 ///
@@ -231,7 +239,7 @@ const PASSES: i64 = 2;
 /// running method's.
 pub unsafe extern "C" fn catch(
     sink: *mut AllocSink,
-    pad: *const Pad,
+    pad: *const Landing,
     words: *mut i64,
     hosted: i64,
     record: *const FrameRecord,
@@ -245,8 +253,9 @@ pub unsafe extern "C" fn catch(
         }
         let mut error = raised(trap, &mut *sink);
         if !error.is_managed_exception() {
-            return crate::host::fail(sink, error);
+            return crate::trace::fail(sink, error);
         }
+        (*sink).stop_at(Arc::as_ptr(&(*pad).host), crate::trace::SOMEWHERE, record);
         let interp = (*sink).interp;
         let exception = (*interp).materialise_exception(&mut error);
         let bits = exception.to_bits() as i64;
@@ -260,7 +269,7 @@ pub unsafe extern "C" fn catch(
         if hosted != 0 {
             (*sink).record = record;
             (*sink).trap = 0;
-            for (clause, handles) in &(*pad).clauses {
+            for (clause, handles) in &(*pad).pad.clauses {
                 let (what, said) = (words.add(2 * clause), words.add(2 * clause + 1));
                 match handles {
                     Handles::Always => continue,
@@ -284,7 +293,7 @@ pub unsafe extern "C" fn catch(
             }
         }
 
-        for (clause, handles) in &(*pad).clauses {
+        for (clause, handles) in &(*pad).pad.clauses {
             let (what, said) = (words.add(2 * clause), words.add(2 * clause + 1));
             let takes = match handles {
                 Handles::Filter(_) => *what == bits && *said == TAKES,
@@ -296,26 +305,39 @@ pub unsafe extern "C" fn catch(
                 *said = 0;
             }
             if takes {
+                if *handles != Handles::Always {
+                    (*interp).end_trace(exception, (*interp).steps().len());
+                }
                 *what = bits;
                 (*sink).trap = 0;
                 return *clause as i64 + 1;
             }
         }
-        crate::host::fail(sink, error)
+        crate::trace::fail(sink, error)
     }
 }
 
 /// Raises a caught exception again: `rethrow`, and the end of a `finally` that
-/// an exception was passing through.
+/// an exception was passing through, for which there is no `host`.
 ///
 /// # Safety
 ///
-/// As for [`catch`].
-pub unsafe extern "C" fn raise_again(sink: *mut AllocSink, exception: i64) -> i64 {
+/// As for [`catch`]; `host` is the running method's.
+pub unsafe extern "C" fn raise_again(
+    sink: *mut AllocSink,
+    exception: i64,
+    host: *const Host,
+    record: *const FrameRecord,
+) -> i64 {
     // SAFETY: the caller's promise.
     unsafe {
-        let error = (*(*sink).interp).exception_from_handle(Handle::from_bits(exception as u64));
-        crate::host::fail(sink, error)
+        let exception = Handle::from_bits(exception as u64);
+        if !host.is_null() {
+            (*sink).stop_at(host, crate::trace::SOMEWHERE, record);
+            (*(*sink).interp).resume_trace(exception);
+        }
+        let error = (*(*sink).interp).exception_from_handle(exception);
+        crate::trace::fail(sink, error)
     }
 }
 

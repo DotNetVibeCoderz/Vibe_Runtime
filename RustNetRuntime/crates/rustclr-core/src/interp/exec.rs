@@ -682,6 +682,7 @@ impl Interpreter {
                 let h = v.as_handle().filter(|h| !h.is_null()).ok_or_else(
                     ExecutionError::null_reference,
                 )?;
+                self.begin_trace(h);
                 let error = self.exception_from_handle(h);
                 #[cfg(feature = "std")]
                 if super::trace_throw_from_environment() {
@@ -695,7 +696,12 @@ impl Interpreter {
             }
             Op::Rethrow => {
                 return Err(match self.frame_ref().handling.last().cloned() {
-                    Some((_, e)) => *e,
+                    Some((_, e)) => {
+                        if let ExecutionError::Exception { object, .. } = &*e {
+                            self.resume_trace(*object);
+                        }
+                        *e
+                    }
                     None => ExecutionError::exception(
                         ClrExceptionKind::InvalidOperation,
                         "rethrow outside of a catch handler",

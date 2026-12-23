@@ -227,6 +227,11 @@ pub struct AllocSink {
     pub(crate) arguments: *const [Value],
     /// The innermost compiled frame, when the interpreter is running.
     pub(crate) record: *const FrameRecord,
+    /// What that frame asked for, or where it is if that is not why it stopped.
+    pub(crate) callout: *const crate::host::Callout,
+    pub(crate) here: crate::trace::Here,
+    /// Where a frame keeps the address it returns to, from its top.
+    pub(crate) link: i64,
     /// What [`TRAP_PENDING`] stands for.
     pub(crate) pending: Option<ExecutionError>,
     /// The lowest address this thread's own stack may reach.
@@ -263,6 +268,8 @@ pub struct Tables {
     pub types: Types,
     pub classes: Vec<Class>,
     pub elements: Option<ElementTypes>,
+    /// The code that can run, by the address it starts at.
+    pub code: BTreeMap<usize, crate::trace::CodeRange>,
 }
 
 /// Arrays searched one by one before an index is worth building.
@@ -284,6 +291,9 @@ impl AllocSink {
             tables,
             arguments: &[],
             record: core::ptr::null(),
+            callout: core::ptr::null(),
+            here: crate::trace::Here::NOWHERE,
+            link: 0,
             pending: None,
             entry_host: 0,
             host_limit: 0,
@@ -313,6 +323,10 @@ impl AllocSink {
     pub(crate) fn types<'x>(&self) -> &'x Types {
         // SAFETY: see [`Self::new`].
         unsafe { &(*self.tables).types }
+    }
+
+    pub(crate) fn tables(&self) -> *const Tables {
+        self.tables
     }
 
     fn classes<'x>(&self) -> &'x [Class] {
@@ -708,7 +722,7 @@ pub extern "C" fn open_box(sink: *mut AllocSink, handle: i64, kind: i64, ty: i64
     unsafe {
         match (*(*sink).interp).unbox_value(Handle::from_bits(handle as u64), TypeId(ty as u32)) {
             Ok(value) => (*sink).enter_value(Some(value), kind, 0),
-            Err(e) => crate::host::fail(sink, e),
+            Err(e) => crate::trace::note(sink, e),
         }
     }
 }
@@ -729,7 +743,7 @@ pub extern "C" fn string_char(sink: *mut AllocSink, handle: i64, index: i64) -> 
             .flatten();
         match unit {
             Some(u) => u as i64,
-            None => crate::host::fail(sink, rustclr_core::ExecutionError::index_out_of_range(index, 0)),
+            None => crate::trace::note(sink, rustclr_core::ExecutionError::index_out_of_range(index, 0)),
         }
     }
 }
@@ -848,14 +862,14 @@ pub unsafe extern "C" fn literal(sink: *mut AllocSink, assembly: i64, token: i64
                 (*sink).note_pressure();
                 *cell
             }
-            Err(e) => crate::host::fail(sink, e),
+            Err(e) => crate::trace::note(sink, e),
         }
     }
 }
 
 /// Every address emitted code may call, for [`crate::emulate`], which has to
 /// tell a helper from a compiled method.
-pub fn helpers() -> [usize; 32] {
+pub fn helpers() -> [usize; 33] {
     [
         make_box as *const () as usize,
         open_box as *const () as usize,
@@ -863,6 +877,7 @@ pub fn helpers() -> [usize; 32] {
         string_char as *const () as usize,
         crate::eh::catch as *const () as usize,
         crate::eh::raise_again as *const () as usize,
+        crate::trace::raise as *const () as usize,
         float_round as *const () as usize,
         float_widen as *const () as usize,
         float_narrow as *const () as usize,
@@ -904,6 +919,7 @@ mod tests {
             types: Types::default(),
             classes: vec![Class { type_id: object, defaults: vec![Value::I32(0), Value::Null], array: object }],
             elements: Some([(object, object); ELEMENTS.len()]),
+            code: BTreeMap::new(),
         };
         test(&mut unsafe { AllocSink::new(&mut interp, &tables) });
     }

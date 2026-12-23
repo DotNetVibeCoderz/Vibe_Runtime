@@ -44,9 +44,10 @@
 use crate::prelude::*;
 use crate::alloc::{self, FrameRecord, Site};
 use crate::code::{Code, Label};
-use crate::eh::{self, Handles, Pad, Regions};
+use crate::eh::{self, Handles, Landing, Regions};
 use crate::host::{self, Callout, Host, Loc, Work};
 use crate::kinds::{self, arg_index, local_index, Given, Kinds, Variables, K};
+use crate::trace::{self, Place as Spot, NOWHERE, SOMEWHERE};
 use crate::verify::MethodAnalysis;
 use crate::CompileError;
 use rustclr_core::opcode::{Instruction, Op, Operand};
@@ -222,6 +223,8 @@ pub trait Backend: Sized {
     const SAVED: usize;
     /// Words the platform wants free at the bottom of the frame at a call.
     const CALL_AREA: usize;
+    /// Where the address a frame returns to is, from the frame's top.
+    const LINK: i32;
 
     /// `long` asks for conditional branches that reach the whole method, on a
     /// machine whose short ones do not.
@@ -396,7 +399,7 @@ pub struct Plan<'a> {
     pub sites: &'a [Box<Site>],
     pub regions: &'a Regions,
     /// The same, for the pads.
-    pub pads: &'a [Box<Pad>],
+    pub pads: &'a [Box<Landing>],
     /// How the frame the interpreter lends this method is made, and whether
     /// the method keeps one: one that only turns to the interpreter when a call
     /// does not work out makes one each time.
@@ -406,6 +409,8 @@ pub struct Plan<'a> {
     pub entry_only: bool,
     /// Where an instruction is in the method as it was written.
     pub origin: &'a dyn Fn(u32) -> u32,
+    /// If methods were spliced into it, which place each instruction has.
+    pub trail: Option<&'a (Vec<u32>, Vec<Spot>)>,
     pub constrained: &'a BTreeMap<u32, Token>,
     /// The assembly its literals are in, their tokens, and a cell for each.
     pub assembly: i64,
@@ -417,6 +422,9 @@ pub struct Plan<'a> {
 pub struct Emitted {
     pub bytes: Vec<u8>,
     pub callouts: Vec<Box<Callout>>,
+    /// See [`trace::CodeRange`] and [`Host::places`].
+    pub returns: Vec<(u32, u32)>,
+    pub places: Vec<Spot>,
 }
 
 /// Emits a method.
@@ -438,6 +446,10 @@ pub fn translate<B: Backend>(plan: &Plan<'_>, long: bool) -> Result<Emitted, Com
         cold: Vec::new(),
         callouts: Vec::new(),
         pad: 0,
+        at: SOMEWHERE,
+        returns: Vec::new(),
+        places: Vec::new(),
+        spots: HashMap::new(),
     };
     w.b.code().bind(Label::Start);
     w.enter();
@@ -450,6 +462,7 @@ pub fn translate<B: Backend>(plan: &Plan<'_>, long: bool) -> Result<Emitted, Com
             return Err(CompileError::Unsupported("a negative evaluation-stack depth".into()));
         }
         w.pad = plan.regions.pad(ins.offset);
+        w.at = ins.offset;
         if plan.safepoints.contains(&ins.offset) {
             w.safepoint();
         }
@@ -458,14 +471,15 @@ pub fn translate<B: Backend>(plan: &Plan<'_>, long: bool) -> Result<Emitted, Com
         w.agree(plan.kinds.after.get(&ins.offset));
     }
     w.leave();
-    let callouts = core::mem::take(&mut w.callouts);
-    Ok(Emitted { bytes: w.b.finish()?, callouts })
+    Ok(Emitted { bytes: w.b.finish()?, callouts: w.callouts, returns: w.returns, places: w.places })
 }
 
 /// Whether the walk needs a frame record: something below this frame, or in
 /// it, may collect.
 fn records(plan: &Plan<'_>) -> bool {
     plan.widest.is_some() || !plan.safepoints.is_empty() || plan.hosted || !plan.kinds.calls.is_empty()
+        // A landing pad says where it is.
+        || !plan.regions.clauses.is_empty()
 }
 
 /// Whether this read of a variable leaves its hosted frame's value somewhere:
@@ -684,6 +698,13 @@ struct Walk<'a, B: Backend> {
     callouts: Vec<Box<Callout>>,
     /// The region the current instruction is in.
     pad: u32,
+    /// The current instruction.
+    at: u32,
+    returns: Vec<(u32, u32)>,
+    /// Those of the plan's places something in the code refers to, and which
+    /// each became.
+    places: Vec<Spot>,
+    spots: HashMap<u32, u32>,
 }
 
 /// Code that rarely runs, emitted after the method.
@@ -698,6 +719,7 @@ enum Cold {
         trapped: Label,
         back: Label,
         pad: u32,
+        at: u32,
         retry: Option<Retry>,
     },
 }
@@ -796,7 +818,7 @@ impl<B: Backend> Walk<'_, B> {
         if self.plan.widest.is_some() || self.plan.hosted {
             self.load_sink(t1);
             self.b.load(t1, Base::Reg(t1), alloc::SINK_LIMIT, Elem::I8);
-            self.b.jump_if_stack_below(t1, Label::Trap(alloc::TRAP_DEEP, 0));
+            self.b.jump_if_stack_below(t1, Label::Deep);
         }
         if records(self.plan) {
             let parent = self.incoming(TAIL_PARENT);
@@ -854,33 +876,75 @@ impl<B: Backend> Walk<'_, B> {
                     self.b.call_helper(alloc::safepoint as *const () as usize, &[sink, Arg::Address(record)]);
                     self.b.jump(back);
                 }
-                Cold::Call { instead, trapped, back, pad, retry } => {
-                    self.pad = pad;
+                Cold::Call { instead, trapped, back, pad, at, retry } => {
+                    (self.pad, self.at) = (pad, at);
                     self.failed_call(instead, trapped, back, retry);
                 }
             }
         }
-        for pad in (1..self.plan.regions.pads.len() as u32).rev() {
+        self.at = SOMEWHERE;
+        let pads = self.plan.regions.pads.len().max(1) as u32;
+        for pad in (1..pads).rev() {
             self.landing(pad);
         }
-        let mut done = BTreeSet::new();
-        loop {
-            let left: Vec<(i64, u32)> = self.b.code().traps().difference(&done).copied().collect();
-            if left.is_empty() {
-                break;
+        for (code, pad, at) in self.b.code().traps() {
+            self.b.code().bind(Label::Trap(code, pad, at));
+            let position = self.position(at);
+            self.b.imm(Self::T0, trace::raised_at(code, position));
+            self.b.jump(Label::Raise(pad));
+        }
+        for pad in 0..pads {
+            if self.b.code().leads_to(Label::Raise(pad)) {
+                self.raise(pad);
             }
-            for (code, pad) in left {
-                done.insert((code, pad));
-                self.b.code().bind(Label::Trap(code, pad));
-                self.b.imm(Self::T0, code);
-                self.load_sink(Self::T1);
-                self.b.store(Base::Reg(Self::T1), alloc::SINK_TRAP, Self::T0, Elem::I8);
-                self.b.jump(Label::Leave(pad));
-            }
+        }
+        if self.b.code().leads_to(Label::Deep) {
+            self.b.code().bind(Label::Deep);
+            self.b.imm(Self::T0, alloc::TRAP_DEEP);
+            self.load_sink(Self::T1);
+            self.b.store(Base::Reg(Self::T1), alloc::SINK_TRAP, Self::T0, Elem::I8);
         }
         self.b.code().bind(Label::Leave(0));
         self.b.imm(B::RESULT, 0);
         self.exit();
+    }
+
+    /// Where the stubs of a region's traps meet, each with what happened and
+    /// where in the first temporary.
+    fn raise(&mut self, pad: u32) {
+        let x = self.scratch(0);
+        self.b.code().bind(Label::Raise(pad));
+        self.b.store(Base::Frame, x, Self::T0, Elem::I8);
+        let args = [
+            self.sink(),
+            Arg::Frame(x),
+            Arg::Imm(Arc::as_ptr(self.plan.host) as i64),
+            Arg::Incoming(self.n + TAIL_PARENT),
+            Arg::Frame(self.b.frame().bytes + B::LINK),
+        ];
+        self.b.call_helper(trace::raise as *const () as usize, &args);
+        self.b.jump(Label::Leave(pad));
+    }
+
+    /// The position of an instruction: its offset, or where it was spliced
+    /// from and into, its place among those the method keeps.
+    fn position(&mut self, at: u32) -> u32 {
+        let Some((placed, places)) = self.plan.trail.filter(|_| at != SOMEWHERE) else { return at };
+        self.spot(placed[at as usize], places)
+    }
+
+    fn spot(&mut self, place: u32, places: &[Spot]) -> u32 {
+        if place == NOWHERE {
+            return NOWHERE;
+        }
+        if let Some(known) = self.spots.get(&place) {
+            return *known;
+        }
+        let caller = self.spot(places[place as usize].caller, places);
+        let new = self.places.len() as u32;
+        self.places.push(Spot { caller, ..places[place as usize] });
+        self.spots.insert(place, new);
+        new
     }
 
     /// Returns what is in the result register, once the hosted frame is gone.
@@ -943,21 +1007,22 @@ impl<B: Backend> Walk<'_, B> {
         let clauses = self.b.frame().clauses;
         let pad = &*self.plan.pads[number as usize];
         self.b.code().bind(Label::Leave(number));
-        let filters = pad.clauses.iter().any(|(_, h)| matches!(h, Handles::Filter(_)));
-        let (hosted, record) = if filters {
+        let filters = pad.pad.clauses.iter().any(|(_, h)| matches!(h, Handles::Filter(_)));
+        let record = Arg::Address(self.b.frame().record);
+        let hosted = if filters {
             self.keep_registers();
             self.ask_unchecked(Work::Enter, 0, None);
-            (Arg::Frame(self.b.frame().host), Arg::Address(self.b.frame().record))
+            Arg::Frame(self.b.frame().host)
         } else {
-            (Arg::Imm(0), Arg::Imm(0))
+            Arg::Imm(0)
         };
         self.b.address(t0, Base::Frame, clauses);
         let x = self.scratch(0);
         self.b.store(Base::Frame, x, t0, Elem::I8);
         let sink = self.sink();
-        let address = pad as *const Pad as i64;
+        let address = pad as *const Landing as i64;
         self.b.call_helper(eh::catch as *const () as usize, &[sink, Arg::Imm(address), Arg::Frame(x), hosted, record]);
-        for (clause, handles) in &pad.clauses {
+        for (clause, handles) in &pad.pad.clauses {
             let next = self.b.code().fresh();
             self.b.imm(t1, *clause as i64 + 1);
             self.b.jump_if(Cond::NotEqual, B::RESULT, t1, next);
@@ -973,7 +1038,7 @@ impl<B: Backend> Walk<'_, B> {
 
     /// Where the current instruction raises `code`.
     fn trap(&self, code: i64) -> Label {
-        Label::Trap(code, self.pad)
+        Label::Trap(code, self.pad, self.at)
     }
 
     /// Where it goes with a trap that is already recorded.
@@ -981,12 +1046,21 @@ impl<B: Backend> Walk<'_, B> {
         Label::Leave(self.pad)
     }
 
+    /// Where it goes when a helper has recorded one, but no exception yet.
+    fn told(&self) -> Label {
+        self.trap(0)
+    }
+
     /// Goes on unless a helper recorded a trap.
     fn check_trap(&mut self) {
+        self.check(self.told());
+    }
+
+    fn check(&mut self, out: Label) {
         let t1 = Self::T1;
         self.load_sink(t1);
         self.b.load(t1, Base::Reg(t1), alloc::SINK_TRAP, Elem::I8);
-        self.b.jump_zero(t1, true, self.out());
+        self.b.jump_zero(t1, true, out);
     }
 
     // -- the interpreter ----------------------------------------------------
@@ -996,7 +1070,7 @@ impl<B: Backend> Walk<'_, B> {
     /// goes.
     fn ask(&mut self, work: Work, words: i32, out: Option<i32>) {
         self.ask_unchecked(work, words, out);
-        self.check_trap();
+        self.check(self.out());
     }
 
     fn ask_unchecked(&mut self, work: Work, words: i32, out: Option<i32>) {
@@ -1010,8 +1084,16 @@ impl<B: Backend> Walk<'_, B> {
             self.b.imm(Self::T0, 0);
             self.b.store(Base::Frame, frame.host, Self::T0, Elem::I8);
         }
-        let callout =
-            Box::new(Callout { host: Arc::clone(self.plan.host), work, words, slot: frame.host, out: out.unwrap_or(0), passing, site: Default::default() });
+        let callout = Box::new(Callout {
+            host: Arc::clone(self.plan.host),
+            work,
+            at: self.position(self.at),
+            words,
+            slot: frame.host,
+            out: out.unwrap_or(0),
+            passing,
+            site: Default::default(),
+        });
         let address = &*callout as *const Callout as i64;
         self.callouts.push(callout);
         self.b.address(Self::T0, Base::Args, 0);
@@ -1244,12 +1326,14 @@ impl<B: Backend> Walk<'_, B> {
             }
         };
         self.b.call_code(target);
+        let position = self.position(self.at);
+        self.returns.push((self.b.code().bytes.len() as u32, position));
         // A trap raised below ends this method too.
         self.load_sink(t1);
         self.b.load(t1, Base::Reg(t1), alloc::SINK_TRAP, Elem::I8);
         self.b.jump_zero(t1, true, trapped);
         self.b.code().bind(back);
-        self.cold.push(Cold::Call { instead, trapped, back, pad: self.pad, retry });
+        self.cold.push(Cold::Call { instead, trapped, back, pad: self.pad, at: self.at, retry });
     }
 
     /// Moves the top `n` stack slots to the outgoing array, `first` words in.
@@ -1686,8 +1770,10 @@ impl<B: Backend> Walk<'_, B> {
                         self.b.jump_if(Cond::Equal, t0, t1, Label::Il(*next));
                     }
                 }
-                let sink = self.sink();
-                self.b.call_helper(eh::raise_again as *const () as usize, &[sink, Arg::Frame(words)]);
+                let host = if ins.op == Rethrow { Arc::as_ptr(self.plan.host) as i64 } else { 0 };
+                let record = Arg::Address(self.b.frame().record);
+                let args = [self.sink(), Arg::Frame(words), Arg::Imm(host), record];
+                self.b.call_helper(eh::raise_again as *const () as usize, &args);
                 self.b.jump(self.out());
             }
 
@@ -1835,7 +1921,7 @@ impl<B: Backend> Walk<'_, B> {
     /// nothing may follow.
     fn check_struct(&mut self, place: &Place) {
         if place.words.is_some() {
-            self.b.jump_zero(B::RESULT, false, self.out());
+            self.b.jump_zero(B::RESULT, false, self.told());
         }
     }
 
@@ -1979,7 +2065,7 @@ impl<B: Backend> Walk<'_, B> {
                     alloc::literal as *const () as usize,
                     &[sink, assembly, token, Arg::Imm(address)],
                 );
-                self.b.jump_zero(B::RESULT, false, self.out());
+                self.b.jump_zero(B::RESULT, false, self.told());
                 self.push(depth, B::RESULT);
                 self.b.code().bind(known);
             }
@@ -2049,7 +2135,7 @@ impl<B: Backend> Walk<'_, B> {
                 let n = constructor.map_or(0, |(_, args)| args - 1);
                 self.pass(depth, n, 1);
                 self.b.call_helper(alloc::alloc_object as *const () as usize, &[sink, Arg::Imm(*class)]);
-                self.b.jump_zero(B::RESULT, false, self.out());
+                self.b.jump_zero(B::RESULT, false, self.told());
                 if constructor.is_some() {
                     self.pass_word(0, B::RESULT);
                 }
@@ -2069,7 +2155,7 @@ impl<B: Backend> Walk<'_, B> {
                     alloc::alloc_array as *const () as usize,
                     &[sink, Arg::Imm(*kind), Arg::Frame(x)],
                 );
-                self.b.jump_zero(B::RESULT, false, self.out());
+                self.b.jump_zero(B::RESULT, false, self.told());
                 self.push(depth - 1, B::RESULT);
             }
             Action::Pure(pure) => self.pure(*pure, depth),

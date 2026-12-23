@@ -103,6 +103,7 @@ pub mod statics;
 pub mod naming;
 pub mod objects;
 pub mod opcode;
+pub mod trace;
 pub mod types;
 pub mod value;
 

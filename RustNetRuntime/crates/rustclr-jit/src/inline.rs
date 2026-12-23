@@ -49,6 +49,7 @@
 #[allow(unused_imports)]
 use crate::prelude::*;
 use crate::sigs::{Types, OPAQUE};
+use crate::trace::{Place, NOWHERE};
 use rustclr_core::opcode::{decode_all, Instruction, Op, Operand};
 use rustclr_core::{AssemblyId, CctorState, Loader, MethodId, MethodKind, TypeId, TypeKind};
 use rustclr_metadata::TypeSig;
@@ -66,6 +67,9 @@ pub struct Inlined {
     pub sites: usize,
     /// Where each instruction came from, in order.
     pub origins: Vec<Origin>,
+    /// The same in full: a place for each, in `places`.
+    pub placed: Vec<u32>,
+    pub places: Vec<Place>,
     /// Where the instruction at each of the caller's offsets went.
     pub moved: HashMap<u32, u32>,
 }
@@ -142,6 +146,8 @@ fn inline_within(
     let mut inits: Vec<TypeId> = Vec::new();
     let mut sites = 0;
     let mut origins: Vec<Origin> = Vec::with_capacity(instructions.len());
+    let mut placed: Vec<u32> = Vec::with_capacity(instructions.len());
+    let mut places: Vec<Place> = Vec::with_capacity(instructions.len());
     // The type a `constrained.` prefix names says how to make the call after it.
     let mut constrained = false;
 
@@ -160,7 +166,10 @@ fn inline_within(
             None
         };
 
+        let here = places.len() as u32;
+        places.push(Place { method: caller, offset: ins.offset, caller: NOWHERE });
         let Some((target, callee)) = inlinable else {
+            placed.push(here);
             from.push(Some(ins.offset));
             origins.push(Origin::Own(ins.offset));
             out.push(ins.clone());
@@ -179,8 +188,18 @@ fn inline_within(
         // replaces it inherits its offset for the remap table.
         let mut provenance = Some(ins.offset);
 
+        // Where its own places go, if methods were spliced into it.
+        let within = places.len() as u32;
+        if let Some((_, all)) = &callee.trail {
+            places.extend(all.iter().map(|p| Place {
+                caller: if p.caller == NOWHERE { here } else { within + p.caller },
+                ..*p
+            }));
+        }
+
         // The stack yields the arguments in reverse, so store the last first.
         for index in (0..arg_count).rev() {
+            placed.push(here);
             from.push(provenance.take());
             out.push(spliced(Op::Stloc, Operand::Var((arg_base + index) as u32)));
         }
@@ -192,6 +211,13 @@ fn inline_within(
                 continue;
             }
             let (op, operand) = remap(body_ins, arg_base, local_base);
+            placed.push(match &callee.trail {
+                Some((placed, _)) => within + placed.get(body_ins.offset as usize).copied().unwrap_or(0),
+                None => {
+                    places.push(Place { method: target, offset: body_ins.offset, caller: here });
+                    places.len() as u32 - 1
+                }
+            });
             from.push(provenance.take());
             out.push(spliced(op, operand));
         }
@@ -200,6 +226,7 @@ fn inline_within(
         // nothing at all, which would strand a branch that targeted the call.
         if let Some(offset) = provenance {
             from.push(Some(offset));
+            placed.push(here);
             out.push(spliced(Op::Nop, Operand::None));
         }
         origins.resize(out.len(), Origin::Spliced(target));
@@ -211,7 +238,7 @@ fn inline_within(
     }
 
     let moved = renumber(&mut out, &from, instructions);
-    Some(Inlined { instructions: out, extra_locals, inits, sites, origins, moved })
+    Some(Inlined { instructions: out, extra_locals, inits, sites, origins, placed, places, moved })
 }
 
 /// Renumbers the stream one instruction per offset and remaps branch targets.
@@ -268,6 +295,9 @@ struct Candidate {
     args: Vec<TypeSig>,
     locals: Vec<TypeSig>,
     inits: Vec<TypeId>,
+    /// [`Inlined::placed`] and [`Inlined::places`], if something was spliced
+    /// into it.
+    trail: Option<(Vec<u32>, Vec<Place>)>,
 }
 
 /// Whether a method can be inlined here, and its body if so.
@@ -320,6 +350,7 @@ fn candidate(
     // A callee built out of smaller callees is flattened before it is judged.
     // Without this the inliner is one level deep, and a helper that calls two
     // other helpers — the ordinary way arithmetic gets factored — is called.
+    let mut trail = None;
     let has_calls = instructions.iter().any(|i| matches!(i.op, Op::Call | Op::Callvirt));
     if has_calls {
         if fuel == 0 || instructions.len() > MAX_FLATTENED_INSTRUCTIONS {
@@ -332,6 +363,7 @@ fn candidate(
         locals.extend(flattened.extra_locals);
         inits.extend(flattened.inits);
         instructions = flattened.instructions;
+        trail = Some((flattened.placed, flattened.places));
     } else if body.il.len() > 32 {
         // A flattened body is bounded above; a leaf keeps the budget of
         // [`crate::MethodAnalysis::is_inline_candidate`].
@@ -353,7 +385,7 @@ fn candidate(
         return None;
     }
     let body = zero_locals_read_first(instructions, &locals)?;
-    Some(Candidate { body, args, locals, inits })
+    Some(Candidate { body, args, locals, inits, trail })
 }
 
 /// Whether an instruction means the same in the caller's stream, once its

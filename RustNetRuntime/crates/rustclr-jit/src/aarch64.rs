@@ -254,6 +254,7 @@ impl Backend for Arm64 {
     const PINS: &'static [Reg] = &[22, 23, 24, 25, 26, 27, 28];
     const RESULT: Reg = X0;
     const SAVED: usize = 4;
+    const LINK: i32 = -8;
     const CALL_AREA: usize = 0;
 
     fn new(frame: Frame, _long: bool) -> Self {

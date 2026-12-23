@@ -42,6 +42,21 @@ use crate::prelude::*;
 
 const GENERIC: &str = "System.Collections.Generic";
 
+/// .NET's words for an index a `List<T>` has nothing at.
+fn outside_list() -> ExecutionError {
+    ExecutionError::exception(
+        ClrExceptionKind::ArgumentOutOfRange,
+        "Index was out of range. Must be non-negative and less than the size of the collection. (Parameter 'index')",
+    )
+}
+
+fn outside_insert() -> ExecutionError {
+    ExecutionError::exception(
+        ClrExceptionKind::ArgumentOutOfRange,
+        "Index must be within the bounds of the List. (Parameter 'index')",
+    )
+}
+
 pub fn register(interp: &mut Interpreter) {
     register_list(interp);
     register_dictionary(interp);
@@ -354,7 +369,7 @@ fn register_list(interp: &mut Interpreter) {
         let index = arg_i32(i, a, 1)?;
         let count = element_count(i, array);
         if index < 0 || index as usize >= count {
-            return Err(out_of_range("index"));
+            return Err(outside_list());
         }
         Ok(Some(element_at(i, array, index as usize).unwrap_or(Value::Null)))
     });
@@ -366,7 +381,7 @@ fn register_list(interp: &mut Interpreter) {
         let item = arg(i, a, 2)?;
         let count = element_count(i, array);
         if index < 0 || index as usize >= count {
-            return Err(out_of_range("index"));
+            return Err(outside_list());
         }
         with_values(i, array, |v| v[index as usize] = item);
         Ok(None)
@@ -379,7 +394,7 @@ fn register_list(interp: &mut Interpreter) {
         let item = arg(i, a, 2)?;
         let count = element_count(i, array);
         if index < 0 || index as usize > count {
-            return Err(out_of_range("index"));
+            return Err(outside_insert());
         }
         with_values(i, array, |v| v.insert(index as usize, item));
         Ok(None)
@@ -391,7 +406,7 @@ fn register_list(interp: &mut Interpreter) {
         let index = arg_i32(i, a, 1)?;
         let count = element_count(i, array);
         if index < 0 || index as usize >= count {
-            return Err(out_of_range("index"));
+            return Err(outside_list());
         }
         with_values(i, array, |v| v.remove(index as usize));
         Ok(None)

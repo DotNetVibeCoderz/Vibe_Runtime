@@ -129,7 +129,7 @@ pub fn display(interp: &mut Interpreter, v: &Value) -> String {
         // for a struct constructor.
         Value::Struct(s) => {
             let type_id = s.type_id;
-            if let Some(method) = find_to_string(interp, type_id) {
+            if let Some(method) = find_override(interp, type_id, "ToString") {
                 let object_type = interp.loader.core().object;
                 let mut cell = rustclr_core::ClrObject::new(object_type, 1);
                 cell.fields[0] = v.clone();
@@ -209,11 +209,8 @@ fn display_handle(interp: &mut Interpreter, h: Handle) -> String {
         }
         return display(interp, &inner);
     }
-    if let Some((type_id, message)) =
-        interp.heap.with::<ClrException, _>(h, |e| (e.type_id, e.message.clone()))
-    {
-        let name = interp.loader.registry.ty(type_id).full_name();
-        return if message.is_empty() { name } else { format!("{name}: {message}") };
+    if interp.heap.with::<ClrException, _>(h, |_| ()).is_some() {
+        return crate::runtime::exception_text(interp, h);
     }
     if let Some(element_type) = interp.heap.with::<ClrArray, _>(h, |a| a.element_type) {
         let element = interp.loader.registry.ty(element_type).full_name();
@@ -237,12 +234,15 @@ fn display_handle(interp: &mut Interpreter, h: Handle) -> String {
         if interp.loader.registry.ty(type_id).full_name() == "System.Uri" {
             return crate::uri::text(interp, h);
         }
-        if let Some(method) = find_to_string(interp, type_id) {
+        if let Some(method) = find_override(interp, type_id, "ToString") {
             if let Ok(Some(Value::Obj(result))) = interp.invoke(method, vec![Value::Obj(h)]) {
                 if let Some(s) = interp.string_value(result) {
                     return s;
                 }
             }
+        }
+        if interp.loader.registry.base_chain(type_id).any(|t| t == interp.loader.core().exception) {
+            return crate::runtime::exception_text(interp, h);
         }
         return crate::reflection::type_text(interp, type_id);
     }
@@ -279,12 +279,16 @@ pub(crate) fn format_managed(interp: &mut Interpreter, value: &Value, spec: &str
     }
 }
 
-/// Finds a user-declared `ToString()` override, if any.
-fn find_to_string(interp: &Interpreter, type_id: rustclr_core::TypeId) -> Option<rustclr_core::MethodId> {
+/// Finds a user-declared override of a method without parameters, if any.
+pub(crate) fn find_override(
+    interp: &Interpreter,
+    type_id: rustclr_core::TypeId,
+    name: &str,
+) -> Option<rustclr_core::MethodId> {
     for t in interp.loader.registry.base_chain(type_id) {
         for m in &interp.loader.registry.ty(t).methods {
             let info = interp.loader.registry.method(*m);
-            if info.name == "ToString"
+            if info.name == name
                 && info.signature.params.is_empty()
                 && matches!(info.kind, rustclr_core::MethodKind::Il(_))
             {

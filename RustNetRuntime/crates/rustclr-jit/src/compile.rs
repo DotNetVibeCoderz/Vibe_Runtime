@@ -15,7 +15,7 @@
 use crate::prelude::*;
 use crate::alloc::{Site, Tables, KIND_REF};
 use crate::dispatch::{Assumption, Hierarchy};
-use crate::eh::{self, Pad, Regions};
+use crate::eh::{self, Landing, Regions};
 use crate::host::{Callout, Host};
 use crate::inline::Origin;
 use crate::kinds::{self, arg_index, local_index, Body, Kinds, Stop, Variables, K};
@@ -63,7 +63,9 @@ pub struct NativeBody {
     pub sites: Vec<Box<Site>>,
     /// Likewise what it has the interpreter do, and its landing pads.
     pub callouts: Vec<Box<Callout>>,
-    pub pads: Vec<Box<Pad>>,
+    pub pads: Vec<Box<Landing>>,
+    /// The calls in its code: where each returns to, and its position.
+    pub returns: Vec<(u32, u32)>,
     /// The string literals it has met, by handle.
     pub cells: Box<[i64]>,
     /// How the frame the interpreter lends it is made.
@@ -212,6 +214,7 @@ impl<A: Arch> Jit<A> {
         let own_locals = locals.len();
         let mut inits: Vec<TypeId> = Vec::new();
         let mut origins: Option<Vec<Origin>> = None;
+        let mut trail = None;
         let mut moved: Option<HashMap<u32, u32>> = None;
 
         if self.inline {
@@ -221,6 +224,7 @@ impl<A: Arch> Jit<A> {
                 locals.extend(inlined.extra_locals);
                 inits = inlined.inits;
                 origins = Some(inlined.origins);
+                trail = Some((inlined.placed, inlined.places));
                 moved = Some(inlined.moved);
             }
         }
@@ -368,9 +372,11 @@ impl<A: Arch> Jit<A> {
             added: variables.locals[own_locals..].iter().map(|sig| zero(types, sig)).collect(),
             homes: variables.locals.len(),
             depth: analysis.max_stack_observed as usize + 1,
+            places: Default::default(),
         });
         let regions = Regions::new(clauses, &instructions, |at| analysis.depth_at.contains_key(&at));
-        let pads: Vec<Box<Pad>> = regions.pads.iter().cloned().map(Box::new).collect();
+        let pads: Vec<Box<Landing>> =
+            regions.pads.iter().map(|pad| Box::new(Landing { pad: pad.clone(), host: Arc::clone(&host) })).collect();
         let mut cells = vec![0i64; planned.literals.len()].into_boxed_slice();
         let plan = Plan {
             instructions: &instructions,
@@ -392,6 +398,7 @@ impl<A: Arch> Jit<A> {
                 Origin::Own(offset) => offset,
                 Origin::Spliced(_) => unreachable!("`kinds` gives none of these to the interpreter"),
             },
+            trail: trail.as_ref(),
             constrained: &planned.constrained,
             assembly: info.assembly.0 as i64,
             literals: &planned.literals,
@@ -404,6 +411,10 @@ impl<A: Arch> Jit<A> {
             other => other,
         }
         .map_err(Again::Never)?;
+
+        if trail.is_some() {
+            host.places.set(emitted.places);
+        }
 
         let work = work(&instructions, &analysis, &kinds, &variables);
         let given = kinds
@@ -428,6 +439,7 @@ impl<A: Arch> Jit<A> {
                 sites: planned.sites,
                 callouts: emitted.callouts,
                 pads,
+                returns: emitted.returns,
                 cells,
                 host,
                 entry_only,

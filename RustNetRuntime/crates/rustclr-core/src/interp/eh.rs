@@ -44,7 +44,9 @@ impl Interpreter {
             return Handle::NULL;
         };
         if !object.is_null() && self.heap.is_valid(*object) {
-            return *object;
+            let object = *object;
+            self.extend_trace(object);
+            return object;
         }
         let type_name = kind.type_name().to_string();
         let type_id = self
@@ -52,14 +54,14 @@ impl Interpreter {
             .registry
             .find_type_by_name(&type_name)
             .unwrap_or_else(|| self.loader.core().exception);
-        let stack_trace = self.stack_trace();
         let handle = self.alloc_counted(type_id, ClrException {
             type_id,
             message: message.clone(),
             inner: Handle::NULL,
-            stack_trace,
+            stack_trace: Default::default(),
         });
         *object = handle;
+        self.begin_trace(handle);
         handle
     }
 
@@ -144,6 +146,10 @@ impl Interpreter {
                 }
             }
 
+            if catch_target.is_some() {
+                self.end_trace(exception_object, self.steps().len());
+            }
+
             if !finallies.is_empty() {
                 // Run the finally blocks first; propagation resumes afterwards.
                 let first = finallies.remove(0);
@@ -171,6 +177,9 @@ impl Interpreter {
                 return Ok(None);
             }
 
+            if self.frame_ref().code.runtime_async && !self.frame_ref().is_filter {
+                self.end_trace(exception_object, self.steps().len());
+            }
             let popped = self.frames.pop();
             // A runtime-async method catches nothing more, so the exception
             // becomes its task's — and its caller sees a returned task, not a
@@ -244,6 +253,7 @@ impl Interpreter {
             pending_newobj_is_cell: false,
             is_filter: true,
             async_task: Handle::NULL,
+            hosted: false,
         };
         self.next_frame_id = self.next_frame_id.wrapping_add(1).max(1);
         frame.stack.push(Value::Obj(exception));

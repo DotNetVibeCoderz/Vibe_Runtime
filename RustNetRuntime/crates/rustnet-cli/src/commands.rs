@@ -170,12 +170,10 @@ fn report_failure(interp: &Interpreter, error: &ExecutionError) {
     eprintln!("\nUnhandled exception. {error}");
 
     if let ExecutionError::Exception { object, .. } = error {
-        let trace = interp
-            .heap
-            .with::<rustclr_core::ClrException, _>(*object, |e| e.stack_trace.clone());
-        if let Some(frames) = trace {
-            for frame in &frames {
-                eprintln!("{frame}");
+        let trace = interp.exception_trace(*object, true);
+        if !trace.is_empty() {
+            for step in &trace {
+                eprintln!("{step}");
             }
             return;
         }

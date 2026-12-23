@@ -159,9 +159,17 @@ pub struct Frame {
     /// The task a runtime-async frame completes, once it has suspended and so
     /// had to hand its caller one; null until then (and for every other frame).
     pub(crate) async_task: Handle,
+    /// Lent to a compiled activation, which is a call of its own.
+    hosted: bool,
 }
 
 impl Frame {
+    /// Whether this is one managed call: not one that lends itself to compiled
+    /// code, nor a filter's, whose method has a frame already.
+    pub(crate) fn is_a_call(&self) -> bool {
+        !self.hosted && !self.is_filter
+    }
+
     /// The exceptions this frame holds on to besides its values.
     fn exceptions(&self, out: &mut Vec<Handle>) {
         let waiting = self.unwinds.iter().filter_map(|u| u.exception.as_ref());
@@ -257,7 +265,7 @@ impl Frame {
 
     /// Offset of the instruction that is currently executing (pc has already
     /// been advanced past it).
-    fn executing_offset(&self) -> u32 {
+    pub(crate) fn executing_offset(&self) -> u32 {
         let index = self.pc.saturating_sub(1);
         self.code.instructions.get(index).map_or(0, |i| i.offset)
     }
@@ -335,6 +343,14 @@ pub trait NativeTier: Send {
 pub struct NativeActivation {
     pub context: *mut (),
     pub roots: unsafe fn(context: *mut (), out: &mut Vec<Handle>),
+    /// Adds the calls the frames stand for, innermost first.
+    ///
+    /// # Safety
+    ///
+    /// As for `roots`.
+    pub trace: unsafe fn(context: *const (), out: &mut Vec<crate::trace::Step>),
+    /// How many frames the interpreter had when compiled code was entered.
+    pub depth: usize,
 }
 
 // SAFETY: an activation is on the stack of the thread that made it, and the
@@ -634,7 +650,7 @@ pub struct Interpreter {
     /// Same-name overloads a generic interface call may mean on a receiver
     /// type (empty = unambiguous); see `interface_overload_by_argument`.
     overload_candidates: HashMap<(MethodId, TypeId), Vec<MethodId>>,
-    frames: Vec<Frame>,
+    pub(crate) frames: Vec<Frame>,
     next_frame_id: u32,
     /// `ldstr` results, keyed by assembly index and `#US` offset.
     literal_cache: HashMap<(u32, u32), Handle>,
@@ -910,19 +926,6 @@ impl Interpreter {
     /// parameters such as `int.TryParse`.
     pub fn store_indirect_public(&mut self, r: ByRef, value: Value) -> ExecResult<()> {
         self.store_indirect(r, value)
-    }
-
-    /// A textual stack trace of the current frames, innermost first.
-    pub fn stack_trace(&self) -> Vec<String> {
-        self.frames
-            .iter()
-            .rev()
-            .map(|f| {
-                let m = self.loader.registry.method(f.method);
-                let t = self.loader.registry.ty(m.declaring_type).full_name();
-                format!("   at {}.{} (IL_{:04X})", t, m.name, f.current_offset())
-            })
-            .collect()
     }
 
     // -- heap helpers --------------------------------------------------------
@@ -2294,6 +2297,7 @@ impl Interpreter {
             pending_newobj_is_cell: false,
             is_filter: false,
             async_task: Handle::NULL,
+            hosted: false,
         });
         self.stats.max_frame_depth = self.stats.max_frame_depth.max(self.frames.len());
         // Zero generic struct locals as the construction this call names, so
@@ -2343,8 +2347,10 @@ impl Interpreter {
             _ => CodeRef(Arc::as_ptr(&self.compile(method)?)),
         };
         self.push_frame(method, code, args);
+        let frame = self.frame();
+        frame.hosted = true;
         if construction.is_some() {
-            self.frame().construction = construction;
+            frame.construction = construction;
         }
         Ok(self.frames.len() - 1)
     }
@@ -2358,6 +2364,11 @@ impl Interpreter {
             self.recycle(frame.locals);
             self.recycle(frame.stack);
         }
+    }
+
+    /// How many frames there are.
+    pub fn frame_count(&self) -> usize {
+        self.frames.len()
     }
 
     /// The frame [`Self::host_enter`] made.
@@ -2541,6 +2552,20 @@ impl Interpreter {
     }
 
     fn call_non_il(&mut self, method: MethodId, args: &[Value]) -> ExecResult<Option<Value>> {
+        let mut result = self.run_non_il(method, args);
+        if let Err(error) = &mut result {
+            // A null receiver is the caller's fault, and a delegate is no
+            // method of its own.
+            let declaring = self.loader.registry.method(method).declaring_type;
+            let delegate = self.loader.registry.ty(declaring).kind == TypeKind::Delegate;
+            if error.is_managed_exception() && !delegate && !crate::trace::is_callers(error) {
+                self.raised_inside(method, error);
+            }
+        }
+        result
+    }
+
+    fn run_non_il(&mut self, method: MethodId, args: &[Value]) -> ExecResult<Option<Value>> {
         let info = self.loader.registry.method(method);
 
         match &info.kind {

@@ -256,6 +256,7 @@ impl Backend for RiscV64 {
     const PINS: &'static [Reg] = &[20, 21, 22, 23, 24, 25, 26, 27];
     const RESULT: Reg = A0;
     const SAVED: usize = 4;
+    const LINK: i32 = -8;
     const CALL_AREA: usize = 0;
 
     fn new(frame: Frame, long: bool) -> Self {

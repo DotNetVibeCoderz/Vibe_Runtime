@@ -276,6 +276,7 @@ impl Backend for X64 {
     const PINS: &'static [Reg] = &[R12, R13];
     const RESULT: Reg = RAX;
     const SAVED: usize = 3;
+    const LINK: i32 = 8;
     // Microsoft's convention wants 32 bytes the callee may spill its register
     // arguments to, and passes the fifth above them.
     const CALL_AREA: usize = if cfg!(windows) { 5 } else { 0 };

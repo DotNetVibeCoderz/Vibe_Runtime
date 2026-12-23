@@ -28,6 +28,7 @@ use crate::compile::{Arch, Jit, NativeBody};
 #[allow(unused_imports)]
 use crate::prelude::*;
 use crate::sigs::{scalar_word, Types, OPAQUE};
+use crate::trace::{self, CodeRange};
 use crate::translate::{Elem, TAIL, TAIL_PARENT, TAIL_RESULT, TAIL_SINK, TAIL_TABLE};
 use crate::Compiler;
 use core::cell::{Cell, RefCell};
@@ -213,7 +214,7 @@ impl<A: Arch> Inner<A> {
         }
         let code = self.backend.compile(loader, method).map_err(|e| e.to_string())?;
         let page = CodePage::commit(&code.bytes).map_err(|e| e.to_string())?;
-        let body = code.native.ok_or("nothing to run")?;
+        let mut body = code.native.ok_or("nothing to run")?;
         if body.entry_only {
             self.backend.refused.insert(method);
         }
@@ -221,6 +222,11 @@ impl<A: Arch> Inner<A> {
         let area = area_of(unsafe { &(*self.backend.tables()).types }, &body);
         let table = vec![0; 2 * code.call_table.len()].into_boxed_slice();
         self.by_method.insert(method, self.natives.len() as u32);
+        let start = page.as_ptr() as usize;
+        let returns = core::mem::take(&mut body.returns);
+        let range = CodeRange { host: Arc::clone(&body.host), returns };
+        // SAFETY: as above.
+        unsafe { (*self.backend.tables()).code.insert(start, range) };
         self.natives.push(Some(Box::new(Native {
             method,
             page,
@@ -279,6 +285,21 @@ impl<A: Arch> Inner<A> {
         }
         if native.linked {
             self.retired.push(native);
+        } else {
+            self.forget(&native);
+        }
+    }
+
+    /// Takes code that is about to go out of the list of what can run.
+    fn forget(&self, native: &Native) {
+        // SAFETY: no helper is running that looks at it.
+        unsafe { (*self.backend.tables()).code.remove(&(native.page.as_ptr() as usize)) };
+    }
+
+    /// Lets go of what was replaced, once nothing is running.
+    fn clear_retired(&mut self) {
+        for native in core::mem::take(&mut self.retired) {
+            self.forget(&native);
         }
     }
 
@@ -489,7 +510,7 @@ impl<A: Arch> NativeTier for NativeCodeTier<A> {
         if self.active.get() == 0 {
             let here = 0u8;
             self.bottom.set(&here as *const u8 as i64 - budget);
-            self.inner.borrow_mut().retired.clear();
+            self.inner.borrow_mut().clear_retired();
         } else if self.crowded(budget) {
             return None;
         }
@@ -619,6 +640,8 @@ impl<A: Arch> NativeCodeTier<A> {
         }
         let before = if writable.is_empty() { Vec::new() } else { area.clone() };
 
+        // SAFETY: nothing else is using the interpreter.
+        let depth = unsafe { (*interp).frame_count() };
         if body.entry_only {
             // SAFETY: nothing else is using the interpreter.
             match unsafe { body.host.enter(&mut *interp, args.to_vec(), construction) } {
@@ -626,6 +649,7 @@ impl<A: Arch> NativeCodeTier<A> {
                 Err(e) => return Some(Err(e)),
             }
         }
+        sink.link = A::LINK as i64;
         sink.host_limit = self.bottom.get();
         sink.stack_limit = A::own_stack().map_or(self.bottom.get() + MARGIN, |(_, bottom)| bottom + (64 << 10));
         sink.arguments = args;
@@ -650,6 +674,8 @@ impl<A: Arch> NativeCodeTier<A> {
             (*interp).native_activations.push(NativeActivation {
                 context: context as *mut (),
                 roots: alloc::activation_roots,
+                trace: trace::activation,
+                depth,
             });
             let raw = A::run(native.page.as_ptr() as *const u8, words.as_mut_ptr());
             (*interp).native_activations.pop();

@@ -589,8 +589,6 @@ everything is interpreted.
 
 ### What differs from interpreted code
 
-- **Stack traces.** `Exception.StackTrace` lists interpreted frames; compiled
-  ones are missing from it.
 - **`rustnet profile`** interprets unless `--jit` is given, because compiled
   code executes no IL to sample.
 - **`rustnet debug`** never compiles: there is no IL offset to stop at.

@@ -28,8 +28,18 @@ fn tiers() -> Vec<Box<dyn rustclr_core::NativeTier>> {
     ]
 }
 
-/// Runs the fixture, optionally with a code generator installed.
+/// Runs the fixture, optionally with a code generator installed, on a stack
+/// like the one `rustnet` gives a program: the fixture recurses, and a test
+/// thread has much less.
 fn run(tier: Option<Box<dyn rustclr_core::NativeTier>>) -> Option<String> {
+    start(tier).join().expect("the fixture runs")
+}
+
+fn start(tier: Option<Box<dyn rustclr_core::NativeTier>>) -> std::thread::JoinHandle<Option<String>> {
+    std::thread::Builder::new().stack_size(64 << 20).spawn(|| run_here(tier)).expect("a thread")
+}
+
+fn run_here(tier: Option<Box<dyn rustclr_core::NativeTier>>) -> Option<String> {
     if !std::path::Path::new(FIXTURE).exists() {
         eprintln!("skipping: conformance fixture not built");
         return None;
@@ -49,10 +59,10 @@ fn run(tier: Option<Box<dyn rustclr_core::NativeTier>>) -> Option<String> {
 
 #[test]
 fn compiled_and_interpreted_output_is_identical() {
+    let runs: Vec<_> = tiers().into_iter().map(|tier| (tier.name(), start(Some(tier)))).collect();
     let Some(interpreted) = run(None) else { return };
-    for tier in tiers() {
-        let name = tier.name();
-        let Some(compiled) = run(Some(tier)) else { return };
+    for (name, compiled) in runs {
+        let Some(compiled) = compiled.join().expect("the fixture runs") else { return };
         assert_eq!(interpreted, compiled, "the {name} disagrees with the interpreter");
     }
     assert!(

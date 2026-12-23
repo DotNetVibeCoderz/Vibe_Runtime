@@ -17,10 +17,7 @@ fn managed_trace(interp: &Interpreter, error: &rustclr_core::ExecutionError) -> 
     let rustclr_core::ExecutionError::Exception { object, .. } = error else {
         return "<not a managed exception>".into();
     };
-    interp
-        .heap.with::<rustclr_core::ClrException, _>(*object, |e| e.stack_trace.join("
-"))
-        .unwrap_or_else(|| "<no trace captured>".into())
+    interp.exception_trace(*object, true).join("\n")
 }
 
 fn run() -> Option<(String, Interpreter)> {

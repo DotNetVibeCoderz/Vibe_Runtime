@@ -4364,7 +4364,7 @@ fn same_assembly(i: &Interpreter, x: &Value, y: &Value) -> bool {
 /// An exception's inner exception, whichever shape it has: a runtime-raised
 /// `ClrException`, or an object `newobj` built, where slot 1 is
 /// `Exception._innerException` — declared, so the same slot in every subclass.
-fn inner_exception(i: &Interpreter, h: Handle) -> Handle {
+pub(crate) fn inner_exception(i: &Interpreter, h: Handle) -> Handle {
     if let Some(inner) = i.heap.with::<ClrException, _>(h, |e| e.inner) {
         return inner;
     }

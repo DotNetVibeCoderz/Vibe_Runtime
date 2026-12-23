@@ -72,6 +72,7 @@ pub mod kinds;
 pub mod plan;
 pub mod riscv64;
 pub mod sigs;
+pub mod trace;
 pub mod tier;
 pub mod translate;
 pub mod verify;

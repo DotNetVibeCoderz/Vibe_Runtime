@@ -30,7 +30,8 @@ use crate::alloc::{self, AllocSink, FrameRecord, KIND_OPAQUE};
 #[allow(unused_imports)]
 use crate::prelude::*;
 use core::cell::OnceCell;
-use rustclr_core::{ExecResult, ExecutionError, Interpreter, MethodId, NativeSite, TypeId, Value};
+use crate::trace::fail;
+use rustclr_core::{ExecResult, Interpreter, MethodId, NativeSite, TypeId, Value};
 use rustclr_metadata::Token;
 
 /// How the hosted frame of one compiled method is made.
@@ -48,6 +49,9 @@ pub struct Host {
     pub homes: usize,
     /// How many homes there are. The last is where an opaque result is left.
     pub depth: usize,
+    /// If methods were spliced into this one, what each position means. In any
+    /// other a position is an IL offset.
+    pub places: crate::trace::Places,
 }
 
 impl Host {
@@ -115,6 +119,8 @@ pub enum Work {
 pub struct Callout {
     pub host: Arc<Host>,
     pub work: Work,
+    /// The position of the instruction.
+    pub at: u32,
     /// Where things are in the compiled frame, in bytes from its bottom: the
     /// operand words, the word that says where the hosted frame is, and room
     /// for a struct result.
@@ -128,20 +134,6 @@ pub struct Callout {
     /// the interpreter when a call does not work out has no other use for one,
     /// and does not look for one on its way out.
     pub passing: bool,
-}
-
-/// Records why the interpreter stopped. Answers what a failed helper answers.
-///
-/// # Safety
-///
-/// `sink` is the running call's.
-pub(crate) unsafe fn fail(sink: *mut AllocSink, error: ExecutionError) -> i64 {
-    // SAFETY: the caller's promise.
-    unsafe {
-        (*sink).pending = Some(error);
-        (*sink).trap = alloc::TRAP_PENDING;
-    }
-    0
 }
 
 /// The machine stack an instruction may need below the compiled frame that asks
@@ -192,6 +184,7 @@ unsafe fn perform(
         let slot = (bottom + callout.slot as i64) as *mut i64;
         let out = bottom + callout.out as i64;
         (*sink).record = record;
+        (*sink).callout = callout;
 
         if *slot == 0 {
             let args = callout
@@ -245,8 +238,7 @@ unsafe fn perform(
             Work::Run { offset, constrained, operands, home, result, branches } => {
                 let here = 0u8;
                 if (*sink).machine_stack_low(&here as *const u8 as i64, MARGIN) {
-                    (*sink).trap = alloc::TRAP_STACK;
-                    return 0;
+                    return fail(sink, crate::eh::raised(alloc::TRAP_STACK, &mut *sink));
                 }
                 let deliver = |value: Option<Value>| match result {
                     None => 0,
