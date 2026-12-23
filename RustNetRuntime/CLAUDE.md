@@ -5,7 +5,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Status: milestones 1-3 and 5 complete, 4 and 6 partly done, and it works
 
 The runtime executes real Roslyn-compiled assemblies. `cargo test --workspace` runs 537 tests;
-the conformance fixture prints `checks=1994 failures=0` on RustCLR, byte-identical to `dotnet`,
+the conformance fixture prints `checks=2413 failures=0` on RustCLR, byte-identical to `dotnet`,
 `ModernSyntax` prints `checks=35 failures=0`, and `Net11` — the one `net11.0` fixture, built
 with `runtime-async=on` — prints `checks=96 failures=0`. Generic collections, LINQ and
 `async`/`await` all run, `Span<T>` and `unsafe` pointers work, and reflection works on
@@ -148,12 +148,14 @@ says where each stops. `System.Collections.Immutable` is in, as C# in
 `managed/RustBCL.Immutable` embedded like `RustBCL.Concurrent`, and so are the
 `System.IO` streams (`managed/RustBCL.IO`: `Stream`, `MemoryStream`,
 `BinaryReader`/`Writer`, `TextReader`/`Writer`, `StringReader`/`Writer`,
-`StreamReader`/`Writer`), expression trees (`managed/RustBCL.Expressions`), and
+`StreamReader`/`Writer`), expression trees and the binder behind `dynamic` (`managed/RustBCL.Expressions`), and
 the collections and conversions in `RustBCL.Framework` and `RustBCL.Extras`. Two
 of these assemblies must not name each other: types more than one needs live in
 `RustBCL.Reflection`. **A framework type's members for reflection** come from
 `crates/rustclr-bcl/members/members.txt`, written by `members/Program.cs` for the
-types listed there; a line shows up when RustBCL has the member.
+types listed in `members/types.txt` (`cargo run --example native_types`); a line
+shows up when RustBCL has the member. `cargo run --example missing_members
+[Type...]` lists the ones it does not have.
 
 The loader now **follows assembly references** from the directory a program sits
 in, skipping framework names so a self-contained publish cannot supply a second
@@ -278,7 +280,7 @@ Before claiming a runtime change works, run a real assembly through both runtime
 
 ```bash
 cd tests/fixtures/Conformance && dotnet build -c Release
-dotnet bin/Release/net10.0/Conformance.dll                    # expect: checks=1994 failures=0
+dotnet bin/Release/net10.0/Conformance.dll                    # expect: checks=2413 failures=0
 ../../../target/debug/rustnet.exe run bin/Release/net10.0/Conformance.dll
 ```
 

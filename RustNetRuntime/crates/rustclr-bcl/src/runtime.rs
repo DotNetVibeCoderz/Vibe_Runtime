@@ -61,6 +61,25 @@ fn register_object(interp: &mut Interpreter) {
         let y = arg_handle(i, a, 1)?;
         Ok(Some(Value::I32((x == y) as i32)))
     });
+    // Whether every argument of a `dynamic` operation is of the type it was
+    // decided for: once an operation, for all of them.
+    interp.register_native("Microsoft.CSharp.RuntimeBinder.Known::Same/3", |i, a| {
+        let (types, values, any) = (arg_handle(i, a, 0)?, arg_handle(i, a, 1)?, arg_handle(i, a, 2)?);
+        let count = i.heap.with::<rustclr_core::ClrArray, _>(types, |x| x.len()).unwrap_or(0);
+        for n in 0..count {
+            let slot = |i: &Interpreter, of: Handle| i.heap.with::<rustclr_core::ClrArray, _>(of, |x| x.storage.get(n)).flatten().and_then(|v| v.as_handle()).unwrap_or(Handle::NULL);
+            let wanted = slot(i, types);
+            if wanted == any {
+                continue;
+            }
+            let value = slot(i, values);
+            let got = if value.is_null() { Handle::NULL } else { i.seen_type_of(value).map_or(Handle::NULL, |t| i.type_object(t)) };
+            if got != wanted {
+                return Ok(Some(Value::I32(0)));
+            }
+        }
+        Ok(Some(Value::I32(1)))
+    });
     // `Type.GetType()` hides Object's (`new`), so C# binds a call on a Type
     // to it: the same answer.
     for name in ["System.Object::GetType()", "System.Type::GetType()"] {
@@ -68,30 +87,25 @@ fn register_object(interp: &mut Interpreter) {
         let value = arg(i, a, 0)?;
         // A boxed value reports the type it holds, not `System.Object`.
         let type_id = match &value {
-            Value::Obj(h) if !h.is_null() => i.exact_type_of(*h),
+            Value::Obj(h) if !h.is_null() => i.seen_type_of(*h),
             Value::I32(_) => Some(i.loader.primitive_type(rustclr_core::Primitive::Int32)),
             Value::I64(_) => Some(i.loader.primitive_type(rustclr_core::Primitive::Int64)),
             Value::F(_) => Some(i.loader.primitive_type(rustclr_core::Primitive::Double)),
             Value::Struct(s) => Some(s.type_id),
             _ => return Err(rustclr_core::ExecutionError::null_reference()),
         };
-        let Some(mut type_id) = type_id else {
+        let Some(type_id) = type_id else {
             return Err(rustclr_core::ExecutionError::null_reference());
         };
-        // A vector's heap type is the erased `System.Array`; `GetType()`
-        // answers with `T[]` (`new float[2].GetType().Name` is "Single[]").
-        if let Value::Obj(h) = &value {
-            let element = i
-                .heap
-                .with::<rustclr_core::ClrArray, _>(*h, |arr| (arr.dimensions.len() == 1).then_some(arr.element_type))
-                .flatten();
-            if let Some(element) = element {
-                type_id = i.loader.array_type_of(element);
-            }
-        }
         Ok(Some(Value::Obj(i.type_object(type_id))))
     });
     }
+}
+
+/// `int[]` or `int[,]`, of an object that is one.
+pub(crate) fn array_type(i: &mut Interpreter, h: Handle) -> Option<rustclr_core::TypeId> {
+    let (element, rank) = i.heap.with::<rustclr_core::ClrArray, _>(h, |arr| (arr.element_type, arr.dimensions.len()))?;
+    Some(if rank > 1 { i.loader.grid_type_of(element, rank as u32) } else { i.loader.array_type_of(element) })
 }
 
 /// `System.Runtime.CompilerServices.RuntimeHelpers`.

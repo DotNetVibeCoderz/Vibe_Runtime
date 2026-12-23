@@ -170,6 +170,7 @@ pub mod files;
 pub mod support;
 mod builder;
 mod compat;
+mod events;
 mod gaps;
 mod compiler;
 mod emit;
@@ -225,6 +226,7 @@ pub fn install(interp: &mut Interpreter) {
     gaps::register(interp);
     builder::register(interp);
     compat::register(interp);
+    events::register(interp);
     compiler::register(interp);
     emit::register(interp);
     emit_image::register(interp);

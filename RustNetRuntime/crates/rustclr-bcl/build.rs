@@ -26,7 +26,8 @@
 //! * `RustBCL.Framework` — System.Numerics, weak references, synchronization
 //!   contexts, timers, wait handles, `Progress<T>` and the remaining
 //!   collections a UI toolkit needs (feature `drawing`);
-//! * `RustBCL.Expressions` — expression trees, compiled to dynamic methods;
+//! * `RustBCL.Expressions` — expression trees, compiled to dynamic methods,
+//!   and what `dynamic` is made of;
 //! * `RustBCL.Extras` — what packages from NuGet ask for beyond that, and the
 //!   wait primitives (`Barrier`, `CountdownEvent`, `ReaderWriterLockSlim`, ...).
 //!

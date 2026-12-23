@@ -26,6 +26,7 @@ namespace System.Linq.Expressions
         public ReadOnlyCollection<T> VisitAndConvert<T>(ReadOnlyCollection<T> nodes, string callerName) where T : Expression => Visit(nodes, e => VisitAndConvert(e, callerName));
 
         protected internal virtual Expression VisitExtension(Expression node) => node.VisitChildren(this);
+        protected internal virtual Expression VisitDynamic(DynamicExpression node) => node.Update(Visit(node.Arguments));
         protected internal virtual Expression VisitBinary(BinaryExpression node) => node.Update(Visit(node.Left), VisitAndConvert(node.Conversion, "VisitBinary"), Visit(node.Right));
         protected internal virtual Expression VisitUnary(UnaryExpression node) => node.Update(Visit(node.Operand));
         protected internal virtual Expression VisitConstant(ConstantExpression node) => node;

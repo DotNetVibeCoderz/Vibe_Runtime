@@ -724,7 +724,10 @@ impl<A: Arch> NativeCodeTier<A> {
             sink.entry_host = unsafe { body.host.adopt(&mut *interp) } as i64 + 1;
         } else if body.entry_only {
             // SAFETY: nothing else is using the interpreter.
-            match unsafe { body.host.enter(&mut *interp, args.to_vec(), construction) } {
+            let mut given = unsafe { (*interp).argument_vec() };
+            given.extend_from_slice(args);
+            // SAFETY: likewise.
+            match unsafe { body.host.enter(&mut *interp, given, construction) } {
                 Ok(at) => sink.entry_host = at as i64 + 1,
                 Err(e) => return Some(Err(e)),
             }

@@ -61,6 +61,7 @@ this number.
 | Interceptors | ✅ | Compile-time rewriting; the runtime sees ordinary IL |
 | Union types | **not in .NET 10** | The compiler parses it; `System.Runtime.CompilerServices.IUnion` does not exist |
 | Closed hierarchies | **not in .NET 10** | Same — `IsClosedTypeAttribute` is missing from the BCL |
+| `dynamic` | ✅ | The C# binder runs in the program: overloads, operators, conversions, `ExpandoObject`, `DynamicObject`. 3–5 µs an operation |
 | Extension indexers | ⚠️ | Part of C# 14 extension members; the property and method forms are verified, indexers are not |
 
 ### Advanced interop

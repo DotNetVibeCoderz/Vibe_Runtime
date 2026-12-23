@@ -1545,6 +1545,7 @@ static partial class Program
         Printed.PrintedChecks.Run();
         Printed.SequenceChecks.Run();
         Printed.SmallChecks.Run();
+        Printed.DynamicChecks.Run();
         UiToolkitChecks();
         AvaloniaChecks();
         StructReceiverChecks();

@@ -2193,6 +2193,7 @@ fn char_test(i: &mut Interpreter, a: &[Value], test: fn(char) -> bool) -> ExecRe
 /// Names of the framework enums RustBCL defines natively.
 fn native_enum_names(type_name: &str) -> Option<&'static [&'static str]> {
     Some(match type_name {
+        "System.StringSplitOptions" => &["None", "RemoveEmptyEntries", "TrimEntries"],
         "System.DayOfWeek" => &format::DAYS,
         "System.StringComparison" => &[
             "CurrentCulture", "CurrentCultureIgnoreCase", "InvariantCulture", "InvariantCultureIgnoreCase",
@@ -2208,11 +2209,30 @@ fn native_enum_names(type_name: &str) -> Option<&'static [&'static str]> {
     })
 }
 
+/// The ones whose members are not counted from zero.
+fn native_flag_names(type_name: &str) -> Option<&'static [(&'static str, i64)]> {
+    Some(match type_name {
+        "System.Globalization.NumberStyles" => &[
+            ("None", 0), ("AllowLeadingWhite", 1), ("AllowTrailingWhite", 2), ("AllowLeadingSign", 4), ("Integer", 7), ("AllowTrailingSign", 8),
+            ("AllowParentheses", 16), ("AllowDecimalPoint", 32), ("AllowThousands", 64), ("Number", 111), ("AllowExponent", 128), ("Float", 167),
+            ("AllowCurrencySymbol", 256), ("Currency", 383), ("Any", 511), ("AllowHexSpecifier", 512), ("HexNumber", 515), ("AllowBinarySpecifier", 1024), ("BinaryNumber", 1027), ("HexFloat", 679),
+        ],
+        "System.Globalization.DateTimeStyles" => &[
+            ("None", 0), ("AllowLeadingWhite", 1), ("AllowTrailingWhite", 2), ("AllowInnerWhite", 4), ("AllowWhiteSpaces", 7), ("NoCurrentDateDefault", 8),
+            ("AdjustToUniversal", 16), ("AssumeLocal", 32), ("AssumeUniversal", 64), ("RoundtripKind", 128),
+        ],
+        _ => return None,
+    })
+}
+
 /// (name, value) for every member of an enum type, in declaration order.
 pub fn enum_members(interp: &Interpreter, ty: TypeId) -> Vec<(String, i64)> {
     let name = interp.loader.registry.ty(ty).full_name();
     if let Some(names) = native_enum_names(&name) {
         return names.iter().enumerate().map(|(n, s)| (s.to_string(), n as i64)).collect();
+    }
+    if let Some(names) = native_flag_names(&name) {
+        return names.iter().map(|(s, n)| (s.to_string(), *n)).collect();
     }
     let mut out = Vec::new();
     for f in interp.loader.registry.ty(ty).static_fields.clone() {
@@ -2232,7 +2252,10 @@ pub fn enum_members(interp: &Interpreter, ty: TypeId) -> Vec<(String, i64)> {
 pub fn enum_name(interp: &Interpreter, ty: TypeId, value: i64) -> String {
     let info = interp.loader.registry.ty(ty);
     // The framework's own have no attributes here.
-    let flags = interp.loader.assembly_opt(info.assembly).filter(|a| !a.type_by_row.is_empty()).is_none_or(|a| a.flags_enums.contains_key(&info.token.row()));
+    let flags = match interp.loader.assembly_opt(info.assembly).filter(|a| !a.type_by_row.is_empty()) {
+        Some(a) => a.flags_enums.contains_key(&info.token.row()),
+        None => info.name == "StringSplitOptions" || native_flag_names(&info.full_name()).is_some(),
+    };
     named_enum(interp, ty, value, flags)
 }
 
@@ -2758,7 +2781,7 @@ fn register_reflective_values(interp: &mut Interpreter) {
         let index = arg_i32(i, a, 2)?;
         let len = i.heap.with::<ClrArray, _>(array, |x| x.len()).unwrap_or(0);
         if index < 0 || index as usize >= len {
-            return Err(out_range("Index was outside the bounds of the array."));
+            return Err(ExecutionError::index_out_of_range(index as i64, len));
         }
         i.heap.with_mut::<ClrArray, _>(array, |x| x.storage.set(index as usize, &value));
         Ok(None)
@@ -2768,7 +2791,8 @@ fn register_reflective_values(interp: &mut Interpreter) {
         let index = arg_i32(i, a, 1)?;
         let found = i.heap.with::<ClrArray, _>(array, |x| (x.storage.get(index.max(0) as usize), x.element_type));
         let Some((Some(value), element)) = found.filter(|_| index >= 0) else {
-            return Err(out_range("Index was outside the bounds of the array."));
+            let length = i.heap.with::<ClrArray, _>(array, |x| x.storage.len()).unwrap_or(0);
+            return Err(ExecutionError::index_out_of_range(index as i64, length));
         };
         Ok(Some(crate::collections::box_for_object(i, value, Some(element))))
     });
@@ -3419,10 +3443,16 @@ fn register_delegates(interp: &mut Interpreter) {
     }
     interp.register_native("System.Type::.cctor()", |i, _| {
         let Some(ty) = i.loader.registry.find_type_by_name("System.Type") else { return Ok(None) };
-        let field = i.loader.registry.ty(ty).static_fields.iter().copied().find(|f| i.loader.registry.field(*f).name == "EmptyTypes");
-        if let Some(field) = field {
+        let field = |i: &Interpreter, name: &str| i.loader.registry.ty(ty).static_fields.iter().copied().find(|f| i.loader.registry.field(*f).name == name);
+        if let Some(field) = field(i, "EmptyTypes") {
             let empty = i.alloc_array(ty, 0);
             i.loader.set_static(field, Value::Obj(empty));
+        }
+        if let Some(field) = field(i, "Missing") {
+            // Without the C# half of RustBCL there is none.
+            if let Ok(Some(missing)) = crate::gaps::forward_static(i, "System.Reflection.TypeExtras", "NoDefault", vec![Value::I32(1)], false) {
+                i.loader.set_static(field, missing);
+            }
         }
         Ok(None)
     });

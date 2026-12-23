@@ -77,6 +77,20 @@ impl PropertyInfo {
     }
 }
 
+/// An event: the methods behind `+=` and `-=`, under the name reflection has for
+/// them.
+#[derive(Debug, Clone)]
+pub struct EventInfo {
+    pub name: String,
+    pub declaring_type: TypeId,
+    /// Its row in the `Event` table, which attributes hang off.
+    pub row: u32,
+    pub flags: u16,
+    pub adder: Option<MethodId>,
+    pub remover: Option<MethodId>,
+    pub raiser: Option<MethodId>,
+}
+
 /// What kind of type this is, which decides copy semantics and layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TypeKind {
@@ -401,6 +415,9 @@ pub struct TypeRegistry {
     methods: Vec<Arc<MethodInfo>>,
     fields: Vec<Arc<FieldInfo>>,
     properties: Vec<Arc<PropertyInfo>>,
+    events: Vec<Arc<EventInfo>>,
+    /// The events a type declares, for the types that do.
+    declared_events: HashMap<TypeId, Vec<u32>>,
     /// `full_name` to id, for the current load set.
     by_name: HashMap<String, TypeId>,
     /// `(assembly, metadata token)` to id, the authoritative key.
@@ -451,6 +468,30 @@ impl TypeRegistry {
         id
     }
 
+    pub fn add_event(&mut self, event: EventInfo) {
+        self.declared_events.entry(event.declaring_type).or_default().push(self.events.len() as u32);
+        self.events.push(Arc::new(event));
+    }
+
+    pub fn event(&self, id: u32) -> &EventInfo {
+        &self.events[id as usize]
+    }
+
+    /// The events of a type and of what it inherits from, the nearest first,
+    /// each with the type of the chain it was found on.
+    pub fn events_of(&self, ty: TypeId) -> Vec<(u32, TypeId)> {
+        let mut found: Vec<(u32, TypeId)> = Vec::new();
+        for id in self.base_chain(ty) {
+            let own = self.declared_events.get(&id).or_else(|| self.declared_events.get(&self.ty(id).generic_definition?));
+            for &event in own.into_iter().flatten() {
+                if !found.iter().any(|(e, _)| self.event(*e).name == self.event(event).name) {
+                    found.push((event, id));
+                }
+            }
+        }
+        found
+    }
+
     pub fn property(&self, id: PropertyId) -> &PropertyInfo {
         &self.properties[id.index()]
     }
@@ -462,14 +503,28 @@ impl TypeRegistry {
     /// declared twice reports the most-derived one, which is what hiding means.
     pub fn properties_of(&self, ty: TypeId) -> Vec<PropertyId> {
         let mut found: Vec<PropertyId> = Vec::new();
-        let mut seen: Vec<&str> = Vec::new();
+        // Two indexers are two properties; a property that hides or overrides
+        // one takes its place.
+        let indexes = |p: &PropertyInfo| -> Vec<TypeSig> {
+            match (p.getter, p.setter) {
+                (Some(m), _) => self.method(m).signature.params.clone(),
+                (None, Some(m)) => {
+                    let mut params = self.method(m).signature.params.clone();
+                    params.pop();
+                    params
+                }
+                (None, None) => Vec::new(),
+            }
+        };
+        let mut seen: Vec<(&str, Vec<TypeSig>)> = Vec::new();
         let mut current = Some(ty);
         while let Some(id) = current {
             let t = &self.types[id.index()];
             for &property in &t.properties {
-                let name = self.properties[property.index()].name.as_str();
-                if !seen.contains(&name) {
-                    seen.push(name);
+                let info = &self.properties[property.index()];
+                let known = (info.name.as_str(), indexes(info));
+                if !seen.contains(&known) {
+                    seen.push(known);
                     found.push(property);
                 }
             }
@@ -610,8 +665,15 @@ impl TypeRegistry {
         if let (TypeKind::SzArray, Some(element)) = (ty.kind, ty.element_type) {
             return format!("{}[]", self.text_of(element));
         }
+        if let (TypeKind::Array, Some(element)) = (ty.kind, ty.element_type) {
+            let at = ty.name.rfind('[').unwrap_or(ty.name.len());
+            return format!("{}{}", self.text_of(element), &ty.name[at..]);
+        }
         if let (TypeKind::Pointer, Some(element)) = (ty.kind, ty.element_type) {
             return format!("{}&", self.text_of(element));
+        }
+        if ty.token.table() == Some(rustclr_metadata::TableId::GenericParam) {
+            return ty.name.clone();
         }
         let name = self.outer_name(id);
         if ty.generic_definition.is_none() || ty.generic_args.is_empty() || name.contains('[') {
@@ -678,6 +740,11 @@ impl TypeRegistry {
     /// True when `derived` is `base` or inherits from it, or implements it.
     pub fn is_assignable_to(&self, derived: TypeId, base: TypeId) -> bool {
         if derived == base {
+            return true;
+        }
+        // An array of two dimensions knows its element and its rank, not its
+        // type.
+        if self.ty(base).kind == TypeKind::Array && self.ty(derived).is_named("System", "Array") {
             return true;
         }
         // `typeof(List<int>).IsInstanceOfType(list)`: the object knows only that
@@ -771,7 +838,9 @@ impl TypeRegistry {
                 _ if system_value => {
                     matches!(iface, "IComparable" | "IComparable`1" | "IEquatable`1" | "IFormattable")
                 }
+                TypeKind::SzArray | TypeKind::Array => iface == "ICloneable",
                 _ if a.namespace == "System" && a.name == "CharEnumerator" => matches!(iface, "ICloneable" | "IDisposable"),
+                _ if a.name.ends_with("+Enumerator") => iface == "IDisposable",
                 _ => false,
             };
         }
@@ -797,7 +866,8 @@ impl TypeRegistry {
             &["IEnumerable`1", "IReadOnlyCollection`1", "ICollection`1", "IList`1", "IReadOnlyList`1"];
         const UNTYPED: &[&str] = &["IEnumerable", "ICollection", "IList"];
         let (typed, untyped): (&[&str], &[&str]) = match a.kind {
-            TypeKind::SzArray | TypeKind::Array => (LIST, UNTYPED),
+            TypeKind::SzArray => (LIST, UNTYPED),
+            TypeKind::Array => (&[], UNTYPED),
             // An array whose `T[]` type was never registered is typed as
             // `System.Array`; its elements are checked by nothing, so neither
             // is its type argument.
@@ -834,7 +904,8 @@ impl TypeRegistry {
                 "Dictionary`2+KeyCollection" | "Dictionary`2+ValueCollection" => {
                     (&["IEnumerable`1", "IReadOnlyCollection`1", "ICollection`1"], &["IEnumerable", "ICollection"])
                 }
-                n if n.ends_with("+Enumerator") => (&[], &["IEnumerator"]),
+                "Dictionary`2+Enumerator" => return iface == "IEnumerator`1" || iface == "IEnumerator",
+                n if n.ends_with("+Enumerator") => (&["IEnumerator`1"], &["IEnumerator"]),
                 _ => return false,
             },
             _ => return false,

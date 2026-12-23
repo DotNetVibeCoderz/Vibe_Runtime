@@ -210,6 +210,8 @@ enum Receiver {
     Exactly(TypeId),
     /// A pointer to the struct whose method it is.
     Pointer,
+    /// A delegate of one target, which the call goes straight to.
+    Delegate,
 }
 
 /// A call instruction that reaches the same native half every time it runs. See
@@ -1335,6 +1337,34 @@ impl Interpreter {
         .flatten()
     }
 
+    /// What `GetType()` answers: [`Self::exact_type_of`], and `int[]` of an
+    /// array. Looks into the object once, as this is asked all the time.
+    pub fn seen_type_of(&mut self, handle: Handle) -> Option<TypeId> {
+        enum Seen {
+            Is(TypeId, TypeId),
+            Array(TypeId, usize),
+            Other,
+        }
+        let seen = self.heap.with_any(handle, |obj| {
+            let any = obj.as_any();
+            if let Some(o) = any.downcast_ref::<ClrObject>() {
+                Seen::Is(o.type_id, o.shown)
+            } else if let Some(b) = any.downcast_ref::<ClrBox>() {
+                Seen::Is(b.type_id, b.shown)
+            } else if let Some(a) = any.downcast_ref::<ClrArray>() {
+                Seen::Array(a.element_type, a.dimensions.len())
+            } else {
+                Seen::Other
+            }
+        })?;
+        match seen {
+            Seen::Is(own, told) if !told.is_valid() => Some(own),
+            Seen::Array(element, rank) if rank > 1 => Some(self.loader.grid_type_of(element, rank as u32)),
+            Seen::Array(element, _) => Some(self.loader.array_type_of(element)),
+            _ => self.exact_type_of(handle),
+        }
+    }
+
     /// [`Self::type_of`] as the program sees it: a list is a `List<int>`
     /// when it was made as one.
     pub fn exact_type_of(&mut self, handle: Handle) -> Option<TypeId> {
@@ -2208,7 +2238,7 @@ impl Interpreter {
 
     /// [`Self::invoke`], with the frame told which generic construction it
     /// runs for.
-    fn invoke_in_construction(
+    pub fn invoke_in_construction(
         &mut self,
         method: MethodId,
         args: Vec<Value>,
@@ -2642,6 +2672,9 @@ impl Interpreter {
         let kind = self.loader.registry.ty(declaring).kind;
         let receiver = match kind {
             _ if !has_this => Receiver::None,
+            TypeKind::Delegate if info.name == "Invoke" => {
+                return Some(NativeSite { method, type_args: Vec::new(), receiver: Receiver::Delegate, index });
+            }
             TypeKind::Interface | TypeKind::Delegate => return None,
             _ if kind.is_value_like() => Receiver::Pointer,
             _ => Receiver::Exactly(declaring),
@@ -2662,6 +2695,9 @@ impl Interpreter {
         args: Vec<Value>,
     ) -> Result<ExecResult<Option<Value>>, Vec<Value>> {
         debug_assert_eq!(self.frames.len(), at + 1, "only the last frame can run");
+        if matches!(site.receiver, Receiver::Delegate) {
+            return self.host_delegate(at, site, args);
+        }
         let simple = !self.attention
             && match site.receiver {
                 Receiver::None => true,
@@ -2670,6 +2706,7 @@ impl Interpreter {
                     object.is_some_and(|h| !h.is_null() && self.type_of(h) == Some(ty))
                 }
                 Receiver::Pointer => matches!(args.first(), Some(Value::Ref(_))),
+                Receiver::Delegate => false,
             };
         if !simple {
             return Err(args);
@@ -2692,6 +2729,39 @@ impl Interpreter {
         self.refresh_attention();
         self.recycle(args);
         Ok(result)
+    }
+
+    /// [`Self::host_native`] of a delegate's `Invoke`.
+    fn host_delegate(
+        &mut self,
+        at: usize,
+        site: &NativeSite,
+        mut args: Vec<Value>,
+    ) -> Result<ExecResult<Option<Value>>, Vec<Value>> {
+        let target = match args.first() {
+            Some(Value::Obj(h)) if !self.attention => self.only_target(*h),
+            _ => None,
+        };
+        let Some(target) = target else {
+            return Err(args);
+        };
+        if self.cancel.as_ref().is_some_and(|c| c.load(core::sync::atomic::Ordering::Relaxed)) {
+            return Ok(Err(ExecutionError::Cancelled));
+        }
+        self.frames[at].pc = site.index + 1;
+        self.stats.instructions_executed += 1;
+        self.stats.calls += 1;
+        if target.receiver.is_null() {
+            args.remove(0);
+        } else {
+            args[0] = Value::Obj(target.receiver);
+        }
+        Ok(self.invoke(target.method, args))
+    }
+
+    /// The target of a delegate that has one.
+    fn only_target(&self, delegate: Handle) -> Option<DelegateTarget> {
+        self.heap.with::<ClrDelegate, _>(delegate, |d| (d.targets.len() == 1).then(|| d.targets[0])).flatten()
     }
 
     /// An empty vector for a call's arguments, out of the pool.
@@ -2853,14 +2923,20 @@ impl Interpreter {
         args: &[Value],
     ) -> ExecResult<Option<Option<Value>>> {
         let info = self.loader.registry.method(method);
-        let name = info.name.clone();
-        let declaring = info.declaring_type;
-        let is_delegate = matches!(self.loader.registry.ty(declaring).kind, TypeKind::Delegate);
+        let is_delegate = matches!(self.loader.registry.ty(info.declaring_type).kind, TypeKind::Delegate);
 
-        if is_delegate && name == "Invoke" {
+        if is_delegate && info.name == "Invoke" {
             let Some(Value::Obj(h)) = args.first() else {
                 return Err(ExecutionError::null_reference());
             };
+            if let Some(target) = self.only_target(*h) {
+                let mut call_args = self.frame_vec();
+                if !target.receiver.is_null() {
+                    call_args.push(Value::Obj(target.receiver));
+                }
+                call_args.extend_from_slice(&args[1..]);
+                return Ok(Some(self.invoke(target.method, call_args)?));
+            }
             let targets = self
                 .heap
                 .with::<ClrDelegate, _>(*h, |d| d.targets.clone())

@@ -330,7 +330,7 @@ constructors, P/Invoke, and a garbage collector that handles cycles.
 **Modern C# works too.** String interpolation, tuples and deconstruction, ranges
 and indices (`a[^1]`, `a[1..4]`), nullable value types, init-only properties,
 records, pattern matching, switch expressions, target-typed `new`, local
-functions and `out` variables. `tests/fixtures/ModernSyntax/` exercises 35 of
+functions, `out` variables and `dynamic`. `tests/fixtures/ModernSyntax/` exercises 35 of
 them and reports `failures=0` on both runtimes.
 
 **Collections and LINQ.** `List<T>`, `Dictionary<K,V>`, `HashSet<T>`,

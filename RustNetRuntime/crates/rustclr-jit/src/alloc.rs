@@ -241,8 +241,11 @@ pub struct AllocSink {
     /// have loaded them, and a call site further on may meet one.
     pub(crate) types_seen: usize,
     pub(crate) tier: (*const (), unsafe fn(*const (), &Loader)),
-    /// Every array this call has met. Boxed, because compiled code holds the
-    /// addresses.
+    /// The first arrays this call has met; one of no handle is free. In here,
+    /// so that a call that sees a few allocates nothing: compiled code holds
+    /// the addresses, and the sink stays where it is once it is made.
+    near: [Descriptor; NEAR],
+    /// The others. Boxed, for the same reason.
     arrays: Vec<Box<Descriptor>>,
     /// Position in `arrays` by handle, for the first `indexed` of them.
     index: HashMap<u64, usize>,
@@ -251,7 +254,8 @@ pub struct AllocSink {
     failed_cast: (i64, TypeId),
     /// Memory outside any compiled frame that compiled code keeps references
     /// in: the argument array and the struct buffers of the outermost call.
-    scan: Vec<(*const i64, usize)>,
+    scan: [(*const i64, usize); 2],
+    scans: usize,
 }
 
 pub const SINK_STOP: i32 = 0;
@@ -271,6 +275,9 @@ pub struct Tables {
     /// The code that can run, by the address it starts at.
     pub code: BTreeMap<usize, crate::trace::CodeRange>,
 }
+
+/// Arrays described in the sink itself.
+const NEAR: usize = 4;
 
 /// Arrays searched one by one before an index is worth building.
 const FEW: usize = 8;
@@ -299,11 +306,13 @@ impl AllocSink {
             host_limit: 0,
             types_seen: usize::MAX,
             tier: (core::ptr::null(), |_, _| ()),
+            near: [Descriptor { data: 0, length: 0, handle: 0, extent: 0 }; NEAR],
             arrays: Vec::new(),
             index: HashMap::new(),
             indexed: 0,
             failed_cast: (0, TypeId::INVALID),
-            scan: Vec::new(),
+            scan: [(core::ptr::null(), 0); 2],
+            scans: 0,
         }
     }
 
@@ -358,7 +367,8 @@ impl AllocSink {
 
     /// Has a safe point scan `words` like a frame of its own.
     pub fn scan(&mut self, words: &[i64]) {
-        self.scan.push((words.as_ptr(), words.len()));
+        self.scan[self.scans] = (words.as_ptr(), words.len());
+        self.scans += 1;
     }
 
     /// The descriptor of an array: the same address every time for the same
@@ -372,6 +382,9 @@ impl AllocSink {
             return Some(0);
         }
         let bits = handle.to_bits() as i64;
+        if let Some(d) = self.near.iter().find(|d| d.handle == bits) {
+            return Some(address_of(d));
+        }
         if self.arrays.len() <= FEW {
             if let Some(d) = self.arrays.iter().find(|d| d.handle == bits) {
                 return Some(address_of(d));
@@ -396,13 +409,17 @@ impl AllocSink {
     }
 
     fn describe(&mut self, d: Descriptor) -> i64 {
+        if let Some(free) = self.near.iter_mut().find(|d| d.handle == 0) {
+            *free = d;
+            return address_of(free);
+        }
         self.arrays.push(Box::new(d));
         address_of(self.arrays.last().expect("just pushed"))
     }
 
     /// Arrays this call still names.
     pub fn arrays(&self) -> usize {
-        self.arrays.len()
+        self.near.iter().filter(|d| d.handle != 0).count() + self.arrays.len()
     }
 
     /// Whether less than `margin` bytes of machine stack are left at `here`.
@@ -453,7 +470,7 @@ impl AllocSink {
     /// `ref int` from `ldelema`, which may be all that is left of it.
     fn prune(&mut self, live: &[i64]) -> Vec<Handle> {
         let mut survivors = Vec::new();
-        self.arrays.retain(|d| {
+        let mut kept = |d: &Descriptor| {
             let holds = |v: i64| live.binary_search(&v).is_ok();
             let inside = || {
                 let at = live.partition_point(|v| *v < d.data);
@@ -464,7 +481,13 @@ impl AllocSink {
                 survivors.push(Handle::from_bits(d.handle as u64));
             }
             keep
-        });
+        };
+        for d in self.near.iter_mut().filter(|d| d.handle != 0) {
+            if !kept(d) {
+                d.handle = 0;
+            }
+        }
+        self.arrays.retain(|d| kept(d));
         self.index.clear();
         self.indexed = 0;
         survivors
@@ -474,7 +497,7 @@ impl AllocSink {
     /// alive.
     fn roots(&mut self, record: *const FrameRecord) -> Vec<Handle> {
         let mut live: Vec<i64> = Vec::new();
-        for (start, words) in &self.scan {
+        for (start, words) in &self.scan[..self.scans] {
             // SAFETY: the tier's own buffers, which outlive the call.
             live.extend_from_slice(unsafe { core::slice::from_raw_parts(*start, *words) });
         }

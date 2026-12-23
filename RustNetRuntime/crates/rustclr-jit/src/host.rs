@@ -199,13 +199,10 @@ unsafe fn perform(
         (*sink).callout = callout;
 
         if *slot == 0 {
-            let args = callout
-                .host
-                .args
-                .iter()
-                .enumerate()
-                .map(|(i, kind)| kind.map_or(Value::Null, |kind| (*sink).leave_value(*arguments.add(i), kind)))
-                .collect();
+            let mut args = (*interp).argument_vec();
+            for (i, kind) in callout.host.args.iter().enumerate() {
+                args.push(kind.map_or(Value::Null, |kind| (*sink).leave_value(*arguments.add(i), kind)));
+            }
             match callout.host.enter(&mut *interp, args, None) {
                 Ok(at) => *slot = at as i64 + 1,
                 // Whoever only wants a frame asks because something was raised,

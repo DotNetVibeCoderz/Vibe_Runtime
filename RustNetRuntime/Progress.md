@@ -19,6 +19,24 @@ PrimeSieve     IDENTICAL   (written by Jack from a prompt)
 SensorGateway  IDENTICAL   (edited by Jack from a prompt)
 ```
 
+## 2026-12-24 — `dynamic`
+
+- **`dynamic`**: the binder of C# (`Microsoft.CSharp.RuntimeBinder`), `System.Dynamic`
+  with `ExpandoObject` and `DynamicObject`, call sites and `Expression.Dynamic`, in C#
+  (`managed/RustBCL.Expressions`). Members, overloads, conversions, operators and the
+  text of every error are .NET's (`DynamicChecks.cs`, 419 lines).
+- **Reflection the binder stands on**: events; parameters' defaults, `params`, constraints
+  and variance; `IsAssignableFrom` for generic types; full names of constructed types and
+  `Type.GetType` of such a name; `Type.Missing`; members of `Box<int>` know they are; the
+  table of framework members has parameter names, defaults and generic methods.
+- **Calling a delegate from compiled code takes 300 ns instead of 980**: a delegate of one
+  target goes straight to it, and entering a compiled method no longer allocates.
+  (LINQ's own operators are native and called theirs quickly before.) `GetType()` looks
+  into the object once.
+- `string.Join` of a null array throws instead of answering an empty string.
+
+Conformance: 2413 checks, 0 failures on .NET and in nine modes.
+
 ## 2026-12-23 — LINQ is lazy; hash tables laid out as .NET's
 
 - **LINQ pulls one element at a time** (`sequence.rs`). What an operator asks of its

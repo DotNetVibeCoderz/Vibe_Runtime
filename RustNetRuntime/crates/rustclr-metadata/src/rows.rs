@@ -659,6 +659,12 @@ impl<'a> Metadata<'a> {
         })
     }
 
+    /// The generic parameter's row and what it is constrained to.
+    pub fn generic_param_constraint(&self, index: u32) -> Result<(u32, Token)> {
+        let mut r = self.row(TableId::GenericParamConstraint, index)?;
+        Ok((r.table_index(TableId::GenericParam)?.row(), r.coded(CodedIndex::TypeDefOrRef)?))
+    }
+
     pub fn method_spec(&self, index: u32) -> Result<MethodSpecRow<'a>> {
         let mut r = self.row(TableId::MethodSpec, index)?;
         Ok(MethodSpecRow {

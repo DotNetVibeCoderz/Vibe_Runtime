@@ -1,5 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
-  <!-- Writes members.txt: dotnet run -c Release > members.txt -->
+  <!-- Writes members.txt: what the native_types example prints is members/types.txt,
+       then here: dotnet run -c Release > members.new; mv members.new members.txt -->
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFramework>net10.0</TargetFramework>

@@ -176,6 +176,13 @@ namespace System.Reflection
         public static MethodInfo GetMethodInfo(this Delegate del) => del.Method;
     }
 
+    /// <summary>What stands for an argument left out.</summary>
+    public sealed class Missing
+    {
+        Missing() { }
+        public static readonly Missing Value = new Missing();
+    }
+
     /// <summary>Members of System.Type and its relatives that are made of
     /// others; the natives of those names forward here.</summary>
     public static class TypeExtras
@@ -204,6 +211,7 @@ namespace System.Reflection
             foreach (var m in t.GetMethods(flags)) all.Add(m);
             foreach (var c in t.GetConstructors(flags)) all.Add(c);
             foreach (var p in t.GetProperties(flags)) all.Add(p);
+            foreach (var e in t.GetEvents(flags)) all.Add(e);
             foreach (var f in t.GetFields(flags)) all.Add(f);
             return all.ToArray();
         }
@@ -246,6 +254,7 @@ namespace System.Reflection
             return false;
         }
 
+        public static object NoDefault(bool optional) => optional ? Missing.Value : DBNull.Value;
         public static TypeCode GetTypeCode(Type t) => ConvertObjects.Code(t);
         public static Type[] GenericTypeArguments(Type t) => IsConstructed(t) ? t.GetGenericArguments() : new Type[0];
         public static bool IsConstructed(Type t) => t.IsGenericType && !t.IsGenericTypeDefinition;

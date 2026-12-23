@@ -963,9 +963,31 @@ collection and nested initializers all work; `ExpressionChecks.cs` runs 69
 cases with the answers .NET gives. AutoMapper-style mappers, CsvHelper's record
 readers and a container's factories use nothing else.
 
-**What breaks:** `dynamic` (`Expression.Dynamic`, `System.Dynamic`),
-`IQueryable` and its providers (Entity Framework translates a tree rather than
-run it), `DebugView`, and `Expression.RuntimeVariables`.
+**What breaks:** `IQueryable` and its providers (Entity Framework translates a
+tree rather than run it), `DebugView`, and `Expression.RuntimeVariables`.
+
+---
+
+## `dynamic` works
+
+The C# compiler turns every operation on a `dynamic` into a call site and leaves
+the decision to `Microsoft.CSharp.RuntimeBinder`. That binder is written in C#
+too (`CSharpBinder.cs`, `CSharpRules.cs`, in `managed/RustBCL.Expressions`):
+members and indexers, overload resolution with named, optional and `params`
+arguments, type inference, user-defined conversions and operators, compound
+assignment, events, delegates, `ref` and `out`. What does not bind throws
+`RuntimeBinderException` with the compiler's sentence for it. `ExpandoObject`,
+`DynamicObject` and other `IDynamicMetaObjectProvider`s work, as does
+`Expression.Dynamic`. `DynamicChecks.cs` compares 400 lines with what .NET prints.
+
+**What it costs.** A site remembers what it decided for the argument types it
+has met, and a method called often through it is called by generated code rather
+than by reflection. An operation then takes 3 to 5 microseconds, against 50 to
+100 nanoseconds on .NET, where the site itself is compiled. Fine for a script or
+a JSON document; not for an inner loop.
+
+**Not the same:** COM objects, and a class that inherits a `protected` member
+from another assembly's `internal` one is judged by its declared access only.
 
 ---
 
@@ -975,8 +997,7 @@ Unmodified from NuGet, on .NET and here with the same output: **Newtonsoft.Json,
 Humanizer, CsvHelper, YamlDotNet, Microsoft.Extensions.DependencyInjection,
 Serilog** (with its console and file sinks). Each came with library members that
 were missing; those are in `LibraryChecks.cs`. What those packages, Roslyn
-included, still name and RustBCL does not have: `System.Data`, `System.Xml`,
-`System.Dynamic`. A type that is only *named* there -- in an `is`, an
+included, still name and RustBCL does not have: `System.Data`, `System.Xml`. A type that is only *named* there -- in an `is`, an
 attribute, a signature -- is a stand-in with no members, so code around it runs;
 calling one of its members says which is missing.
 

@@ -7,7 +7,7 @@
 //! RustBCL has are listed.
 
 use crate::prelude::*;
-use rustclr_core::{FrameworkMember, Interpreter, MethodId, TypeId};
+use rustclr_core::{FrameworkMember, FrameworkParameter, Interpreter, MethodId, TypeId};
 
 /// Left out for a board, with the rest of what a board does not need.
 #[cfg(feature = "net11")]
@@ -55,24 +55,33 @@ fn section(owner: &str) -> Option<usize> {
     None
 }
 
-/// `+Concat(string;string)string`, `.wCapacity()int`, `new(int)`.
+/// `+Concat(str0:string;str1:string)string`, `.wCapacity()int`,
+/// `new(capacity:int)`: `members/Program.cs` has the whole notation.
 fn member(i: &mut Interpreter, owner: &str, line: &str, args: &[TypeId], out: &mut Vec<FrameworkMember>) {
     let instance = !line.starts_with('+');
     let line = line.trim_start_matches('+');
     let (Some(open), Some(close)) = (line.find('('), line.rfind(')')) else { return };
-    let (name, spelled, returned) = (&line[..open], &line[open + 1..close], &line[close + 1..]);
-    let spelled: Vec<&str> = if spelled.is_empty() { Vec::new() } else { spelled.split(';').collect() };
-    let mut params = Vec::with_capacity(spelled.len());
-    for p in &spelled {
-        match find(i, p, args) {
-            Some(t) => params.push(t),
-            None => return,
-        }
+    let (name, listed, returned) = (&line[..open], &line[open + 1..close], &line[close + 1..]);
+    let (name, generic) = match name.split_once('<') {
+        Some((name, names)) => (name, names.trim_end_matches('>').split(',').map(String::from).collect()),
+        None => (name, Vec::new()),
+    };
+    let mut spelled = Vec::new();
+    let mut params = Vec::new();
+    for p in listed.split(';').filter(|p| !p.is_empty()) {
+        let (called, p) = p.split_once(':').unwrap_or(("", p));
+        let (of, default) = match p.split_once('=') {
+            Some((of, text)) => (of, Some(text)),
+            None => (p, None),
+        };
+        let Some(ty) = find(i, of, args) else { return };
+        spelled.push(of);
+        params.push(FrameworkParameter { name: called.trim_start_matches('*').into(), ty, is_params: called.starts_with('*'), default: default.and_then(constant) });
     }
     let void = i.loader.core().void;
-    let make = |i: &Interpreter, name: String, spelled: &[&str], params: Vec<TypeId>, returns: TypeId, property: Option<String>| {
+    let make = |i: &Interpreter, name: String, spelled: &[&str], params: Vec<FrameworkParameter>, returns: TypeId, property: Option<String>| {
         let key = binding(i, owner, &name, spelled)?;
-        Some(FrameworkMember { name, params, returns, instance, key, property })
+        Some(FrameworkMember { name, params, returns, instance, generic: generic.clone(), key, property })
     };
     if name == "new" {
         out.extend(make(i, ".ctor".into(), &spelled, params, void, None));
@@ -90,21 +99,40 @@ fn member(i: &mut Interpreter, owner: &str, line: &str, args: &[TypeId], out: &m
     let Some(getter) = make(i, format!("get_{property}"), &spelled, params.clone(), returns, Some(property.into())) else { return };
     out.push(getter);
     if writable {
-        let mut spelled = spelled;
         spelled.push(returned);
-        params.push(returns);
+        params.push(FrameworkParameter { name: "value".into(), ty: returns, is_params: false, default: None });
         out.extend(make(i, format!("set_{property}"), &spelled, params, void, Some(property.into())));
     }
 }
 
+/// A default value the way metadata keeps one: its element type and its bytes.
+fn constant(text: &str) -> Option<(u8, Vec<u8>)> {
+    use rustclr_core::metadata::signature::element_type as et;
+    Some(match text.as_bytes() {
+        b"n" => (et::CLASS, vec![0; 4]),
+        b"b0" => (et::BOOLEAN, vec![0]),
+        b"b1" => (et::BOOLEAN, vec![1]),
+        [b'c', ..] => (et::CHAR, text[1..].parse::<u16>().ok()?.to_le_bytes().into()),
+        [b's', ..] => (et::STRING, text[1..].encode_utf16().flat_map(u16::to_le_bytes).collect()),
+        _ => match text.parse::<i32>() {
+            Ok(n) => (et::I4, n.to_le_bytes().into()),
+            Err(_) => (et::I8, text.parse::<i64>().ok()?.to_le_bytes().into()),
+        },
+    })
+}
+
 /// The key of the native that answers, the way a call finds it: by the types,
-/// then by how many there are.
+/// then by how many there are. A delegate's `Invoke` needs none.
 fn binding(i: &Interpreter, owner: &str, name: &str, spelled: &[&str]) -> Option<String> {
     let typed = |other: &dyn Fn(&str) -> String| -> String {
         let all: Vec<String> = spelled.iter().map(|p| if p.starts_with("System.") { other(p) } else { (*p).into() }).collect();
         format!("{owner}::{name}({})", all.join(","))
     };
-    [typed(&|_| "object".into()), typed(&|p| p.split('<').next().unwrap_or(p).into()), format!("{owner}::{name}/{}", spelled.len())]
+    let counted = format!("{owner}::{name}/{}", spelled.len());
+    if name == "Invoke" && i.loader.registry.find_type_by_name(owner).is_some_and(|t| i.loader.registry.ty(t).kind == rustclr_core::TypeKind::Delegate) {
+        return Some(counted);
+    }
+    [typed(&|_| "object".into()), typed(&|p| p.split('<').next().unwrap_or(p).into()), counted]
         .into_iter()
         .find(|key| i.native(key).is_some())
 }
@@ -118,6 +146,10 @@ fn find(i: &mut Interpreter, spelled: &str, args: &[TypeId]) -> Option<TypeId> {
     if let Some(element) = spelled.strip_suffix("[]") {
         let element = find(i, element, args)?;
         return Some(i.loader.array_type_of(element));
+    }
+    if let Some(n) = spelled.strip_prefix("!!") {
+        // Of the method being described, which is not there yet.
+        return Some(i.loader.method_parameter_of(MethodId::INVALID, n.parse().ok()?));
     }
     if let Some(n) = spelled.strip_prefix('!') {
         return args.get(n.parse::<usize>().ok()?).copied();

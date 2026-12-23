@@ -802,7 +802,13 @@ impl Interpreter {
                     // `T` that is one. Execution erases both.
                     if let (Some(TableId::TypeSpec), Some(assembly)) = (token.table(), self.current_assembly()) {
                         let sig = self.loader.assembly(assembly).type_specs.get(&token.row()).cloned();
-                        if let Some(type_id) = sig.and_then(|sig| self.frame_argument_of_sig(&sig)) {
+                        let named = match sig.as_ref().map(|s| s.unwrap_modifiers()) {
+                            // `typeof(int[,])`
+                            Some(TypeSig::Array { element, rank, .. }) => self.frame_argument_of_sig(element).map(|e| self.loader.grid_type_of(e, *rank)),
+                            Some(sig) => self.frame_argument_of_sig(sig),
+                            None => None,
+                        };
+                        if let Some(type_id) = named {
                             let handle = self.type_object(type_id);
                             self.push(Value::Obj(handle));
                             return Ok(StepOutcome::Continue);

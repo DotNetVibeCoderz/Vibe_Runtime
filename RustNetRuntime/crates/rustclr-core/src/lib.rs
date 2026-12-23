@@ -117,14 +117,14 @@ pub use interp::{IntrinsicFn,
     CompiledMethod, DevicePoll, ExecutionStats, Frame, Interpreter, Limits, NativeFn, NativeActivation, NativeSite, NativeTier,
 };
 pub use loader::{
-    CoreTypes, CustomAttribute, DynamicFieldSpec, DynamicMemberSpec, DynamicMethodSpec, DynamicToken, DynamicTypeSpec, FrameworkMember, LoadedAssembly, Loader, DEFAULT_COMPARER_FIELD,
+    CoreTypes, CustomAttribute, DynamicFieldSpec, DynamicMemberSpec, DynamicMethodSpec, DynamicToken, DynamicTypeSpec, FrameworkMember, FrameworkParameter, LoadedAssembly, Loader, ParameterOwner, DEFAULT_COMPARER_FIELD,
 };
 pub use objects::{
     ArrayStorage, ClrArray, ClrBox, ClrDelegate, ClrException, ClrObject, ClrString, DelegateTarget,
 };
 pub use opcode::{decode, decode_all, Instruction, Op, Operand};
 pub use types::{
-    AssemblyId, CctorState, FieldId, FieldInfo, IlBody, MethodId, MethodInfo, MethodKind, Primitive,
+    AssemblyId, CctorState, EventInfo, FieldId, FieldInfo, IlBody, MethodId, MethodInfo, MethodKind, Primitive,
     PropertyId, PropertyInfo, RuntimeType, TypeId, TypeKind, TypeRegistry,
 };
 pub use value::{ByRef, StructRef, StructValue, Value, RawPtr};

@@ -28,6 +28,7 @@ namespace System.Linq.Expressions
         sealed class Reducer : ExpressionVisitor
         {
             protected internal override Expression VisitExtension(Expression node) => Visit(node.ReduceExtensions());
+            protected internal override Expression VisitDynamic(DynamicExpression node) => Visit(node.Reduce());
         }
 
         /// <summary>Which variables are shared between lambdas, and which nodes jump.</summary>

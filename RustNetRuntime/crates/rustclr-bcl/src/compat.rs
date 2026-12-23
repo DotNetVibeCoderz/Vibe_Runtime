@@ -12,7 +12,7 @@ use crate::gaps::forward_static;
 use crate::reflection::{described, new_member};
 use crate::support::*;
 use rustclr_core::types::{FieldId, MethodId, TypeId};
-use rustclr_core::{ClrArray, ClrExceptionKind, ClrObject, ClrString, ExecResult, ExecutionError, Interpreter, Value};
+use rustclr_core::{ParameterOwner, ClrArray, ClrExceptionKind, ClrObject, ClrString, ExecResult, ExecutionError, Interpreter, Value};
 
 const TYPE_EXTRAS: &str = "System.Reflection.TypeExtras";
 const CONVERT: &str = "System.ConvertObjects";
@@ -293,19 +293,63 @@ fn register_types(interp: &mut Interpreter) {
         let t = described(i, a, 0)?;
         Ok(Some(Value::I32((i.loader.registry.ty(t).kind == rustclr_core::TypeKind::Pointer) as i32)))
     });
-    for name in ["get_IsGenericParameter()", "get_IsGenericTypeParameter()"] {
-        interp.register_native(format!("System.Type::{name}"), |i, a| {
-            let t = described(i, a, 0)?;
-            let token = i.loader.registry.ty(t).token;
-            Ok(Some(Value::I32((token.table() == Some(rustclr_core::metadata::TableId::GenericParam)) as i32)))
+    interp.register_native("System.Type::get_IsGenericParameter()", |i, a| {
+        let t = described(i, a, 0)?;
+        Ok(Some(Value::I32(i.loader.parameter_owner(t).is_some() as i32)))
+    });
+    interp.register_native("System.Type::get_IsGenericTypeParameter()", |i, a| {
+        let t = described(i, a, 0)?;
+        Ok(Some(Value::I32(matches!(i.loader.parameter_owner(t), Some(ParameterOwner::Type(_))) as i32)))
+    });
+    interp.register_native("System.Type::get_IsGenericMethodParameter()", |i, a| {
+        let t = described(i, a, 0)?;
+        Ok(Some(Value::I32(matches!(i.loader.parameter_owner(t), Some(ParameterOwner::Method(_))) as i32)))
+    });
+    interp.register_native("System.Type::get_GenericParameterPosition()", |i, a| {
+        let t = parameter(i, a)?;
+        Ok(Some(Value::I32(i.loader.registry.ty(t).token.row() as i32 - 1)))
+    });
+    interp.register_native("System.Type::get_GenericParameterAttributes()", |i, a| {
+        let t = parameter(i, a)?;
+        Ok(Some(Value::I32(i.loader.parameter_flags(t) as i32)))
+    });
+    interp.register_native("System.Type::get_DeclaringMethod()", |i, a| {
+        let t = parameter(i, a)?;
+        Ok(Some(match i.loader.parameter_owner(t) {
+            Some(ParameterOwner::Method(m)) => {
+                let declaring = i.loader.registry.method(m).declaring_type;
+                new_member(i, "MethodInfo", m.0, declaring)
+            }
+            _ => Value::Null,
+        }))
+    });
+    interp.register_native("System.Type::GetGenericParameterConstraints()", |i, a| {
+        let t = parameter(i, a)?;
+        let types = i.loader.parameter_constraints(t);
+        let type_type = i.loader.registry.find_type_by_name("System.Type").unwrap_or(i.loader.core().object);
+        let array = i.alloc_array(type_type, types.len());
+        i.with_roots(&[Value::Obj(array)], |i| {
+            for (n, t) in types.into_iter().enumerate() {
+                let h = i.type_object(t);
+                i.heap.with_mut::<ClrArray, _>(array, |x| x.storage.set(n, &Value::Obj(h)));
+            }
         });
+        Ok(Some(Value::Obj(array)))
+    });
+    /// The type parameter argument 0 is.
+    fn parameter(i: &mut Interpreter, a: &[Value]) -> ExecResult<TypeId> {
+        let t = described(i, a, 0)?;
+        match i.loader.parameter_owner(t) {
+            Some(_) => Ok(t),
+            None => Err(ExecutionError::exception(ClrExceptionKind::InvalidOperation, "Method may only be called on a Type for which Type.IsGenericParameter is true.")),
+        }
     }
     interp.register_native("System.Type::MakeByRefType()", |i, a| {
         let t = described(i, a, 0)?;
         let by_ref = i.loader.by_ref_type_of(t);
         Ok(Some(Value::Obj(i.type_object(by_ref))))
     });
-    for name in ["get_IsPointer()", "get_IsGenericMethodParameter()", "get_IsByRefLike()", "get_IsCOMObject()", "get_IsMarshalByRef()", "get_IsContextful()", "get_IsPointer()"] {
+    for name in ["get_IsPointer()", "get_IsByRefLike()", "get_IsCOMObject()", "get_IsMarshalByRef()", "get_IsContextful()", "get_IsPointer()"] {
         interp.register_native(format!("System.Type::{name}"), |_i, _a| Ok(Some(Value::I32(0))));
     }
     interp.register_native("System.Type::get_HasElementType()", |i, a| {
@@ -313,22 +357,13 @@ fn register_types(interp: &mut Interpreter) {
         let ty = i.loader.registry.ty(t);
         Ok(Some(Value::I32((ty.is_array() || ty.kind == rustclr_core::TypeKind::Pointer) as i32)))
     });
-    interp.register_native("System.Type::get_GenericParameterAttributes()", |_i, _a| Ok(Some(Value::I32(0))));
     interp.register_native("System.Type::MakeArrayType()", |i, a| {
         let t = described(i, a, 0)?;
         let array = i.loader.array_type_of(t);
         let h = i.type_object(array);
         Ok(Some(Value::Obj(h)))
     });
-    // Events are not kept.
-    interp.register_native("System.Type::GetEvent/1", |_i, _a| Ok(Some(Value::Null)));
-    interp.register_native("System.Type::GetEvent/2", |_i, _a| Ok(Some(Value::Null)));
-    for name in ["System.Type::GetEvents()", "System.Type::GetEvents/1", "System.Type::GetGenericParameterConstraints()"] {
-        interp.register_native(name, |i, _a| {
-            let object = i.loader.core().object;
-            Ok(Some(Value::Obj(i.alloc_array(object, 0))))
-        });
-    }
+
     interp.register_native("System.Reflection.TypeInfo::get_GenericTypeParameters()", |i, a| match i.native("System.Type::GetGenericArguments()") {
         Some(f) => f(i, a),
         None => Ok(Some(Value::Null)),
@@ -383,6 +418,7 @@ fn register_members(interp: &mut Interpreter) {
         interp.register_native(format!("{full}::get_IsAssembly()"), |i, a| Ok(Some(Value::I32((method_flags(i, a)? & 7 == 3) as i32))));
         interp.register_native(format!("{full}::get_IsFamily()"), |i, a| Ok(Some(Value::I32((method_flags(i, a)? & 7 == 4) as i32))));
         interp.register_native(format!("{full}::get_IsFamilyOrAssembly()"), |i, a| Ok(Some(Value::I32((method_flags(i, a)? & 7 == 5) as i32))));
+        interp.register_native(format!("{full}::get_IsFamilyAndAssembly()"), |i, a| Ok(Some(Value::I32((method_flags(i, a)? & 7 == 2) as i32))));
         interp.register_native(format!("{full}::get_IsSpecialName()"), |i, a| Ok(Some(Value::I32((method_flags(i, a)? & 0x800 != 0) as i32))));
         interp.register_native(format!("{full}::get_IsHideBySig()"), |i, a| Ok(Some(Value::I32((method_flags(i, a)? & 0x80 != 0) as i32))));
         interp.register_native(format!("{full}::get_IsConstructor()"), |i, a| {
@@ -441,8 +477,8 @@ fn register_members(interp: &mut Interpreter) {
         let array = i.alloc_array(type_type, count);
         i.with_roots(&[Value::Obj(array)], |i| {
             for n in 0..count {
-                // A definition's own parameters are not types here.
-                let h = i.type_object(given.get(n).copied().unwrap_or(object));
+                let of = given.get(n).copied().unwrap_or_else(|| i.loader.method_parameter_of(id, n as u32));
+                let h = i.type_object(of);
                 i.heap.with_mut::<ClrArray, _>(array, |x| x.storage.set(n, &Value::Obj(h)));
             }
         });
@@ -463,10 +499,12 @@ fn register_members(interp: &mut Interpreter) {
     interp.register_native("System.Reflection.ParameterInfo::get_IsOut()", |i, a| Ok(Some(Value::I32((parameter_flags(i, a)? & 2 != 0) as i32))));
     interp.register_native("System.Reflection.ParameterInfo::get_IsIn()", |i, a| Ok(Some(Value::I32((parameter_flags(i, a)? & 1 != 0) as i32))));
     interp.register_native("System.Reflection.ParameterInfo::get_Attributes()", |i, a| Ok(Some(Value::I32(parameter_flags(i, a)?))));
-    for (name, access) in [("get_IsPrivate()", 1u16), ("get_IsAssembly()", 3), ("get_IsFamily()", 4)] {
+    for (name, access) in [("get_IsPrivate()", 1u16), ("get_IsFamilyAndAssembly()", 2), ("get_IsAssembly()", 3), ("get_IsFamily()", 4), ("get_IsFamilyOrAssembly()", 5)] {
         let f: rustclr_core::interp::NativeFn = match access {
             1 => |i, a| field_access(i, a, 1),
+            2 => |i, a| field_access(i, a, 2),
             3 => |i, a| field_access(i, a, 3),
+            5 => |i, a| field_access(i, a, 5),
             _ => |i, a| field_access(i, a, 4),
         };
         interp.register_native(format!("System.Reflection.FieldInfo::{name}"), f);
@@ -475,7 +513,7 @@ fn register_members(interp: &mut Interpreter) {
         let id = FieldId(member(i, a)?);
         Ok(Some(Value::I32(i.loader.registry.field(id).flags as i32)))
     });
-    for full in ["MemberInfo", "MethodInfo", "FieldInfo", "PropertyInfo", "ParameterInfo", "ConstructorInfo", "Assembly", "Module"] {
+    for full in ["MemberInfo", "MethodInfo", "FieldInfo", "PropertyInfo", "EventInfo", "ParameterInfo", "ConstructorInfo", "Assembly", "Module"] {
         for name in ["GetCustomAttributesData()", "get_CustomAttributes()"] {
             interp.register_native(format!("System.Reflection.{full}::{name}"), |i, a| forward_static(i, "System.Reflection.CustomAttributeData", "None", a.to_vec(), false));
         }
@@ -530,7 +568,7 @@ fn field_access(i: &mut Interpreter, a: &[Value], access: u16) -> ExecResult<Opt
 }
 
 /// `ParameterAttributes`: [In], [Out], [Optional] and whether there is a default.
-fn parameter_flags(i: &mut Interpreter, a: &[Value]) -> ExecResult<i32> {
+pub(crate) fn parameter_flags(i: &mut Interpreter, a: &[Value]) -> ExecResult<i32> {
     let packed = member(i, a)?;
     let info = i.loader.registry.method(MethodId(packed >> 8));
     let (assembly, row) = (info.assembly, info.token.row());

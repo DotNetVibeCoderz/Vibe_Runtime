@@ -258,6 +258,19 @@ fn display_handle(interp: &mut Interpreter, h: Handle) -> String {
         if interp.loader.registry.base_chain(type_id).any(|t| t == interp.loader.core().exception) {
             return crate::runtime::exception_text(interp, h);
         }
+        // What a type written in Rust says of itself: a `ParameterInfo`, a
+        // `Match`.
+        let own = interp.loader.registry.base_chain(type_id).find_map(|t| {
+            let ty = interp.loader.registry.ty(t);
+            if ty.is_named("System", "Object") { None } else { interp.native(&format!("{}::ToString()", ty.full_name())) }
+        });
+        if let Some(to_string) = own {
+            if let Ok(Some(Value::Obj(text))) = to_string(interp, &[Value::Obj(h)]) {
+                if let Some(s) = interp.string_value(text) {
+                    return s;
+                }
+            }
+        }
         let exact = interp.exact_type_of(h).unwrap_or(type_id);
         return crate::reflection::type_text(interp, exact);
     }

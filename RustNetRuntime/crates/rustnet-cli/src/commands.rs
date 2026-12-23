@@ -923,6 +923,7 @@ Collections and LINQ");
     println!("  extension members (C# 14)    yes");
     println!("  pattern matching, switch     yes");
     println!("  records                      yes");
+    println!("  dynamic                      yes - ExpandoObject and DynamicObject too");
     println!("  generic collections, LINQ    yes - see above");
     println!("  static abstract members      yes - constrained. T call dispatches to T");
     println!("  generic math (INumber<T>)    on primitives and a program's own types:");

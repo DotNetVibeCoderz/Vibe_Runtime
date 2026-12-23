@@ -439,8 +439,8 @@ pub fn register(interp: &mut Interpreter) {
     // `Join` has an array overload and an `IEnumerable<T>` one. The latter's
     // typed key embeds metadata tokens, so both bind through the arity key and
     // the source is read with whatever reader fits it.
-    interp.register_native("System.String::Join(string,string[])", join_sequence);
-    interp.register_native("System.String::Join/2", join_sequence);
+    interp.register_native("System.String::Join(string,string[])", |i, a| join_sequence(i, a, "value"));
+    interp.register_native("System.String::Join/2", |i, a| join_sequence(i, a, "values"));
 
     interp.register_native("System.String::Format(string,object)", |i, a| {
         let fmt = arg_string_or_empty(i, a, 0)?;
@@ -630,9 +630,12 @@ fn split_string(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
 }
 
 /// `string.Join(separator, values)` over an array or any enumerable.
-fn join_sequence(interp: &mut Interpreter, args: &[Value]) -> ExecResult<Option<Value>> {
+fn join_sequence(interp: &mut Interpreter, args: &[Value], named: &str) -> ExecResult<Option<Value>> {
     let separator = arg_string_or_empty(interp, args, 0)?;
     let source = arg(interp, args, 1)?;
+    if matches!(source, Value::Null) {
+        return Err(ExecutionError::exception(rustclr_core::ClrExceptionKind::ArgumentNull, format!("Value cannot be null. (Parameter '{named}')")));
+    }
     let values = crate::collections::sequence_values(interp, &source)?;
     let element = source.as_handle().and_then(|h| crate::collections::element_type(interp, h));
     let parts: Vec<String> = values

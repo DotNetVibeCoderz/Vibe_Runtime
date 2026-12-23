@@ -1173,7 +1173,7 @@ fn register_reflection(interp: &mut Interpreter) {
     // MemberInfo.MemberType: Constructor 1, Event 2, Field 4, Method 8,
     // Property 16, TypeInfo 32, NestedType 128.
     for ty in ["System.Reflection.MemberInfo", "System.Reflection.MethodInfo", "System.Reflection.MethodBase",
-               "System.Reflection.ConstructorInfo", "System.Reflection.PropertyInfo", "System.Reflection.FieldInfo", "System.Type"] {
+               "System.Reflection.ConstructorInfo", "System.Reflection.PropertyInfo", "System.Reflection.FieldInfo", "System.Reflection.EventInfo", "System.Type"] {
         interp.register_native(k(format!("{ty}::get_MemberType()")), |i, a| {
             let this = arg_handle(i, a, 0)?;
             let name = i.heap.with::<ClrObject, _>(this, |o| i.loader.registry.ty(o.type_id).name.clone()).unwrap_or_default();

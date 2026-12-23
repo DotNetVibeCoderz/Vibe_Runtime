@@ -166,6 +166,14 @@ pub struct LoadedAssembly {
     /// What the author called the type parameters of a generic type or method,
     /// by its token.
     pub generic_param_names: HashMap<u32, Vec<String>>,
+    /// `GenericParamAttributes` of the ones that have any, by the same token
+    /// and the parameter's place.
+    pub generic_param_flags: HashMap<(u32, u32), u16>,
+    /// The types a type parameter is constrained to, by the same.
+    pub generic_param_constraints: HashMap<(u32, u32), Vec<Token>>,
+    /// The `params` of framework methods, which have no attribute to say it:
+    /// by method row and position.
+    pub param_arrays: alloc::collections::BTreeSet<(u32, u16)>,
     /// Loaded from bytes a program had (`Assembly.Load(byte[])`), so it is not
     /// what a file of the same name holds.
     pub from_memory: bool,
@@ -326,10 +334,18 @@ pub struct Loader {
     open_bases: HashMap<TypeId, OpenType>,
     /// `T[]` as reflection names it, one per element type. See `array_type_of`.
     array_types: HashMap<TypeId, TypeId>,
+    /// The same for `T[,]`, by element and rank.
+    grid_types: HashMap<(TypeId, u32), TypeId>,
     /// `int&`, which only reflection and dynamic methods name.
     by_ref_types: HashMap<TypeId, TypeId>,
     /// The `T` of an open definition, for `GetGenericArguments`.
     type_parameters: HashMap<(TypeId, u32), TypeId>,
+    /// The type parameters of generic methods, by the method's definition.
+    method_parameters: HashMap<(MethodId, u32), TypeId>,
+    /// What [`Loader::reflect_assignable`] has answered.
+    assignable: HashMap<(TypeId, TypeId), bool>,
+    /// What declares each of both.
+    parameter_owners: HashMap<TypeId, ParameterOwner>,
     /// Framework assemblies written in C#, offered but not yet loaded.
     ///
     /// See [`Loader::offer_framework_assembly`]. An offer is loaded the first
@@ -380,7 +396,10 @@ enum Growth {
     Construct { open: TypeId, args: Vec<TypeId> },
     ArrayOf(TypeId),
     ByRefTo(TypeId),
+    /// `T[,]`: the element and the rank.
+    GridOf(TypeId, u32),
     TypeParameter(TypeId, u32),
+    MethodParameter(MethodId, u32),
     Intern { type_id: TypeId, name: String, signature: MethodSig, qualified_name: String },
     Instantiate { method: MethodId, args: Vec<TypeId> },
     Dynamic(Arc<DynamicMethodSpec>),
@@ -400,13 +419,65 @@ enum Growth {
 #[derive(Clone)]
 pub struct FrameworkMember {
     pub name: String,
-    pub params: Vec<TypeId>,
+    pub params: Vec<FrameworkParameter>,
     pub returns: TypeId,
     pub instance: bool,
+    /// What its type parameters are called.
+    pub generic: Vec<String>,
     /// The native binding that answers a call.
     pub key: String,
     /// The property this is an accessor of.
     pub property: Option<String>,
+}
+
+/// A parameter of one.
+#[derive(Clone)]
+pub struct FrameworkParameter {
+    pub name: String,
+    pub ty: TypeId,
+    pub is_params: bool,
+    /// Its default value: an element type and the bytes, as metadata has them.
+    pub default: Option<(u8, Vec<u8>)>,
+}
+
+/// What .NET calls the type parameters of the framework's own types.
+fn framework_parameter_name(name: &str, count: u32, place: u32) -> String {
+    let names: &[&str] = match name.split('`').next().unwrap_or(name) {
+        "Func" if place + 1 == count => return "TResult".into(),
+        "Func" if count == 2 => &["T"],
+        "Dictionary" | "IDictionary" | "IReadOnlyDictionary" | "KeyValuePair" => &["TKey", "TValue"],
+        "IGrouping" | "ILookup" | "Lookup" | "Grouping" => &["TKey", "TElement"],
+        "IOrderedEnumerable" => &["TElement"],
+        "Task" | "ValueTask" | "TaskCompletionSource" | "TaskAwaiter" | "ValueTaskAwaiter" => &["TResult"],
+        "EventHandler" => &["TEventArgs"],
+        "Converter" => &["TInput", "TOutput"],
+        _ if count == 1 => &["T"],
+        _ => &[],
+    };
+    names.get(place as usize).map_or_else(|| format!("T{}", place + 1), |n| (*n).into())
+}
+
+/// `GenericParamAttributes` of the framework's own interfaces and delegates,
+/// which have no metadata here: 1 covariant, 2 contravariant, 0x20 `allows ref
+/// struct`.
+fn framework_parameter_flags(name: &str, count: u32, place: u32) -> u16 {
+    match name.split('`').next().unwrap_or(name) {
+        "Func" if place + 1 == count => 0x21,
+        "Func" | "Action" | "Predicate" | "Comparison" | "IComparer" | "IEqualityComparer" | "IComparable" => 0x22,
+        "Converter" => if place == 0 { 0x22 } else { 0x21 },
+        "IEnumerable" | "IEnumerator" => 0x21,
+        "IReadOnlyCollection" | "IReadOnlyList" | "IGrouping" | "IOrderedEnumerable" | "IAsyncEnumerable" | "IAsyncEnumerator" | "IObservable" => 1,
+        "IObserver" | "IProgress" => 2,
+        "IEquatable" => 0x20,
+        _ => 0,
+    }
+}
+
+/// What declares a type parameter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParameterOwner {
+    Type(TypeId),
+    Method(MethodId),
 }
 
 /// Registry growth, shared by every copy of one loader.
@@ -478,8 +549,12 @@ impl Loader {
             generic_constructions: HashMap::new(),
             open_bases: HashMap::new(),
             array_types: HashMap::new(),
+            grid_types: HashMap::new(),
             by_ref_types: HashMap::new(),
             type_parameters: HashMap::new(),
+            method_parameters: HashMap::new(),
+            parameter_owners: HashMap::new(),
+            assignable: HashMap::new(),
             framework_offers: Vec::new(),
             method_instantiations: HashMap::new(),
             interface_method_opens: HashMap::new(),
@@ -746,6 +821,9 @@ impl Loader {
             type_flags: RowMap::new(),
             param_flags: HashMap::new(),
             generic_param_names: HashMap::new(),
+            generic_param_flags: HashMap::new(),
+            generic_param_constraints: HashMap::new(),
+            param_arrays: Default::default(),
             extension_methods: HashMap::new(),
             flags_enums: HashMap::new(),
             from_memory: false,
@@ -1308,7 +1386,7 @@ impl Loader {
             );
         }
 
-        for name in ["MemberInfo", "MethodInfo", "ConstructorInfo", "FieldInfo", "PropertyInfo", "ParameterInfo"] {
+        for name in ["MemberInfo", "MethodInfo", "ConstructorInfo", "FieldInfo", "PropertyInfo", "EventInfo", "ParameterInfo"] {
             self.add_native_type_with_fields_of_kind(
                 REFLECT,
                 name,
@@ -1343,7 +1421,7 @@ impl Loader {
             if self.registry.ty(method_base).base == Some(object) {
                 self.registry.ty_mut(method_base).base = Some(member);
             }
-            for (n, base) in [("MethodInfo", method_base), ("ConstructorInfo", method_base), ("FieldInfo", member), ("PropertyInfo", member)] {
+            for (n, base) in [("MethodInfo", method_base), ("ConstructorInfo", method_base), ("FieldInfo", member), ("PropertyInfo", member), ("EventInfo", member)] {
                 if let Some(t) = find(&self.registry, n) {
                     if self.registry.ty(t).base == Some(object) {
                         self.registry.ty_mut(t).base = Some(base);
@@ -1382,6 +1460,7 @@ impl Loader {
         ] {
             self.add_native_type(REFLECT, name, TypeKind::Class, Some(attribute), synth());
         }
+        self.add_native_type("System", "ParamArrayAttribute", TypeKind::Class, Some(attribute), synth());
         self.add_native_type("System.Runtime.Versioning", "TargetFrameworkAttribute", TypeKind::Class, Some(attribute), synth());
         let _ = value_type;
     }
@@ -2062,6 +2141,9 @@ impl Loader {
             type_flags: RowMap::new(),
             param_flags: HashMap::new(),
             generic_param_names: HashMap::new(),
+            generic_param_flags: HashMap::new(),
+            generic_param_constraints: HashMap::new(),
+            param_arrays: Default::default(),
             extension_methods: HashMap::new(),
             flags_enums: HashMap::new(),
             from_memory: false,
@@ -2181,6 +2263,12 @@ impl Loader {
             }
         }
 
+        for row in 1..=md.row_count(TableId::GenericParamConstraint) {
+            let (parameter, to) = md.generic_param_constraint(row).map_err(ExecutionError::Metadata)?;
+            let gp = md.generic_param(parameter).map_err(ExecutionError::Metadata)?;
+            assembly.generic_param_constraints.entry((gp.owner.raw(), gp.number as u32)).or_default().push(to);
+        }
+
         // --- pass 3: generic parameter counts --------------------------------
         let mut generic_counts: HashMap<u32, u32> = HashMap::new();
         for row in 1..=md.row_count(TableId::GenericParam) {
@@ -2190,6 +2278,9 @@ impl Loader {
                 names.resize(gp.number as usize + 1, String::new());
             }
             names[gp.number as usize] = gp.name.to_string();
+            if gp.flags != 0 {
+                assembly.generic_param_flags.insert((gp.owner.raw(), gp.number as u32), gp.flags);
+            }
             if gp.owner.table() == Some(TableId::TypeDef) {
                 let e = generic_counts.entry(gp.owner.row()).or_insert(0);
                 *e = (*e).max(gp.number as u32 + 1);
@@ -2216,10 +2307,23 @@ impl Loader {
 
         // Parameters with attributes: their rows, until a method claims them.
         let mut marked_params: HashMap<u32, ()> = HashMap::new();
+        let mut params_arrays: HashMap<u32, ()> = HashMap::new();
         for row in 1..=md.row_count(TableId::CustomAttribute) {
             let ca = md.custom_attribute(row).map_err(ExecutionError::Metadata)?;
             if ca.parent.table() == Some(TableId::Param) {
                 marked_params.insert(ca.parent.row(), ());
+                // Metadata has no constant of these types: an attribute holds
+                // the default. Kept as its argument's bytes.
+                let special = match attribute_type_name(&md, ca.constructor).as_deref() {
+                    Some("System.Runtime.CompilerServices.DecimalConstantAttribute") => DECIMAL_CONSTANT,
+                    Some("System.Runtime.CompilerServices.DateTimeConstantAttribute") => DATETIME_CONSTANT,
+                    Some("System.ParamArrayAttribute") => {
+                        params_arrays.insert(ca.parent.row(), ());
+                        continue;
+                    }
+                    _ => continue,
+                };
+                param_constants.insert(ca.parent.row(), (special, ca.value.get(2..).unwrap_or(&[]).to_vec()));
             }
         }
 
@@ -2402,6 +2506,9 @@ impl Loader {
                         }
                         if let Some(default) = param_constants.remove(&param_row) {
                             assembly.param_defaults.insert((method_row, index as u16), default);
+                        }
+                        if params_arrays.contains_key(&param_row) {
+                            assembly.param_arrays.insert((method_row, index as u16));
                         }
                         if marked_params.contains_key(&param_row) {
                             assembly.param_rows.insert((method_row, index as u16), param_row);
@@ -2923,6 +3030,39 @@ impl Loader {
                 setters.get(&row).copied(),
             );
             assembly.property_by_row.insert(row, id);
+        }
+
+        // Events, in the same way.
+        let event_rows = md.row_count(TableId::Event);
+        if event_rows > 0 {
+            let mut owners: HashMap<u32, TypeId> = HashMap::new();
+            let map_rows = md.row_count(TableId::EventMap);
+            for row in 1..=map_rows {
+                let map = md.event_map(row).map_err(ExecutionError::Metadata)?;
+                let Some(owner) = assembly.type_by_row.get(&map.parent.row()).copied() else { continue };
+                let end = if row < map_rows { md.event_map(row + 1).map_err(ExecutionError::Metadata)?.event_list } else { event_rows + 1 };
+                owners.extend((map.event_list..end).map(|event| (event, owner)));
+            }
+            let mut accessors: HashMap<u32, [Option<MethodId>; 3]> = HashMap::new();
+            for row in 1..=md.row_count(TableId::MethodSemantics) {
+                let sem = md.method_semantics(row).map_err(ExecutionError::Metadata)?;
+                if sem.association.table() != Some(TableId::Event) {
+                    continue;
+                }
+                use rustclr_metadata::rows::method_semantics::{ADD_ON, FIRE, REMOVE_ON};
+                let methods = accessors.entry(sem.association.row()).or_default();
+                for (n, kind) in [ADD_ON, REMOVE_ON, FIRE].into_iter().enumerate() {
+                    if sem.semantics & kind != 0 {
+                        methods[n] = assembly.method_by_row.get(&sem.method.row()).copied();
+                    }
+                }
+            }
+            for row in 1..=event_rows {
+                let Some(owner) = owners.get(&row).copied() else { continue };
+                let event = md.event(row).map_err(ExecutionError::Metadata)?;
+                let [adder, remover, raiser] = accessors.get(&row).copied().unwrap_or_default();
+                self.registry.add_event(crate::types::EventInfo { name: event.name.to_string(), declaring_type: owner, row, flags: event.flags, adder, remover, raiser });
+            }
         }
 
         // --- pass 10c: `calli` call-site signatures ---------------------------
@@ -3557,7 +3697,7 @@ impl Loader {
             ("System.Guid", &["Empty"][..]),
             // `Type.EmptyTypes`, for `GetConstructor(Type.EmptyTypes)`: made by
             // a native class constructor in RustBCL, on first use.
-            ("System.Type", &["EmptyTypes"][..]),
+            ("System.Type", &["EmptyTypes", "Missing"][..]),
             ("System.Diagnostics.Stopwatch", &["Frequency", "IsHighResolution"][..]),
             ("System.IntPtr", &["Zero"][..]),
             ("System.UIntPtr", &["Zero"][..]),
@@ -3764,7 +3904,9 @@ impl Loader {
             Growth::Construct { open, args } => self.construct_generic_now(*open, args),
             Growth::ArrayOf(element) => self.array_type_now(*element),
             Growth::ByRefTo(element) => self.by_ref_type_now(*element),
+            Growth::GridOf(element, rank) => self.grid_type_now(*element, *rank),
             Growth::TypeParameter(open, n) => self.type_parameter_now(*open, *n),
+            Growth::MethodParameter(method, n) => self.method_parameter_now(*method, *n),
             Growth::Intern { type_id, name, signature, qualified_name } => {
                 let id = self.intern_internal_call_now(*type_id, name, signature.clone(), qualified_name.clone());
                 TypeId(id.index() as u32)
@@ -3977,10 +4119,161 @@ impl Loader {
         let ty = self.registry.ty(open);
         let (count, namespace) = (ty.generic_param_count, ty.namespace.clone());
         let named = self.assembly(ty.assembly).generic_param_names.get(&ty.token.raw()).and_then(|names| names.get(n as usize)).cloned();
-        let name = named.unwrap_or_else(|| if count == 1 { "T".into() } else { format!("T{}", n + 1) });
+        let name = named.unwrap_or_else(|| framework_parameter_name(&ty.name, count, n));
         let id = self.name_only_type(name, namespace, TypeKind::Class, Token::new(TableId::GenericParam, n + 1));
         self.type_parameters.insert((open, n), id);
+        self.parameter_owners.insert(id, ParameterOwner::Type(open));
         id
+    }
+
+    /// The `n`th type parameter of a generic method's definition.
+    pub fn method_parameter_of(&mut self, method: MethodId, n: u32) -> TypeId {
+        match self.method_parameters.get(&(method, n)) {
+            Some(existing) => *existing,
+            None => self.grow(Growth::MethodParameter(method, n)),
+        }
+    }
+
+    fn method_parameter_now(&mut self, method: MethodId, n: u32) -> TypeId {
+        if let Some(existing) = self.method_parameters.get(&(method, n)) {
+            return *existing;
+        }
+        if method == MethodId::INVALID {
+            // Stands for the parameter of a method about to be described.
+            let id = self.name_only_type(format!("T{}", n + 1), String::new(), TypeKind::Class, Token::new(TableId::GenericParam, n + 1));
+            self.method_parameters.insert((method, n), id);
+            self.parameter_owners.insert(id, ParameterOwner::Method(method));
+            return id;
+        }
+        let info = self.registry.method(method);
+        let (count, namespace) = (info.signature.generic_param_count, self.registry.ty(info.declaring_type).namespace.clone());
+        let named = self.assembly(info.assembly).generic_param_names.get(&info.token.raw()).and_then(|names| names.get(n as usize)).cloned();
+        let name = named.unwrap_or_else(|| if count == 1 { "T".into() } else { format!("T{}", n + 1) });
+        let id = self.name_only_type(name, namespace, TypeKind::Class, Token::new(TableId::GenericParam, n + 1));
+        self.method_parameters.insert((method, n), id);
+        self.parameter_owners.insert(id, ParameterOwner::Method(method));
+        id
+    }
+
+    /// What declares a type parameter; none for any other type.
+    pub fn parameter_owner(&self, ty: TypeId) -> Option<ParameterOwner> {
+        self.parameter_owners.get(&ty).copied()
+    }
+
+    /// Where a type parameter is written: its declarer's assembly and token, and
+    /// its place there.
+    fn parameter_place(&self, ty: TypeId) -> Option<(AssemblyId, u32, u32)> {
+        let place = self.registry.ty(ty).token.row().checked_sub(1)?;
+        let (assembly, token) = match self.parameter_owner(ty)? {
+            ParameterOwner::Method(MethodId::INVALID) => return None,
+            ParameterOwner::Type(t) => (self.registry.ty(t).assembly, self.registry.ty(t).token),
+            ParameterOwner::Method(m) => (self.registry.method(m).assembly, self.registry.method(m).token),
+        };
+        Some((assembly, token.raw(), place))
+    }
+
+    /// `GenericParamAttributes`: variance, `class`, `struct`, `new()`.
+    pub fn parameter_flags(&self, ty: TypeId) -> u16 {
+        let Some((assembly, token, place)) = self.parameter_place(ty) else { return 0 };
+        if let (true, Some(ParameterOwner::Type(owner))) = (assembly == self.bcl, self.parameter_owner(ty)) {
+            return framework_parameter_flags(&self.registry.ty(owner).name, self.registry.ty(owner).generic_param_count, place);
+        }
+        self.assembly(assembly).generic_param_flags.get(&(token, place)).copied().unwrap_or(0)
+    }
+
+    /// `target.IsAssignableFrom(source)`, as the two types say it themselves:
+    /// a `List<int>` is no `IList<long>`, and a `string[]` is an
+    /// `IEnumerable<object>`. A cast asks an object instead, which may not know
+    /// all its type arguments.
+    pub fn reflect_assignable(&mut self, target: TypeId, source: TypeId) -> bool {
+        if source == target {
+            return true;
+        }
+        if let Some(known) = self.assignable.get(&(target, source)) {
+            return *known;
+        }
+        let answer = self.assignable_now(target, source);
+        self.assignable.insert((target, source), answer);
+        answer
+    }
+
+    fn assignable_now(&mut self, target: TypeId, source: TypeId) -> bool {
+        let (t, s) = (self.registry.ty(target), self.registry.ty(source));
+        if target == self.core.object {
+            return s.kind != TypeKind::Pointer && source != self.core.void;
+        }
+        if t.is_named("System", "Nullable`1") && t.generic_args.len() == 1 {
+            return t.generic_args[0] == source;
+        }
+        if let (TypeKind::SzArray, Some(wanted)) = (t.kind, t.element_type) {
+            return match (s.kind, s.element_type) {
+                (TypeKind::SzArray, Some(element)) if self.is_reference(wanted) && self.is_reference(element) => self.reflect_assignable(wanted, element),
+                (TypeKind::SzArray, Some(element)) => self.is_element_compatible(element, wanted) && self.is_reference(wanted) == self.is_reference(element),
+                _ => false,
+            };
+        }
+        // `typeof(List<>)` is no list of anything.
+        if t.generic_param_count > 0 && t.generic_args.is_empty() {
+            return false;
+        }
+        // A type parameter is what it is constrained to.
+        if self.parameter_owner(source).is_some() && self.parameter_constraints(source).into_iter().any(|c| self.reflect_assignable(target, c)) {
+            return true;
+        }
+        let t = self.registry.ty(target);
+        let constructed = t.generic_definition.filter(|_| !t.generic_args.is_empty());
+        if let (Some(definition), TypeKind::Interface | TypeKind::Delegate) = (constructed, t.kind) {
+            let mut all = self.reflect_interfaces(source);
+            all.push(source);
+            all.retain(|c| self.registry.ty(*c).generic_definition == Some(definition) && !self.registry.ty(*c).generic_args.is_empty());
+            // An object of a framework class may not know its own arguments.
+            if !all.is_empty() {
+                // To the lists, an array of a class is one of its bases too.
+                let lists = matches!(self.registry.ty(definition).name.as_str(), "IList`1" | "ICollection`1") && self.registry.ty(source).kind == TypeKind::SzArray;
+                return all.into_iter().any(|c| {
+                    self.varies(definition, target, c) || lists && {
+                        let (want, give) = (self.registry.ty(target).generic_args[0], self.registry.ty(c).generic_args[0]);
+                        self.is_reference(want) && self.is_reference(give) && self.reflect_assignable(want, give)
+                    }
+                });
+            }
+        }
+        let registry = &self.registry;
+        registry.is_assignable_to(source, target) || registry.base_chain(source).any(|b| b == target || registry.ty(b).interfaces.contains(&target))
+    }
+
+    fn is_reference(&self, ty: TypeId) -> bool {
+        !self.registry.ty(ty).kind.is_value_like()
+    }
+
+    /// Whether one construction of a definition converts to another: the same
+    /// arguments, or ones its variance allows.
+    fn varies(&mut self, definition: TypeId, target: TypeId, source: TypeId) -> bool {
+        let wanted = self.registry.ty(target).generic_args.clone();
+        let given = self.registry.ty(source).generic_args.clone();
+        wanted.len() == given.len()
+            && wanted.into_iter().zip(given).enumerate().all(|(n, (want, give))| {
+                if self.registry.same_type(want, give) {
+                    return true;
+                }
+                if !self.is_reference(want) || !self.is_reference(give) {
+                    return false;
+                }
+                let parameter = self.type_parameter_of(definition, n as u32);
+                match self.parameter_flags(parameter) & 3 {
+                    1 => self.reflect_assignable(want, give),
+                    2 => self.reflect_assignable(give, want),
+                    _ => false,
+                }
+            })
+    }
+
+    /// The types a type parameter must derive from or implement.
+    pub fn parameter_constraints(&mut self, ty: TypeId) -> Vec<TypeId> {
+        let Some((assembly, token, place)) = self.parameter_place(ty) else { return Vec::new() };
+        let assembly = &self.assemblies[assembly.index()];
+        let tokens = assembly.generic_param_constraints.get(&(token, place)).cloned().unwrap_or_default();
+        tokens.into_iter().filter_map(|t| self.resolve_type_token(assembly, t)).collect()
     }
 
     /// A type with no members, that nothing finds by its name.
@@ -4066,6 +4359,34 @@ impl Loader {
         }
     }
 
+    /// `T[,]`, for reflection: an array of more dimensions than one is only a
+    /// `System.Array` to everything that runs.
+    pub fn grid_type_of(&mut self, element: TypeId, rank: u32) -> TypeId {
+        match self.grid_types.get(&(element, rank)) {
+            Some(existing) => *existing,
+            None => self.grow(Growth::GridOf(element, rank)),
+        }
+    }
+
+    fn grid_type_now(&mut self, element: TypeId, rank: u32) -> TypeId {
+        if let Some(existing) = self.grid_types.get(&(element, rank)) {
+            return *existing;
+        }
+        let array = self.core.array;
+        let e = self.registry.ty(element);
+        let (name, namespace) = (format!("{}[{}]", e.name, ",".repeat(rank.saturating_sub(1) as usize)), e.namespace.clone());
+        let mut ty = self.registry.ty(array).clone();
+        ty.name = name;
+        ty.namespace = namespace;
+        ty.kind = TypeKind::Array;
+        ty.element_type = Some(element);
+        ty.base = Some(array);
+        ty.static_fields = Vec::new();
+        let id = self.registry.add_constructed_type(ty);
+        self.grid_types.insert((element, rank), id);
+        id
+    }
+
     fn array_type_now(&mut self, element: TypeId) -> TypeId {
         if let Some(existing) = self.array_types.get(&element) {
             return *existing;
@@ -4129,6 +4450,11 @@ impl Loader {
                 let element = self.reflect_type_sig_with(assembly, &inner, class_args, method_args)?;
                 Some(self.by_ref_type_of(element))
             }
+            TypeSig::Array { element, rank, .. } => {
+                let (element, rank) = ((**element).clone(), *rank);
+                let element = self.reflect_type_sig_with(assembly, &element, class_args, method_args)?;
+                Some(self.grid_type_of(element, rank))
+            }
             other => {
                 let other = other.clone();
                 self.resolve_type_sig(self.assembly(assembly), &other)
@@ -4167,7 +4493,8 @@ impl Loader {
             "System.Collections.Generic.ISet`1", "System.Collections.Generic.IReadOnlySet`1",
             "System.Collections.Generic.IList`1", "System.Collections.Generic.ICollection`1",
             "System.Collections.Generic.IReadOnlyList`1", "System.Collections.Generic.IReadOnlyCollection`1",
-            "System.Collections.Generic.IEnumerable`1",
+            "System.Collections.Generic.IEnumerable`1", "System.Collections.Generic.IEnumerator`1",
+            "System.Collections.IEnumerator", "System.IDisposable",
             "System.Linq.IGrouping`2", "System.Linq.ILookup`2", "System.Linq.IOrderedEnumerable`1",
             "System.Collections.IDictionary", "System.Collections.IList", "System.Collections.ICollection", "System.Collections.IEnumerable",
         ];
@@ -4176,7 +4503,13 @@ impl Loader {
             if !self.registry.builtin_implements(ty, interface) {
                 continue;
             }
-            let mut own = if name.starts_with("System.I") { alloc::vec![ty] } else { args.clone() };
+            let mut own = if name.starts_with("System.I") {
+                alloc::vec![ty]
+            } else if ty == self.core.string {
+                alloc::vec![self.primitive_type(Primitive::Char)]
+            } else {
+                args.clone()
+            };
             // The elements of a group are of its second argument, and those of
             // a lookup are groups.
             if let ([_, element], true) = (&args[..], name.ends_with("IEnumerable`1")) {
@@ -5384,6 +5717,11 @@ fn substitute_method_generics(sig: &TypeSig, arguments: &[TypeSig]) -> TypeSig {
     }
 }
 
+/// The element types [`LoadedAssembly::param_defaults`] has for the defaults
+/// an attribute holds: a `decimal`'s and a `DateTime`'s.
+pub const DECIMAL_CONSTANT: u8 = 0xF0;
+pub const DATETIME_CONSTANT: u8 = 0xF1;
+
 /// Decodes a `Constant` table blob into a runtime value.
 pub fn decode_constant(element_type: u8, bytes: &[u8]) -> Option<Value> {
     use rustclr_metadata::signature::element_type as et;
@@ -5958,7 +6296,7 @@ impl Loader {
                     Token::new(TableId::TypeRef, t.0 + 1)
                 })
             };
-            let params: Vec<TypeSig> = member.params.iter().map(|t| sig(self, *t)).collect();
+            let params: Vec<TypeSig> = member.params.iter().map(|p| sig(self, p.ty)).collect();
             let return_type = sig(self, member.returns);
             let framework = Arc::make_mut(&mut self.assemblies[tokens.index()]);
             for t in named {
@@ -5967,21 +6305,36 @@ impl Loader {
             const PUBLIC: u16 = 0x6;
             const HIDE_BY_SIG: u16 = 0x80;
             const SPECIAL_NAME: u16 = 0x800;
+            let token = Token::new(TableId::MemberRef, self.registry.method_count() as u32 + 1);
+            for (n, p) in member.params.iter().enumerate() {
+                let at = (token.row(), n as u16);
+                if p.is_params {
+                    framework.param_arrays.insert(at);
+                }
+                if let Some(default) = &p.default {
+                    const OPTIONAL: u16 = 0x10;
+                    framework.param_flags.insert(at, OPTIONAL);
+                    framework.param_defaults.insert(at, default.clone());
+                }
+            }
+            if !member.generic.is_empty() {
+                framework.generic_param_names.insert(token.raw(), member.generic.clone());
+            }
             let special = member.property.is_some() || member.name.starts_with("op_") || member.name == ".ctor";
             let id = self.registry.add_method(MethodInfo {
                 id: MethodId::INVALID,
                 name: member.name.clone(),
                 declaring_type: type_id,
-                token: Token::new(TableId::MemberRef, self.registry.method_count() as u32 + 1),
+                token,
                 assembly: tokens,
-                param_names: Vec::new(),
+                param_names: member.params.iter().map(|p| p.name.clone()).collect(),
                 generic_args: Vec::new(),
                 qualified_name: member.key.clone(),
                 signature: MethodSig {
-                    calling_convention: if member.instance { 0x20 } else { 0 },
+                    calling_convention: if member.instance { 0x20 } else { 0 } | if member.generic.is_empty() { 0 } else { 0x10 },
                     has_this: member.instance,
                     explicit_this: false,
-                    generic_param_count: 0,
+                    generic_param_count: member.generic.len() as u32,
                     return_type,
                     params,
                     sentinel_at: None,
@@ -6005,6 +6358,12 @@ impl Loader {
         self.framework_members.insert(type_id, listed);
     }
 
+    /// Whether a generic method's own parameter stands in a type.
+    fn has_method_parameter(&self, t: TypeId) -> bool {
+        let ty = self.registry.ty(t);
+        matches!(self.parameter_owner(t), Some(ParameterOwner::Method(_))) || ty.element_type.into_iter().chain(ty.generic_args.iter().copied()).any(|a| self.has_method_parameter(a))
+    }
+
     /// The signature type that names `t`; `named` gives a class or value type
     /// a token.
     pub fn sig_for_type(&self, t: TypeId, named: &mut dyn FnMut(TypeId) -> Token) -> TypeSig {
@@ -6019,6 +6378,9 @@ impl Loader {
             return TypeSig::String;
         }
         let ty = self.registry.ty(t);
+        if let Some(ParameterOwner::Method(_)) = self.parameter_owner(t) {
+            return TypeSig::MVar(ty.token.row() - 1);
+        }
         if let Some(p) = ty.primitive {
             return match p {
                 Primitive::Boolean => TypeSig::Boolean,
@@ -6050,6 +6412,11 @@ impl Loader {
             if let Some(element) = ty.element_type {
                 return TypeSig::ByRef(alloc::boxed::Box::new(self.sig_for_type(element, named)));
             }
+        }
+        if let Some(open) = ty.generic_definition.filter(|_| self.has_method_parameter(t)) {
+            let definition = named(open);
+            let args = ty.generic_args.iter().map(|a| self.sig_for_type(*a, named)).collect();
+            return TypeSig::GenericInst { definition, is_value_type: ty.is_value_type(), args };
         }
         let token = named(t);
         if ty.is_value_type() { TypeSig::ValueType(token) } else { TypeSig::Class(token) }
@@ -6093,6 +6460,9 @@ fn emit_assembly(id: AssemblyId) -> LoadedAssembly {
         type_flags: RowMap::new(),
         param_flags: HashMap::new(),
         generic_param_names: HashMap::new(),
+        generic_param_flags: HashMap::new(),
+        generic_param_constraints: HashMap::new(),
+        param_arrays: Default::default(),
         extension_methods: HashMap::new(),
         flags_enums: HashMap::new(),
         from_memory: false,

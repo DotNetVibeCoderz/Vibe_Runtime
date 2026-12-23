@@ -77,6 +77,7 @@ mengukur tumpang tindih waktu nyata akan gagal.
 | Pattern Matching, switch expression | ✅ | Pattern tipe, relasional, logis, dan property |
 | Records | ✅ | Butuh `EqualityComparer<T>.Default`, yang kini sudah ada |
 | Source Generators | ✅ | Saat kompilasi; runtime hanya melihat IL biasa |
+| `dynamic` | ✅ | Binder C# berjalan di dalam program: overload, operator, konversi, `ExpandoObject`, `DynamicObject`. 3–5 µs per operasi |
 
 ---
 
