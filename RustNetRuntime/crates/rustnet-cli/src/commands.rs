@@ -83,6 +83,7 @@ pub fn run(
     max_instructions: Option<u64>,
     jit: bool,
     jit_threshold: Option<u32>,
+    loop_threshold: Option<u32>,
     jit_arch: Option<String>,
     inline: bool,
     intrinsics: bool,
@@ -117,6 +118,9 @@ pub fn run(
         // prints. `--no-jit` exists to make that checkable.
         // The same goes for inlining, one level down, and `--no-inline`.
         interp.native_tier = Some(tier(jit_arch.as_deref(), jit_threshold, inline)?);
+        if let Some(turns) = loop_threshold {
+            interp.loop_threshold = turns;
+        }
     }
 
     let id = interp.loader.load_from_file(assembly)?;
@@ -412,8 +416,12 @@ fn tier(arch: Option<&str>, threshold: Option<u32>, inline: bool) -> Result<Box<
         Some("riscv64") => {
             Ok(configured(rustclr_jit::tier::NativeCodeTier::<rustclr_jit::riscv64::RiscV64>::new(), threshold, inline))
         }
+        #[cfg(feature = "emulate")]
+        Some("riscv64-soft") => {
+            Ok(configured(rustclr_jit::tier::NativeCodeTier::<rustclr_jit::riscv64::RiscV64Soft>::new(), threshold, inline))
+        }
         Some(other) => Err(format!(
-            "no emulated `{other}`: `arm64` and `riscv64` exist in a build with `--features emulate`"
+            "no emulated `{other}`: `arm64`, `riscv64` and `riscv64-soft` exist in a build with `--features emulate`"
         )
         .into()),
     }
@@ -429,6 +437,10 @@ pub fn jit(assembly: &str, arch: Option<&str>, code: Option<&str>) -> Result<i32
         "x64" => jit_with(assembly, "x86-64", rustclr_jit::X64Backend::new(), code),
         "arm64" => jit_with(assembly, "AArch64", rustclr_jit::Arm64Backend::new(), code),
         "riscv64" => jit_with(assembly, "RISC-V (RV64)", rustclr_jit::RiscVBackend::new(), code),
+        "riscv64-soft" => {
+            let soft = rustclr_jit::Jit::<rustclr_jit::riscv64::RiscV64Soft>::new();
+            jit_with(assembly, "RISC-V (RV64) without floating point", soft, code)
+        }
         other => Err(format!("no backend for `{other}`: there is `x64`, `arm64` and `riscv64`").into()),
     }
 }
@@ -608,7 +620,7 @@ pub fn build(project: &str, configuration: &str, then_run: bool) -> Result<i32> 
         .ok_or("build succeeded but no output assembly was found under bin/")?;
 
     println!("Running {} on RustCLR…\n", assembly.display());
-    run(&assembly.to_string_lossy(), Vec::new(), false, false, None, true, None, None, true, true, false, None, None, rustclr_core::SchedulerKind::default())
+    run(&assembly.to_string_lossy(), Vec::new(), false, false, None, true, None, None, None, true, true, false, None, None, rustclr_core::SchedulerKind::default())
 }
 
 /// Finds the first `.dll` under a build output directory.

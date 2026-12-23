@@ -67,6 +67,9 @@ pub struct Context<'a> {
     /// Whether the method may be among the refused itself, though nobody knows
     /// it yet.
     pub alone: bool,
+    /// Whether a call of the method itself can go to the code this is for. It
+    /// cannot go into the middle of a loop.
+    pub whole: bool,
 }
 
 /// The number compiled code knows a class by.
@@ -326,7 +329,8 @@ impl Planner<'_, '_> {
             MethodKind::Il(_) => {}
             _ => return Err(format!("a call to `{named}`, which is not IL")),
         }
-        if self.shared.refused.contains(&method) || method == self.method && self.context.alone {
+        let itself = method == self.method && self.context.whole;
+        if self.shared.refused.contains(&method) || itself && self.context.alone {
             return Err(format!("a call to `{named}`, which only the interpreter enters"));
         }
         // Each construction of a generic type runs its static constructor for
@@ -339,12 +343,12 @@ impl Planner<'_, '_> {
         // enough, and by then its type is ready.
         if by_ref || (self.context.bound)(self.at) {
             self.ready(info.declaring_type)?;
-            if method != self.method {
+            if !itself {
                 self.out.must.insert(method);
             }
         }
         self.out.widest = self.out.widest.max(Some(args));
-        if method == self.method && !assumed {
+        if itself && !assumed {
             self.out.recurses = true;
             return Ok(Callee::Itself);
         }

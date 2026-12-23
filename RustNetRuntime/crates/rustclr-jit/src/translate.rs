@@ -407,6 +407,11 @@ pub struct Plan<'a> {
     pub hosted: bool,
     /// Whether the tier makes the frame, because some argument has no word.
     pub entry_only: bool,
+    /// For a method that is entered in the middle: where, and how many of its
+    /// locals follow the arguments. Those in `live` with the values they have
+    /// there; nothing looks at the others again.
+    pub entry: Option<(u32, usize)>,
+    pub live: &'a BTreeSet<usize>,
     /// Where an instruction is in the method as it was written.
     pub origin: &'a dyn Fn(u32) -> u32,
     /// If methods were spliced into it, which place each instruction has.
@@ -437,7 +442,7 @@ pub fn translate<B: Backend>(plan: &Plan<'_>, long: bool) -> Result<Emitted, Com
         at += 8 * core::mem::replace(area, at);
     }
     let mut w = Walk {
-        n: plan.variables.args.len(),
+        n: plan.variables.args.len() + plan.entry.map_or(0, |(_, locals)| locals),
         areas,
         b: B::new(frame, long),
         locals,
@@ -453,6 +458,9 @@ pub fn translate<B: Backend>(plan: &Plan<'_>, long: bool) -> Result<Emitted, Com
     };
     w.b.code().bind(Label::Start);
     w.enter();
+    if let Some((at, _)) = plan.entry {
+        w.b.jump(Label::Il(at));
+    }
     for (i, ins) in plan.instructions.iter().enumerate() {
         w.b.code().bind(Label::Il(ins.offset));
         // Nothing reaches it, so the verifier has no depth for it and there is
@@ -590,7 +598,7 @@ fn pins(plan: &Plan<'_>, most: usize) -> Vec<(bool, usize)> {
     }
     let mut weight: BTreeMap<(bool, usize), u64> = BTreeMap::new();
     let mut exposed: BTreeSet<(bool, usize)> = BTreeSet::new();
-    for ins in plan.instructions {
+    for ins in plan.instructions.iter().filter(|i| plan.analysis.depth_at.contains_key(&i.offset)) {
         let slot = match (arg_index(ins), local_index(ins)) {
             (Some(n), _) => (true, n),
             (_, Some(n)) => (false, n),
@@ -686,7 +694,8 @@ fn lay_out<B: Backend>(plan: &Plan<'_>) -> Result<(Frame, Vec<Slot>, Vec<Slot>),
 struct Walk<'a, B: Backend> {
     b: B,
     plan: &'a Plan<'a>,
-    /// Arguments this method takes; the context words follow them.
+    /// Arguments this method takes, and locals it is given; the context words
+    /// follow them.
     n: usize,
     locals: Vec<Slot>,
     args: Vec<Slot>,
@@ -841,9 +850,28 @@ impl<B: Backend> Walk<'_, B> {
                 _ => {}
             }
         }
-        // Every local starts at zero.
+        // Every local starts at zero, or where the interpreter had got to.
+        let given = self.args.len()..self.n;
         let mut zeroed = false;
-        for slot in self.locals.clone() {
+        for (n, slot) in self.locals.clone().into_iter().enumerate() {
+            if let Some(n) = given.clone().nth(n).filter(|_| self.plan.live.contains(&n)) {
+                let from = 8 * n as i32;
+                match slot {
+                    Slot::Pinned(r) => self.b.load(r, Base::Args, from, Elem::I8),
+                    Slot::Area(at, words) => {
+                        self.b.load(Self::T1, Base::Args, from, Elem::I8);
+                        self.copy(Base::Frame, at, Base::Reg(Self::T1), 0, words);
+                        zeroed = false;
+                    }
+                    Slot::Word(_, at, _) => {
+                        self.b.load(Self::T1, Base::Args, from, Elem::I8);
+                        self.b.store(Base::Frame, at, Self::T1, Elem::I8);
+                    }
+                    Slot::Hosted(..) => {}
+                    Slot::Shared(_) => unreachable!("a local is this frame's own"),
+                }
+                continue;
+            }
             let words = match slot {
                 Slot::Pinned(r) => {
                     self.b.imm(r, 0);

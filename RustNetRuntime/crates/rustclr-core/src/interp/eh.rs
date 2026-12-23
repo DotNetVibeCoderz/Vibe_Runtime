@@ -245,6 +245,7 @@ impl Interpreter {
             unwinds: Vec::new(),
             handling: Vec::new(),
             passed_through: false,
+            turns_left: 0,
             constrained: None,
             // A filter runs in the frame it is filtering for, so it answers
             // `!N` from the same construction that frame does.

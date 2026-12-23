@@ -19,6 +19,7 @@ pub enum Command {
         jit: bool,
         /// Calls before a method is compiled; `None` uses the backend default.
         jit_threshold: Option<u32>,
+        loop_threshold: Option<u32>,
         /// Another machine's code generator, emulated.
         jit_arch: Option<String>,
         /// Splice small static callees into their callers. On by default.
@@ -110,6 +111,7 @@ pub fn parse(argv: &[String]) -> Result<Command, ParseError> {
             let mut max_instructions = None;
             let mut jit = true;
             let mut jit_threshold = None;
+            let mut loop_threshold = None;
             let mut jit_arch = None;
             let mut inline = true;
             let mut intrinsics = true;
@@ -160,6 +162,15 @@ pub fn parse(argv: &[String]) -> Result<Command, ParseError> {
                         })?;
                         capture_display = Some(v.to_string());
                     }
+                    "--loop-threshold" => {
+                        let v = rest.next().ok_or_else(|| {
+                            ParseError("--loop-threshold needs a value".into())
+                        })?;
+                        loop_threshold = Some(
+                            v.parse()
+                                .map_err(|_| ParseError(format!("`{v}` is not a number")))?,
+                        );
+                    }
                     "--jit-threshold" => {
                         let v = rest.next().ok_or_else(|| {
                             ParseError("--jit-threshold needs a value".into())
@@ -201,6 +212,7 @@ pub fn parse(argv: &[String]) -> Result<Command, ParseError> {
                 max_instructions,
                 jit,
                 jit_threshold,
+                loop_threshold,
                 jit_arch,
                 inline,
                 intrinsics,
@@ -432,11 +444,14 @@ USAGE
 COMMANDS
     run <assembly> [--stats] [--trace] [--max-instructions N]
                    [--no-jit] [--no-inline] [--no-intrinsics] [--bcl full|minimal]
-                   [--jit-threshold N] [--jit-arch arm64|riscv64]
+                   [--jit-threshold N] [--loop-threshold N]
+                   [--jit-arch arm64|riscv64|riscv64-soft]
                    [--board NAME] [-- args...]
         Execute an assembly's entry point on RustCLR. Hot methods the code
         generator can take are compiled to machine code; --no-jit interprets
         everything and --no-inline compiles without splicing small callees.
+        --loop-threshold is how many turns of its loops an interpreted method
+        takes before compiled code takes it over, 0 for never.
         --jit-arch runs another machine's code generator under emulation,
         which is slow and needs a build with `--features emulate`.
         --no-intrinsics runs the IL of every method a Rust native could
@@ -455,7 +470,7 @@ COMMANDS
     verify <assembly>
         Load the assembly and report every member that will not resolve.
 
-    jit <assembly> [--arch x64|arm64|riscv64] [--code FILE]
+    jit <assembly> [--arch x64|arm64|riscv64|riscv64-soft] [--code FILE]
         Report which methods the native code generator compiles, which
         instructions of theirs the interpreter runs for them, and why it
         declines the rest. A declined method is interpreted, not a failure.

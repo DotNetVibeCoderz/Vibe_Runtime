@@ -161,6 +161,8 @@ pub struct Frame {
     pub(crate) async_task: Handle,
     /// Lent to a compiled activation, which is a call of its own.
     hosted: bool,
+    /// Loop turns until the native tier is asked about the loop this is in.
+    turns_left: u32,
 }
 
 impl Frame {
@@ -314,6 +316,17 @@ pub trait NativeTier: Send {
     /// backend takes, and this keeps them at interpreter speed.
     fn skips(&self, _method: MethodId) -> bool {
         false
+    }
+
+    /// Offers the top frame, which is at the top of a loop it has gone round
+    /// often: the backend may take it over from there (on-stack replacement).
+    ///
+    /// `None` leaves the frame as it was, to be interpreted on; the offer is
+    /// made again after as many turns. Otherwise the outcome is that of the
+    /// whole method, as from [`Self::try_execute`]. The frame is still there,
+    /// and the interpreter returns from it.
+    fn enter_loop(&self, _interp: &mut Interpreter) -> Option<ExecResult<Option<Value>>> {
+        None
     }
 
     /// Methods compiled and bytes emitted, for `--stats`.
@@ -480,6 +493,11 @@ pub struct Interpreter {
     ///
     /// Not to be replaced while a program runs: calls into it may be under way.
     pub native_tier: Option<Box<dyn NativeTier>>,
+    /// How many turns of its loops an interpreted call takes before the native
+    /// tier is asked to take it over, and again after that; zero for never.
+    pub loop_threshold: u32,
+    /// Set, with [`Self::attention`], while a loop waits for that.
+    loop_waits: bool,
     /// What the call site about to enter a method named as its construction.
     site_construction: Option<TypeId>,
     /// Calls into compiled code this thread is inside, outermost first.
@@ -757,6 +775,8 @@ impl Interpreter {
             struct_cells: Vec::new(),
             site_construction: None,
             native_tier: None,
+            loop_threshold: 1024,
+            loop_waits: false,
             native_activations: Vec::new(),
             native_stack: None,
             async_runtime: None,
@@ -1431,6 +1451,7 @@ impl Interpreter {
         // interpreted: arithmetic that compiled on the main thread ran ~30×
         // slower inside `Parallel.For`.
         worker.native_tier = self.native_tier.as_ref().and_then(|tier| tier.fork());
+        worker.loop_threshold = self.loop_threshold;
         // A thread gets 2 MiB of stack from every host here, and the
         // interpreter needs some of it.
         worker.native_stack = Some(1 << 20);
@@ -2298,6 +2319,7 @@ impl Interpreter {
             is_filter: false,
             async_task: Handle::NULL,
             hosted: false,
+            turns_left: self.loop_threshold,
         });
         self.stats.max_frame_depth = self.stats.max_frame_depth.max(self.frames.len());
         // Zero generic struct locals as the construction this call names, so
@@ -2369,6 +2391,20 @@ impl Interpreter {
     /// How many frames there are.
     pub fn frame_count(&self) -> usize {
         self.frames.len()
+    }
+
+    /// Lends the top frame, which was interpreted until now, to a compiled
+    /// activation that goes on with it. Answers where it is.
+    pub fn host_adopt(&mut self) -> usize {
+        let at = self.frames.len() - 1;
+        self.frames[at].hosted = true;
+        at
+    }
+
+    /// The method of the top frame, and the offset of its next instruction.
+    pub fn at_loop(&self) -> Option<(MethodId, u32)> {
+        let frame = self.frames.last()?;
+        Some((frame.method, frame.code.instructions.get(frame.pc)?.offset))
     }
 
     /// The frame [`Self::host_enter`] made.
@@ -3161,6 +3197,11 @@ impl Interpreter {
         // is attached.
         let mut fuse = self.fused_enabled;
         if self.attention {
+            if self.loop_waits {
+                if let Some(outcome) = self.replace_frame() {
+                    return outcome;
+                }
+            }
             fuse = self.watch_step(top, instruction, fuse);
         }
 
@@ -3290,6 +3331,58 @@ impl Interpreter {
     #[inline]
     pub(crate) fn back_edge(&mut self) {
         self.mutators.poll(|| self.roots());
+        let frame = self.frame();
+        frame.turns_left = frame.turns_left.wrapping_sub(1);
+        if frame.turns_left == 0 {
+            self.hot_loop();
+        }
+    }
+
+    /// The top frame has gone round its loop often. Has [`Self::step`] ask the
+    /// native tier about it, before it runs the next instruction.
+    #[cold]
+    #[inline(never)]
+    fn hot_loop(&mut self) {
+        let turns = self.loop_threshold;
+        let frame = self.frame();
+        frame.turns_left = turns;
+        // What is attached wants to see every instruction. And a loop inside a
+        // handler has an exception, or somewhere to go on to, that only the
+        // interpreter knows of.
+        let plain = frame.is_a_call() && frame.stack.is_empty() && frame.unwinds.is_empty() && frame.handling.is_empty();
+        if plain && turns != 0 && self.native_tier.is_some() && !self.attention {
+            self.attention = true;
+            self.loop_waits = true;
+        }
+    }
+
+    /// Offers the top frame to the native tier ([`NativeTier::enter_loop`]).
+    #[cold]
+    #[inline(never)]
+    fn replace_frame(&mut self) -> Option<ExecResult<StepOutcome>> {
+        self.loop_waits = false;
+        self.refresh_attention();
+        let tier: *const dyn NativeTier = self.native_tier.as_deref()?;
+        let at = self.frames.len() - 1;
+        let locals = self.frames[at].locals.len();
+        // SAFETY: as in `enter`.
+        let outcome = unsafe { (*tier).enter_loop(self) };
+        debug_assert_eq!(self.frames.len(), at + 1, "a frame that is not back where it was");
+        let frame = &mut self.frames[at];
+        frame.hosted = false;
+        let Some(outcome) = outcome else {
+            frame.locals.truncate(locals);
+            return None;
+        };
+        self.stats.native_tier_calls += 1;
+        Some(match outcome {
+            Ok(value) => self.do_return(value),
+            // Its handlers have had their chance.
+            Err(e) => {
+                frame.passed_through = true;
+                Err(e)
+            }
+        })
     }
 
     // -- returning -----------------------------------------------------------

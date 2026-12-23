@@ -32,14 +32,23 @@ fn tiers() -> Vec<Box<dyn rustclr_core::NativeTier>> {
 /// like the one `rustnet` gives a program: the fixture recurses, and a test
 /// thread has much less.
 fn run(tier: Option<Box<dyn rustclr_core::NativeTier>>) -> Option<String> {
-    start(tier).join().expect("the fixture runs")
+    start(tier, 0).join().expect("the fixture runs")
 }
 
-fn start(tier: Option<Box<dyn rustclr_core::NativeTier>>) -> std::thread::JoinHandle<Option<String>> {
-    std::thread::Builder::new().stack_size(64 << 20).spawn(|| run_here(tier)).expect("a thread")
+/// Runs `test` on a stack like that.
+fn roomy(test: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new().stack_size(64 << 20).spawn(test).expect("a thread").join().expect("it passes");
 }
 
-fn run_here(tier: Option<Box<dyn rustclr_core::NativeTier>>) -> Option<String> {
+/// `turns` is how many a loop takes before compiled code takes it over.
+fn start(
+    tier: Option<Box<dyn rustclr_core::NativeTier>>,
+    turns: u32,
+) -> std::thread::JoinHandle<Option<String>> {
+    std::thread::Builder::new().stack_size(64 << 20).spawn(move || run_here(tier, turns)).expect("a thread")
+}
+
+fn run_here(tier: Option<Box<dyn rustclr_core::NativeTier>>, turns: u32) -> Option<String> {
     if !std::path::Path::new(FIXTURE).exists() {
         eprintln!("skipping: conformance fixture not built");
         return None;
@@ -48,6 +57,7 @@ fn run_here(tier: Option<Box<dyn rustclr_core::NativeTier>>) -> Option<String> {
     rustclr_bcl::install(&mut interp);
     let name = tier.as_ref().map_or("the interpreter", |t| t.name());
     interp.native_tier = tier;
+    interp.loop_threshold = turns;
     let assembly = interp.loader.load_from_file(FIXTURE).expect("fixture loads");
     let outcome = interp.run_entry_point(assembly);
     let output = interp.captured_output().unwrap_or_default();
@@ -59,7 +69,7 @@ fn run_here(tier: Option<Box<dyn rustclr_core::NativeTier>>) -> Option<String> {
 
 #[test]
 fn compiled_and_interpreted_output_is_identical() {
-    let runs: Vec<_> = tiers().into_iter().map(|tier| (tier.name(), start(Some(tier)))).collect();
+    let runs: Vec<_> = tiers().into_iter().map(|tier| (tier.name(), start(Some(tier), 0))).collect();
     let Some(interpreted) = run(None) else { return };
     for (name, compiled) in runs {
         let Some(compiled) = compiled.join().expect("the fixture runs") else { return };
@@ -71,27 +81,70 @@ fn compiled_and_interpreted_output_is_identical() {
     );
 }
 
+/// The same with nothing compiled when it is called, and every loop when it has
+/// gone round once: each method is then entered in the middle, with whatever its
+/// frame held.
+#[test]
+fn taking_over_loops_does_not_change_the_answer() {
+    let mut runs = vec![start(Some(Box::new(JitTier::with_threshold(u32::MAX))), 1)];
+    #[cfg(feature = "emulate")]
+    runs.push(start(
+        Some(Box::new(rustclr_jit::tier::NativeCodeTier::<rustclr_jit::riscv64::RiscV64Soft>::with_threshold(u32::MAX))),
+        1,
+    ));
+    runs.push(start(Some(Box::new(JitTier::with_threshold(32))), 1));
+    let Some(interpreted) = run(None) else { return };
+    for taken_over in runs {
+        assert_eq!(Some(&interpreted), taken_over.join().expect("the fixture runs").as_ref());
+    }
+}
+
+/// A method that is not worth compiling as a whole still gets its loop
+/// compiled, once it has gone round often.
+#[test]
+fn a_busy_loop_in_a_talkative_method_is_taken_over() {
+    if !std::path::Path::new(FIXTURE).exists() || !cfg!(target_arch = "x86_64") {
+        eprintln!("skipping");
+        return;
+    }
+    let entered = |turns: u32| {
+        let mut interp = Interpreter::with_host(Box::new(CaptureHost::new()));
+        rustclr_bcl::install(&mut interp);
+        interp.native_tier = Some(Box::new(JitTier::with_threshold(u32::MAX)));
+        interp.loop_threshold = turns;
+        interp.loader.load_from_file(FIXTURE).expect("fixture loads");
+        let method = (0..interp.loader.registry.method_count())
+            .map(|i| rustclr_core::MethodId(i as u32))
+            .find(|m| interp.loader.registry.method(*m).name == "LpSwitch")
+            .expect("the fixture has it");
+        interp.invoke(method, vec![rustclr_core::Value::I32(5000)]).expect("it runs");
+        interp.stats.native_tier_calls
+    };
+    assert_eq!(entered(0), 0, "never, when told so");
+    assert_eq!(entered(1000), 1, "once: it does not come back until it is done");
+    assert_eq!(entered(6000), 0, "not before its time");
+}
+
 #[test]
 fn the_backend_actually_compiles_something() {
     if !std::path::Path::new(FIXTURE).exists() {
         eprintln!("skipping: conformance fixture not built");
         return;
     }
-    let mut interp = Interpreter::with_host(Box::new(CaptureHost::new()));
-    rustclr_bcl::install(&mut interp);
-    interp.native_tier = Some(Box::new(JitTier::with_threshold(1)));
-    let assembly = interp.loader.load_from_file(FIXTURE).expect("fixture loads");
-    interp.run_entry_point(assembly).expect("fixture runs");
+    roomy(|| {
+        let mut interp = Interpreter::with_host(Box::new(CaptureHost::new()));
+        rustclr_bcl::install(&mut interp);
+        interp.native_tier = Some(Box::new(JitTier::with_threshold(1)));
+        let assembly = interp.loader.load_from_file(FIXTURE).expect("fixture loads");
+        interp.run_entry_point(assembly).expect("fixture runs");
 
-    let (methods, bytes) = interp.native_tier.as_ref().expect("tier").stats();
-    // Without this the test above would pass trivially on a backend that
-    // silently declined every method.
-    assert!(methods > 0, "no method was compiled, so nothing was compared");
-    assert!(bytes > 0, "no machine code was emitted");
-    assert!(
-        interp.stats.native_tier_calls > 0,
-        "compiled code was never entered"
-    );
+        let (methods, bytes) = interp.native_tier.as_ref().expect("tier").stats();
+        // Without this the test above would pass trivially on a backend that
+        // silently declined every method.
+        assert!(methods > 0, "no method was compiled, so nothing was compared");
+        assert!(bytes > 0, "no machine code was emitted");
+        assert!(interp.stats.native_tier_calls > 0, "compiled code was never entered");
+    });
 }
 
 #[test]
@@ -100,16 +153,11 @@ fn declining_a_method_is_not_an_error() {
         eprintln!("skipping: conformance fixture not built");
         return;
     }
-    let mut interp = Interpreter::with_host(Box::new(CaptureHost::new()));
-    rustclr_bcl::install(&mut interp);
-    let tier = JitTier::with_threshold(1);
-    interp.native_tier = Some(Box::new(tier));
-    let assembly = interp.loader.load_from_file(FIXTURE).expect("fixture loads");
-
     // The fixture is full of methods the baseline backend cannot take —
     // allocation, calls, exception handling, strings. Every one must fall back
     // to interpretation rather than failing the run.
-    interp.run_entry_point(assembly).expect("declined methods are interpreted");
+    let ran = start(Some(Box::new(JitTier::with_threshold(1))), 0).join();
+    ran.expect("declined methods are interpreted");
 }
 
 /// The point of the inliner: calls to small methods are gone.
@@ -160,23 +208,13 @@ fn inlining_removes_the_calls() {
 /// axis that would catch a bad argument order or a stale local index.
 #[test]
 fn inlining_does_not_change_the_answer() {
-    let output = |inline: bool| -> Option<String> {
-        if !std::path::Path::new(FIXTURE).exists() {
-            eprintln!("skipping: conformance fixture not built");
-            return None;
-        }
-        let mut interp = Interpreter::with_host(Box::new(CaptureHost::new()));
-        rustclr_bcl::install(&mut interp);
+    let [plain, inlined] = [false, true].map(|inline| {
         let mut tier = JitTier::with_threshold(1);
         tier.set_inline(inline);
-        interp.native_tier = Some(Box::new(tier));
-        let assembly = interp.loader.load_from_file(FIXTURE).expect("fixture loads");
-        interp.run_entry_point(assembly).expect("fixture runs");
-        Some(interp.captured_output().unwrap_or_default())
-    };
-
-    let Some(plain) = output(false) else { return };
-    let Some(inlined) = output(true) else { return };
+        start(Some(Box::new(tier)), 0)
+    });
+    let Some(plain) = plain.join().expect("the fixture runs") else { return };
+    let Some(inlined) = inlined.join().expect("the fixture runs") else { return };
     assert_eq!(plain, inlined, "inlining changed the program's output");
     assert!(inlined.contains("failures=0"), "the fixture reported failures:\n{inlined}");
 }
@@ -190,8 +228,8 @@ fn inlining_does_not_change_the_answer() {
 /// the benchmark reported the interpreted time while a 20x speedup sat unused
 /// behind a flag.
 ///
-/// This is not on-stack replacement — the decision happens *before* the call,
-/// so a method already running still cannot be swapped.
+/// The decision happens *before* the call. A method already running is another
+/// matter: [`a_busy_loop_in_a_talkative_method_is_taken_over`].
 #[test]
 fn a_looping_method_compiles_without_waiting_for_a_call_count() {
     if !std::path::Path::new(FIXTURE).exists() {
@@ -200,7 +238,7 @@ fn a_looping_method_compiles_without_waiting_for_a_call_count() {
     }
     // The stack compiled code counts on by default, which a test thread has
     // not (`set_stack_budget`); `rustnet` runs programs on one like this.
-    let run = || {
+    roomy(|| {
         let mut interp = Interpreter::with_host(Box::new(CaptureHost::new()));
         rustclr_bcl::install(&mut interp);
         // The *default* threshold, which is the point: no flag and no repeated
@@ -217,8 +255,7 @@ fn a_looping_method_compiles_without_waiting_for_a_call_count() {
             compiled > 0,
             "a method with a loop should compile on its first call, not wait for a count"
         );
-    };
-    std::thread::Builder::new().stack_size(64 << 20).spawn(run).expect("a thread").join().expect("it passes");
+    });
 }
 
 /// No method of a real assembly may be turned away by the *verifier*.

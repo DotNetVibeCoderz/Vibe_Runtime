@@ -22,11 +22,11 @@ use crate::kinds::{self, arg_index, local_index, Body, Kinds, Stop, Variables, K
 use crate::plan::{self, Context, Shared};
 use crate::sigs::{Types, OPAQUE};
 use crate::translate::{self, Backend, Plan};
-use crate::verify::{analyse, MethodAnalysis};
+use crate::verify::{analyse_from, MethodAnalysis};
 use crate::{CompileError, CompiledCode, Compiler, Tier};
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
-use rustclr_core::opcode::{decode_all, Instruction};
+use rustclr_core::opcode::{decode_all, Instruction, Op};
 use rustclr_core::{Loader, MethodId, MethodKind, TypeId, TypeKind, TypeRegistry, Value};
 use rustclr_metadata::{Token, TypeSig};
 
@@ -56,7 +56,9 @@ pub trait Arch: Backend + 'static {
 /// What the tier has to know about a compiled method besides its bytes.
 #[derive(Debug)]
 pub struct NativeBody {
-    /// Its arguments, `this` first, and result, resolved.
+    /// Its arguments, `this` first, and result, resolved. If it is entered in a
+    /// loop, its locals follow the arguments; one that nothing will read there,
+    /// or that stays where it is, is [`OPAQUE`].
     pub args: Vec<TypeSig>,
     pub ret: TypeSig,
     /// The dispatch tables the code names by address.
@@ -174,9 +176,22 @@ impl<A: Arch> Compiler for Jit<A> {
     }
 
     fn compile(&mut self, loader: &Loader, method: MethodId) -> Result<CompiledCode, CompileError> {
+        self.compile_at(loader, method, None)
+    }
+}
+
+impl<A: Arch> Jit<A> {
+    /// Compiles `method` to be entered at `entry`, the first instruction of a
+    /// loop, with the arguments and locals it has there; or from its start.
+    pub fn compile_at(
+        &mut self,
+        loader: &Loader,
+        method: MethodId,
+        entry: Option<u32>,
+    ) -> Result<CompiledCode, CompileError> {
         let mut alone = false;
         loop {
-            match self.attempt(loader, method, alone) {
+            match self.attempt(loader, method, entry, alone) {
                 Ok(code) => {
                     self.methods_compiled += 1;
                     self.bytes_emitted += code.bytes.len();
@@ -190,10 +205,14 @@ impl<A: Arch> Compiler for Jit<A> {
             }
         }
     }
-}
 
-impl<A: Arch> Jit<A> {
-    fn attempt(&mut self, loader: &Loader, method: MethodId, alone: bool) -> Result<CompiledCode, Again> {
+    fn attempt(
+        &mut self,
+        loader: &Loader,
+        method: MethodId,
+        entry: Option<u32>,
+        alone: bool,
+    ) -> Result<CompiledCode, Again> {
         let info = loader.registry.method(method);
         let MethodKind::Il(body) = &info.kind else {
             return Err(Again::Never(CompileError::NoBody));
@@ -232,10 +251,16 @@ impl<A: Arch> Jit<A> {
             Some(moved) => moved.get(&at).copied(),
             None => Some(at),
         })?;
+        let entry = match (entry, &moved) {
+            (Some(at), Some(moved)) => {
+                Some(*moved.get(&at).ok_or_else(|| "a loop that is not where it was".to_string())?)
+            }
+            (at, _) => at,
+        };
         // After inlining, which can turn an object handed to a callee into one
-        // that never leaves the method.
+        // that never leaves the method. Those of a loop under way exist.
         let mut retired = 0;
-        if self.scalarise && clauses.is_empty() {
+        if self.scalarise && clauses.is_empty() && entry.is_none() {
             let flat = crate::escape::scalarise(loader, method, &instructions, locals.len(), &mut tables.types);
             if let Some(flat) = flat {
                 instructions = flat.instructions;
@@ -247,7 +272,7 @@ impl<A: Arch> Jit<A> {
         // Splicing deepens the stack past what the header declares; the frame
         // is sized from what this measures.
         let depth = body.max_stack.saturating_add(64);
-        let analysis = analyse(&instructions, depth, &eh::for_analysis(&clauses), |ins| {
+        let analysis = analyse_from(entry.unwrap_or(0), &instructions, depth, &eh::for_analysis(&clauses), |ins| {
             crate::call_stack_delta(loader, assembly, ret != TypeSig::Void, ins)
         })
         .map_err(|e| Again::Never(CompileError::Invalid(e)))?;
@@ -265,7 +290,7 @@ impl<A: Arch> Jit<A> {
             refused: &self.refused,
             devirtualise: self.devirtualise,
         };
-        let context = Context { bound: &bound, alone };
+        let context = Context { bound: &bound, alone, whole: entry.is_none() };
         let planned = plan::plan(loader, method, &instructions, &analysis, &mut shared, &context)?;
 
         // What `!0` is in a static method of a generic type, or a method of a
@@ -284,6 +309,27 @@ impl<A: Arch> Jit<A> {
                 variables.hosted_locals.extend(local_index(ins));
             }
         }
+        let mut live = BTreeSet::new();
+        if let Some(entry) = entry {
+            live = live_at(entry, &instructions, &clauses, own_locals);
+            // The interpreter's pointers lead into its frame, where compiled
+            // code cannot follow them, and so do the variables stay that they
+            // may point at.
+            let pointer = |n: &usize| match &variables.locals[*n] {
+                TypeSig::ByRef(_) => true,
+                sig => *sig == OPAQUE,
+            };
+            if live.iter().any(pointer) {
+                variables.hosted_locals.extend(live.iter().filter(|n| matches!(variables.locals[**n], TypeSig::ByRef(_))));
+                for ins in &instructions {
+                    if matches!(ins.op, Op::Ldloca | Op::LdlocaS) {
+                        variables.hosted_locals.extend(local_index(ins).filter(|n| *n < own_locals));
+                    } else if matches!(ins.op, Op::Ldarga | Op::LdargaS) {
+                        variables.hosted_args.extend(arg_index(ins));
+                    }
+                }
+            }
+        }
         let handlers = eh::entries(&clauses);
         let (kinds, hosted, entry_only) = loop {
             let found = kinds::infer(&Body {
@@ -298,6 +344,7 @@ impl<A: Arch> Jit<A> {
             match found {
                 Ok(kinds) => {
                     let hosted = filtered
+                        || entry.is_some()
                         || ret == OPAQUE
                         || variables.args.contains(&OPAQUE)
                         || !kinds.given.is_empty()
@@ -306,6 +353,7 @@ impl<A: Arch> Jit<A> {
                                 || local_index(ins).is_some_and(|n| variables.is_hosted(false, n))
                         });
                     let entry_only = ret == OPAQUE
+                        || entry.is_some()
                         || hosted && told_by_call_site
                         || variables.args.iter().enumerate().any(|(n, sig)| match sig {
                             TypeSig::ByRef(_) => variables.hosted_args.contains(&n),
@@ -394,6 +442,8 @@ impl<A: Arch> Jit<A> {
             host: &host,
             hosted,
             entry_only,
+            entry: entry.map(|at| (at, own_locals)),
+            live: &live,
             origin: &|at| match origin(at) {
                 Origin::Own(offset) => offset,
                 Origin::Spliced(_) => unreachable!("`kinds` gives none of these to the interpreter"),
@@ -416,7 +466,12 @@ impl<A: Arch> Jit<A> {
             host.places.set(emitted.places);
         }
 
-        let work = work(&instructions, &analysis, &kinds, &variables);
+        // Of a loop under way, only what it does from here on matters.
+        let within = entry.map_or((0, u32::MAX), |at| {
+            let back = instructions.iter().filter(|i| kinds::targets(i).contains(&at)).map(|i| i.offset);
+            (at, back.max().unwrap_or(at))
+        });
+        let work = work(&instructions, &analysis, &kinds, &variables, within);
         let given = kinds
             .given
             .iter()
@@ -429,12 +484,19 @@ impl<A: Arch> Jit<A> {
         inits.sort_unstable();
         inits.dedup();
         self.objects_scalarised += retired;
+        let mut args = variables.args.clone();
+        if entry.is_some() {
+            args.extend((0..own_locals).map(|n| match live.contains(&n) && !variables.is_hosted(false, n) {
+                true => variables.locals[n].clone(),
+                false => OPAQUE,
+            }));
+        }
         Ok(CompiledCode {
             method,
             tier: Tier::Jit,
             bytes: emitted.bytes,
             native: Some(NativeBody {
-                args: variables.args,
+                args,
                 ret,
                 sites: planned.sites,
                 callouts: emitted.callouts,
@@ -475,6 +537,41 @@ fn zero(types: &Types, sig: &TypeSig) -> Value {
     }
 }
 
+/// The first `count` locals whose value at `entry` something may still look at.
+fn live_at(entry: u32, instructions: &[Instruction], clauses: &[eh::Clause], count: usize) -> BTreeSet<usize> {
+    let index: HashMap<u32, usize> = instructions.iter().enumerate().map(|(i, ins)| (ins.offset, i)).collect();
+    // A handler can be got to from anywhere in its block.
+    let starts: Vec<u32> = core::iter::once(entry)
+        .chain(clauses.iter().flat_map(|c| [Some(c.handler.0), c.filter]).flatten())
+        .collect();
+    let mut live = BTreeSet::new();
+    let mentioned: BTreeSet<usize> = instructions.iter().filter_map(local_index).filter(|n| *n < count).collect();
+    for n in mentioned {
+        let mut seen = vec![false; instructions.len()];
+        let mut next: Vec<usize> = starts.iter().filter_map(|at| index.get(at).copied()).collect();
+        while let Some(i) = next.pop() {
+            if core::mem::replace(&mut seen[i], true) {
+                continue;
+            }
+            let ins = &instructions[i];
+            if local_index(ins) == Some(n) {
+                if matches!(ins.op, Op::Stloc | Op::StlocS | Op::Stloc0 | Op::Stloc1 | Op::Stloc2 | Op::Stloc3) {
+                    continue;
+                }
+                live.insert(n);
+                break;
+            }
+            next.extend(kinds::targets(ins).iter().filter_map(|at| index.get(at).copied()));
+            if !matches!(ins.op, Op::Br | Op::BrS | Op::Leave | Op::LeaveS | Op::Ret | Op::Throw | Op::Rethrow)
+                && i + 1 < instructions.len()
+            {
+                next.push(i + 1);
+            }
+        }
+    }
+    live
+}
+
 /// How the work of a method divides: what it does itself and what it has the
 /// interpreter do. An instruction in a loop counts for eight outside it, per
 /// loop.
@@ -483,13 +580,14 @@ fn work(
     analysis: &MethodAnalysis,
     kinds: &Kinds,
     variables: &Variables,
+    (first, last): (u32, u32),
 ) -> (u64, u64) {
     let mut loops: Vec<(u32, u32)> = Vec::new();
     for ins in instructions {
         loops.extend(kinds::targets(ins).into_iter().filter(|t| *t <= ins.offset).map(|t| (t, ins.offset)));
     }
     let (mut own, mut asked) = (0u64, 0u64);
-    for ins in reached(instructions, analysis) {
+    for ins in reached(instructions, analysis).filter(|i| (first..=last).contains(&i.offset)) {
         let depth = loops.iter().filter(|(from, to)| (*from..=*to).contains(&ins.offset)).count();
         let weight = 1u64 << (3 * depth.min(8));
         let hosted = arg_index(ins).is_some_and(|n| variables.is_hosted(true, n))

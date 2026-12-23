@@ -395,7 +395,8 @@ suspend their frame, which only the interpreter can.
 **A method whose body loops compiles on its first call**, instead of waiting for
 a call count that a single long-running call would never reach. Everything else
 waits for 32 calls. A method that would mostly ask the interpreter anyway stays
-interpreted.
+interpreted, except for its busy loops: after 1,024 turns one is compiled and
+taken over while it runs.
 
 **Types are inferred, never guessed.** IL's `add` is the same opcode for an
 `int` and a `double`; a pass follows what reaches each instruction, and declines
@@ -448,9 +449,7 @@ runtime says so rather than guessing.
 
 
 
-The native code generator is not on-stack replacement: a method already running
-cannot be swapped. Compiled frames are missing from `Exception.StackTrace`. The
-AArch64 and RISC-V code runs under QEMU (Buitenzorg) and in the tests' emulator;
+The AArch64 and RISC-V code runs under QEMU (Buitenzorg) and in the tests' emulator;
 no physical board has run it yet.
 
 `Monitor.Pulse` wakes every waiter rather than one. That is a weaker promise

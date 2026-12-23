@@ -25,6 +25,7 @@ rustnet run <assembly> [--stats] [--trace] [--max-instructions N]
 | `--max-instructions N` | Stop after N IL instructions — a runaway loop fails predictably |
 | `--no-jit` | Interpret everything. Output must be identical; if it is not, that is a code-generation bug |
 | `--jit-threshold N` | Calls before a method is compiled. Default 32; `1` compiles on first call |
+| `--loop-threshold N` | Turns of its loops before an interpreted method is taken over by compiled code while it runs. Default 1024; `0` for never |
 | `-- args...` | Everything after `--` reaches the program as `Main`'s arguments |
 
 ```console
@@ -164,7 +165,7 @@ Report what the native code generator compiles, which instructions it leaves to
 the interpreter, and why it declines the rest.
 
 ```bash
-rustnet jit <assembly> [--arch x64|arm64|riscv64] [--code FILE]
+rustnet jit <assembly> [--arch x64|arm64|riscv64|riscv64-soft] [--code FILE]
 ```
 
 ```console

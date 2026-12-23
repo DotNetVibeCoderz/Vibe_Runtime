@@ -158,6 +158,18 @@ pub fn analyse(
     instructions: &[Instruction],
     declared_max_stack: u16,
     clauses: &[ExceptionClause],
+    stack_delta_for_call: impl FnMut(&Instruction) -> i32,
+) -> Result<MethodAnalysis, VerifyError> {
+    analyse_from(0, instructions, declared_max_stack, clauses, stack_delta_for_call)
+}
+
+/// [`analyse`] for a body that is entered at `entry`, with nothing on the
+/// stack. What cannot be reached from there has no depth.
+pub fn analyse_from(
+    entry: u32,
+    instructions: &[Instruction],
+    declared_max_stack: u16,
+    clauses: &[ExceptionClause],
     mut stack_delta_for_call: impl FnMut(&Instruction) -> i32,
 ) -> Result<MethodAnalysis, VerifyError> {
     let has_exception_handling = !clauses.is_empty();
@@ -173,7 +185,7 @@ pub fn analyse(
     let end_offset = analysis.il_size;
 
     // Every method entry and every branch target starts a basic block.
-    analysis.block_leaders.insert(0);
+    analysis.block_leaders.insert(entry);
     for ins in instructions {
         let targets: Vec<u32> = match &ins.operand {
             rustclr_core::opcode::Operand::Target(t) => vec![*t],
@@ -204,19 +216,24 @@ pub fn analyse(
     // Abstract interpretation of stack depth, following every edge once.
     let index_of: HashMap<u32, usize> =
         instructions.iter().enumerate().map(|(i, ins)| (ins.offset, i)).collect();
-    let mut worklist: Vec<(u32, i32)> = vec![(0, 0)];
+    let mut worklist: Vec<(u32, i32)> = vec![(entry, 0)];
 
     // Handler entry points are reached by the runtime, not by a branch, so they
     // must be seeded explicitly. A `catch` or `filter` starts with the exception
     // already on the stack; a `finally` or `fault` starts empty. Seeding *every*
     // block leader at depth 1 — as an earlier version did — inflates the
     // measured depth and reports methods as exceeding their declared maximum
-    // when they do not.
+    // when they do not. And only once something in its `try` is reached.
+    let mut handlers: Vec<&ExceptionClause> = clauses.iter().collect();
     for clause in clauses {
+        analysis.block_leaders.insert(clause.handler_offset);
+        analysis.block_leaders.insert(clause.try_offset);
+    }
+    let seed = |clause: &ExceptionClause, analysis: &mut MethodAnalysis, worklist: &mut Vec<(u32, i32)>| {
         // Even if the first thing a handler does is to drop the exception, it
         // takes a slot until then.
         if matches!(clause.kind, HandlerKind::Catch(_) | HandlerKind::Filter(_)) {
-            analysis.max_stack_observed = 1;
+            analysis.max_stack_observed = analysis.max_stack_observed.max(1);
         }
         match clause.kind {
             HandlerKind::Catch(_) => worklist.push((clause.handler_offset, 1)),
@@ -228,11 +245,17 @@ pub fn analyse(
                 worklist.push((clause.handler_offset, 0))
             }
         }
-        analysis.block_leaders.insert(clause.handler_offset);
-        analysis.block_leaders.insert(clause.try_offset);
-    }
+    };
 
-    while let Some((offset, incoming)) = worklist.pop() {
+    loop {
+        let Some((offset, incoming)) = worklist.pop() else {
+            let reached = |c: &&ExceptionClause| {
+                analysis.depth_at.keys().any(|at| (c.try_offset..c.try_end()).contains(at))
+            };
+            let Some(at) = handlers.iter().position(reached) else { break };
+            seed(handlers.remove(at), &mut analysis, &mut worklist);
+            continue;
+        };
         if offset == end_offset {
             continue;
         }
@@ -373,8 +396,8 @@ mod tests {
 
     #[test]
     fn a_catch_handler_does_not_inflate_the_measured_depth() {
-        // ldc.i4.0; pop; leave.s +0; (handler) pop; leave.s +0; ret
-        let il = [0x16, 0x26, 0xDE, 0x00, 0x26, 0xDE, 0x00, 0x2A];
+        // ldc.i4.0; pop; leave.s +3; (handler) pop; leave.s +0; ret
+        let il = [0x16, 0x26, 0xDE, 0x03, 0x26, 0xDE, 0x00, 0x2A];
         let ins = decode_all(&il).unwrap();
         let clauses = [ExceptionClause {
             kind: HandlerKind::Catch(rustclr_core::metadata::Token::NULL),

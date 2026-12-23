@@ -6,6 +6,16 @@
 //! on the method runs as machine code. A method with a loop is compiled on its
 //! first call, because that one call may be the whole program.
 //!
+//! # Loops
+//!
+//! A method that would have the interpreter do most of its work is left to it,
+//! and may still have a loop in it that would not: a `Main` that reports what
+//! it does and computes something in between. So the interpreter counts the
+//! turns of its loops, and offers a frame that has gone round often. The method
+//! is then compiled once more, to be entered at that loop ([`Unit::entry`]),
+//! and goes on in the frame it had: what the compiled code keeps in registers
+//! it reads from there, and the rest stays where it is.
+//!
 //! # Calls between compiled methods
 //!
 //! Go through a table each method has of its callees. An entry is empty until
@@ -40,9 +50,23 @@ use rustclr_core::{
 };
 use rustclr_metadata::{Token, TypeSig};
 
+/// What there is a compiled version of: a method, or the rest of one from the
+/// loop at `entry` on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Unit {
+    method: MethodId,
+    entry: Option<u32>,
+}
+
+impl From<MethodId> for Unit {
+    fn from(method: MethodId) -> Self {
+        Self { method, entry: None }
+    }
+}
+
 /// A compiled method.
 struct Native {
-    method: MethodId,
+    unit: Unit,
     page: CodePage,
     body: NativeBody,
     /// The methods the call table leads to, in order.
@@ -98,7 +122,9 @@ struct Inner<A> {
     /// its method is replaced.
     #[allow(clippy::vec_box)]
     natives: Vec<Option<Box<Native>>>,
-    by_method: HashMap<MethodId, u32>,
+    by_unit: HashMap<Unit, u32>,
+    /// Loops that are not worth compiling, or cannot be.
+    declined_loops: HashSet<Unit>,
     /// Replaced, but perhaps still running.
     #[allow(clippy::vec_box)]
     retired: Vec<Box<Native>>,
@@ -132,7 +158,8 @@ impl<A: Arch> NativeCodeTier<A> {
                 backend: Jit::new(),
                 states: Vec::new(),
                 natives: Vec::new(),
-                by_method: HashMap::new(),
+                by_unit: HashMap::new(),
+                declined_loops: HashSet::new(),
                 retired: Vec::new(),
                 entries: HashMap::new(),
                 types_seen: 0,
@@ -148,7 +175,7 @@ impl<A: Arch> NativeCodeTier<A> {
     }
 
     pub fn compiled_count(&self) -> usize {
-        self.inner.borrow().by_method.len()
+        self.inner.borrow().by_unit.len()
     }
 
     pub fn declined_count(&self) -> usize {
@@ -158,14 +185,14 @@ impl<A: Arch> NativeCodeTier<A> {
     /// Compiles `method`, whatever its call count, if it was not yet, and says
     /// why it cannot be if it cannot.
     pub fn compile_now(&self, loader: &Loader, method: MethodId) -> Result<(), String> {
-        self.inner.borrow_mut().build(loader, method)
+        self.inner.borrow_mut().build(loader, method.into())
     }
 
     /// What a compiled method leaves to the interpreter: at which offset, and
     /// why.
     pub fn given(&self, method: MethodId) -> Vec<(u32, String)> {
         let inner = self.inner.borrow();
-        inner.native(method).map(|n| n.body.given.clone()).unwrap_or_default()
+        inner.native(method.into()).map(|n| n.body.given.clone()).unwrap_or_default()
     }
 
     /// [`AllocSink::tier`]: types were loaded while compiled code was running.
@@ -196,39 +223,43 @@ impl<A: Arch> Inner<A> {
         &mut self.states[method.index()]
     }
 
-    fn native(&self, method: MethodId) -> Option<&Native> {
-        self.natives[*self.by_method.get(&method)? as usize].as_deref()
+    fn native(&self, unit: Unit) -> Option<&Native> {
+        self.natives[*self.by_unit.get(&unit)? as usize].as_deref()
     }
 
-    fn decline(&mut self, method: MethodId) {
-        self.backend.refused.insert(method);
-        *self.state(method) = State::Declined;
+    fn decline(&mut self, unit: Unit) {
+        if unit.entry.is_some() {
+            self.declined_loops.insert(unit);
+        } else {
+            self.backend.refused.insert(unit.method);
+            *self.state(unit.method) = State::Declined;
+        }
     }
 
-    fn build(&mut self, loader: &Loader, method: MethodId) -> Result<(), String> {
-        if self.by_method.contains_key(&method) {
+    fn build(&mut self, loader: &Loader, unit: Unit) -> Result<(), String> {
+        if self.by_unit.contains_key(&unit) {
             return Ok(());
         }
-        if !self.backend.can_compile(&loader.registry, method) {
+        if !self.backend.can_compile(&loader.registry, unit.method) {
             return Err("a method without IL to compile, or no way to run what comes out".into());
         }
-        let code = self.backend.compile(loader, method).map_err(|e| e.to_string())?;
+        let code = self.backend.compile_at(loader, unit.method, unit.entry).map_err(|e| e.to_string())?;
         let page = CodePage::commit(&code.bytes).map_err(|e| e.to_string())?;
         let mut body = code.native.ok_or("nothing to run")?;
-        if body.entry_only {
-            self.backend.refused.insert(method);
+        if body.entry_only && unit.entry.is_none() {
+            self.backend.refused.insert(unit.method);
         }
         // SAFETY: no helper is running.
         let area = area_of(unsafe { &(*self.backend.tables()).types }, &body);
         let table = vec![0; 2 * code.call_table.len()].into_boxed_slice();
-        self.by_method.insert(method, self.natives.len() as u32);
+        self.by_unit.insert(unit, self.natives.len() as u32);
         let start = page.as_ptr() as usize;
         let returns = core::mem::take(&mut body.returns);
         let range = CodeRange { host: Arc::clone(&body.host), returns };
         // SAFETY: as above.
         unsafe { (*self.backend.tables()).code.insert(start, range) };
         self.natives.push(Some(Box::new(Native {
-            method,
+            unit,
             page,
             body,
             calls: code.call_table,
@@ -243,29 +274,29 @@ impl<A: Arch> Inner<A> {
     ///
     /// A callee that has to be and cannot is refused, and everything built
     /// around a call of it built again without.
-    fn group(&mut self, loader: &Loader, method: MethodId) -> Result<Vec<MethodId>, String> {
+    fn group(&mut self, loader: &Loader, unit: Unit) -> Result<Vec<Unit>, String> {
         'again: loop {
-            let mut group = vec![method];
+            let mut group = vec![unit];
             let mut next = 0;
             while let Some(&current) = group.get(next) {
                 next += 1;
                 let built = self.build(loader, current);
-                let usable = current == method || !self.backend.refused.contains(&current);
+                let usable = current == unit || !self.backend.refused.contains(&current.method);
                 if built.is_err() || !usable {
-                    if current == method {
+                    if current == unit {
                         built?;
                     }
-                    self.backend.refused.insert(current);
+                    self.backend.refused.insert(current.method);
                     for m in group {
-                        if self.native(m).is_some_and(|n| n.body.must.contains(&current)) {
+                        if self.native(m).is_some_and(|n| n.body.must.contains(&current.method)) {
                             self.drop_native(m);
                         }
                     }
                     continue 'again;
                 }
                 for callee in &self.native(current).expect("just built").body.must {
-                    if !group.contains(callee) {
-                        group.push(*callee);
+                    if !group.contains(&(*callee).into()) {
+                        group.push((*callee).into());
                     }
                 }
             }
@@ -274,8 +305,8 @@ impl<A: Arch> Inner<A> {
     }
 
     /// Forgets a compiled method. What is running keeps running.
-    fn drop_native(&mut self, method: MethodId) {
-        let Some(at) = self.by_method.remove(&method) else { return };
+    fn drop_native(&mut self, unit: Unit) {
+        let Some(at) = self.by_unit.remove(&unit) else { return };
         let Some(native) = self.natives[at as usize].take() else { return };
         let table = native.table.as_ptr_range();
         for callee in &native.calls {
@@ -304,9 +335,10 @@ impl<A: Arch> Inner<A> {
     }
 
     /// Gets a method that is due ready to run.
-    fn prepare(&mut self, loader: &Loader, method: MethodId, threshold: u32) -> Next {
-        let Ok(group) = self.group(loader, method) else {
-            self.decline(method);
+    fn prepare(&mut self, loader: &Loader, unit: Unit, threshold: u32) -> Next {
+        let method = unit.method;
+        let Ok(group) = self.group(loader, unit) else {
+            self.decline(unit);
             return Next::Interpret;
         };
         for m in &group {
@@ -314,11 +346,13 @@ impl<A: Arch> Inner<A> {
                 match loader.registry.ty(ty).cctor_state {
                     CctorState::Done | CctorState::Running => {}
                     CctorState::NotRun => {
-                        *self.state(method) = State::Due;
+                        if unit.entry.is_none() {
+                            *self.state(method) = State::Due;
+                        }
                         return Next::Init(ty);
                     }
                     CctorState::Failed => {
-                        self.decline(method);
+                        self.decline(unit);
                         return Next::Interpret;
                     }
                 }
@@ -326,16 +360,19 @@ impl<A: Arch> Inner<A> {
         }
         // A method that would spend its time asking the interpreter is better
         // left to it altogether.
-        let (own, asked) = self.native(method).expect("just built").body.work;
+        let (own, asked) = self.native(unit).expect("just built").body.work;
         if threshold > 0 && asked > own {
-            self.drop_native(method);
-            self.decline(method);
+            self.drop_native(unit);
+            self.decline(unit);
             return Next::Interpret;
         }
         for m in &group {
             self.link(*m);
         }
-        let at = self.by_method[&method];
+        let at = self.by_unit[&unit];
+        if unit.entry.is_some() {
+            return Next::Run(&**self.natives[at as usize].as_ref().expect("just linked"));
+        }
         // The interpreter answers a one-field getter faster than it can enter
         // compiled code. As a callee of compiled code it is compiled.
         if threshold > 0 && is_accessor(loader, method) {
@@ -347,8 +384,8 @@ impl<A: Arch> Inner<A> {
     }
 
     /// Fills in the table of a method, and every table that leads to it.
-    fn link(&mut self, method: MethodId) {
-        let at = self.by_method[&method] as usize;
+    fn link(&mut self, unit: Unit) {
+        let at = self.by_unit[&unit] as usize;
         let native = self.natives[at].as_mut().expect("compiled");
         if native.linked {
             return;
@@ -360,7 +397,7 @@ impl<A: Arch> Inner<A> {
         for (i, callee) in calls.iter().enumerate() {
             // SAFETY: the table has two words for each callee.
             let entry = unsafe { table.add(2 * i) };
-            let code = match self.native(*callee) {
+            let code = match self.native((*callee).into()) {
                 Some(n) if n.linked && !n.body.entry_only => [n.page.as_ptr() as i64, n.table.as_ptr() as i64],
                 _ => [0, 0],
             };
@@ -368,10 +405,10 @@ impl<A: Arch> Inner<A> {
             unsafe { entry.cast::<[i64; 2]>().write(code) };
             self.entries.entry(*callee).or_default().push(entry);
         }
-        if self.native(method).is_some_and(|n| n.body.entry_only) {
+        if self.native(unit).is_some_and(|n| n.body.entry_only) {
             return;
         }
-        for entry in self.entries.get(&method).into_iter().flatten() {
+        for entry in self.entries.get(&unit.method).into_iter().flatten() {
             // SAFETY: `drop_native` takes out the entries of a table that goes.
             unsafe { entry.cast::<[i64; 2]>().write(address) };
         }
@@ -401,7 +438,7 @@ impl<A: Arch> Inner<A> {
             return;
         }
         // Some virtual call may now reach a method its caller does not know.
-        let mut wrong: Vec<MethodId> = Vec::new();
+        let mut wrong: Vec<Unit> = Vec::new();
         for native in self.natives.iter_mut().flatten() {
             let mut stale = false;
             for a in &native.body.assumptions {
@@ -413,13 +450,13 @@ impl<A: Arch> Inner<A> {
                 }
             }
             if stale {
-                wrong.push(native.method);
+                wrong.push(native.unit);
             }
         }
-        for method in wrong {
-            self.drop_native(method);
-            if matches!(self.state(method), State::Ready(_)) {
-                *self.state(method) = State::Due;
+        for unit in wrong {
+            self.drop_native(unit);
+            if unit.entry.is_none() && matches!(self.state(unit.method), State::Ready(_)) {
+                *self.state(unit.method) = State::Due;
             }
         }
     }
@@ -435,12 +472,24 @@ impl<A: Arch> Inner<A> {
             State::Declined => Next::Interpret,
             State::Cold(calls) => {
                 *state = State::Cold(calls + 1);
-                if calls + 1 < threshold.max(1) && !(calls == 0 && loops(loader, method)) {
+                let long = calls == 0 && threshold != u32::MAX && loops(loader, method);
+                if calls + 1 < threshold.max(1) && !long {
                     return Next::Interpret;
                 }
-                self.prepare(loader, method, threshold)
+                self.prepare(loader, method.into(), threshold)
             }
-            State::Due => self.prepare(loader, method, threshold),
+            State::Due => self.prepare(loader, method.into(), threshold),
+        }
+    }
+
+    /// What to do about a loop that has gone round often.
+    fn next_loop(&mut self, loader: &Loader, unit: Unit, threshold: u32) -> Next {
+        if self.types_seen != loader.registry.type_count() {
+            self.types_changed(loader);
+        }
+        match self.declined_loops.contains(&unit) {
+            true => Next::Interpret,
+            false => self.prepare(loader, unit, threshold),
         }
     }
 }
@@ -506,34 +555,14 @@ impl<A: Arch> NativeTier for NativeCodeTier<A> {
         args: &[Value],
         construction: Option<TypeId>,
     ) -> Option<ExecResult<Option<Value>>> {
-        let budget = interp.native_stack.unwrap_or_else(crate::stack_budget) as i64;
-        if self.active.get() == 0 {
-            let here = 0u8;
-            self.bottom.set(&here as *const u8 as i64 - budget);
-            self.inner.borrow_mut().clear_retired();
-        } else if self.crowded(budget) {
-            return None;
-        }
-        let native = loop {
-            let next = self.inner.borrow_mut().next(&interp.loader, method, self.threshold);
-            match next {
-                Next::Interpret => return None,
-                Next::Run(native) => break native,
-                Next::Init(ty) => {
-                    if interp.ensure_cctor_holding(ty, args).is_err() {
-                        // Whoever uses the type raises that again.
-                        self.inner.borrow_mut().decline(method);
-                        return None;
-                    }
-                }
-            }
-        };
-        self.active.set(self.active.get() + 1);
-        // SAFETY: a compiled method stays where it is while `active` is not
-        // zero, and is not written to but through its table and cells.
-        let outcome = unsafe { self.run(interp, &*native, args, construction) };
-        self.active.set(self.active.get() - 1);
-        outcome
+        self.offer(interp, method.into(), args, construction)
+    }
+
+    fn enter_loop(&self, interp: &mut Interpreter) -> Option<ExecResult<Option<Value>>> {
+        let (method, entry) = interp.at_loop()?;
+        let frame = interp.host(interp.frame_count() - 1);
+        let values: Vec<Value> = frame.args.iter().chain(&frame.locals).cloned().collect();
+        self.offer(interp, Unit { method, entry: Some(entry) }, &values, None)
     }
 
     fn stats(&self) -> (usize, usize) {
@@ -547,6 +576,53 @@ impl<A: Arch> NativeTier for NativeCodeTier<A> {
 const MARGIN: i64 = 128 << 10;
 
 impl<A: Arch> NativeCodeTier<A> {
+    /// Runs `unit` if there is compiled code for it, or now is the time to make
+    /// some.
+    fn offer(
+        &self,
+        interp: &mut Interpreter,
+        unit: Unit,
+        args: &[Value],
+        construction: Option<TypeId>,
+    ) -> Option<ExecResult<Option<Value>>> {
+        let budget = interp.native_stack.unwrap_or_else(crate::stack_budget) as i64;
+        if self.active.get() == 0 {
+            let here = 0u8;
+            self.bottom.set(&here as *const u8 as i64 - budget);
+            self.inner.borrow_mut().clear_retired();
+        } else if self.crowded(budget) {
+            return None;
+        }
+        // Asked about every loop at its first turn, whoever asks wants to see
+        // them all compiled.
+        let every = interp.loop_threshold == 1;
+        let native = loop {
+            let mut inner = self.inner.borrow_mut();
+            let next = match unit.entry {
+                None => inner.next(&interp.loader, unit.method, self.threshold),
+                Some(_) => inner.next_loop(&interp.loader, unit, if every { 0 } else { self.threshold }),
+            };
+            drop(inner);
+            match next {
+                Next::Interpret => return None,
+                Next::Run(native) => break native,
+                Next::Init(ty) => {
+                    if interp.ensure_cctor_holding(ty, args).is_err() {
+                        // Whoever uses the type raises that again.
+                        self.inner.borrow_mut().decline(unit);
+                        return None;
+                    }
+                }
+            }
+        };
+        self.active.set(self.active.get() + 1);
+        // SAFETY: a compiled method stays where it is while `active` is not
+        // zero, and is not written to but through its table and cells.
+        let outcome = unsafe { self.run(interp, &*native, args, construction) };
+        self.active.set(self.active.get() - 1);
+        outcome
+    }
+
     /// Runs a compiled method.
     ///
     /// # Safety
@@ -640,9 +716,13 @@ impl<A: Arch> NativeCodeTier<A> {
         }
         let before = if writable.is_empty() { Vec::new() } else { area.clone() };
 
+        let going_on = native.unit.entry.is_some();
         // SAFETY: nothing else is using the interpreter.
-        let depth = unsafe { (*interp).frame_count() };
-        if body.entry_only {
+        let depth = unsafe { (*interp).frame_count() } - going_on as usize;
+        if going_on {
+            // SAFETY: as above.
+            sink.entry_host = unsafe { body.host.adopt(&mut *interp) } as i64 + 1;
+        } else if body.entry_only {
             // SAFETY: nothing else is using the interpreter.
             match unsafe { body.host.enter(&mut *interp, args.to_vec(), construction) } {
                 Ok(at) => sink.entry_host = at as i64 + 1,
@@ -694,7 +774,10 @@ impl<A: Arch> NativeCodeTier<A> {
         if sink.entry_host != 0 {
             let at = sink.entry_host as usize - 1;
             opaque = core::mem::replace(&mut interp.host(at).locals[body.host.result()], Value::Null);
-            interp.host_leave(at);
+            // One it had before it came here is the interpreter's to return from.
+            if !going_on {
+                interp.host_leave(at);
+            }
         }
         for (i, at) in writable {
             let TypeSig::ByRef(inner) = &body.args[i] else { continue };

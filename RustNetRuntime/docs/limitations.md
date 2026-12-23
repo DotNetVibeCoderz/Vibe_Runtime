@@ -470,7 +470,9 @@ locals are then in a state nothing has reasoned about.
 loops, is compiled to machine code. One code generator serves x86-64, AArch64
 and RISC-V (RV64): everything above the instruction encodings is shared
 (`crates/rustclr-jit/src/translate.rs`), so the three compile the same methods.
-`JitTier` is the tier for the machine the runtime was built for.
+`JitTier` is the tier for the machine the runtime was built for. On RISC-V that
+depends on the target's `d` feature: with it `double` arithmetic is done by the
+floating-point unit, and without it (`riscv64imac`) by calls to helpers.
 
 **It takes almost every method there is.** Over the Conformance fixture, two
 applications and the 26 assemblies of Avalonia and SkiaSharp, 34,811 methods
@@ -511,12 +513,14 @@ rustnet jit <assembly> --code out.bin   # write the code, for a disassembler
 rustnet run --no-jit …                  # interpret everything
 rustnet run --no-inline …               # compile, but splice nothing
 rustnet run --jit-threshold 0 …         # compile everything on its first call
+rustnet run --loop-threshold 1 …        # take every loop over at its first turn
 rustnet run --jit-arch riscv64 …        # another machine's code, emulated
-                                        # (a build with --features emulate)
+                                        # (a build with --features emulate);
+                                        # riscv64-soft is one without an FPU
 ```
 
-All of them must print the same bytes. The Conformance fixture is run in eight
-of those combinations.
+All of them must print the same bytes. The Conformance fixture is run in a
+dozen of those combinations.
 
 **The policy.** A call to the interpreter costs about what the interpreter
 spends on the instruction, plus the crossing. A method made mostly of such calls
@@ -592,9 +596,16 @@ everything is interpreted.
 - **`rustnet profile`** interprets unless `--jit` is given, because compiled
   code executes no IL to sample.
 - **`rustnet debug`** never compiles: there is no IL offset to stop at.
-- **No on-stack replacement.** A method already running interpreted is not
-  swapped; it is compiled for its next call. A method that loops compiles before
-  its first.
+- **Stack traces do not differ**: `Exception.StackTrace` lists compiled calls,
+  and those spliced into their callers, as it does interpreted ones. What is not
+  .NET's is the parameter names of the framework's native methods, which have
+  none here, and its private helpers (`System.Number.ThrowFormatException`).
+
+A method that loops compiles before its first call. One that would mostly ask
+the interpreter is left to it, but not its loops: after 1,024 turns
+(`--loop-threshold`) the method is compiled from that loop on, and goes on in
+the frame it has. That is not done inside a `catch` or `finally`, nor while a
+debugger, a profiler or an instruction budget is attached.
 
 ### What it is worth
 
@@ -1800,7 +1811,6 @@ What differs, and why:
 | awaiting a **custom awaiter** (`UnsafeAwaitAwaiter<T>` on a type that is not a task) | runs | refused with an error naming the awaiter type | RustBCL's awaiters *are* their tasks; a user awaiter would need its `OnCompleted` driven by the runtime, which is not written |
 | a runtime-async method in compiled code | the JIT compiles it | always interpreted | only the interpreter can suspend a frame; the code generator declines these methods by name |
 | `Task.Yield()` | posts the rest of the method to the scheduler | an already-completed task, so the method carries on without suspending | RustBCL's `Task.Yield` has always been that, for state-machine `async` too; a program that yields to let other work run sees it run later than on .NET, never wrongly |
-| the stack trace of an exception thrown after a resumption | includes the async callers | ends at the resumed method | the callers are not on the resumed thread's stack, and no async-stack reconstruction is kept |
 
 A `net11.0` program's `<Main>` calls `AsyncHelpers.HandleAsyncEntryPoint`
 even without runtime async; that is bound too.

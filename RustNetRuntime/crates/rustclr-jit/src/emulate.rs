@@ -334,6 +334,7 @@ pub unsafe fn riscv64(entry: *const u8, words: *mut i64) -> i64 {
         x[10] = words as u64;
         x[1] = HOME;
         x[0] = 0;
+        let mut f = [JUNK; 32];
         let before = x;
         let mut pc = entry as u64;
         loop {
@@ -410,6 +411,35 @@ pub unsafe fn riscv64(entry: *const u8, words: *mut i64) -> i64 {
                     x[rd] = next;
                     next = pc.wrapping_add(signed(v as u64, 21) as u64);
                 }
+                0x53 => {
+                    let (rs1, rs2) = ((w >> 15 & 31) as usize, (w >> 20 & 31) as usize);
+                    let (l, r) = (f64::from_bits(f[rs1]), f64::from_bits(f[rs2]));
+                    // A `float` in a register has every bit above it set.
+                    const BOX: u64 = 0xFFFF_FFFF << 32;
+                    match (funct7, rs2, funct3) {
+                        (0x01, _, 0) => f[rd] = (l + r).to_bits(),
+                        (0x05, _, 0) => f[rd] = (l - r).to_bits(),
+                        (0x09, _, 0) => f[rd] = (l * r).to_bits(),
+                        (0x0D, _, 0) => f[rd] = (l / r).to_bits(),
+                        (0x51, _, 0) => x[rd] = (l <= r) as u64,
+                        (0x51, _, 1) => x[rd] = (l < r) as u64,
+                        (0x51, _, 2) => x[rd] = (l == r) as u64,
+                        (0x79, 0, 0) => f[rd] = a,
+                        (0x71, 0, 0) => x[rd] = f[rs1],
+                        (0x78, 0, 0) => f[rd] = BOX | a & 0xFFFF_FFFF,
+                        (0x70, 0, 0) => x[rd] = f[rs1] as i32 as i64 as u64,
+                        (0x20, 1, 0) => f[rd] = BOX | (l as f32).to_bits() as u64,
+                        (0x21, 0, 0) => {
+                            assert_eq!(f[rs1] & BOX, BOX, "a double where a float belongs");
+                            f[rd] = (f32::from_bits(f[rs1] as u32) as f64).to_bits();
+                        }
+                        (0x69, 2, 0) => f[rd] = (a as i64 as f64).to_bits(),
+                        // Unlike Rust's, a NaN comes out as the largest.
+                        (0x61, 2, 1) => x[rd] = if l.is_nan() { i64::MAX } else { l as i64 } as u64,
+                        (0x61, 0, 1) => x[rd] = if l.is_nan() { i32::MAX } else { l as i32 } as i64 as u64,
+                        _ => unknown(),
+                    }
+                }
                 0x67 if funct3 == 0 => {
                     x[rd] = next;
                     next = a.wrapping_add(imm);
@@ -428,6 +458,7 @@ pub unsafe fn riscv64(entry: *const u8, words: *mut i64) -> i64 {
                     for r in (5..8).chain(11..18).chain(28..32) {
                         x[r] = JUNK;
                     }
+                    f = [JUNK; 32];
                     x[10] = answer;
                 }
             }

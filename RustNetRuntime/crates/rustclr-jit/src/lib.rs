@@ -108,8 +108,10 @@ pub type RiscVBackend = Jit<riscv64::RiscV64>;
 pub type JitTier = tier::NativeCodeTier<x64::X64>;
 #[cfg(target_arch = "aarch64")]
 pub type JitTier = tier::NativeCodeTier<aarch64::Arm64>;
-#[cfg(target_arch = "riscv64")]
+#[cfg(all(target_arch = "riscv64", target_feature = "d"))]
 pub type JitTier = tier::NativeCodeTier<riscv64::RiscV64>;
+#[cfg(all(target_arch = "riscv64", not(target_feature = "d")))]
+pub type JitTier = tier::NativeCodeTier<riscv64::RiscV64Soft>;
 
 use rustclr_core::{Loader, MethodId, MethodKind, TypeRegistry};
 

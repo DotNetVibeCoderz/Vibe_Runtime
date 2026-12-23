@@ -1,4 +1,4 @@
-//! RISC-V (RV64IM) code generation.
+//! RISC-V code generation, for RV64IMD and for RV64IM.
 //!
 //! An emitter and nothing else, like [`crate::x64`]: the walk over the IL and
 //! the calling convention are in [`crate::translate`].
@@ -17,12 +17,13 @@
 //! The first three rows are callee-saved under the standard ABI, so they
 //! survive a call to a helper.
 //!
-//! # No floating-point unit
+//! # With and without a floating-point unit
 //!
-//! Only the base set, multiplication and division are assumed, because that is
-//! what a microcontroller and Buitenzorg's kernel target have. A `double`
-//! operation is a call to a helper, which on a machine with the hardware costs
-//! more than it should and on one without costs what it must.
+//! A `double` lives in the integer registers, like everything else here, and
+//! moves to `ft0` and `ft1` for an operation. On a machine without the D
+//! extension the operation is a call to a helper instead ([`RiscV64Soft`]).
+//! That is the generator's own knowledge: compiled code and what calls it only
+//! ever pass each other integers.
 //!
 //! # Where it has run
 //!
@@ -109,8 +110,29 @@ fn load_width(elem: Elem) -> u32 {
     }
 }
 
-/// The RISC-V code generator.
-pub struct RiscV64 {
+// Double-precision operations, with everything but the registers. The rounding
+// mode is in them: to nearest, and towards zero for a conversion to an integer.
+const OP_FP: u32 = 0x53;
+const FMV_D_X: u32 = 0xF200_0000 | OP_FP;
+const FMV_X_D: u32 = 0xE200_0000 | OP_FP;
+const FMV_W_X: u32 = 0xF000_0000 | OP_FP;
+const FMV_X_W: u32 = 0xE000_0000 | OP_FP;
+const FCVT_S_D: u32 = 0x4010_0000 | OP_FP;
+const FCVT_D_S: u32 = 0x4200_0000 | OP_FP;
+const FCVT_D_L: u32 = 0xD220_0000 | OP_FP;
+const FCVT_L_D: u32 = 0xC220_1000 | OP_FP;
+const FCVT_W_D: u32 = 0xC200_1000 | OP_FP;
+const FLE_D: u32 = 0xA200_0000 | OP_FP;
+const FLT_D: u32 = 0xA200_1000 | OP_FP;
+const FEQ_D: u32 = 0xA200_2000 | OP_FP;
+
+/// Floating-point temporaries. No helper preserves them and nothing is left in
+/// one across an operation.
+const FT0: Reg = 0;
+const FT1: Reg = 1;
+
+/// The RISC-V code generator. `D` is whether it may use the D extension.
+pub struct RiscV<const D: bool> {
     code: Code,
     frame: Frame,
     /// Whether a conditional branch goes around a jump rather than reaching
@@ -118,7 +140,13 @@ pub struct RiscV64 {
     long: bool,
 }
 
-impl RiscV64 {
+/// For a machine with a floating-point unit, which is every one that runs a
+/// full operating system.
+pub type RiscV64 = RiscV<true>;
+/// For one without.
+pub type RiscV64Soft = RiscV<false>;
+
+impl<const D: bool> RiscV<D> {
     fn r(&mut self, funct7: u32, funct3: u32, rd: Reg, rs1: Reg, rs2: Reg) {
         self.code.word(funct7 << 25 | (rs2 as u32) << 20 | (rs1 as u32) << 15 | funct3 << 12 | (rd as u32) << 7 | OP);
     }
@@ -160,6 +188,34 @@ impl RiscV64 {
         }
         self.code.refer(to, NEAR);
         self.code.word(word(funct3));
+    }
+
+    fn fp(&mut self, op: u32, rd: Reg, rs1: Reg, rs2: Reg) {
+        self.code.word(op | (rs2 as u32) << 20 | (rs1 as u32) << 15 | (rd as u32) << 7);
+    }
+
+    /// Sets `dst` to whether `cond` holds for two doubles.
+    fn float_test(&mut self, cond: Cond, dst: Reg, lhs: Reg, rhs: Reg) {
+        self.fp(FMV_D_X, FT0, lhs, 0);
+        self.fp(FMV_D_X, FT1, rhs, 0);
+        // Each of the three is false for a NaN, so one that has to be true is
+        // the opposite of its opposite.
+        let (op, a, b, not) = match cond {
+            Cond::Equal => (FEQ_D, FT0, FT1, false),
+            Cond::NotEqual => (FEQ_D, FT0, FT1, true),
+            Cond::Less => (FLT_D, FT0, FT1, false),
+            Cond::LessOrEqual => (FLE_D, FT0, FT1, false),
+            Cond::Greater => (FLT_D, FT1, FT0, false),
+            Cond::GreaterOrEqual => (FLE_D, FT1, FT0, false),
+            Cond::Below => (FLE_D, FT1, FT0, true),
+            Cond::BelowOrEqual => (FLT_D, FT1, FT0, true),
+            Cond::Above => (FLE_D, FT0, FT1, true),
+            Cond::AboveOrEqual => (FLT_D, FT0, FT1, true),
+        };
+        self.fp(op, dst, a, b);
+        if not {
+            self.i(OP_IMM, 0b100, dst, dst, 1); // xori
+        }
     }
 
     /// Calls a helper on up to two operands. Whatever was in a temporary is
@@ -218,8 +274,8 @@ impl RiscV64 {
     }
 }
 
-impl Arch for RiscV64 {
-    const NAME: &'static str = "RISC-V baseline JIT";
+impl<const D: bool> Arch for RiscV<D> {
+    const NAME: &'static str = if D { "RISC-V baseline JIT" } else { "RISC-V baseline JIT without floating point" };
 
     fn runnable() -> bool {
         cfg!(target_arch = "riscv64") || cfg!(feature = "emulate")
@@ -250,7 +306,7 @@ impl Arch for RiscV64 {
     }
 }
 
-impl Backend for RiscV64 {
+impl<const D: bool> Backend for RiscV<D> {
     const TEMPS: [Reg; 5] = [T0, T1, T2, T3, T4];
     const CACHED: &'static [Reg] = &[18, 19];
     const PINS: &'static [Reg] = &[20, 21, 22, 23, 24, 25, 26, 27];
@@ -459,6 +515,19 @@ impl Backend for RiscV64 {
     }
 
     fn float_binop(&mut self, op: BinOp, dst: Reg, lhs: Reg, rhs: Reg) {
+        if D {
+            let funct7 = match op {
+                BinOp::Add => 0x01,
+                BinOp::Sub => 0x05,
+                BinOp::Mul => 0x09,
+                BinOp::Div => 0x0D,
+                _ => unreachable!("the walk only asks for the four with an instruction"),
+            };
+            self.fp(FMV_D_X, FT0, lhs, 0);
+            self.fp(FMV_D_X, FT1, rhs, 0);
+            self.fp(funct7 << 25 | OP_FP, FT0, FT0, FT1);
+            return self.fp(FMV_X_D, dst, FT0, 0);
+        }
         let helper = match op {
             BinOp::Add => alloc::float_add as *const () as usize,
             BinOp::Sub => alloc::float_sub as *const () as usize,
@@ -471,21 +540,45 @@ impl Backend for RiscV64 {
     }
 
     fn float_compare(&mut self, cond: Cond, dst: Reg, lhs: Reg, rhs: Reg) {
+        if D {
+            return self.float_test(cond, dst, lhs, rhs);
+        }
         self.float_order(cond, lhs, rhs);
         self.r(0, 0b011, dst, ZERO, A0); // sltu: is it anything but zero
     }
 
     fn float_jump_if(&mut self, cond: Cond, lhs: Reg, rhs: Reg, to: Label) {
+        if D {
+            self.float_test(cond, T5, lhs, rhs);
+            return self.jump_zero(T5, true, to);
+        }
         self.float_order(cond, lhs, rhs);
         self.jump_zero(A0, true, to);
     }
 
     fn int_to_float(&mut self, dst: Reg, src: Reg) {
+        if D {
+            self.fp(FCVT_D_L, FT0, src, 0);
+            return self.fp(FMV_X_D, dst, FT0, 0);
+        }
         self.soft(alloc::float_from_int as *const () as usize, &[src]);
         self.mov(dst, A0);
     }
 
     fn float_width(&mut self, how: Width, dst: Reg, src: Reg) {
+        if D {
+            if how == Width::Widen {
+                self.fp(FMV_W_X, FT0, src, 0);
+            } else {
+                self.fp(FMV_D_X, FT0, src, 0);
+                self.fp(FCVT_S_D, FT0, FT0, 0);
+            }
+            if how == Width::Narrow {
+                return self.fp(FMV_X_W, dst, FT0, 0);
+            }
+            self.fp(FCVT_D_S, FT0, FT0, 0);
+            return self.fp(FMV_X_D, dst, FT0, 0);
+        }
         let helper = match how {
             Width::Round => alloc::float_round as *const () as usize,
             Width::Widen => alloc::float_widen as *const () as usize,
@@ -496,6 +589,15 @@ impl Backend for RiscV64 {
     }
 
     fn float_to_int(&mut self, dst: Reg, src: Reg, wide: bool) {
+        if D {
+            self.fp(FMV_D_X, FT0, src, 0);
+            // Saturating, but a NaN is the largest there is, and has to be
+            // zero: the conversion is masked with whether it equals itself.
+            self.fp(FEQ_D, T5, FT0, FT0);
+            self.r(0x20, 0b000, T5, ZERO, T5); // neg
+            self.fp(if wide { FCVT_L_D } else { FCVT_W_D }, dst, FT0, 0);
+            return self.r(0, 0b111, dst, dst, T5); // and
+        }
         let helper = if wide { alloc::float_to_long as *const () } else { alloc::float_to_int as *const () };
         self.soft(helper as usize, &[src]);
         self.mov(dst, A0);

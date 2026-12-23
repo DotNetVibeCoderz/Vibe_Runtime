@@ -63,11 +63,23 @@ impl Host {
         construction: Option<TypeId>,
     ) -> ExecResult<usize> {
         let at = interp.host_enter(self.method, args, construction)?;
+        self.furnish(interp, at);
+        Ok(at)
+    }
+
+    /// Takes over the top frame, which the interpreter ran until now. Answers
+    /// where it is.
+    pub fn adopt(&self, interp: &mut Interpreter) -> usize {
+        let at = interp.host_adopt();
+        self.furnish(interp, at);
+        at
+    }
+
+    fn furnish(&self, interp: &mut Interpreter, at: usize) {
         let locals = &mut interp.host(at).locals;
         locals.extend(self.added.iter().cloned());
         debug_assert_eq!(locals.len(), self.homes);
         locals.resize(self.homes + self.depth, Value::Null);
-        Ok(at)
     }
 
     /// Where an opaque result is among the frame's locals.
