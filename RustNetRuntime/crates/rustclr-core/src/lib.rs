@@ -112,7 +112,7 @@ pub use host::{CaptureHost, Host, PathKind};
 pub use host::SystemHost;
 pub use interp::runtime_async::AsyncRuntime;
 pub use interp::{IntrinsicFn, 
-    CompiledMethod, DevicePoll, ExecutionStats, Frame, Interpreter, Limits, NativeFn, NativeTier,
+    CompiledMethod, DevicePoll, ExecutionStats, Frame, Interpreter, Limits, NativeFn, NativeActivation, NativeSite, NativeTier,
 };
 pub use loader::{
     CoreTypes, CustomAttribute, DynamicFieldSpec, DynamicMemberSpec, DynamicMethodSpec, DynamicToken, DynamicTypeSpec, LoadedAssembly, Loader, DEFAULT_COMPARER_FIELD,

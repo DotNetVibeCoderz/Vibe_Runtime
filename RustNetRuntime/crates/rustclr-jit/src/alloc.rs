@@ -1,104 +1,157 @@
-//! Allocation from compiled code.
+//! What compiled code asks of the runtime: allocation, fields, statics,
+//! dispatch and safe points.
 //!
-//! The backend used to decline any method that allocates, and the reason was
-//! not squeamishness: compiled code reaches no safe point, so a collection
-//! running while it executes would have to walk a frame the collector cannot
-//! read. It also holds raw pointers into array storage, which a collector that
-//! moved objects would invalidate.
+//! Compiled code does not read the heap's memory. What it needs of the runtime
+//! it gets by calling one of the `extern "C"` functions here, passing the
+//! [`AllocSink`] its caller handed it. Handing the interpreter a whole
+//! instruction is in [`crate::host`].
 //!
-//! # Why it is sound now
+//! # Why a collection cannot surprise compiled code
 //!
 //! Three facts, and the design needs all three:
 //!
 //! 1. **`Heap::alloc` does not collect.** It allocates and records pressure. A
-//!    collection happens where the runtime asks for one — between two
-//!    interpreted instructions, or at a compiled method's loop back-edge —
-//!    never underneath an allocation, so an allocation cannot pull the ground
-//!    out from under the code that asked for it.
+//!    collection happens where the runtime asks for one -- between two
+//!    interpreted instructions, or at a compiled method's safe point -- never
+//!    underneath an allocation.
 //!
-//! 2. **Every compiled frame is described at a safe point.** A compiled method
-//!    may return a reference (since the tree benchmark: `Make` returns the node
-//!    it built), so what it allocates can outlive it -- inside compiled code on
-//!    some caller's evaluation stack, outside it as the `Value::Obj` the tier
-//!    hands the interpreter. Declared reference locals are read precisely, and
-//!    the rest of each frame -- spill slots, outgoing arguments, the
-//!    callee-saved registers it pushed for its caller -- is scanned
-//!    conservatively: a word that is a valid handle is a root, and any word may
-//!    keep one of this call's allocations alive. Retaining an object because an
-//!    integer happens to look like its handle costs memory, never correctness.
-//!    When the outermost call returns, the tier turns its result into a value
-//!    before the interpreter can collect, and the sink lets go of the rest.
+//! 2. **Every compiled frame is scanned at a safe point.** Each frame that can
+//!    lead to one links a [`FrameRecord`] to its caller's, and [`safepoint`]
+//!    reads every word of every one of them: locals, spilled stack slots,
+//!    struct words, outgoing arguments, the registers a frame saved for its
+//!    caller. A word that is a valid handle is a root. Keeping an object
+//!    because an integer happens to look like its handle costs memory, never
+//!    correctness.
 //!
-//! 3. **Allocation is bounded — by pruning, not by refusal.** A `newarr` inside
-//!    a loop was once declined outright, because compiled code never collected
-//!    and an unbounded loop would exhaust a heap the interpreter would not. It
-//!    is allowed where the method reaches a safe point: [`safepoint`] releases
-//!    every allocation the polling frame can no longer name, so memory tracks
-//!    what is live rather than what has been allocated. A method that cannot
-//!    poll keeps the old rule.
+//! 3. **The collector never moves anything**, so a pointer into an array's
+//!    storage stays good for as long as the array is alive -- and what keeps
+//!    it alive is fact 2, which counts a pointer into it as a reference.
 //!
-//! The raw pointers this hands to compiled code used to rest on "nothing
-//! collects during a call", which is no longer true. They rest on two things
-//! that are: this collector never moves an object, and any array the frame can
-//! still reach is named by the safe point's map and therefore rooted.
+//! # Arrays
 //!
-//! When the heap is genuinely full, [`alloc_array`] returns zero, compiled code
-//! takes the trap path and the tier raises `OutOfMemoryException`.
+//! An array in compiled code is the address of its [`Descriptor`]: where the
+//! elements are and how many. There is exactly one per array per call from the
+//! interpreter, so two of them are equal when the arrays are, and it carries
+//! the handle, so an array becomes an `object` with one load.
 
 #[allow(unused_imports)]
 use crate::prelude::*;
+use crate::sigs::Types;
 use rustclr_core::gc::{Handle, SharedHeap};
-use rustclr_core::{ArrayStorage, ClrArray, TypeId};
+use rustclr_core::{
+    ArrayStorage, ClrArray, ClrBox, ClrDelegate, ClrObject, ClrString, ExecutionError, FieldId, Interpreter, Loader,
+    Primitive, TypeId, Value,
+};
+use rustclr_metadata::{Token, TypeSig};
 
-/// Element kinds compiled code can allocate, as passed in a register.
-pub const ELEMENT_I4: i64 = 0;
-pub const ELEMENT_R8: i64 = 1;
-pub const ELEMENT_U1: i64 = 2;
-/// A reference array. Elements are [`Handle`]s, eight bytes each.
-///
-/// Safe to hand to compiled code because a handle is an opaque token, not an
-/// address: it cannot be dereferenced there, and a stale one fails a
-/// generation check rather than reading freed memory.
-pub const ELEMENT_REF: i64 = 3;
+// Traps: why compiled code stopped. Written to `AllocSink::trap`, by emitted
+// code or by a helper, and read by the tier once the outermost call returns.
+pub const TRAP_INDEX: i64 = 1;
+pub const TRAP_MEMORY: i64 = 2;
+pub const TRAP_STACK: i64 = 3;
+/// A receiver no compiled dispatch covers: the hierarchy analysis was wrong.
+pub const TRAP_DISPATCH: i64 = 5;
+pub const TRAP_NULL: i64 = 6;
+pub const TRAP_DIVIDE_BY_ZERO: i64 = 7;
+pub const TRAP_OVERFLOW: i64 = 8;
+/// A field or an array that does not hold what its declared type says.
+pub const TRAP_SHAPE: i64 = 9;
+/// A `castclass` that failed; [`AllocSink::failed_cast`] says which.
+pub const TRAP_CAST: i64 = 10;
+/// The interpreter raised it, and [`AllocSink::pending`] says what it was.
+pub const TRAP_PENDING: i64 = 11;
+/// The program asked to end. Nothing catches this.
+pub const TRAP_EXIT: i64 = 12;
+/// A method found too little stack to start with, and did nothing. Whoever
+/// called it may have the interpreter make the call instead, which keeps its
+/// frames elsewhere.
+pub const TRAP_DEEP: i64 = 13;
 
-/// The other integer elements, negative so they never collide with
-/// `ELEMENT_REF + class index`.
-pub const ELEMENT_SBYTE: i64 = -1;
-pub const ELEMENT_BYTE: i64 = -2;
-pub const ELEMENT_INT16: i64 = -3;
-pub const ELEMENT_UINT16: i64 = -4;
-pub const ELEMENT_CHAR: i64 = -5;
-pub const ELEMENT_UINT32: i64 = -6;
-pub const ELEMENT_INT64: i64 = -7;
-pub const ELEMENT_UINT64: i64 = -8;
-
-/// The kind `newarr` passes for an element type among the negative ones, with
-/// the element type's full name for resolving it.
-pub(crate) const EXTRA_ELEMENTS: [(i64, rustclr_core::Primitive); 8] = [
-    (ELEMENT_SBYTE, rustclr_core::Primitive::SByte),
-    (ELEMENT_BYTE, rustclr_core::Primitive::Byte),
-    (ELEMENT_INT16, rustclr_core::Primitive::Int16),
-    (ELEMENT_UINT16, rustclr_core::Primitive::UInt16),
-    (ELEMENT_CHAR, rustclr_core::Primitive::Char),
-    (ELEMENT_UINT32, rustclr_core::Primitive::UInt32),
-    (ELEMENT_INT64, rustclr_core::Primitive::Int64),
-    (ELEMENT_UINT64, rustclr_core::Primitive::UInt64),
+/// The primitive elements compiled code allocates arrays of. `newarr` passes
+/// the index; [`ELEMENT_REF`] and up is a reference array of the class
+/// numbered `kind - ELEMENT_REF`.
+pub const ELEMENTS: [Primitive; 12] = [
+    Primitive::Int32,
+    Primitive::Double,
+    Primitive::Boolean,
+    Primitive::SByte,
+    Primitive::Byte,
+    Primitive::Int16,
+    Primitive::UInt16,
+    Primitive::Char,
+    Primitive::UInt32,
+    Primitive::Int64,
+    Primitive::UInt64,
+    Primitive::Single,
 ];
+pub const ELEMENT_REF: i64 = 16;
 
-/// The allocation kind for an integer primitive other than `int` and `bool`.
-pub fn element_kind_of(primitive: rustclr_core::Primitive) -> Option<i64> {
-    EXTRA_ELEMENTS.iter().find(|(_, p)| *p == primitive).map(|(k, _)| *k)
+/// The kind `newarr` passes for a primitive element type.
+pub fn element_kind_of(primitive: Primitive) -> Option<i64> {
+    ELEMENTS.iter().position(|p| *p == primitive).map(|i| i as i64)
 }
 
-/// The `{ data pointer, length }` descriptor of flat storage compiled code can
-/// address: every integer width, `double`, and references.
+/// How a value crosses between a heap slot and compiled code. A struct is
+/// [`KIND_STRUCT`] plus its layout's number, and crosses through memory.
+pub const KIND_I4: i64 = 0;
+pub const KIND_I8: i64 = 1;
+pub const KIND_R8: i64 = 2;
+pub const KIND_REF: i64 = 3;
+/// A handle in the heap, a descriptor's address in compiled code. Plus zero for
+/// an array of references, or one and its place in [`ELEMENTS`] for another.
+pub const KIND_ARRAY: i64 = 4;
+/// The word of a [`KIND_I8`], for a native int.
+pub const KIND_NATIVE: i64 = 24;
+pub const KIND_STRUCT: i64 = 32;
+/// Not a word at all: a [`Value`] in the method's hosted frame.
+pub const KIND_OPAQUE: i64 = -1;
+
+pub fn is_array(kind: i64) -> bool {
+    (KIND_ARRAY..=KIND_ARRAY + ELEMENTS.len() as i64).contains(&kind)
+}
+
+/// Which elements an array of this resolved type has, counted as in
+/// [`KIND_ARRAY`].
+pub fn element_code(element: &TypeSig) -> u8 {
+    let primitive = match element {
+        TypeSig::I4 => Primitive::Int32,
+        TypeSig::R8 => Primitive::Double,
+        TypeSig::Boolean => Primitive::Boolean,
+        TypeSig::I1 => Primitive::SByte,
+        TypeSig::U1 => Primitive::Byte,
+        TypeSig::I2 => Primitive::Int16,
+        TypeSig::U2 => Primitive::UInt16,
+        TypeSig::Char => Primitive::Char,
+        TypeSig::U4 => Primitive::UInt32,
+        TypeSig::I8 => Primitive::Int64,
+        TypeSig::U8 => Primitive::UInt64,
+        TypeSig::R4 => Primitive::Single,
+        _ => return 0,
+    };
+    element_kind_of(primitive).map_or(0, |kind| kind as u8 + 1)
+}
+
+/// An array as compiled code sees it.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Descriptor {
+    pub data: i64,
+    pub length: i64,
+    pub handle: i64,
+    /// Bytes of element storage, so an address inside it can be recognised.
+    pub extent: i64,
+}
+
+pub const DESC_DATA: i32 = 0;
+pub const DESC_LENGTH: i32 = 8;
+pub const DESC_HANDLE: i32 = 16;
+
+/// Where an array's elements are, how many there are, and their total size.
 ///
-/// `None` for `float` and boxed values, whose elements are not something any
-/// compiled access reads. Shared by the sink and the tier, so an array that
-/// arrives as an argument and one allocated in compiled code look the same.
-pub fn storage_descriptor(storage: &ArrayStorage) -> Option<[i64; 2]> {
-    fn of<T>(v: &[T]) -> Option<[i64; 2]> {
-        Some([v.as_ptr() as i64, v.len() as i64])
+/// `None` for an array of structs, which is not flat storage at all.
+fn storage_extent(storage: &ArrayStorage) -> Option<(i64, i64, i64)> {
+    fn of<T>(v: &[T]) -> Option<(i64, i64, i64)> {
+        Some((v.as_ptr() as i64, v.len() as i64, core::mem::size_of_val(v) as i64))
     }
     match storage {
         ArrayStorage::Bool(v) => of(v),
@@ -110,695 +163,857 @@ pub fn storage_descriptor(storage: &ArrayStorage) -> Option<[i64; 2]> {
         ArrayStorage::U32(v) => of(v),
         ArrayStorage::I64(v) => of(v),
         ArrayStorage::U64(v) => of(v),
+        ArrayStorage::F32(v) => of(v),
         ArrayStorage::F64(v) => of(v),
-        // `Handle` is `repr(transparent)` over `u64`.
         ArrayStorage::Refs(v) => of(v),
-        ArrayStorage::F32(_) | ArrayStorage::Values(_) => None,
+        ArrayStorage::Values(_) => None,
     }
 }
-/// The array types a compiled method may allocate, resolved once per call.
-#[derive(Clone)]
-pub struct ArrayTypes {
-    pub int_array: TypeId,
-    pub int_element: TypeId,
-    pub double_array: TypeId,
-    pub double_element: TypeId,
-    pub bool_array: TypeId,
-    pub bool_element: TypeId,
-    /// `(kind, array type, element type)` for the kinds in [`EXTRA_ELEMENTS`]
-    /// this runtime has types for.
-    pub extra: Vec<(i64, TypeId, TypeId)>,
-    /// Classes this method may instantiate, in the order the emitter numbered
-    /// them: the type, its instance-field count, and the array type for a
+
+/// A class compiled code allocates, or an array's element type.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Class {
+    pub type_id: TypeId,
+    /// What a new instance's fields hold, base first.
+    pub defaults: Vec<Value>,
     /// `T[]` of it.
-    ///
-    /// Baked into the code as a small index rather than looked up by the
-    /// helper, so the helper needs no access to the registry and cannot
-    /// disagree with what the compiler decided.
-    ///
-    /// The numbering belongs to the *backend*, not the method: a compiled
-    /// callee allocates through its caller's sink, so both must agree on what
-    /// index 3 means. Shared (`Arc`) because it is the same for every call.
-    pub objects: Arc<Vec<(TypeId, usize, TypeId)>>,
-    /// The starting value of each field of each class in `objects`.
-    ///
-    /// `ClrObject::new` fills with `Value::Null`, which is right for a
-    /// reference field and wrong for every other kind: a field declared `int`
-    /// would read back as a null rather than a zero, and a compiled read would
-    /// see a shape it was not expecting. The interpreter computes these once
-    /// per type for the same reason; this is the same values, resolved when the
-    /// method was compiled.
-    pub object_fields: Arc<Vec<Vec<rustclr_core::Value>>>,
+    pub array: TypeId,
 }
 
-/// Arrays a compiled method allocated, alive for exactly one call.
-///
-/// Compiled code holds the *address* of a descriptor, so a descriptor must not
-/// move once handed out — hence the boxes rather than a `Vec<[i64; 2]>` that
-/// would reallocate as it grows.
-pub struct AllocSink<'a> {
-    heap: SharedHeap,
-    types: ArrayTypes,
-    /// Handles allocated during this call, dropped with the sink.
-    ///
-    /// Index-aligned with `descriptors`: entry `i` is the array whose
-    /// descriptor is `descriptors[i]`.
-    ///
-    /// These are *not* pinned. Pinning every allocation would keep a compiled
-    /// loop's entire history alive for the length of the call — a million
-    /// iterations, a million live arrays — which is exactly the unbounded
-    /// growth that made allocation in a loop illegal in the first place.
-    /// Instead a safe point prunes this list down to what the frame can still
-    /// reach, and the collector reclaims the rest.
-    allocated: Vec<Handle>,
-    /// Descriptors, each at a stable address.
-    descriptors: Vec<Box<[i64; 2]>>,
-    /// Bytes of storage behind each descriptor, index-aligned with it: an
-    /// `ldelema` address anywhere inside keeps the array alive.
-    extents: Vec<i64>,
-    /// Handles pinned on this call's behalf that the sink did not allocate —
-    /// the array arguments the tier marshalled.
-    borrowed: Vec<Handle>,
-    /// Non-zero when a field access failed; see `FIELD_FAULT_*`.
-    ///
-    /// Reported through the sink rather than the emitted trap slot because a
-    /// helper has the sink and not the frame. The tier reads it after the call
-    /// and raises the exception where there is a frame to raise it in.
-    pub fault: i64,
-    /// Non-zero once an allocation has pushed the heap past its trigger.
-    ///
-    /// The other half of the poll. The registry's stop flag says *another*
-    /// thread wants to collect; this says this call has allocated enough to
-    /// want one itself, which with a single thread is the only thing that ever
-    /// will. Boxed so its address is stable while compiled code holds it.
-    collect_wanted: Box<usize>,
-    /// What a safe point in this call needs, when it can reach one.
-    ///
-    /// Folded in here rather than kept beside it because compiled code would
-    /// otherwise hold two pointers to state that must be mutated together —
-    /// the allocation list is pruned using the frame description, and taking
-    /// `&mut` to both through separate pointers is exactly the aliasing this
-    /// runtime exists to avoid.
-    pub safepoint: Option<SafepointState<'a>>,
+/// `(T[], T)` for each of [`ELEMENTS`].
+pub type ElementTypes = [(TypeId, TypeId); ELEMENTS.len()];
+
+/// The receiver types one call site can meet, and what each calls.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Site {
+    /// Type index and call-table index, sorted by the former.
+    pub targets: Vec<(u32, u32)>,
 }
 
-/// The frame description and registry a safe point needs.
-pub struct SafepointState<'a> {
-    /// The registry to park in.
-    pub mutators: rustclr_core::gc::safepoint::Mutators,
-    /// Roots of the interpreter frames below this call.
-    ///
-    /// A closure rather than a list because a collection is rare and walking
-    /// those frames is not free: it is only called when one is happening.
-    pub interpreter_roots: &'a mut dyn FnMut() -> Vec<Handle>,
-}
-
-/// Which slots of one compiled method's frame hold what.
-///
-/// Per *method*, not per call, and owned by the compiled method rather than by
-/// the call: once a compiled method can call another compiled method, the
-/// frame that polls is not necessarily the frame that was entered, and a single
-/// description shared by the call would be read against the wrong frame.
-///
-/// `repr(C)` because compiled code holds its address and the helper reads it
-/// back — the same reasoning that makes `Handle` `repr(transparent)`. It is a
-/// plain record of pointers and lengths with nothing to reorder.
-#[repr(C)]
-#[derive(Debug, Clone)]
-pub struct FrameMap {
-    /// Byte offsets from the frame pointer of slots holding a **handle**.
-    pub reference_slots: *const i32,
-    pub reference_len: usize,
-    /// Byte offsets of slots holding an **array descriptor address**.
-    ///
-    /// Separate because they are read differently: a reference slot *is* a
-    /// handle, while a descriptor address has to be matched back to the
-    /// allocation that produced it.
-    pub array_slots: *const i32,
-    pub array_len: usize,
-    /// Bytes below the frame pointer the frame occupies (callee-saved pushes,
-    /// locals, spill slots, outgoing arguments, the record). A safe point
-    /// scans all of them conservatively; zero means "nothing to scan".
-    pub scan_bytes: usize,
-}
-
-// SAFETY: the pointers are into buffers the owning `NativeMethod` keeps alive
-// for as long as its code can run, and nothing writes through them.
-unsafe impl Send for FrameMap {}
-unsafe impl Sync for FrameMap {}
-
-/// What one compiled frame tells a safe point about itself.
-///
-/// Compiled code writes this into its own frame on entry and hands its address
-/// to anything it calls, so the frames form a chain a collection can walk. That
-/// chain is the whole reason a compiled method may call another one: without
-/// it, a callee that polls would describe its own frame and the caller's live
-/// references — sitting in a frame nothing named — would be swept.
+/// One activation of a compiled method, linked to the one that called it.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct FrameRecord {
-    /// The record of the compiled frame that called this one, or null.
     pub parent: *const FrameRecord,
-    /// This frame's base pointer, which the offsets in `map` are relative to.
-    pub frame: i64,
-    /// What this frame's slots hold.
-    pub map: *const FrameMap,
+    /// The frame's lowest address, and how many bytes there are to scan.
+    pub bottom: i64,
+    pub bytes: i64,
 }
 
-impl<'a> AllocSink<'a> {
-    pub fn new(heap: SharedHeap, types: ArrayTypes) -> Self {
+/// The context one call from the interpreter into compiled code runs in.
+///
+/// The first five words are read and written by emitted code at the offsets
+/// below, which is why the layout is C's. The rest is for the helpers.
+///
+/// Everything behind it is reached through pointers, and no reference is kept
+/// while the interpreter runs: it is the interpreter's own heap and loader, and
+/// what it runs may compile another method and add to the tables.
+#[repr(C)]
+pub struct AllocSink {
+    /// The registry's stop flag: another thread wants to collect.
+    stop: *const usize,
+    /// Set by an allocation that found the heap wanting a collection.
+    pressure: usize,
+    /// Why compiled code stopped, or zero.
+    pub trap: i64,
+    /// The lowest stack address a frame may start at.
+    pub stack_limit: i64,
+    /// Where the frame the tier made for the outermost method is, plus one.
+    pub entry_host: i64,
+
+    pub(crate) interp: *mut Interpreter,
+    tables: *const Tables,
+    /// The arguments as the interpreter passed them, which no frame holds.
+    pub(crate) arguments: *const [Value],
+    /// The innermost compiled frame, when the interpreter is running.
+    pub(crate) record: *const FrameRecord,
+    /// What [`TRAP_PENDING`] stands for.
+    pub(crate) pending: Option<ExecutionError>,
+    /// The lowest address this thread's own stack may reach.
+    pub(crate) host_limit: i64,
+    /// How many types the tier has taken into account, and how to tell it that
+    /// there are more: something compiled code asked the interpreter to do may
+    /// have loaded them, and a call site further on may meet one.
+    pub(crate) types_seen: usize,
+    pub(crate) tier: (*const (), unsafe fn(*const (), &Loader)),
+    /// Every array this call has met. Boxed, because compiled code holds the
+    /// addresses.
+    arrays: Vec<Box<Descriptor>>,
+    /// Position in `arrays` by handle, for the first `indexed` of them.
+    index: HashMap<u64, usize>,
+    indexed: usize,
+    /// The object and the type of the last cast that failed.
+    failed_cast: (i64, TypeId),
+    /// Memory outside any compiled frame that compiled code keeps references
+    /// in: the argument array and the struct buffers of the outermost call.
+    scan: Vec<(*const i64, usize)>,
+}
+
+pub const SINK_STOP: i32 = 0;
+pub const SINK_PRESSURE: i32 = 8;
+pub const SINK_TRAP: i32 = 16;
+pub const SINK_LIMIT: i32 = 24;
+pub const SINK_ENTRY: i32 = 32;
+
+/// What the methods one tier compiles have in common.
+#[derive(Default)]
+pub struct Tables {
+    /// Shared by every method, because a caller and its callee have to mean the
+    /// same struct and the same class by a number. Entries are only added.
+    pub types: Types,
+    pub classes: Vec<Class>,
+    pub elements: Option<ElementTypes>,
+}
+
+/// Arrays searched one by one before an index is worth building.
+const FEW: usize = 8;
+
+impl AllocSink {
+    /// # Safety
+    ///
+    /// `interp` and `tables` have to outlive every use of the sink, and nobody
+    /// may hold a reference to either while compiled code runs.
+    pub unsafe fn new(interp: *mut Interpreter, tables: *const Tables) -> Self {
         Self {
-            heap,
-            types,
-            allocated: Vec::new(),
-            descriptors: Vec::new(),
-            extents: Vec::new(),
-            borrowed: Vec::new(),
-            fault: 0,
-            collect_wanted: Box::new(0),
-            safepoint: None,
+            // SAFETY: the caller's promise.
+            stop: unsafe { (*interp).mutators().stopping_flag() },
+            pressure: 0,
+            trap: 0,
+            stack_limit: 0,
+            interp,
+            tables,
+            arguments: &[],
+            record: core::ptr::null(),
+            pending: None,
+            entry_host: 0,
+            host_limit: 0,
+            types_seen: usize::MAX,
+            tier: (core::ptr::null(), |_, _| ()),
+            arrays: Vec::new(),
+            index: HashMap::new(),
+            indexed: 0,
+            failed_cast: (0, TypeId::INVALID),
+            scan: Vec::new(),
         }
     }
 
-    /// Pins an object the caller handed in, for the duration of this call.
+    // What these answer with is not tied to `self`, so each is used at once
+    // and none is held across anything that runs the interpreter.
+
+    fn heap<'x>(&self) -> &'x SharedHeap {
+        // SAFETY: see [`Self::new`].
+        unsafe { &(*self.interp).heap }
+    }
+
+    fn loader<'x>(&self) -> &'x Loader {
+        // SAFETY: see [`Self::new`].
+        unsafe { &(*self.interp).loader }
+    }
+
+    pub(crate) fn types<'x>(&self) -> &'x Types {
+        // SAFETY: see [`Self::new`].
+        unsafe { &(*self.tables).types }
+    }
+
+    fn classes<'x>(&self) -> &'x [Class] {
+        // SAFETY: see [`Self::new`].
+        unsafe { &(*self.tables).classes }
+    }
+
+    /// The full names of the type a cast found and the one it wanted.
+    pub fn failed_cast(&self) -> (String, String) {
+        let (object, wanted) = self.failed_cast;
+        let name = |ty: TypeId| match ty.is_valid() {
+            true => self.loader().registry.ty(ty).full_name(),
+            false => "System.Object".into(),
+        };
+        (name(self.type_named(Handle::from_bits(object as u64))), name(wanted))
+    }
+
+    /// The type of whatever a handle names.
+    fn type_named(&self, handle: Handle) -> TypeId {
+        let core = self.loader().core();
+        let heap = self.heap();
+        heap.with::<ClrObject, _>(handle, |o| o.type_id)
+            .or_else(|| heap.with::<ClrBox, _>(handle, |b| b.type_id))
+            .or_else(|| heap.with::<ClrArray, _>(handle, |a| a.array_type))
+            .or_else(|| heap.with::<ClrString, _>(handle, |_| core.string))
+            .or_else(|| heap.with::<ClrDelegate, _>(handle, |_| core.delegate))
+            .unwrap_or(TypeId::INVALID)
+    }
+
+    /// Has a safe point scan `words` like a frame of its own.
+    pub fn scan(&mut self, words: &[i64]) {
+        self.scan.push((words.as_ptr(), words.len()));
+    }
+
+    /// The descriptor of an array: the same address every time for the same
+    /// array. `Some(0)` for null, `None` for something that is not an array
+    /// compiled code can address.
     ///
-    /// The tier calls this for every array argument: compiled code receives a
-    /// pointer into the array's storage, and nothing else roots that array
-    /// while the call runs — the interpreter did not push a frame for it.
-    pub fn borrow(&mut self, handle: Handle) {
-        if self.heap.pin(handle) {
-            self.borrowed.push(handle);
+    /// `kind` is what the program says is in it. An array that came out of a
+    /// native half may be laid out as if nobody knew, and is brought in order.
+    pub fn array_of(&mut self, handle: Handle, kind: i64) -> Option<i64> {
+        if handle.is_null() {
+            return Some(0);
         }
-    }
-
-    /// Raises the pressure flag if the heap has had enough.
-    ///
-    /// Asked here because this is already inside the heap's lock — the poll at
-    /// the next back-edge only has to read a word.
-    fn note_pressure(&mut self) {
-        if self.heap.should_collect() {
-            *self.collect_wanted = 1;
-        }
-    }
-
-    /// The word compiled code polls to learn this call wants a collection.
-    pub fn pressure_flag(&self) -> *const usize {
-        self.collect_wanted.as_ref()
-    }
-
-    /// Drops every allocation this call can no longer reach.
-    ///
-    /// `live` holds the descriptor addresses and handles still named by the
-    /// polling frame's slots. Anything else was allocated earlier in the loop
-    /// and abandoned, so letting go of it here is what keeps a compiled loop's
-    /// memory use flat instead of proportional to its trip count.
-    ///
-    /// Returns the handles that survived, which are the roots the frame
-    /// contributes.
-    ///
-    /// `live` is sorted here: with conservatively scanned frames it can hold
-    /// thousands of words, and a linear search per allocation would turn a
-    /// safe point quadratic.
-    pub fn prune(&mut self, live: &[i64]) -> Vec<Handle> {
-        let mut live = live.to_vec();
-        live.sort_unstable();
-        live.dedup();
-        let live = &live[..];
-        let mut kept_handles = Vec::new();
-        let mut kept_descriptors = Vec::new();
-        let mut kept_extents = Vec::new();
-        let mut survivors = Vec::new();
-        let extents = core::mem::take(&mut self.extents);
-        for ((handle, descriptor), extent) in core::mem::take(&mut self.allocated)
-            .into_iter()
-            .zip(core::mem::take(&mut self.descriptors))
-            .zip(extents)
-        {
-            let address = descriptor.as_ref().as_ptr() as i64;
-            // An element address (`ldelema`, held in a `ref` local) points
-            // *into* the storage rather than at the descriptor, and is as much
-            // a reference to the array as the descriptor is. Conservative on
-            // purpose: a value that merely happens to fall inside keeps an
-            // array alive for one more loop trip, which costs memory, never
-            // correctness.
-            let data = descriptor[0];
-            let inside = |v: &i64| extent > 0 && *v >= data && *v < data + extent;
-            let reachable = live.binary_search(&address).is_ok()
-                || live.binary_search(&(handle.to_bits() as i64)).is_ok()
-                || {
-                    // The first live value at or above `data`; inside if it is
-                    // below the end.
-                    let at = live.partition_point(|v| *v < data);
-                    live.get(at).is_some_and(inside)
-                };
-            if reachable {
-                survivors.push(handle);
-                kept_handles.push(handle);
-                kept_descriptors.push(descriptor);
-                kept_extents.push(extent);
+        let bits = handle.to_bits() as i64;
+        if self.arrays.len() <= FEW {
+            if let Some(d) = self.arrays.iter().find(|d| d.handle == bits) {
+                return Some(address_of(d));
+            }
+        } else {
+            for i in self.indexed..self.arrays.len() {
+                self.index.insert(self.arrays[i].handle as u64, i);
+            }
+            self.indexed = self.arrays.len();
+            if let Some(i) = self.index.get(&(bits as u64)) {
+                return Some(address_of(&self.arrays[*i]));
             }
         }
-        self.allocated = kept_handles;
-        self.descriptors = kept_descriptors;
-        self.extents = kept_extents;
-        survivors.extend(self.borrowed.iter().copied());
-        survivors
+        let known = self.heap().with::<ClrArray, _>(handle, |a| storage_extent(&a.storage))?;
+        let (data, length, extent) = known.or_else(|| {
+            let element = ELEMENTS.get((kind - KIND_ARRAY - 1) as usize).copied();
+            self.heap().with_mut::<ClrArray, _>(handle, |a| {
+                a.storage.settle(element).then(|| storage_extent(&a.storage))
+            })??
+        })?;
+        Some(self.describe(Descriptor { data, length, handle: bits, extent }))
     }
 
-    /// How many arrays this call allocated, for tests and diagnostics.
-    pub fn allocated(&self) -> usize {
-        self.allocated.len()
+    fn describe(&mut self, d: Descriptor) -> i64 {
+        self.arrays.push(Box::new(d));
+        address_of(self.arrays.last().expect("just pushed"))
     }
 
-    /// Allocates one instance of the class the emitter numbered `shape`.
-    fn make_object(&mut self, shape: usize) -> Option<i64> {
-        let (type_id, count, _) = *self.types.objects.get(shape)?;
-        let fields = match self.types.object_fields.get(shape) {
-            Some(defaults) if defaults.len() == count => defaults.clone(),
-            // No defaults resolved for this shape, which means the compiler and
-            // this helper disagree about it. Refusing beats handing back an
-            // object whose fields read as the wrong kind.
-            _ => return None,
-        };
-        let handle = self
-            .heap
-            .try_alloc(rustclr_core::ClrObject { type_id, fields, monitor: None })?;
-        self.allocated.push(handle);
-        // An object has no descriptor, but the lists stay index-aligned so
-        // pruning can walk them together.
-        self.descriptors.push(Box::new([0, 0]));
-        self.extents.push(0);
+    /// Arrays this call still names.
+    pub fn arrays(&self) -> usize {
+        self.arrays.len()
+    }
+
+    /// Whether less than `margin` bytes of machine stack are left at `here`.
+    ///
+    /// Emulated code has a stack of its own, which says nothing about this one.
+    pub(crate) fn machine_stack_low(&self, here: i64, margin: i64) -> bool {
+        self.host_limit != 0 && here - margin < self.host_limit
+    }
+
+    /// Asks the next safe point to collect, if the heap wants it.
+    pub(crate) fn note_pressure(&mut self) {
+        if self.heap().should_collect() {
+            self.pressure = 1;
+        }
+    }
+
+    fn make_object(&mut self, class: usize) -> Option<i64> {
+        let class = self.classes().get(class)?;
+        let object = ClrObject { type_id: class.type_id, fields: class.defaults.clone(), monitor: None };
+        let handle = self.heap().try_alloc(object)?;
         self.note_pressure();
         Some(handle.to_bits() as i64)
     }
 
-    fn make(&mut self, kind: i64, length: usize) -> Option<i64> {
-        let (array_type, element_type, storage) = match kind {
-            ELEMENT_I4 => (
-                self.types.int_array,
-                self.types.int_element,
-                ArrayStorage::I32(vec![0; length]),
-            ),
-            ELEMENT_R8 => (
-                self.types.double_array,
-                self.types.double_element,
-                ArrayStorage::F64(vec![0.0; length]),
-            ),
-            ELEMENT_U1 => (
-                self.types.bool_array,
-                self.types.bool_element,
-                ArrayStorage::Bool(vec![false; length]),
-            ),
-            k if k < 0 => {
-                let (_, array, element) = *self.types.extra.iter().find(|(e, _, _)| *e == k)?;
-                let primitive = EXTRA_ELEMENTS.iter().find(|(e, _)| *e == k)?.1;
-                (array, element, ArrayStorage::zeroed(Some(primitive), false, length))
-            }
-            // A reference array. `kind` above `ELEMENT_REF` names which class
-            // the elements are, by the same index `alloc_object` takes.
-            k if k >= ELEMENT_REF => {
-                let (element, _, array) = *self.types.objects.get((k - ELEMENT_REF) as usize)?;
-                (array, element, ArrayStorage::Refs(vec![Handle::NULL; length]))
-            }
-            // The emitter only ever passes the kinds above; anything else
-            // means the compiled code and this helper disagree, which is a bug
-            // rather than a program error.
-            _ => return None,
+    fn make_array(&mut self, kind: i64, length: usize) -> Option<i64> {
+        let (array_type, element_type, storage) = if kind >= ELEMENT_REF {
+            let class = self.classes().get((kind - ELEMENT_REF) as usize)?;
+            (class.array, class.type_id, ArrayStorage::Refs(vec![Handle::NULL; length]))
+        } else {
+            // SAFETY: see [`Self::new`].
+            let (array, element) = *unsafe { &(*self.tables).elements }.as_ref()?.get(kind as usize)?;
+            (array, element, ArrayStorage::zeroed(Some(ELEMENTS[kind as usize]), false, length))
         };
-
-        let handle = self.heap.try_alloc(ClrArray {
-            array_type,
-            element_type,
-            storage,
-            dimensions: vec![length as u32],
-        })?;
-
-        // The descriptor compiled code reads, and how many bytes it spans.
-        // `Vec<bool>` is one byte per element with the layout a byte buffer
-        // has, which is exactly what compiled code reads.
-        let (descriptor, extent) = self
-            .heap
-            .with::<ClrArray, _>(handle, |array| {
-                let width = array.storage.element_width().unwrap_or(8) as i64;
-                storage_descriptor(&array.storage).map(|d| (d, d[1] * width))
-            })
-            .flatten()
-            .unwrap_or(([0, 0], 0));
-        // An empty `Vec` has a dangling but non-null pointer, so zero here
-        // means the storage kind is one compiled code cannot address.
-        // Pushed only now, so the three lists stay index-aligned when this
-        // refuses: the unrooted array is simply garbage.
-        if descriptor[0] == 0 {
-            return None;
-        }
-        self.allocated.push(handle);
-        self.descriptors.push(Box::new(descriptor));
-        self.extents.push(extent);
+        // Taken before the array moves into the heap: moving a `Vec` does not
+        // move what it points at.
+        let (data, length, extent) = storage_extent(&storage)?;
+        let handle =
+            self.heap().try_alloc(ClrArray { array_type, element_type, storage, dimensions: vec![length as u32] })?;
         self.note_pressure();
-        Some(self.descriptors.last()?.as_ref().as_ptr() as i64)
+        Some(self.describe(Descriptor { data, length, handle: handle.to_bits() as i64, extent }))
     }
-}
 
-impl Drop for AllocSink<'_> {
-    /// Releases every pin this call took.
+    /// Lets go of every array none of `live` names, and returns the handles of
+    /// the others.
     ///
-    /// The sink lives for exactly one compiled call, so this is where "for the
-    /// duration of the call" is actually enforced. What it allocated is either
-    /// unreachable or reachable from the result, which the tier hands the
-    /// interpreter before anything can collect; anything it borrowed is the
-    /// caller's to keep.
-    fn drop(&mut self) {
-        // Only the borrowed handles were pinned; nothing this call allocated
-        // was.
-        for handle in &self.borrowed {
-            self.heap.unpin(*handle);
+    /// `live` is every word the frames hold, sorted. An array is named by its
+    /// descriptor, by its handle, or by an address inside its elements -- a
+    /// `ref int` from `ldelema`, which may be all that is left of it.
+    fn prune(&mut self, live: &[i64]) -> Vec<Handle> {
+        let mut survivors = Vec::new();
+        self.arrays.retain(|d| {
+            let holds = |v: i64| live.binary_search(&v).is_ok();
+            let inside = || {
+                let at = live.partition_point(|v| *v < d.data);
+                live.get(at).is_some_and(|v| *v < d.data + d.extent)
+            };
+            let keep = holds(address_of(d)) || holds(d.handle) || inside();
+            if keep {
+                survivors.push(Handle::from_bits(d.handle as u64));
+            }
+            keep
+        });
+        self.index.clear();
+        self.indexed = 0;
+        survivors
+    }
+
+    /// Every handle this thread's compiled frames, starting at `record`, keep
+    /// alive.
+    fn roots(&mut self, record: *const FrameRecord) -> Vec<Handle> {
+        let mut live: Vec<i64> = Vec::new();
+        for (start, words) in &self.scan {
+            // SAFETY: the tier's own buffers, which outlive the call.
+            live.extend_from_slice(unsafe { core::slice::from_raw_parts(*start, *words) });
+        }
+        let mut current = record;
+        while !current.is_null() {
+            // SAFETY: each record was written by a prologue whose frame is
+            // still active: a frame is only entered from the one its record
+            // names, and none of them has returned.
+            let frame = unsafe { *current };
+            let words = unsafe { core::slice::from_raw_parts(frame.bottom as *const i64, frame.bytes as usize / 8) };
+            live.extend_from_slice(words);
+            current = frame.parent;
+        }
+        live.sort_unstable();
+        live.dedup();
+        let mut roots = self.prune(&live);
+        // SAFETY: the interpreter's argument vector, which it keeps until the
+        // call returns.
+        for value in unsafe { &*self.arguments } {
+            value.trace_handles(&mut roots);
+        }
+        if let Some(ExecutionError::Exception { object, .. }) = &self.pending {
+            if !object.is_null() {
+                roots.push(*object);
+            }
+        }
+        for word in live {
+            let handle = Handle::from_bits(word as u64);
+            if !handle.is_null() && self.heap().is_valid(handle) {
+                roots.push(handle);
+            }
+        }
+        roots
+    }
+
+    /// A value read out of the heap, as compiled code holds it. A struct's
+    /// words go to `out` and its address is the answer.
+    pub(crate) fn enter_value(&mut self, value: Option<Value>, kind: i64, out: i64) -> i64 {
+        let word = match (value, kind) {
+            (Some(Value::I32(v)), KIND_I4 | KIND_I8 | KIND_NATIVE) => Some(v as i64),
+            (Some(Value::I64(v) | Value::NativeInt(v)), KIND_I8 | KIND_NATIVE) => Some(v),
+            // A native half that answers more widely than its signature says.
+            (Some(Value::I64(v) | Value::NativeInt(v)), KIND_I4) => Some(v as i32 as i64),
+            (Some(Value::F(v)), KIND_R8) => Some(v.to_bits() as i64),
+            (Some(Value::I32(v)), KIND_R8) => Some((v as f64).to_bits() as i64),
+            (Some(Value::Obj(h)), KIND_REF) => Some(h.to_bits() as i64),
+            // A static nobody has written holds this whatever its type, and a
+            // null is the zero of every one of them.
+            (Some(Value::Null), k) if k < KIND_STRUCT => Some(0),
+            (Some(Value::Obj(h)), k) if is_array(k) => self.array_of(h, k),
+            (Some(v), k) if k >= KIND_STRUCT && out != 0 => {
+                let layout = (k - KIND_STRUCT) as u32;
+                match self.types().layouts.get(layout as usize) {
+                    Some(l) => {
+                        // SAFETY: `out` is an area of the calling frame, sized
+                        // for this layout when the method was compiled.
+                        let words = unsafe { core::slice::from_raw_parts_mut(out as *mut i64, l.words) };
+                        self.types().flatten(layout, &v, words).map(|()| out)
+                    }
+                    None => None,
+                }
+            }
+            _ => None,
+        };
+        word.unwrap_or_else(|| {
+            self.trap = TRAP_SHAPE;
+            0
+        })
+    }
+
+    /// The other way: a compiled value as a heap slot holds it. For a struct
+    /// `word` is the address of its words.
+    pub(crate) fn leave_value(&self, word: i64, kind: i64) -> Value {
+        match kind {
+            KIND_I4 => Value::I32(word as i32),
+            KIND_I8 => Value::I64(word),
+            KIND_NATIVE => Value::NativeInt(word),
+            KIND_R8 => Value::F(f64::from_bits(word as u64)),
+            KIND_REF => object(word),
+            k if is_array(k) => object(handle_of(word)),
+            _ => {
+                let layout = (kind - KIND_STRUCT) as u32;
+                let words = self.types().layouts[layout as usize].words;
+                // SAFETY: a struct value in compiled code is the address of
+                // its words, and there are as many as its layout says.
+                self.types().rebuild(layout, unsafe { core::slice::from_raw_parts(word as *const i64, words) })
+            }
         }
     }
 }
 
-/// Allocates a class instance for compiled code, returning its handle's bits.
+fn address_of(d: &Descriptor) -> i64 {
+    d as *const Descriptor as i64
+}
+
+/// The handle behind an array's descriptor address, or zero for null.
 ///
-/// Returns **zero** — `Handle::NULL`'s representation — when the heap could not
-/// satisfy the request, which compiled code branches on exactly as it does for
-/// a failed array allocation.
-///
-/// The constructor is *not* run. Only types whose constructor does nothing but
-/// chain to `System.Object`'s reach here, which the compiler checks before it
-/// emits the call; every field starts at its zero, which is what that
-/// constructor would have left them at anyway.
-///
-/// # Safety
-///
-/// As [`alloc_array`]: `sink` is the pointer the tier placed in the argument
-/// array, and the call must still be running.
-pub extern "C" fn alloc_object(sink: *mut AllocSink<'_>, shape: i64) -> i64 {
-    if sink.is_null() || shape < 0 {
+/// Sound for exactly the values compiled code holds in an array slot, which
+/// are descriptor addresses or zero.
+pub fn handle_of(descriptor: i64) -> i64 {
+    if descriptor == 0 {
         return 0;
     }
-    // SAFETY: see `alloc_array`.
-    let sink = unsafe { &mut *sink };
-    sink.make_object(shape as usize).unwrap_or(0)
+    // SAFETY: see above.
+    unsafe { (*(descriptor as *const Descriptor)).handle }
 }
 
-/// The runtime type of an object, as a registry index.
-///
-/// This is what makes guarded devirtualisation possible without compiled code
-/// knowing any Rust layout: the comparison happens against a number the
-/// compiler baked in, and the lookup that produces it happens here, in Rust.
-///
-/// Returns **-1** for a null receiver, which compiled code turns into the
-/// `NullReferenceException` a virtual call on null owes the program, and
-/// **-2** for a handle that does not resolve to a class instance. The two are
-/// told apart because they mean different things: the first is an ordinary
-/// program error, the second can only be a bug in this runtime.
-///
-/// # Safety
-///
-/// As [`alloc_array`].
-pub extern "C" fn type_of(sink: *mut AllocSink<'_>, handle: i64) -> i64 {
-    if sink.is_null() {
-        return -1;
+fn object(bits: i64) -> Value {
+    if bits == 0 { Value::Null } else { Value::Obj(Handle::from_bits(bits as u64)) }
+}
+
+/// How a field of this resolved type is stored. `None` when it cannot cross.
+pub fn kind_of(sig: &TypeSig) -> Option<i64> {
+    use TypeSig as T;
+    Some(match sig {
+        T::Boolean | T::Char | T::I1 | T::U1 | T::I2 | T::U2 | T::I4 | T::U4 => KIND_I4,
+        T::I8 | T::U8 => KIND_I8,
+        T::R4 | T::R8 => KIND_R8,
+        T::Object => KIND_REF,
+        T::SzArray(element) => KIND_ARRAY + element_code(element) as i64,
+        T::ValueType(t) => KIND_STRUCT + t.0 as i64,
+        _ => return None,
+    })
+}
+
+// -- the helpers ---------------------------------------------------------------
+//
+// SAFETY, for all of them: `sink` is the pointer the tier placed in the
+// argument array, to a sink that outlives the compiled call. No reference to
+// it is held anywhere while compiled code runs.
+
+/// `newobj`'s allocation. Zero, with the trap set, when the heap is full.
+pub extern "C" fn alloc_object(sink: *mut AllocSink, class: i64) -> i64 {
+    let sink = unsafe { &mut *sink };
+    sink.make_object(class as usize).unwrap_or_else(|| {
+        sink.trap = TRAP_MEMORY;
+        0
+    })
+}
+
+/// `newarr`: a descriptor's address. A negative length is the program's error,
+/// not the heap's, and the emitted code has already told them apart.
+pub extern "C" fn alloc_array(sink: *mut AllocSink, kind: i64, length: i64) -> i64 {
+    let sink = unsafe { &mut *sink };
+    sink.make_array(kind, length as usize).unwrap_or_else(|| {
+        sink.trap = TRAP_MEMORY;
+        0
+    })
+}
+
+/// A handle that is an array, as its descriptor's address.
+pub extern "C" fn array_of(sink: *mut AllocSink, handle: i64, kind: i64) -> i64 {
+    let sink = unsafe { &mut *sink };
+    sink.array_of(Handle::from_bits(handle as u64), kind).unwrap_or_else(|| {
+        sink.trap = TRAP_SHAPE;
+        0
+    })
+}
+
+/// `ldfld` on a heap object. The emitted code has checked for null.
+pub extern "C" fn field_load(sink: *mut AllocSink, receiver: i64, slot: i64, kind: i64, out: i64) -> i64 {
+    let sink = unsafe { &mut *sink };
+    let value = sink
+        .heap()
+        .with::<ClrObject, _>(Handle::from_bits(receiver as u64), |o| o.fields.get(slot as usize).cloned())
+        .flatten();
+    sink.enter_value(value, kind, out)
+}
+
+/// `stfld` on a heap object, likewise.
+pub extern "C" fn field_store(sink: *mut AllocSink, receiver: i64, slot: i64, kind: i64, word: i64) -> i64 {
+    let sink = unsafe { &mut *sink };
+    let value = sink.leave_value(word, kind);
+    let stored = sink.heap().with_mut::<ClrObject, _>(Handle::from_bits(receiver as u64), |o| {
+        o.fields.get_mut(slot as usize).map(|f| *f = value).is_some()
+    });
+    if stored != Some(true) {
+        sink.trap = TRAP_SHAPE;
     }
-    // SAFETY: see `alloc_array`.
+    0
+}
+
+/// `ldsfld`. The type's static constructor ran before the method was compiled.
+pub extern "C" fn static_load(sink: *mut AllocSink, field: i64, kind: i64, out: i64) -> i64 {
+    let sink = unsafe { &mut *sink };
+    let value = sink.loader().static_value(FieldId(field as u32));
+    sink.enter_value(Some(value), kind, out)
+}
+
+pub extern "C" fn static_store(sink: *mut AllocSink, field: i64, kind: i64, word: i64) -> i64 {
+    let sink = unsafe { &mut *sink };
+    sink.loader().set_static(FieldId(field as u32), sink.leave_value(word, kind));
+    0
+}
+
+/// The registry index of the receiver's type; -1 for null.
+pub extern "C" fn type_of(sink: *mut AllocSink, handle: i64) -> i64 {
     let sink = unsafe { &mut *sink };
     let handle = Handle::from_bits(handle as u64);
     if handle.is_null() {
         return -1;
     }
-    sink.heap
-        .with::<rustclr_core::ClrObject, _>(handle, |o| o.type_id.index() as i64)
-        .unwrap_or(-2)
+    sink.heap().with::<ClrObject, _>(handle, |o| o.type_id.index() as i64).unwrap_or(-2)
 }
 
-/// Allocates an array for compiled code.
+/// `isinst` to a class or interface the program defines: the object, or zero.
 ///
-/// Returns the address of a two-word descriptor, or **zero** when the heap
-/// could not satisfy the request — compiled code branches on that and takes
-/// the trap path, exactly as a failed bounds check does.
-///
-/// # Safety
-///
-/// `sink` must be the pointer the tier placed in the argument array for this
-/// call, and the call must still be running. Compiled code reads it out of a
-/// slot the tier wrote and never stores it anywhere, so it cannot outlive the
-/// sink.
-pub extern "C" fn alloc_array(sink: *mut AllocSink<'_>, kind: i64, length: i64) -> i64 {
-    if sink.is_null() || length < 0 {
+/// Only an object with a type of its own, or a boxed value, can be one: the
+/// runtime's strings, arrays and delegates implement nothing a program wrote.
+pub extern "C" fn is_instance(sink: *mut AllocSink, handle: i64, ty: i64) -> i64 {
+    let sink = unsafe { &mut *sink };
+    let object = Handle::from_bits(handle as u64);
+    if object.is_null() {
         return 0;
     }
-    // SAFETY: the tier wrote this pointer into the argument slot compiled code
-    // read it from, and owns the sink for the duration of the call.
-    let sink = unsafe { &mut *sink };
-    sink.make(kind, length as usize).unwrap_or(0)
-}
-
-/// A safe point reached by compiled code.
-///
-/// Publishes the roots of *every* compiled frame in the chain, releases what
-/// they can no longer reach, and parks until the collection is over. The object
-/// graph does not move — this collector never relocates — so nothing has to be
-/// written back, and that is the property that makes a safe point in compiled
-/// code a matter of describing frames rather than rewriting them.
-///
-/// Walking the chain rather than describing one frame is what makes a compiled
-/// method safe to call from another one. The callee polls; the caller's live
-/// references are in a frame the callee knows nothing about, and would be swept
-/// if the walk stopped at the top.
-///
-/// # Safety
-///
-/// `sink` must be the pointer the tier placed in the argument array and the
-/// call must still be running. `record` must be the polling frame's own record,
-/// whose chain is live for the same reason its code is.
-pub extern "C" fn safepoint(sink: *mut AllocSink<'_>, record: *const FrameRecord) {
-    if sink.is_null() || record.is_null() {
-        return;
-    }
-    // SAFETY: the tier owns the sink for the duration of the call, and
-    // compiled code reads the pointer out of the slot the tier wrote.
-    let sink = unsafe { &mut *sink };
-    let Some(mut state) = sink.safepoint.take() else { return };
-
-    let mut live: Vec<i64> = Vec::new();
-    let mut handles: Vec<Handle> = Vec::new();
-    let mut current = record;
-    // Bounded: a chain longer than the depth limit compiled code enforces
-    // means the chain itself is corrupt, and looping forever on it would turn
-    // a bug into a hang.
-    for _ in 0..MAX_FRAME_CHAIN {
-        if current.is_null() {
-            break;
-        }
-        // SAFETY: each record was written by the prologue of a frame that is
-        // still executing, and its parent by the frame that called it.
-        let frame = unsafe { &*current };
-        if frame.map.is_null() || frame.frame == 0 {
-            break;
-        }
-        let map = unsafe { &*frame.map };
-        let read = |offset: i32| -> i64 {
-            let address = (frame.frame + offset as i64) as *const i64;
-            unsafe { address.read() }
-        };
-        if !map.array_slots.is_null() {
-            let slots = unsafe { core::slice::from_raw_parts(map.array_slots, map.array_len) };
-            live.extend(slots.iter().map(|o| read(*o)));
-        }
-        if !map.reference_slots.is_null() {
-            let slots =
-                unsafe { core::slice::from_raw_parts(map.reference_slots, map.reference_len) };
-            handles.extend(
-                slots
-                    .iter()
-                    .map(|o| Handle::from_bits(read(*o) as u64))
-                    .filter(|h| !h.is_null()),
-            );
-        }
-        // Everything else in the frame, conservatively: a handle on the
-        // evaluation stack across a call, an argument in the outgoing array,
-        // a caller's register this frame saved. Each word may keep one of
-        // this call's allocations (prune), and a word that is a valid handle
-        // right now is a root. Validity cannot change before the collection
-        // below: freeing needs this thread parked.
-        for word in 0..map.scan_bytes / 8 {
-            let value = read(-(8 * (word as i32 + 1)));
-            live.push(value);
-            let handle = Handle::from_bits(value as u64);
-            if !handle.is_null() && sink.heap.is_valid(handle) {
-                handles.push(handle);
-            }
-        }
-        current = frame.parent;
-    }
-    live.extend(handles.iter().map(|h| h.to_bits() as i64));
-
-    // Everything these frames allocated and can no longer reach is released
-    // here, which is what keeps a loop's memory flat rather than proportional
-    // to its trip count.
-    let mut roots = sink.prune(&live);
-    roots.extend(handles);
-
-    let mutators = state.mutators.clone();
-    let heap = sink.heap.clone();
-    let below = &mut state.interpreter_roots;
-
-    // Park if another thread has asked to collect.
-    mutators.poll(|| {
-        let mut all = below();
-        all.extend(roots.iter().copied());
-        all
-    });
-
-    // And collect on this thread's own behalf if the heap has earned it.
-    //
-    // Both halves are needed and they do different jobs. The park above is
-    // what lets *another* thread finish a collection while this one is deep in
-    // a compiled loop — without it a long compiled loop stops the world
-    // indefinitely. This second half is what makes a compiled loop safe in a
-    // program with only one thread: nothing else will ever set the flag, so
-    // without it a loop could allocate without bound and never reclaim
-    // anything, which is precisely the failure the old "no allocation inside a
-    // loop" rule existed to prevent.
-    if heap.should_collect() {
-        let mut all = below();
-        all.extend(roots.iter().copied());
-        mutators.stop_the_world(all, |reachable| heap.collect(reachable));
-    }
-    *sink.collect_wanted = 0;
-    sink.safepoint = Some(state);
-}
-
-/// How many compiled frames a safe point will walk before giving up.
-///
-/// Comfortably above the depth compiled recursion is allowed to reach, so this
-/// only ever fires on a chain that is already corrupt.
-const MAX_FRAME_CHAIN: usize = 8192;
-
-/// How a field's value crosses between compiled code and the heap.
-///
-/// Compiled code holds one 64-bit word per value and does not know what shape
-/// the heap keeps it in — that is the whole point. This says how to convert,
-/// and it is baked into the emitted call from the field's *declared* type, so
-/// the compiler and the helper cannot disagree about it.
-pub const FIELD_I4: i64 = 0;
-pub const FIELD_I8: i64 = 1;
-pub const FIELD_R8: i64 = 2;
-pub const FIELD_REF: i64 = 3;
-
-/// Reads instance field `slot` of `receiver`.
-///
-/// Returns the value as a 64-bit word — an integer, a double's bit pattern, or
-/// a handle's bits. **This is the alternative to putting `Value`'s memory
-/// layout into the code generator's ABI**, which this runtime refuses: a Rust
-/// enum with boxed payloads has no layout the language promises, and emitting
-/// machine code that read one would fail as a wrong number rather than a crash
-/// the day a compiler reordered the variants. A call costs more than a load
-/// and cannot be wrong in that way.
-///
-/// A null receiver, a stale handle or an out-of-range slot all raise the
-/// trap flag through `sink` rather than returning a plausible zero.
-///
-/// # Safety
-///
-/// As [`alloc_array`]: `sink` is the pointer the tier placed in the argument
-/// array and the call must still be running.
-pub extern "C" fn field_load(sink: *mut AllocSink<'_>, receiver: i64, slot: i64, kind: i64) -> i64 {
-    if sink.is_null() {
-        return 0;
-    }
-    // SAFETY: see `alloc_array`.
-    let sink = unsafe { &mut *sink };
-    let handle = Handle::from_bits(receiver as u64);
-    if handle.is_null() || slot < 0 {
-        sink.fault = FIELD_FAULT_NULL;
-        return 0;
-    }
-    let value = sink
-        .heap
-        .with::<rustclr_core::ClrObject, _>(handle, |o| o.fields.get(slot as usize).cloned())
-        .flatten();
-    // The kind is checked, not merely used to convert. A reference stored as a
-    // number would round-trip perfectly through compiled code and be invisible
-    // to the collector, which traces `Value::Obj` and not `Value::I64` — so the
-    // chain under it would be swept while compiled code still walked it. That
-    // is a wrong answer arriving much later than the mistake, which is exactly
-    // the failure mode this whole helper exists to avoid, so the load refuses a
-    // shape that does not match what the field was declared to hold.
-    match (value, kind) {
-        (Some(rustclr_core::Value::I32(v)), FIELD_I4) => v as i64,
-        (Some(rustclr_core::Value::I32(v)), FIELD_I8) => v as i64,
-        (Some(rustclr_core::Value::I64(v)), FIELD_I8)
-        | (Some(rustclr_core::Value::NativeInt(v)), FIELD_I8) => v,
-        (Some(rustclr_core::Value::F(v)), FIELD_R8) => v.to_bits() as i64,
-        (Some(rustclr_core::Value::Obj(h)), FIELD_REF) => h.to_bits() as i64,
-        (Some(rustclr_core::Value::Null), FIELD_REF) => 0,
-        // A shape the compiled call did not expect. Refusing beats guessing:
-        // the tier turns this into an exception where there is a frame to
-        // raise it in.
+    let wanted = TypeId(ty as u32);
+    let actual = sink
+        .heap()
+        .with::<ClrObject, _>(object, |o| o.type_id)
+        .or_else(|| sink.heap().with::<ClrBox, _>(object, |b| b.type_id));
+    match actual {
+        Some(t) if t == wanted || sink.loader().registry.is_assignable_to(t, wanted) => handle,
         _ => {
-            sink.fault = FIELD_FAULT_SHAPE;
+            sink.failed_cast = (handle, wanted);
             0
         }
     }
 }
 
-/// Writes instance field `slot` of `receiver`.
-///
-/// The kind comes from the field's declared type rather than from what the
-/// slot currently holds: a reference field starts as `Value::Null`, and
-/// deciding from that would make the first store to it write an integer.
-///
-/// # Safety
-///
-/// As [`field_load`].
-pub extern "C" fn field_store(
-    sink: *mut AllocSink<'_>,
-    receiver: i64,
-    slot: i64,
-    kind: i64,
-    value: i64,
-) {
-    if sink.is_null() {
-        return;
-    }
-    // SAFETY: see `alloc_array`.
-    let sink = unsafe { &mut *sink };
-    let handle = Handle::from_bits(receiver as u64);
-    if handle.is_null() || slot < 0 {
-        sink.fault = FIELD_FAULT_NULL;
-        return;
-    }
-    let stored = match kind {
-        FIELD_I8 => rustclr_core::Value::I64(value),
-        FIELD_R8 => rustclr_core::Value::F(f64::from_bits(value as u64)),
-        FIELD_REF => {
-            let target = Handle::from_bits(value as u64);
-            if target.is_null() {
-                rustclr_core::Value::Null
-            } else {
-                rustclr_core::Value::Obj(target)
-            }
-        }
-        // Narrowing is the compiler's job on the way in; a field declared
-        // `int` holds an `I32` however wide the register was.
-        _ => rustclr_core::Value::I32(value as i32),
-    };
-    let wrote = sink
-        .heap
-        .with_mut::<rustclr_core::ClrObject, _>(handle, |o| match o.fields.get_mut(slot as usize) {
-            Some(field) => {
-                *field = stored;
-                true
-            }
-            None => false,
-        })
-        .unwrap_or(false);
-    if !wrote {
-        sink.fault = FIELD_FAULT_SHAPE;
+/// `box` of a value type.
+pub extern "C" fn make_box(sink: *mut AllocSink, word: i64, kind: i64, ty: i64) -> i64 {
+    // SAFETY: emitted code passes the running call's sink.
+    unsafe {
+        let value = (*sink).leave_value(word, kind);
+        let boxed = (*(*sink).interp).box_value(TypeId(ty as u32), value);
+        (*sink).note_pressure();
+        boxed.to_bits() as i64
     }
 }
 
-/// A field access failed on a null or stale receiver.
-pub const FIELD_FAULT_NULL: i64 = 1;
-/// A field held something the compiled call was not expecting.
-pub const FIELD_FAULT_SHAPE: i64 = 2;
+/// `unbox.any` to a value type. A trap if that is not what is in the box, or if
+/// there is none.
+pub extern "C" fn open_box(sink: *mut AllocSink, handle: i64, kind: i64, ty: i64) -> i64 {
+    // SAFETY: as above.
+    unsafe {
+        match (*(*sink).interp).unbox_value(Handle::from_bits(handle as u64), TypeId(ty as u32)) {
+            Ok(value) => (*sink).enter_value(Some(value), kind, 0),
+            Err(e) => crate::host::fail(sink, e),
+        }
+    }
+}
+
+/// `string.Length` of what the emitted code has checked for null.
+pub extern "C" fn string_length(sink: *mut AllocSink, handle: i64) -> i64 {
+    let sink = unsafe { &mut *sink };
+    sink.heap().with::<ClrString, _>(Handle::from_bits(handle as u64), |s| s.units.len() as i64).unwrap_or(0)
+}
+
+/// `s[i]`, likewise. A trap if there is no such character.
+pub extern "C" fn string_char(sink: *mut AllocSink, handle: i64, index: i64) -> i64 {
+    // SAFETY: emitted code passes the running call's sink.
+    unsafe {
+        let unit = (*sink)
+            .heap()
+            .with::<ClrString, _>(Handle::from_bits(handle as u64), |s| s.units.get(index as usize).copied())
+            .flatten();
+        match unit {
+            Some(u) => u as i64,
+            None => crate::host::fail(sink, rustclr_core::ExecutionError::index_out_of_range(index, 0)),
+        }
+    }
+}
+
+/// The call-table entry a virtual call on this receiver goes to, as an address
+/// in `table`. Zero for a type no entry was made for, which the interpreter
+/// then resolves. The emitted code has checked for null.
+pub extern "C" fn dispatch(sink: *mut AllocSink, receiver: i64, site: *const Site, table: i64) -> i64 {
+    // SAFETY: the site belongs to the running method, which is alive.
+    let site = unsafe { &*site };
+    let ty = type_of(sink, receiver);
+    match site.targets.binary_search_by_key(&ty, |(t, _)| *t as i64) {
+        Ok(at) => table + 16 * site.targets[at].1 as i64,
+        Err(_) => 0,
+    }
+}
+
+/// A compiled method's safe point: parks if another thread is collecting, and
+/// collects if this call's own allocations asked for it.
+///
+/// Both halves are needed. Without the first a collecting thread waits for
+/// ever on one that is spinning; without the second a program with one thread
+/// never collects while compiled code runs, because no other thread is there
+/// to ask.
+pub extern "C" fn safepoint(sink: *mut AllocSink, record: *const FrameRecord) -> i64 {
+    // SAFETY: as above. No reference: `roots` comes back to the sink through
+    // the interpreter's list of activations.
+    unsafe {
+        (*sink).record = record;
+        (*(*sink).interp).maybe_collect();
+        // Cleared even if the heap still wants a collection: polling again
+        // without allocating again would collect the same live set for ever.
+        (*sink).pressure = 0;
+    }
+    0
+}
+
+/// [`rustclr_core::NativeActivation::roots`] for a sink.
+///
+/// # Safety
+///
+/// `context` is a sink whose compiled frames are all suspended.
+pub(crate) unsafe fn activation_roots(context: *mut (), out: &mut Vec<Handle>) {
+    // SAFETY: the caller's promise, and nothing holds a reference to the sink
+    // while the interpreter runs.
+    let sink = unsafe { &mut *(context as *mut AllocSink) };
+    let record = sink.record;
+    out.extend(sink.roots(record));
+}
+
+/// `rem` on two doubles, for the machines that have no instruction for it --
+/// which is all of them.
+pub extern "C" fn float_rem(a: i64, b: i64) -> i64 {
+    (f64::from_bits(a as u64) % f64::from_bits(b as u64)).to_bits() as i64
+}
+
+// The rest are for a machine without a floating-point unit.
+
+pub extern "C" fn float_add(a: i64, b: i64) -> i64 {
+    (f64::from_bits(a as u64) + f64::from_bits(b as u64)).to_bits() as i64
+}
+pub extern "C" fn float_sub(a: i64, b: i64) -> i64 {
+    (f64::from_bits(a as u64) - f64::from_bits(b as u64)).to_bits() as i64
+}
+pub extern "C" fn float_mul(a: i64, b: i64) -> i64 {
+    (f64::from_bits(a as u64) * f64::from_bits(b as u64)).to_bits() as i64
+}
+pub extern "C" fn float_div(a: i64, b: i64) -> i64 {
+    (f64::from_bits(a as u64) / f64::from_bits(b as u64)).to_bits() as i64
+}
+/// -1, 0 or 1, and 2 when the two are unordered.
+pub extern "C" fn float_order(a: i64, b: i64) -> i64 {
+    match f64::from_bits(a as u64).partial_cmp(&f64::from_bits(b as u64)) {
+        Some(order) => order as i64,
+        None => 2,
+    }
+}
+pub extern "C" fn float_from_int(a: i64) -> i64 {
+    (a as f64).to_bits() as i64
+}
+/// Saturating, NaN as zero, as .NET has done since .NET 9.
+pub extern "C" fn float_to_long(a: i64) -> i64 {
+    f64::from_bits(a as u64) as i64
+}
+pub extern "C" fn float_to_int(a: i64) -> i64 {
+    f64::from_bits(a as u64) as i32 as i64
+}
+
+/// A double rounded to a `float`, which is still a double here.
+pub extern "C" fn float_round(a: i64) -> i64 {
+    (f64::from_bits(a as u64) as f32 as f64).to_bits() as i64
+}
+
+/// An element of a `float[]`, whose 32 bits these are.
+pub extern "C" fn float_widen(a: i64) -> i64 {
+    (f32::from_bits(a as u32) as f64).to_bits() as i64
+}
+
+/// The opposite.
+pub extern "C" fn float_narrow(a: i64) -> i64 {
+    (f64::from_bits(a as u64) as f32).to_bits() as i64
+}
+
+/// `ldstr`, the first time. The handle stays in `cell`: the runtime keeps the
+/// string of a literal for as long as it runs.
+///
+/// # Safety
+///
+/// Called by emitted code only, with a cell of the running method.
+pub unsafe extern "C" fn literal(sink: *mut AllocSink, assembly: i64, token: i64, cell: *mut i64) -> i64 {
+    // SAFETY: the caller's promise.
+    unsafe {
+        match (*(*sink).interp).literal(rustclr_core::AssemblyId(assembly as u32), Token(token as u32)) {
+            Ok(handle) => {
+                *cell = handle.to_bits() as i64;
+                (*sink).note_pressure();
+                *cell
+            }
+            Err(e) => crate::host::fail(sink, e),
+        }
+    }
+}
+
+/// Every address emitted code may call, for [`crate::emulate`], which has to
+/// tell a helper from a compiled method.
+pub fn helpers() -> [usize; 32] {
+    [
+        make_box as *const () as usize,
+        open_box as *const () as usize,
+        string_length as *const () as usize,
+        string_char as *const () as usize,
+        crate::eh::catch as *const () as usize,
+        crate::eh::raise_again as *const () as usize,
+        float_round as *const () as usize,
+        float_widen as *const () as usize,
+        float_narrow as *const () as usize,
+        literal as *const () as usize,
+        crate::host::interpret as *const () as usize,
+        crate::host::leave as *const () as usize,
+        alloc_object as *const () as usize,
+        alloc_array as *const () as usize,
+        array_of as *const () as usize,
+        field_load as *const () as usize,
+        field_store as *const () as usize,
+        static_load as *const () as usize,
+        static_store as *const () as usize,
+        type_of as *const () as usize,
+        is_instance as *const () as usize,
+        dispatch as *const () as usize,
+        safepoint as *const () as usize,
+        float_rem as *const () as usize,
+        float_add as *const () as usize,
+        float_sub as *const () as usize,
+        float_mul as *const () as usize,
+        float_div as *const () as usize,
+        float_order as *const () as usize,
+        float_from_int as *const () as usize,
+        float_to_long as *const () as usize,
+        float_to_int as *const () as usize,
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs `test` with a sink over a fresh heap.
+    fn with_sink(test: impl FnOnce(&mut AllocSink)) {
+        let mut interp = Interpreter::new();
+        let object = interp.loader.core().object;
+        let tables = Tables {
+            types: Types::default(),
+            classes: vec![Class { type_id: object, defaults: vec![Value::I32(0), Value::Null], array: object }],
+            elements: Some([(object, object); ELEMENTS.len()]),
+        };
+        test(&mut unsafe { AllocSink::new(&mut interp, &tables) });
+    }
+
+    #[test]
+    fn emitted_code_finds_the_fields_where_it_looks() {
+        assert_eq!(core::mem::offset_of!(AllocSink, stop), SINK_STOP as usize);
+        assert_eq!(core::mem::offset_of!(AllocSink, pressure), SINK_PRESSURE as usize);
+        assert_eq!(core::mem::offset_of!(AllocSink, trap), SINK_TRAP as usize);
+        assert_eq!(core::mem::offset_of!(AllocSink, stack_limit), SINK_LIMIT as usize);
+        assert_eq!(core::mem::offset_of!(AllocSink, entry_host), SINK_ENTRY as usize);
+        assert_eq!(core::mem::offset_of!(Descriptor, data), DESC_DATA as usize);
+        assert_eq!(core::mem::offset_of!(Descriptor, length), DESC_LENGTH as usize);
+        assert_eq!(core::mem::offset_of!(Descriptor, handle), DESC_HANDLE as usize);
+    }
+
+    #[test]
+    fn an_array_can_be_written_and_read_through_its_descriptor() {
+        with_sink(|sink| {
+            let address = alloc_array(sink, element_kind_of(Primitive::Int32).unwrap(), 4);
+            let d = unsafe { *(address as *const Descriptor) };
+            assert_eq!((d.length, d.extent), (4, 16));
+            unsafe { *((d.data + 8) as *mut i32) = 7 };
+            let stored = sink.heap().with::<ClrArray, _>(Handle::from_bits(d.handle as u64), |a| a.storage.get(2));
+            assert_eq!(stored, Some(Some(Value::I32(7))));
+        });
+    }
+
+    /// `a == b` on two arrays compares two addresses.
+    #[test]
+    fn an_array_has_one_descriptor_however_often_it_is_met() {
+        with_sink(|sink| {
+            // Past `FEW`, so both ways of looking one up are asked.
+            let made: Vec<i64> = (0..3 * FEW as i64).map(|n| alloc_array(sink, 0, n)).collect();
+            for d in &made {
+                assert_eq!(array_of(sink, handle_of(*d), KIND_ARRAY + 1), *d);
+            }
+            assert_eq!(sink.arrays(), made.len(), "looking one up must not add another");
+            assert_eq!(array_of(sink, 0, KIND_ARRAY), 0, "null stays null");
+        });
+    }
+
+    #[test]
+    fn pruning_keeps_what_the_frames_name_and_nothing_else() {
+        with_sink(|sink| {
+            let made: Vec<i64> = (0..4).map(|_| alloc_array(sink, 0, 8)).collect();
+            let inside = unsafe { *(made[2] as *const Descriptor) }.data + 12;
+            let mut live = vec![made[0], handle_of(made[1]), inside];
+            live.sort_unstable();
+            let kept = sink.prune(&live);
+            let expected: Vec<Handle> = made[..3].iter().map(|d| Handle::from_bits(handle_of(*d) as u64)).collect();
+            assert_eq!(kept, expected, "by descriptor, by handle and by element address");
+            assert_eq!(sink.arrays(), 3);
+        });
+    }
+
+    #[test]
+    fn a_field_crosses_as_the_kind_it_was_stored_as() {
+        with_sink(|sink| {
+            let object = alloc_object(sink, 0);
+            field_store(sink, object, 0, KIND_I4, -5);
+            assert_eq!(field_load(sink, object, 0, KIND_I4, 0), -5);
+            field_store(sink, object, 0, KIND_R8, 1.5f64.to_bits() as i64);
+            assert_eq!(field_load(sink, object, 0, KIND_R8, 0), 1.5f64.to_bits() as i64);
+            field_store(sink, object, 1, KIND_REF, object);
+            assert_eq!(field_load(sink, object, 1, KIND_REF, 0), object);
+            assert_eq!(sink.trap, 0);
+            // A number read as a reference is not one that happens to lead
+            // nowhere; it is a fault.
+            field_store(sink, object, 0, KIND_I4, 1);
+            field_load(sink, object, 0, KIND_REF, 0);
+            assert_eq!(sink.trap, TRAP_SHAPE);
+        });
+    }
+
+    #[test]
+    fn dispatch_answers_for_the_types_it_knows() {
+        with_sink(|sink| {
+            let object = alloc_object(sink, 0);
+            let ty = type_of(sink, object) as u32;
+            let known = Site { targets: vec![(ty, 3)] };
+            assert_eq!(dispatch(sink, object, &known, 1000), 1048);
+            assert_eq!(dispatch(sink, object, &Site::default(), 1000), 0);
+            assert_eq!(sink.trap, 0, "the interpreter can still answer");
+        });
+    }
+
+    #[test]
+    fn a_scanned_word_keeps_its_object_alive() {
+        with_sink(|sink| {
+            let object = alloc_object(sink, 0);
+            let words = [0, object, 12345];
+            let record =
+                FrameRecord { parent: core::ptr::null(), bottom: words.as_ptr() as i64, bytes: 8 * words.len() as i64 };
+            assert_eq!(sink.roots(&record), vec![Handle::from_bits(object as u64)]);
+            assert!(sink.roots(core::ptr::null()).is_empty());
+            sink.scan(&words);
+            assert_eq!(sink.roots(core::ptr::null()).len(), 1, "the tier's own buffers count too");
+        });
+    }
+
+    #[test]
+    fn soft_floats_answer_as_hardware_does() {
+        let b = |f: f64| f.to_bits() as i64;
+        assert_eq!(float_add(b(1.5), b(2.25)), b(3.75));
+        assert_eq!(float_rem(b(-7.5), b(2.0)), b(-1.5), "the sign follows the dividend");
+        assert_eq!(float_order(b(1.0), b(2.0)), -1);
+        assert_eq!(float_order(b(f64::NAN), b(2.0)), 2);
+        assert_eq!(float_to_int(b(3e9)), i32::MAX as i64);
+        assert_eq!(float_to_long(b(f64::NAN)), 0);
+        assert_eq!(float_from_int(-3), b(-3.0));
+    }
+}

@@ -583,12 +583,19 @@ impl Interpreter {
             Op::Castclass => {
                 let token = ins.operand.as_token().ok_or_else(|| self.bad_operand(ins))?;
                 let v = self.pop()?;
-                let target = self.resolve_type(token)?;
+                let target = self.resolve_vector_or_type(token)?;
                 match v.as_handle() {
                     Some(h) if h.is_null() => self.push(Value::Null),
                     Some(h) => {
                         let actual = self.type_of(h).unwrap_or(TypeId::INVALID);
-                        if self.is_instance(h, actual, target) {
+                        // A native that knows no better makes an `object[]`
+                        // where the program was promised a `string[]`.
+                        let vague = |core: &Self| {
+                            let object = core.loader.core().object;
+                            core.heap.with::<ClrArray, _>(h, |a| a.element_type == object) == Some(true)
+                                && core.loader.registry.ty(target).kind == TypeKind::SzArray
+                        };
+                        if self.is_named_instance(token, h, actual, target) || vague(self) {
                             self.push(Value::Obj(h));
                         } else {
                             let from = self.type_name_of(h);
@@ -602,7 +609,7 @@ impl Interpreter {
             Op::Isinst => {
                 let token = ins.operand.as_token().ok_or_else(|| self.bad_operand(ins))?;
                 let v = self.pop()?;
-                let mut target = self.resolve_type(token)?;
+                let mut target = self.resolve_vector_or_type(token)?;
                 // There is no boxed `T?`: an object is one when it is a `T`.
                 if self.loader.registry.ty(target).is_named("System", "Nullable`1") {
                     target = self.frame_nullable_argument(token).unwrap_or(target);
@@ -610,7 +617,7 @@ impl Interpreter {
                 match v.as_handle() {
                     Some(h) if !h.is_null() => {
                         let actual = self.type_of(h).unwrap_or(TypeId::INVALID);
-                        if self.is_instance(h, actual, target) {
+                        if self.is_named_instance(token, h, actual, target) {
                             self.push(Value::Obj(h));
                         } else {
                             self.push(Value::Null);
@@ -627,7 +634,7 @@ impl Interpreter {
                 if count < 0 {
                     return Err(ExecutionError::overflow());
                 }
-                let element = self.resolve_type(token)?;
+                let element = self.resolve_vector_or_type(token)?;
                 let h = self.alloc_array(element, count as usize);
                 self.push(Value::Obj(h));
                 self.maybe_collect();
@@ -687,12 +694,8 @@ impl Interpreter {
                 return Err(error);
             }
             Op::Rethrow => {
-                let pending = match self.frame().in_flight.take() {
-                    Some(e) => Some(e),
-                    None => self.frame_ref().handling.last().cloned(),
-                };
-                return Err(match pending {
-                    Some(e) => *e,
+                return Err(match self.frame_ref().handling.last().cloned() {
+                    Some((_, e)) => *e,
                     None => ExecutionError::exception(
                         ClrExceptionKind::InvalidOperation,
                         "rethrow outside of a catch handler",
@@ -897,6 +900,12 @@ impl Interpreter {
 
     fn load_literal(&mut self, token: Token) -> ExecResult<Handle> {
         let assembly = self.frame_ref().assembly;
+        self.literal(assembly, token)
+    }
+
+    /// The string a literal's token names in `assembly`: the same one every
+    /// time, for as long as the runtime runs.
+    pub fn literal(&mut self, assembly: crate::AssemblyId, token: Token) -> ExecResult<Handle> {
         let key = (assembly.0, token.row());
         if let Some(h) = self.literal_cache.get(&key) {
             if self.heap.is_valid(*h) {
@@ -954,6 +963,15 @@ impl Interpreter {
         self.loader
             .resolve_type_token(self.loader.assembly(assembly), token)
             .ok_or_else(|| ExecutionError::UnresolvedToken { token, context: "type".into() })
+    }
+
+    /// [`Self::resolve_type`], but `int[]` is a vector of `int`s and not just an
+    /// array.
+    fn resolve_vector_or_type(&mut self, token: Token) -> ExecResult<TypeId> {
+        match self.loader.vector_spec(self.frame_ref().assembly, token) {
+            Some(vector) => Ok(vector),
+            None => self.resolve_type(token),
+        }
     }
 
     /// The element type and rank when `token` names a member of `T[,]`.
@@ -1067,6 +1085,16 @@ impl Interpreter {
         (field, self.static_owner(token, field))
     }
 
+    /// [`Self::is_instance`] for a cast to the type `token` names, resolved as
+    /// `target` -- which for an `int[,]` is no more than `System.Array`.
+    fn is_named_instance(&self, token: Token, h: Handle, actual: TypeId, target: TypeId) -> bool {
+        if let Some((element, rank)) = self.loader.grid_spec(self.frame_ref().assembly, token) {
+            let shape = self.heap.with::<ClrArray, _>(h, |a| (a.element_type, a.dimensions.len()));
+            return shape.is_some_and(|(of, n)| n == rank as usize && self.loader.is_element_compatible(of, element));
+        }
+        self.is_instance(h, actual, target)
+    }
+
     /// Whether the object `h`, of runtime type `actual`, is a `target`.
     ///
     /// An array's runtime type here is `System.Array` whatever it holds — its
@@ -1084,15 +1112,24 @@ impl Interpreter {
         if let Some(wanted) = wanted {
             let shape = self
                 .heap
-                .with::<ClrArray, _>(h, |a| (a.element_type, matches!(a.storage, crate::ArrayStorage::Values(_))));
-            if let Some((element, erased)) = shape {
-                if element == wanted || (erased && element == self.loader.core().object) {
+                .with::<ClrArray, _>(h, |a| {
+                    (a.element_type, matches!(a.storage, crate::ArrayStorage::Values(_)), a.dimensions.len())
+                });
+            if let Some((element, erased, rank)) = shape {
+                if rank > 1 {
+                    return false;
+                }
+                let core = self.loader.core();
+                if erased && element == core.object {
                     return true;
                 }
+                // The elements of a natively built `int[][]` are arrays, and
+                // that is all it says.
                 let registry = &self.loader.registry;
-                let by_reference =
-                    !registry.ty(element).kind.is_value_like() && !registry.ty(wanted).kind.is_value_like();
-                return by_reference && registry.is_assignable_to(element, wanted);
+                if element == core.array && registry.ty(wanted).kind == TypeKind::SzArray {
+                    return true;
+                }
+                return self.loader.is_element_compatible(element, wanted);
             }
         }
         self.loader.registry.is_assignable_to(actual, target)
@@ -1178,7 +1215,7 @@ impl Interpreter {
     }
 
     /// Type arguments the call site's `TypeSpec` names, for a framework generic.
-    fn call_site_type_arguments(&mut self, token: Token) -> Vec<TypeId> {
+    pub(super) fn call_site_type_arguments(&mut self, token: Token) -> Vec<TypeId> {
         let Some(assembly) = self.current_assembly() else { return Vec::new() };
         // `items.ToArray()` on a `List<T>` field inside `Box<T>`: the reference
         // names `List<!0>`, which load time could only bind to a placeholder.
@@ -1592,7 +1629,7 @@ impl Interpreter {
             },
             _ => return Ok(None),
         };
-        let Some((name, arity)) = loaded.unresolved_method_shapes.get(&row).cloned() else { return Ok(None) };
+        let Some((name, arity, ..)) = loaded.unresolved_method_shapes.get(&row).cloned() else { return Ok(None) };
         let type_id = self.resolve_type(ct)?;
         let mut type_args = vec![type_id];
         for sig in &method_args {
@@ -1899,6 +1936,7 @@ impl Interpreter {
         }
 
         self.stage_type_arguments(call_site_args);
+        self.site_construction = construction;
         match self.enter(target, args)? {
             Entered::Frame => {
                 if construction.is_some() {
@@ -1931,6 +1969,22 @@ impl Interpreter {
             }
             _ => false,
         }
+    }
+
+    /// The native half a call of `token` reaches from any frame.
+    pub(super) fn fixed_native(&mut self, token: Token) -> Option<MethodId> {
+        let assembly = self.frame_ref().assembly;
+        let loaded = self.loader.assembly(assembly);
+        if token.table() != Some(TableId::MemberRef)
+            || self.md_array_ref(token).is_some()
+            || loaded.member_ref_open_class.contains_key(&token.row())
+            || self.constructed_owner(token).is_some()
+        {
+            return None;
+        }
+        let method = self.resolve_method(token).ok()?;
+        let info = self.loader.registry.method(method);
+        (self.is_native_method(method) && info.generic_args.is_empty()).then_some(method)
     }
 
     /// True when a type token names a generic parameter rather than a type
@@ -3093,6 +3147,11 @@ impl Interpreter {
 
     // -- boxing --------------------------------------------------------------------
 
+    /// `unbox.any` to a value type that is not a `Nullable<T>`.
+    pub fn unbox_value(&mut self, boxed: Handle, target: TypeId) -> ExecResult<Value> {
+        self.unbox(Value::Obj(boxed), target, true, None)
+    }
+
     fn unbox(&mut self, v: Value, target: TypeId, any: bool, wrapped: Option<TypeId>) -> ExecResult<Value> {
         match v.as_handle() {
             Some(h) if h.is_null() => {
@@ -3193,40 +3252,9 @@ impl Interpreter {
         }
     }
 
-    /// The integer type an enum is stored as: the native enums say, a loaded
-    /// one through its `value__` field. `None` for anything but an enum.
+    /// See [`Loader::enum_storage`].
     fn enum_storage(&self, t: TypeId) -> Option<Primitive> {
-        let r = &self.loader.registry;
-        if t.index() >= r.type_count() {
-            return None;
-        }
-        let ty = r.ty(t);
-        if ty.kind != crate::types::TypeKind::Enum {
-            return None;
-        }
-        ty.underlying.or_else(|| {
-            ty.instance_fields
-                .iter()
-                .map(|f| r.field(*f))
-                .find(|f| f.name == "value__")
-                .and_then(|f| {
-                    use rustclr_metadata::TypeSig as S;
-                    Some(match f.signature.unwrap_modifiers() {
-                        S::I1 => Primitive::SByte,
-                        S::U1 => Primitive::Byte,
-                        S::I2 => Primitive::Int16,
-                        S::U2 => Primitive::UInt16,
-                        S::I4 => Primitive::Int32,
-                        S::U4 => Primitive::UInt32,
-                        S::I8 => Primitive::Int64,
-                        S::U8 => Primitive::UInt64,
-                        S::Char => Primitive::Char,
-                        S::Boolean => Primitive::Boolean,
-                        _ if f.field_type.index() < r.type_count() => return r.ty(f.field_type).primitive,
-                        _ => return None,
-                    })
-                })
-        })
+        self.loader.enum_storage(t)
     }
 
     /// The zero value of a type, for `initobj` and default locals.

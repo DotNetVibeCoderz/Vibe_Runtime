@@ -4,81 +4,54 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Status: milestones 1-3 and 5 complete, 4 and 6 partly done, and it works
 
-The runtime executes real Roslyn-compiled assemblies. `cargo test --workspace` runs 504 tests;
-the conformance fixture prints `checks=939 failures=0` on RustCLR, byte-identical to `dotnet`,
+The runtime executes real Roslyn-compiled assemblies. `cargo test --workspace` runs 537 tests;
+the conformance fixture prints `checks=1188 failures=0` on RustCLR, byte-identical to `dotnet`,
 `ModernSyntax` prints `checks=35 failures=0`, and `Net11` — the one `net11.0` fixture, built
 with `runtime-async=on` — prints `checks=96 failures=0`. Generic collections, LINQ and
 `async`/`await` all run, `Span<T>` and `unsafe` pointers work, and reflection works on
 real `System.Type` objects.
 
-**The code generator has grown well past integers.** Integer *and* `double`
-arithmetic, `int[]`/`double[]`/`bool[]` element access, allocation, and recursion all
-compile to x86-64; a method whose body loops compiles on its first call rather than
-waiting for a call count. `sort`, `sieve`, `matrix` and `fib` all went from
-seconds to under a quarter-second.
+**The code generator takes any method that does not suspend.** One translation
+(`crates/rustclr-jit/src/translate.rs`) serves x86-64, AArch64 and RISC-V; a backend
+is only encodings. The pipeline, in `compile.rs`: decode → inline → replace objects
+that never escape → `verify` → `plan` (what the metadata means) → `kinds` (what every
+stack slot holds) → `translate`. A pass that finds out something an earlier one needed
+runs them again.
 
-**Objects that never escape are replaced by their fields** rather than read out of
-the heap — `Value` is a Rust enum whose layout is not promised, so making it part of
-the JIT ABI was refused. `crates/rustclr-jit/src/escape.rs` states the proof
-obligations; anything it cannot follow is declined. That took `fields` from 3,173 ms
-to 89 ms.
+**What compiled code has no code for, the interpreter runs, one instruction at a
+time** (`host.rs`): a string built, a `List<T>` called, a delegate made, a `Span<T>`.
+Such a method has a *hosted frame*, where values without a representation live. So
+the question for a new instruction is not "can it be compiled" but "who runs it", and
+`rustnet jit <assembly>` lists what each method asks for. A method that would mostly
+ask is left interpreted (`NativeBody::work`), except at `--jit-threshold 0`.
 
-**Virtual calls are devirtualised when every answer is known** — see
-`crates/rustclr-jit/src/devirt.rs`, which trusts class-hierarchy analysis only where
-the declaring type cannot be extended from another assembly, and refuses a public
-hierarchy even when it looks ideal. `virtual` went 1,923 ms → 103 ms. Compiled code
-holds heap references *only* as `Handle`s: `repr(transparent)` over `u64`, opaque,
-never dereferenced, with the receiver's type fetched by a helper rather than read
-out of the object.
+Rules that are easy to break:
 
-**A constructor that provably does nothing is not called** —
-`Loader::constructor_does_nothing` is the single rule, shared by the interpreter,
-scalar replacement and compiled `newobj`, because three copies of it would drift.
-An object's starting field values are computed once per type rather than per
-allocation. Together those took `alloc` 1,093 ms → 670 ms.
+- **Compiled code holds heap references only as `Handle`s** -- `repr(transparent)`
+  over `u64`, never dereferenced -- and reaches fields through a helper call. `Value`
+  is a Rust enum whose layout is not promised; reading it from emitted code would fail
+  as a wrong number, not a crash. The declared kind is checked, or a reference stored
+  as a number would escape the collector.
+- **Native ints are their own kind** (`K::N`), not `I64`: the natives' `as_i32()`
+  accepts one and not the other, and `Unsafe.Add` got no offset at all from the wrong
+  one.
+- **Class hierarchies are assumptions** (`dispatch.rs`). Loading a type can add an
+  answer to a virtual call, also while the code that relied on it runs, so calls go
+  through a table that can be changed under it.
+- **Raising is returning** (`eh.rs`): compiled code leaves the exception in the sink
+  and every caller looks. Landing pads exist only inside protected regions.
+- **The machine stack is counted in bytes** (`set_stack_budget`, 16 MiB by default). A
+  test thread has 2 MiB: run deep recursion on a thread of its own.
+- **`Loader::constructor_does_nothing` is the single rule** for skipping a constructor,
+  shared by the interpreter, scalar replacement and compiled `newobj`.
+- **Safe points** sit at loop back-edges. The frame's declared references are described
+  by offsets, the rest is scanned conservatively, and each poll releases what the frame
+  can no longer reach. A test fails if a loop's memory follows its trip count.
 
-**The busiest two locals or arguments are pinned in callee-saved registers**
-(R12/R13), worth −22% on `fields` and nothing on rows where short compiled leaves
-are called from an interpreted loop. **A compiled method that cannot allocate gets
-no allocation context**, and the marshalling buffers are reused — the transition,
-not the emitted code, was most of what `kernels` and `inlined` measured.
-
-What is still interpreted: **field access on an object that escapes**, virtual calls
-through an open hierarchy, and calls to methods other than the caller itself.
-**A field's slot is cached per field, not per receiver type** — base-first layout
-makes it the same in every subclass, so `ldfld`/`stfld` no longer read the object's
-type through the heap's lock.
-
-**Compiled code reaches safe points.** A compiled method polls at every loop
-back-edge — for another thread's collection *and* for its own allocation pressure,
-since with one thread nothing else ever asks. The frame is described by byte offsets
-fixed at compile time, which works because the collector never moves an object, a
-`Handle` is `repr(transparent)` over `u64`, and the poll sits where the evaluation
-stack is empty. A back-edge reached with a non-empty stack gets no safe point and
-keeps the old rules. **Allocation inside a loop is therefore legal**, and each safe
-point releases what the frame can no longer reach, so a loop's memory is flat rather
-than proportional to its trip count — there is a test that fails if it is not.
-
-**A field of a heap object is reached by a helper call, never an inline load** —
-`Value` is a Rust enum with boxed payloads and no promised layout, so reading it
-from emitted code would fail as a wrong number rather than a crash. `int`, `long`,
-`double` and reference fields cross as one word; a struct field is refused, and
-the declared kind is *checked* so a reference cannot be stored as a number and go
-untraced. With that and safe points, `alloc` stopped being interpreted: 613 → 206 ms.
-
-**The inliner flattens more than one level** — a callee that is itself built from
-smaller callees is flattened before being spliced, which is how code is actually
-written. That took `inlined` from 477 ms to 83 ms by turning 400,031 transitions
-into compiled code into **one**. Depth and resulting size are both bounded.
-
-**One compiled method calls another** through a table of entry addresses the tier
-fills in before the caller runs — resolved in two passes, because an entry names
-the callee *and the callee's own table*, and two methods may call each other. That
-compiled `kernels` (350 → 142 ms), whose helpers loop and so can never be spliced.
-Compiled calls are bounded by **bytes of machine stack**, not a frame count, and
-the CLI reserves that stack rather than hoping the host provided it.
-
-**Every benchmark row is now compiled or native**, none slower than 2.0×.
+A change here is checked by running Conformance in eight ways: the default,
+`--no-inline`, `--jit-threshold 0` and `--no-jit`, and `--jit-arch arm64` and `riscv64`
+(a build with `--features emulate`), each at both thresholds. All must print what
+`dotnet` prints.
 
 **.NET 11 runs.** Runtime async (`runtime-async=on`: no state machine, `await` as
 `AsyncHelpers.Await`) suspends the *interpreter frame itself* into a GC-traced heap cell

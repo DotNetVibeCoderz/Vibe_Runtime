@@ -89,6 +89,9 @@ pub struct LoadedAssembly {
     pub call_sites: HashMap<u32, MethodSig>,
     /// `MemberRef` rows that name a field rather than a method.
     pub field_ref_by_row: RowMap<FieldId>,
+    /// The type a reference to a framework field gives it, in this assembly's
+    /// tokens. The framework's own fields are registered by name alone.
+    pub field_ref_signature: RowMap<TypeSig>,
     /// Resolved `MethodSpec` rows — a generic instantiation mapped to the open
     /// definition, because this build erases generics.
     pub method_spec_by_row: RowMap<MethodId>,
@@ -109,7 +112,8 @@ pub struct LoadedAssembly {
     /// Name and parameter count of each unresolved method reference. A
     /// framework interface RustBCL does not define — `INumberBase<T>` — is
     /// still callable through `constrained. T call`, when `T` answers it.
-    pub unresolved_method_shapes: HashMap<u32, (String, usize)>,
+    /// And whether it answers with anything.
+    pub unresolved_method_shapes: HashMap<u32, (String, usize, bool, bool)>,
     /// A `MethodSpec` over an unresolved method reference: the reference's
     /// row and the method type arguments, for `T.CreateChecked<TOther>(x)`.
     pub unresolved_method_specs: HashMap<u32, (u32, Vec<TypeSig>)>,
@@ -136,6 +140,10 @@ pub struct LoadedAssembly {
     pub method_impl_args: HashMap<(TypeId, MethodId), Vec<TypeId>>,
     /// Signature blobs of `TypeSpec` rows, kept for generic instantiation.
     pub type_specs: RowMap<TypeSig>,
+    /// The `TypeSpec`s that name a closed vector (`int[]`, `string[][]`), as
+    /// the type with its element: what a cast to one compares with, and what
+    /// `new int[4][]` holds. See [`Loader::vector_spec`].
+    pub vector_specs: RowMap<TypeId>,
     /// `TypeDef` row to the `TypeSpec` rows of its constructed interfaces.
     ///
     /// The type itself lists the erased interface, which is what a cast asks
@@ -622,6 +630,7 @@ impl Loader {
             property_by_row: RowMap::new(),
             call_sites: HashMap::new(),
             field_ref_by_row: RowMap::new(),
+            field_ref_signature: RowMap::new(),
             method_spec_by_row: RowMap::new(),
             method_spec_open: RowMap::new(),
             unresolved_members: HashMap::new(),
@@ -632,6 +641,7 @@ impl Loader {
             method_impl_args: HashMap::new(),
             attributes: HashMap::new(),
             type_specs: RowMap::new(),
+            vector_specs: RowMap::new(),
             interface_specs: HashMap::new(),
             param_defaults: HashMap::new(),
             generic_instances: HashMap::new(),
@@ -1723,6 +1733,7 @@ impl Loader {
             generic_definition: None,
             cctor: None,
             cctor_state: CctorState::Done,
+            before_field_init: true,
             explicit_size: None,
             packing_size: None,
         })
@@ -1855,6 +1866,7 @@ impl Loader {
             property_by_row: RowMap::new(),
             call_sites: HashMap::new(),
             field_ref_by_row: RowMap::new(),
+            field_ref_signature: RowMap::new(),
             method_spec_by_row: RowMap::new(),
             method_spec_open: RowMap::new(),
             unresolved_members: HashMap::new(),
@@ -1865,6 +1877,7 @@ impl Loader {
             method_impl_args: HashMap::new(),
             attributes: HashMap::new(),
             type_specs: RowMap::new(),
+            vector_specs: RowMap::new(),
             interface_specs: HashMap::new(),
             param_defaults: HashMap::new(),
             generic_instances: HashMap::new(),
@@ -1908,6 +1921,7 @@ impl Loader {
                 generic_definition: None,
                 cctor: None,
                 cctor_state: CctorState::NotRun,
+                before_field_init: td.is_before_field_init(),
                 explicit_size: None,
                 packing_size: None,
             });
@@ -2284,6 +2298,20 @@ impl Loader {
             let constructed = self.construct_generic(open, &resolved);
             assembly.generic_instances.insert(row, constructed);
         }
+        let vectors: Vec<(u32, TypeSig)> = assembly
+            .type_specs
+            .iter()
+            .filter(|(_, sig)| !mentions_generic_parameter(sig))
+            .filter_map(|(row, sig)| match sig.unwrap_modifiers() {
+                TypeSig::SzArray(element) => Some((row, (**element).clone())),
+                _ => None,
+            })
+            .collect();
+        for (row, element) in vectors {
+            if let Some(vector) = self.vector_type(&assembly, &element) {
+                assembly.vector_specs.insert(row, vector);
+            }
+        }
 
         // --- pass 7c: bases that are constructions -----------------------------
         // `class C : B<string>` names its base through a TypeSpec, and the
@@ -2358,7 +2386,10 @@ impl Loader {
                     .insert(row, format!("{scope}::{}", mr.name));
                 if mr.signature.first().copied() != Some(0x06) {
                     if let Ok(sig) = SignatureParser::new(mr.signature).parse_method() {
-                        assembly.unresolved_method_shapes.insert(row, (mr.name.to_string(), sig.params.len()));
+                        let returns = !matches!(sig.return_type.unwrap_modifiers(), TypeSig::Void);
+                        assembly
+                            .unresolved_method_shapes
+                            .insert(row, (mr.name.to_string(), sig.params.len(), returns, sig.has_this));
                     }
                 }
                 continue;
@@ -2394,6 +2425,11 @@ impl Loader {
 
             // A member ref signature starting with FIELD names a field.
             if mr.signature.first().copied() == Some(0x06) {
+                if self.registry.ty(parent).assembly == AssemblyId(0) {
+                    if let Ok(sig) = SignatureParser::new(mr.signature).parse_field() {
+                        assembly.field_ref_signature.insert(row, sig);
+                    }
+                }
                 if let Some(f) = self.registry.find_instance_field(parent, mr.name) {
                     assembly.field_ref_by_row.insert(row, f);
                 } else if let Some(f) = self
@@ -3564,6 +3600,77 @@ impl Loader {
         self.grow(Growth::ArrayOf(element))
     }
 
+    /// The type of a vector of `element`s, whose own element type is the one an
+    /// array of them records on the heap.
+    fn vector_type(&mut self, assembly: &LoadedAssembly, element: &TypeSig) -> Option<TypeId> {
+        let element = match element.unwrap_modifiers() {
+            TypeSig::SzArray(inner) => self.vector_type(assembly, inner)?,
+            other => {
+                let named = self.argument_type_sig(assembly, other)?;
+                self.execution_type(named)
+            }
+        };
+        Some(self.array_type_of(element))
+    }
+
+    /// The vector a `TypeSpec` names, if it names a closed one. Everything else
+    /// that asks for the type of such a token is told `System.Array`.
+    pub fn vector_spec(&self, assembly: AssemblyId, token: Token) -> Option<TypeId> {
+        if token.table() != Some(TableId::TypeSpec) {
+            return None;
+        }
+        self.assembly(assembly).vector_specs.get(&token.row()).copied()
+    }
+
+    /// The element type and rank of the closed `T[,]` a `TypeSpec` names, if it
+    /// names one.
+    pub fn grid_spec(&self, assembly: AssemblyId, token: Token) -> Option<(TypeId, u32)> {
+        if token.table() != Some(TableId::TypeSpec) {
+            return None;
+        }
+        let assembly = self.assembly(assembly);
+        match assembly.type_specs.get(&token.row())?.unwrap_modifiers() {
+            TypeSig::Array { element, rank, .. } if !mentions_generic_parameter(element) => {
+                Some((self.resolve_type_sig(assembly, element)?, *rank))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether an array of `element`s is a vector of `wanted`s: the same type,
+    /// for references one assignable to it (array covariance), and for integers
+    /// and enums the same size -- a `uint[]` is an `int[]` to the CLR, whatever
+    /// C# says (ECMA-335 I.8.7.1).
+    pub fn is_element_compatible(&self, element: TypeId, wanted: TypeId) -> bool {
+        if element == wanted {
+            return true;
+        }
+        let (e, w) = (self.registry.ty(element), self.registry.ty(wanted));
+        if e.kind.is_value_like() != w.kind.is_value_like() {
+            return false;
+        }
+        if e.kind.is_value_like() {
+            let reduced = |id: TypeId, t: &RuntimeType| {
+                let stored = self.enum_storage(id).or(t.primitive);
+                stored.map(|p| match p {
+                    Primitive::SByte => Primitive::Byte,
+                    Primitive::Int16 => Primitive::UInt16,
+                    Primitive::Int32 => Primitive::UInt32,
+                    Primitive::Int64 => Primitive::UInt64,
+                    Primitive::IntPtr => Primitive::UIntPtr,
+                    other => other,
+                })
+            };
+            return reduced(element, e).is_some_and(|p| reduced(wanted, w) == Some(p));
+        }
+        match (e.element_type, w.element_type) {
+            (Some(inner), Some(of)) if e.kind == TypeKind::SzArray && w.kind == TypeKind::SzArray => {
+                self.is_element_compatible(inner, of)
+            }
+            _ => self.registry.is_assignable_to(element, wanted),
+        }
+    }
+
     fn array_type_now(&mut self, element: TypeId) -> TypeId {
         if let Some(existing) = self.array_types.get(&element) {
             return *existing;
@@ -3721,6 +3828,42 @@ impl Loader {
             .filter_map(|a| self.resolve_type_sig(assembly, a))
             .collect();
         (resolved.len() == args.len()).then_some(resolved)
+    }
+
+    /// The integer type an enum is stored as: the native enums say, a loaded
+    /// one through its `value__` field. `None` for anything but an enum.
+    pub fn enum_storage(&self, t: TypeId) -> Option<Primitive> {
+        let r = &self.registry;
+        if t.index() >= r.type_count() {
+            return None;
+        }
+        let ty = r.ty(t);
+        if ty.kind != crate::types::TypeKind::Enum {
+            return None;
+        }
+        ty.underlying.or_else(|| {
+            ty.instance_fields
+                .iter()
+                .map(|f| r.field(*f))
+                .find(|f| f.name == "value__")
+                .and_then(|f| {
+                    use rustclr_metadata::TypeSig as S;
+                    Some(match f.signature.unwrap_modifiers() {
+                        S::I1 => Primitive::SByte,
+                        S::U1 => Primitive::Byte,
+                        S::I2 => Primitive::Int16,
+                        S::U2 => Primitive::UInt16,
+                        S::I4 => Primitive::Int32,
+                        S::U4 => Primitive::UInt32,
+                        S::I8 => Primitive::Int64,
+                        S::U8 => Primitive::UInt64,
+                        S::Char => Primitive::Char,
+                        S::Boolean => Primitive::Boolean,
+                        _ if f.field_type.index() < r.type_count() => return r.ty(f.field_type).primitive,
+                        _ => return None,
+                    })
+                })
+        })
     }
 
     /// Type arguments a member reference's declaring `TypeSpec` names.
@@ -4102,6 +4245,48 @@ impl Loader {
             Some(TableId::MemberRef) => assembly.field_ref_by_row.get(&token.row()).copied(),
             _ => None,
         }
+    }
+
+    /// How many values a call of a method that did not bind (`newobj` of one, if
+    /// `makes`) takes off the stack, and whether it leaves one. A static
+    /// interface member's runs all the same, with the constrained type's own
+    /// member; others are an error when they are reached, which is no reason to
+    /// lose count of the stack.
+    pub fn unresolved_call(&self, assembly: AssemblyId, token: Token, makes: bool) -> Option<(usize, bool)> {
+        let user = self.assembly(assembly);
+        let row = match token.table() {
+            Some(TableId::MemberRef) => token.row(),
+            Some(TableId::MethodSpec) => user.unresolved_method_specs.get(&token.row())?.0,
+            _ => return None,
+        };
+        user.unresolved_method_shapes.get(&row).map(|(_, params, returns, has_this)| {
+            (params + (*has_this && !makes) as usize, *returns || makes)
+        })
+    }
+
+    /// Whether a member token names type arguments that are the type parameters
+    /// of whatever it is used in. What this loader has recorded for those is a
+    /// guess; only the running frame knows them.
+    pub fn is_open(&self, assembly: AssemblyId, token: Token) -> bool {
+        let user = self.assembly(assembly);
+        match token.table() {
+            Some(TableId::MethodSpec) => user.method_spec_open.contains_key(&token.row()),
+            Some(TableId::MemberRef) => user.member_ref_open_class.contains_key(&token.row()),
+            _ => false,
+        }
+    }
+
+    /// The type of the field a token in `assembly` names, and the assembly it
+    /// is written in.
+    pub fn field_signature(&self, assembly: AssemblyId, token: Token) -> Option<(AssemblyId, &TypeSig)> {
+        let user = self.assembly(assembly);
+        if token.table() == Some(TableId::MemberRef) {
+            if let Some(sig) = user.field_ref_signature.get(&token.row()) {
+                return Some((assembly, sig));
+            }
+        }
+        let field = self.registry.field(self.resolve_field_token(user, token)?);
+        Some((self.registry.ty(field.declaring_type).assembly, &field.signature))
     }
 
     /// The native binding keys to try for a method, most specific first.
@@ -4917,6 +5102,7 @@ impl Loader {
             generic_definition: None,
             cctor: None,
             cctor_state: CctorState::Done,
+            before_field_init: true,
             explicit_size: None,
             packing_size: None,
         });
@@ -5281,6 +5467,7 @@ fn emit_assembly(id: AssemblyId) -> LoadedAssembly {
         property_by_row: RowMap::new(),
         call_sites: HashMap::new(),
         field_ref_by_row: RowMap::new(),
+        field_ref_signature: RowMap::new(),
         method_spec_by_row: RowMap::new(),
         method_spec_open: RowMap::new(),
         unresolved_members: HashMap::new(),
@@ -5291,6 +5478,7 @@ fn emit_assembly(id: AssemblyId) -> LoadedAssembly {
         method_impl_args: HashMap::new(),
         attributes: HashMap::new(),
         type_specs: RowMap::new(),
+        vector_specs: RowMap::new(),
         interface_specs: HashMap::new(),
         param_defaults: HashMap::new(),
         generic_instances: HashMap::new(),

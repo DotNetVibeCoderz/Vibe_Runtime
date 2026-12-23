@@ -175,6 +175,35 @@ impl ArrayStorage {
         }
     }
 
+    /// Lays untyped `Values` storage out as the storage `new T[n]` would have
+    /// had, where `primitive` is `T`, or `None` for a reference type. `false`,
+    /// with nothing changed, if some element is not a `T`.
+    ///
+    /// A generic native does not know its `T`, so the `T[]` it answers with
+    /// has whatever its elements were. The program sees no difference, but
+    /// compiled code, which addresses elements, does.
+    pub fn settle(&mut self, primitive: Option<Primitive>) -> bool {
+        let Self::Values(values) = self else { return true };
+        let mut flat = Self::zeroed(primitive, primitive.is_none(), values.len());
+        for (i, value) in values.iter().enumerate() {
+            let belongs = match (&flat, value) {
+                // What an element nobody wrote holds.
+                (_, Value::Null) => continue,
+                (Self::Values(_), _) => return false,
+                (Self::Refs(_), Value::Obj(_)) => true,
+                (Self::F32(_) | Self::F64(_), Value::F(_)) => true,
+                (Self::I64(_) | Self::U64(_), Value::I64(_) | Value::NativeInt(_)) => true,
+                (Self::Refs(_) | Self::F32(_) | Self::F64(_) | Self::I64(_) | Self::U64(_), _) => false,
+                (_, value) => matches!(value, Value::I32(_)),
+            };
+            if !belongs || !flat.set(i, value) {
+                return false;
+            }
+        }
+        *self = flat;
+        true
+    }
+
     /// Reads element `i` as an evaluation-stack value.
     pub fn get(&self, i: usize) -> Option<Value> {
         Some(match self {

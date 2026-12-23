@@ -381,127 +381,46 @@ attributes are decoded too — constructor arguments, named fields and named
 properties. `typeof(T)` on an *erased* generic parameter throws rather than
 answering `System.Object`.
 
-**Some methods are compiled to machine code.** `rustclr-jit` emits x86-64 into
-write-xor-execute pages for methods doing `int` *and* `double` arithmetic. IL's
-`add` is the same opcode for both, so a typing pass infers which is meant from
-the values that reach it, and **declines the method when it cannot follow the
-stream** rather than guessing — a wrong guess would return a double's bit
-pattern as an integer, which is how that bug was actually found. On the
-`kernels` benchmark compiling is **11.0× faster** than interpreting — 269 ms
-against 2,971 ms, which moved it from 20× .NET to within half again.
+**Methods are compiled to machine code, whatever is in them.** `rustclr-jit` is
+one code generator for x86-64, AArch64 and RISC-V. Integers, `float` and
+`double`, arrays, fields, structs, statics, `ref`s, boxes, casts, calls
+(static, instance, virtual, interface) and `try`/`catch`/`finally` become machine
+code. An instruction it has no code for -- a string concatenated, a
+`List<T>` called, a delegate made -- is run by the interpreter in the middle of
+the compiled method, so one such line no longer costs the method its loops. Of
+the 34,811 methods in the Conformance fixture, two applications and all of
+Avalonia and SkiaSharp, none is declined. Runtime-async methods are: they
+suspend their frame, which only the interpreter can.
 
 **A method whose body loops compiles on its first call**, instead of waiting for
 a call count that a single long-running call would never reach. Everything else
-still waits for 32 calls. That one change is what moved `sieve` and `matrix`
-from around 1,500 ms to under 100 ms.
-
-**Small callees are inlined, through more than one level.** A `call` no longer
-disqualifies a method, and neither does a callee that is not itself a leaf: a
-helper built out of smaller helpers is flattened before it is spliced. That
-matters because it is how code is actually written. The `inlined` benchmark is
-the same arithmetic as `kernels` but factored into helpers, and its driving loop
-calls a helper made of three others — with one level it could not compile at all
-and paid 400,031 transitions into compiled code; flattening first takes that to
-**one**, and the row from 477 ms to 83 ms. Only branch-free static callees are
-spliced, and both the depth and the resulting size are bounded.
-
-**Arrays compile too.** An `int[]`, `double[]` or `bool[]` — as a parameter or
-a local — is handed to compiled code as a data pointer and a length, so `a[i]`
-becomes a bounds check and a scaled-index load rather than a handle lookup. The
-`arrays` benchmark runs **89.8× faster** compiled — 18,401 ms against 205 ms,
-the largest gap in the suite.
-
-**Compiled code reaches safe points, and may therefore allocate in a loop.**
-This was the last structural restriction on the backend. Compiled code had
-nowhere it could be stopped, so a collection could not run while it executed,
-so a loop that allocated could exhaust the heap where the interpreter would
-not — and the rule was simply to refuse.
-
-A compiled method now polls at every loop back-edge, for another thread's
-collection *and* for its own allocation pressure, since with a single thread
-nothing else ever asks. The frame's live references are found by reading byte
-offsets fixed when the method was compiled: the poll sits where the evaluation
-stack is empty, so the only slots that matter are locals and arguments and
-their kinds come from declared types. Nothing is inferred from the instruction
-stream. A back-edge reached with a non-empty stack gets no safe point, and that
-method keeps the old rule.
-
-Each safe point also releases what the loop has finished with, so **a compiled
-loop's memory is flat rather than proportional to its trip count**. That is not
-a detail: the first version of this kept every allocation alive for the length
-of the call, which passed every correctness test and was strictly worse than
-refusing to compile. A test runs the same loop ten times longer and fails if
-the peak heap follows.
-
-**One compiled method calls another.** Recursion came first — the inliner
-cannot remove it, since splicing a method into itself does not terminate — and
-the general case followed. A call goes indirectly through a table of entry
-addresses the runtime fills in before the caller runs, because a callee's
-address does not exist when its caller is compiled and two methods may call each
-other. That is what compiled `kernels`, whose helpers contain loops and so can
-never be spliced at any inlining depth.
-
-Compiled calls run on the *machine* stack, so the runtime counts the **bytes**
-they occupy and refuses past a budget rather than crashing. Bytes rather than
-frames: frames differ in size, so any frame count is either too generous for a
-large one or too mean for a small one — and the count that was there before was
-quietly both. The runtime reserves a large stack for managed code rather than
-hoping the host provided one, because a program that ran interpreted must not
-fail compiled.
-
-**A virtual call whose every answer is known becomes a compare.** Class
-hierarchy analysis normally cannot prove anything here, because `Assembly.Load`
-can introduce a subtype later — so it is trusted only where that is impossible:
-when the declaring type is not visible outside its own assembly, and therefore
-cannot be derived from outside it. A `private` nested class is the usual case.
-Each override must also fold to a constant. Then the call becomes a lookup of
-the receiver's runtime type and a chain of compares, with no call at all, which
-took `virtual` from 1,923 ms to 103 ms.
-
-The receiver's type is fetched by a helper rather than read out of the object,
-so no part of the heap's layout is assumed — the only thing compiled code holds
-is a handle, an opaque 64-bit token it cannot dereference. A receiver matching
-no guard **traps**: there is no on-stack replacement here, so a body that has
-already allocated has no sound way back to the interpreter, and a hierarchy
-proof that turned out to be wrong must say so rather than return a number.
-
-**A field of a heap object is reached through a helper call, never an inline
-load.** The heap keeps values in a Rust enum with boxed payloads, whose layout
-the language does not promise — emitting machine code that read it would make
-that layout part of this backend's ABI and fail as a *wrong number* the day a
-compiler reordered the variants. A call costs more than a load and cannot be
-wrong in that way. `int`, `long`, `double` and reference fields cross; a struct
-field is refused.
-
-The declared kind is **checked**, not merely used to convert. A reference
-stored as a number would round-trip perfectly through compiled code and be
-invisible to the collector, which traces a reference and not an integer — so
-the chain under it would be swept while compiled code still walked it. That is
-a wrong answer arriving long after the mistake, so the helper refuses a shape
-that does not match what the field was declared to hold.
-
-**Objects that never escape stop existing.** Compiled code does not read fields
-out of a heap object, and deliberately never will — fields live in a
-`Vec<Value>`, and `Value` is a Rust enum whose layout the language does not
-promise, so emitting code that read it would make that layout part of the JIT's
-ABI and fail as a wrong number rather than a crash. Instead, when an object
-provably never leaves the method that made it, each field becomes an ordinary
-local: `ldfld` becomes `ldloc`. That is what took `fields` from 3,173 ms — the
-slowest row in the suite at the time — to 95 ms. The proof is narrow on purpose, and an
-object passed to a method, returned, boxed or locked on is refused rather than
-guessed at.
-
-The reach is still narrow and `rustnet jit <assembly>` says exactly how narrow:
-allocation, exception handling, floating point and object field access are all
+waits for 32 calls. A method that would mostly ask the interpreter anyway stays
 interpreted.
-`rustnet run --no-jit` interprets everything and `rustnet run --no-inline`
-compiles without splicing; both must print the same bytes — there are
-differential tests that assert it.
 
-**AArch64 and RISC-V backends exist and have never been executed.** They encode
-the same IL through the same shared translation as x86-64 and are checked by
-disassembling their output, but no compiled method has ever run on either. Only
-x86-64 is dispatched to at runtime.
+**Types are inferred, never guessed.** IL's `add` is the same opcode for an
+`int` and a `double`; a pass follows what reaches each instruction, and declines
+the method when it cannot. Compiled code holds heap references only as opaque
+handles and reaches the fields of a heap object through a helper: the heap keeps
+values in a Rust enum whose layout the language does not promise, and code that
+assumed one would fail as a *wrong number*.
+
+**Small callees are inlined through three levels**, objects that never leave
+their method are replaced by their fields, and a virtual call with one possible
+answer goes straight to it -- an assumption that is withdrawn, also in running
+code, when a type loaded later adds another.
+
+**Compiled code can be stopped at every loop back-edge**, for another thread's
+collection and for its own allocation pressure, so a loop's memory is flat
+rather than proportional to its trip count. A test runs the same loop ten times
+longer and fails if the peak heap follows. Compiled calls run on the machine
+stack within a budget of bytes; past it they raise `StackOverflowException`.
+
+`rustnet jit <assembly>` says which methods compile and what each asks the
+interpreter for. `rustnet run --no-jit` interprets everything and
+`rustnet run --no-inline` compiles without splicing; all must print the same
+bytes, and there are differential tests that assert it.
+[docs/limitations.md](docs/limitations.md#what-the-native-code-generator-takes)
+has the whole story.
 
 **Advanced C# features.** 21 of 21 probed features produce identical output on
 both runtimes: garbage collection, `IDisposable`/`using`, `async`/`await`,
@@ -527,16 +446,12 @@ by its declaring type's name, and giving `List<int>` a name of its own would put
 *open* definition still refuses: nothing there knows the argument, so the
 runtime says so rather than guessing.
 
-The native code generator is x86-64 only; **the AArch64 and RISC-V backends
-have never executed an instruction.** They encode the same IL through the same
-shared translation and are checked by disassembly, but no board has been
-connected, and an unexecuted backend that claims to work is worse than none.
 
-What the x86-64 backend still declines: **exception handling**, because a
-compiled frame cannot be unwound by the interpreter; **instance methods**,
-which the calling convention carries no receiver for; `float[]`; `rem` on
-doubles; and a virtual call through a hierarchy another assembly could extend.
-Nor is this on-stack replacement: a method already running cannot be swapped.
+
+The native code generator is not on-stack replacement: a method already running
+cannot be swapped. Compiled frames are missing from `Exception.StackTrace`. The
+AArch64 and RISC-V code runs under QEMU (Buitenzorg) and in the tests' emulator;
+no physical board has run it yet.
 
 `Monitor.Pulse` wakes every waiter rather than one. That is a weaker promise
 than .NET's, which a `Wait` written in the required re-check loop already

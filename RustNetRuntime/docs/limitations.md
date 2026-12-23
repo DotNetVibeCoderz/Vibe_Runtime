@@ -466,462 +466,159 @@ locals are then in a state nothing has reasoned about.
 
 ## What the native code generator takes
 
-**What happens:** the x86-64 backend takes a good deal now — `int`, `uint`,
-`long`, `ulong` and `double` arithmetic, element access to arrays of every
-integer element and `double[]`, `ref` locals into array elements, allocation of
-both arrays and objects, methods that *return* an object, field access, guarded devirtualisation, recursion, and
-calls between compiled methods. Every benchmark row in this repository compiles
-or is native.
+**What happens:** a method that has been called often enough, or whose body
+loops, is compiled to machine code. One code generator serves x86-64, AArch64
+and RISC-V (RV64): everything above the instruction encodings is shared
+(`crates/rustclr-jit/src/translate.rs`), so the three compile the same methods.
+`JitTier` is the tier for the machine the runtime was built for.
 
-**What it still declines**, and each for a stated reason rather than because
-nobody got to it:
+**It takes almost every method there is.** Over the Conformance fixture, two
+applications and the 26 assemblies of Avalonia and SkiaSharp, 34,811 methods
+compile and none is declined. What it still declines:
 
 | | |
 | --- | --- |
-| Exception handling | a compiled frame cannot be unwound by the interpreter |
-| Instance methods | the calling convention carries no receiver |
-| `float[]` | four-byte elements would widen on every load and round on every store |
-| `rem` on doubles | IEEE remainder, with no single x86 instruction since SSE replaced x87's `fprem` |
-| A virtual call through an open hierarchy | another assembly could add an override — see the devirtualisation section |
-| A field of a type it cannot lay out | a struct field has no one-word representation |
+| A runtime-async method | it parks its frame until a task completes, and only the interpreter can suspend a frame |
+| `jmp`, `arglist`, `mkrefany`, `refanyval`, `refanytype` | C# does not emit them |
+| A method that would mostly ask the interpreter | policy, not ability: see *The policy* below. `--jit-threshold 0` compiles these too |
 
-Everything declined runs exactly as it did before, which is what makes a partial
-backend useful rather than dangerous. `rustnet jit <assembly>` prints the
-decision for every method, with the reason.
+A declined method runs exactly as it did before.
+
+**Compiled does not mean every instruction is machine code.** A method is worth
+compiling for its loops, arithmetic, arrays and fields, and should not be
+interpreted from end to end because one line of it builds a string. So an
+instruction the code generator has no code for is handed to the interpreter,
+which runs *that instruction* in a frame lent to the compiled method and gives
+the result back:
+
+| Machine code | The interpreter, one instruction at a time |
+| --- | --- |
+| arithmetic, comparison, conversion on every integer type, `float` and `double` | calls into the framework (`List<T>`, `string`, `Console`), except those on the left |
+| branches, `switch`, locals, arguments, `ref` locals and parameters | string literals the first time, `ldtoken`, `ldftn`, delegates |
+| array elements of every type, `ldelema`, `new T[n]` | multi-dimensional arrays |
+| fields of objects and structs, statics, `newobj` | values it cannot hold: `Span<T>`, `Nullable<T>`, framework structs, `decimal` |
+| casts, `box`, `unbox.any` | whatever depends on a generic method's own type argument |
+| calls between compiled methods: static, instance, virtual, interface | `throw`; exception filters |
+| `Math.Max`/`Min` on integers, `Math.Abs`, `string.Length`, `s[i]` | |
+
+`rustnet jit <assembly>` prints the decision for every method, and under each
+one marked `JIT+` the instructions the interpreter runs for it.
 
 ```bash
-rustnet jit <assembly>       # what compiles, and why the rest does not
-rustnet run --no-jit …       # interpret everything; output must be identical
-rustnet run --no-inline …    # compile, but splice nothing; output must match too
+rustnet jit <assembly>                  # what compiles, and what is asked for
+rustnet jit <assembly> --arch arm64     # the same for another machine
+rustnet jit <assembly> --code out.bin   # write the code, for a disassembler
+rustnet run --no-jit …                  # interpret everything
+rustnet run --no-inline …               # compile, but splice nothing
+rustnet run --jit-threshold 0 …         # compile everything on its first call
+rustnet run --jit-arch riscv64 …        # another machine's code, emulated
+                                        # (a build with --features emulate)
 ```
 
-**What it is worth**, measured by running the same workload with `--no-jit` so
-the comparison is the same code either way:
+All of them must print the same bytes. The Conformance fixture is run in eight
+of those combinations.
 
-| Workload | interpreted | compiled | speedup |
-| --- | ---: | ---: | ---: |
-| `arrays` — an `int[]` passed in and walked | 18,401 ms | 205 ms | **89.8×** |
-| `fields` — 3M reads and writes of an object's fields | 3,123 ms | 120 ms | **26.0×** |
-| `virtual` — 2M calls through a base reference | 1,923 ms | 96 ms | **20.0×** |
-| `alloc` — 300k allocations with collection pressure | 1,093 ms | 206 ms | **5.3×** |
-| `kernels` — arithmetic written out longhand | 2,971 ms | 269 ms | **11.0×** |
-| `inlined` — the same arithmetic via helpers | 1,629 ms | 400 ms | **4.1×** |
+**The policy.** A call to the interpreter costs about what the interpreter
+spends on the instruction, plus the crossing. A method made mostly of such calls
+gains nothing, so after compiling, the tier compares the instructions that are
+the method's own (weighted by loop depth) with those it asks for, and drops the
+method when it asks for more. A one-field getter is also left to the
+interpreter when the interpreter calls it, because entering compiled code costs
+more than the getter; a compiled caller inlines it.
 
-Several of these understate the gap rather than flattering it: the compiled
-column is close to the process-start floor, so nearly all of what remains is
-starting up rather than the loop. Each pair was measured in one session; they
-are not all from the same run as the table in
-[benchmarks.md](benchmarks.md), and should not be read against it.
+### How it stays right
 
-`arrays` is the largest because the interpreter pays most for element access:
-a handle resolution and a `Value` per element, against a bounds check and a
-scaled-index load.
-The `inlined` benchmark is the same arithmetic factored into small helpers:
-1629 ms interpreted, 400 ms compiled, **4.1×** — of which **2.9× is the inliner
-alone**, since with `--no-inline` the same run takes 1148 ms.
+**Kinds are inferred, never guessed.** IL's `add` is `add` whatever it adds. A
+pass follows the evaluation stack through the method and records what every slot
+holds: a 32- or 64-bit integer, a native integer, `float`, `double`, a
+reference, an array, a managed pointer, a struct, or something compiled code
+cannot hold. Where paths meet with different kinds, each is converted to what
+both can be read as before the jump. A stream it cannot follow declines the
+method.
 
-**Arrays compile**, as a parameter or as a local. An array of `bool`, `char`,
-`sbyte`, `byte`, `short`, `ushort`, `int`, `uint`, `long`, `ulong` or `double`
-is handed to compiled code as a two-word descriptor — a data pointer and a
-length — so `a[i]` becomes a bounds check and a scaled-index load rather than a
-handle lookup. The *opcode* says how wide an element is and how it extends
-(`ldelem.i1` sign-extends a byte, `ldelem.u1` zero-extends it), so one
-descriptor shape serves every width. The `arrays` benchmark runs **89.8×
-faster** compiled than interpreted, the largest gap in the suite.
+**An `int` lives sign-extended in a 64-bit register**, so arithmetic on `int`s
+is narrowed back to 32 bits, shift counts are taken modulo 32 or 64, and
+unsigned division, shifts and conversions zero-extend first. A zero divisor
+raises `DivideByZeroException`, `MinValue / -1` `OverflowException`, and
+floating point to integer saturates as .NET has done since .NET 9. A `float`
+result is rounded to single precision after every operation.
 
-**`ldelema` compiles too** — what Roslyn emits for a tuple swap
-`(a[i], a[j]) = (a[j], a[i])` and for `a[i] += x`. The element's address is
-bounds-checked like a load and held in a `ref` local as a raw pointer into the
-array's storage, which this collector never moves. A safe point treats any
-value that falls inside an allocation's storage as a reference to it, so the
-array stays alive while only the `ref` holds it (conservative: a number that
-merely happens to look like such an address keeps an array one loop trip
-longer). A `ref` *parameter* is still declined — an interpreted caller's
-managed pointer is not an address.
+**Arrays are a data pointer and a length.** `a[i]` is a bounds check and a
+scaled load. The collector never moves an object, so the pointer stays good for
+as long as the array is reachable, and safe points keep it reachable.
 
-**Unsigned arithmetic compiles.** A `uint` is held sign-extended like every
-`int32` in compiled code, which already makes unsigned compares, `>>>` and
-wrapping arithmetic right. The operations that see the difference are the ones
-handled specially: `div.un`/`rem.un` zero-extend `uint` operands, divide as
-64-bit unsigned and narrow back (a zero divisor throws
-`DivideByZeroException`); `conv.u8` zero-extends an `int32` and leaves a 64-bit
-value alone; `conv.i1/u1/i2/u2` narrow with a shift pair or a mask. Both rules
-need the operand width, and an operand `widths` could not follow declines the
-method instead of guessing. The AArch64 and RISC-V backends take the scalar
-part (`udiv`, `divu`/`remu`), and integer arrays a caller passes in (see
-`LeafTier` below).
+**A field of a heap object is reached by a helper call, never an inline load.**
+The heap keeps values in a Rust enum whose layout the language does not promise.
+Emitting code that read it would fail as a wrong number the day a compiler
+reordered the variants; a call costs more and cannot be wrong that way. The
+declared kind is *checked*, so a reference cannot be stored as a number and
+escape the collector.
 
-**A method may return an object** — `static Node Make(int d)` building a tree
-compiles, and so does the loop calling it. The tier turns the returned handle
-bits back into an object reference before the interpreter can collect. Inside
-compiled code a returned object can sit somewhere no declared local names: on
-the evaluation stack of `new Node { L = Make(d - 1), R = Make(d - 1) }` while
-the second call runs, or in a callee's argument array. So a safe point now
-describes every compiled frame in two ways: declared reference locals
-precisely, and the rest of the frame — spill slots, outgoing arguments, the
-callee-saved registers it pushed for its caller — **conservatively**. A word that
-is a valid handle at that moment is a root, and any word keeps the call's own
-allocations alive. An integer that happens to look like a handle only delays
-that object's collection. The Conformance check that holds an object on a
-compiled stack while the callee collects fails without the scan, which is how
-the scan is known to be needed.
+**Objects that never escape stop existing.** When an object provably never
+leaves the method that made it, each field becomes a local. The proof is narrow
+on purpose: `newobj` outside any loop, a constructor that only chains to
+`Object`'s, scalar fields, one local, and no use but `ldfld`, `stfld` and `dup`.
 
-Classes compiled code allocates are numbered once per tier rather than per
-method: a compiled callee allocates through its caller's sink, and with
-per-method numbers a callee building a class its caller never named read the
-wrong entry.
+**Virtual calls.** When the loaded types leave one possible override, the call
+goes straight to it; otherwise the receiver's type picks the one to call. Either
+is an assumption, since `Assembly.Load` can bring in another override
+later: loading such a type withdraws the code that relied on it, also while that
+code is running.
 
-**One compiled method can call another.** The call is indirect, through a table
-of entry addresses the runtime fills in before the caller first runs. It has to
-be: a callee's address does not exist when its caller is compiled, and two
-methods may call each other, so there is no order in which direct addresses
-could be baked in.
+**Safe points.** A compiled method polls at every loop back-edge, for another
+thread's collection and for its own allocation pressure. Its declared references
+are described by offsets fixed at compile time; the rest of the frame is scanned
+conservatively, so an integer that happens to look like a handle can keep an
+object alive one collection longer. A loop's memory is flat rather than
+proportional to its trip count, and a test fails if it is not.
 
-Each table entry names two things — the callee's entry *and the callee's own
-table* — because a callee reads its table out of the argument array its caller
-builds. Getting that wrong is not a wrong answer, it is a jump through whatever
-the stack happened to hold, and it was wrong twice: once by not writing the
-slot at all, and once by filling tables in a way that moved them after another
-table had recorded their address. Both now have tests that crash without the
-fix.
+**Exceptions.** Compiled code raises by leaving the exception in its context and
+returning, and every caller looks. A `try` therefore costs nothing until
+something is raised. `catch`, `finally`, `fault`, filters and `rethrow` run in
+the order .NET runs them, including a `finally` that itself contains a `try`,
+and filters that run before the `finally` blocks below them.
 
-Compiled calls run on the **machine stack**, which cannot be grown or unwound
-the way the interpreter's frame budget can. So the runtime counts the *bytes*
-those frames occupy and refuses past a budget rather than overrunning. Bytes
-rather than frames is the correction that mattered: frames differ in size, so
-any frame count is simultaneously too generous for a large frame and too mean
-for a small one, and the count that was there before turned into a segfault the
-moment frames grew.
+**The machine stack.** Compiled calls use it, so the runtime counts the bytes
+they occupy and stops at a budget: 16 MiB below each entry from the interpreter,
+or what `rustclr_jit::set_stack_budget(bytes)` says (Buitenzorg: 1 MiB). Past it
+the code raises `StackOverflowException` rather than running off the end.
 
-Because managed recursion needs machine stack, the runtime reserves a large one
-for managed code rather than hoping the host provided it — a megabyte, the
-Windows default, is less than the interpreter's own 4096-frame budget needs, and
-a program that ran interpreted must not fail compiled. An embedder calling the
-interpreter directly is responsible for the same thing.
+**Code memory is write-xor-execute.** A page is filled while writable, and then
+made executable; it is never both. Where executable mappings are forbidden,
+everything is interpreted.
 
-**Instance methods of classes compile** (x86-64). `this` is argument 0, a
-handle like any class-typed argument, so the convention needed nothing new. A
-`call` to an instance method goes through the callee table; a `callvirt` does
-too when only one implementation can answer (the method is not virtual, is
-`sealed`, or its class is), after a null check that raises
-`NullReferenceException`; `newobj` of a class whose constructor does something
-allocates, then calls the constructor with the new object as `this` -- the
-object waits in the first argument's evaluation-stack slot, where a collection
-inside the constructor finds it. A base-constructor call that does nothing
-(`Object::.ctor` ends every chain, and it is not IL) is dropped. Instance
-methods of structs stay interpreted: their `this` is a managed pointer, which
-compiled code has no representation for. So does a truly virtual call whose
-answers are not all constants.
+### What differs from interpreted code
 
-What is still refused: any callee the backend would not compile — settled by
-shape when the caller is compiled, since compiling the callee to find out would
-not terminate when two methods call each other.
+- **Stack traces.** `Exception.StackTrace` lists interpreted frames; compiled
+  ones are missing from it.
+- **`rustnet profile`** interprets unless `--jit` is given, because compiled
+  code executes no IL to sample.
+- **`rustnet debug`** never compiles: there is no IL offset to stop at.
+- **No on-stack replacement.** A method already running interpreted is not
+  swapped; it is compiled for its next call. A method that loops compiles before
+  its first.
 
-**A `double` field declines the method.** A field crosses as one 64-bit word,
-and the float inference (`floats::infer`) does not model `ldfld`/`stfld`. A
-body that read a `double` field therefore went through the *integer* gate, and
-`(int)obj.D` converted the bit pattern: 41.9 became 858993460 (found when
-lambdas -- instance methods of a closure class -- started compiling). Until the
-inference follows fields, such a body runs interpreted. A negative `newarr`
-length raises `OverflowException`, as interpreted; compiled code raised
-`InvalidOperationException` (the allocation helper answers 0 for both).
+### What it is worth
 
-**Pinned registers are saved at a safe point.** A local the frame keeps in
-R12/R13 is not in the frame, and a local the inliner made for a spliced
-callee's argument is typed `long` even when it holds a handle. The safe point
-stores both registers into two reserved frame words before calling the helper,
-so the conservative scan sees them.
+The same assembly, wall clock including process start (about 80 ms), best of
+three on Windows x64:
 
-**A field of a heap object is reached by a helper call.** This is the one place
-the design was decided by what could go *wrong* rather than by what would be
-fast. Compiling `ldfld` the obvious way means emitting machine code that reads a
-`Value` out of a `Vec<Value>`, which requires knowing that enum's discriminant
-and payload offsets. Rust promises neither without `repr`, the enum has boxed
-variants, and the failure would be a **wrong number on a toolchain upgrade with
-no source change** — the worst failure profile in the whole runtime. It was
-refused three times on those grounds.
+| Workload | interpreted | compiled |
+| --- | ---: | ---: |
+| `arrays` -- an `int[]` passed in and walked | 11,981 ms | 199 ms |
+| `sort` -- quicksort over 200k ints | 1,634 ms | 114 ms |
+| `kernels` -- integer arithmetic in helpers that loop | 1,268 ms | 149 ms |
+| `virtual` -- 2M calls through a base reference | 1,071 ms | 140 ms |
+| `fields` -- 3M field reads and writes | 998 ms | 92 ms |
+| `matrix` -- 120 x 120 over `double[]` | 960 ms | 95 ms |
+| `sieve` -- 1M elements of `bool[]` | 936 ms | 91 ms |
+| `alloc` -- 300k allocations with collection pressure | 412 ms | 192 ms |
 
-A call has none of that. The helper does the reading in Rust, and compiled code
-sees one 64-bit word: an integer, a double's bit pattern, or a handle. `int`,
-`long`, `double` and reference fields cross; a struct field has no one-word
-representation and is refused.
-
-The declared kind is **checked**, not merely used to convert, and that is worth
-stating because it was wrong first. An early version accepted an integer for any
-kind, which meant a reference stored as a number round-tripped perfectly through
-compiled code — and was invisible to the collector, which traces a reference and
-not an integer, so the chain under it would be swept while compiled code still
-walked it. A mutation test caught it: the helper now refuses a shape that does
-not match what the field was declared to hold.
-
-Two smaller things fall out. An object allocated by compiled code gets its
-fields' **typed zeros** rather than `Value::Null`, because a field declared
-`int` must not read back as a null. And its field count is the **flattened**
-one, base included, or a subclass instance would be allocated too small for the
-slots its own code addresses.
-
-**Compiled code reaches safe points, and may therefore allocate in a loop.**
-This was the last structural restriction on the code generator, and it was
-there for a real reason: compiled code had no place where it could be stopped,
-so a collection could not run while it executed, so a loop that allocated could
-exhaust the heap where the interpreter would not.
-
-A compiled method now polls at every loop back-edge. Two things can ask it to
-stop, and both are needed: another thread waiting to collect — without which a
-long compiled loop would hold up a collection indefinitely — and this call's own
-allocation pressure, which with a single thread is the only thing that will ever
-ask.
-
-What makes the frame describable at that point is a deliberate narrowing. The
-poll goes where the **evaluation stack is empty**, which is where Roslyn puts
-its back-edges, so the only slots holding anything are locals and arguments and
-their kinds are known from declared types — no inference over the instruction
-stream, and no way for that inference to be subtly wrong. A back-edge reached
-with something still on the stack gets no safe point at all, and such a method
-keeps the old rule.
-
-Two other things fall out of the design. A `Handle` is `repr(transparent)` over
-`u64` and this collector never moves an object, so a safe point only has to
-*describe* the frame, never rewrite it. And because a reference or array slot
-must be readable from the frame, those slots are excluded from the register
-pinning that speeds up integer loops — what the collector cannot see, it
-reclaims.
-
-The property worth stating plainly, because the first attempt at this got it
-wrong: **a compiled loop's memory does not grow with its trip count.** An
-earlier version kept every allocation pinned for the length of the call, which
-passed every correctness test and was strictly worse than refusing to compile —
-a million iterations meant a million live arrays. Each safe point now releases
-what the frame can no longer reach. There is a test that runs the same loop ten
-times longer and fails if the peak heap follows.
-
-**A constructor that provably does nothing is not called at all.** A class
-declaring no constructor still gets one from the C# compiler: load `this`, call
-`object`'s constructor, return. Running it costs two managed frames and a native
-call to reach an empty body, and the fields it would leave untouched are already
-at the zero the allocator gave them. Where the whole chain up to
-`System.Object` does nothing, the interpreter allocates and pushes the instance
-without entering a frame.
-
-The chain is what decides, not the leaf: an empty constructor over a base that
-assigns a field is *not* elided, and neither is one whose class has a field
-initialiser, because that compiles into the constructor. The class constructor
-still runs — eliding an instance constructor must never elide a static one.
-`Loader::constructor_does_nothing` is the single rule, shared with scalar
-replacement and with compiled `newobj`, which need the same assurance for the
-same reason.
-
-**A virtual call is compiled only when every answer it can give is known.**
-Class-hierarchy analysis over the loaded types is normally a guess in this
-runtime — `Assembly.Load` can bring in a subtype later — so it is trusted only
-where that is impossible: where the declaring type is not visible outside its
-own assembly and therefore cannot be derived from outside it. A `private`
-nested class qualifies; a `public` one is refused even when it otherwise looks
-ideal, and the test suite contains exactly such a type for the purpose of
-watching it be turned down. Each override must additionally fold to a constant,
-because emitting anything else would need a general calling convention between
-compiled methods, which does not exist.
-
-Where all that holds, the call becomes a helper call for the receiver's runtime
-type and a chain of compares. No object memory is read, so no heap layout is
-assumed; the only thing compiled code holds is a handle, an opaque 64-bit token
-it cannot dereference. A null receiver throws `NullReferenceException` as it
-should, and a receiver matching no guard **traps** — there is no on-stack
-replacement, so a body that has already allocated cannot re-run interpreted,
-and a hierarchy proof that turned out to be wrong has to report itself rather
-than return a number nobody can account for.
-
-That is a narrow capability, described narrowly on purpose. It is not "the
-backend compiles virtual calls".
-
-**Objects that never escape stop existing.** Compiled code does not read fields
-out of a heap object, and deliberately never will: fields live in a `Vec<Value>`
-and `Value` is a Rust enum with boxed payloads whose layout the language does
-not promise, so emitting code that reads it would make that layout part of this
-backend's ABI — and the failure mode would be a wrong number, not a crash.
-Instead, when an object provably never leaves the method that made it, each
-field becomes an ordinary local and `ldfld`/`stfld` become `ldloc`/`stloc`.
-
-The proof is deliberately narrow, because being wrong about it is silent. The
-object must be created by a `newobj` outside any loop, have a constructor that
-does nothing but chain to `System.Object`'s, derive directly from `Object` with
-only scalar fields, live in exactly one local, and be used *only* as the target
-of `ldfld`, `stfld`, or a `dup` feeding one. Passing it to a method, returning
-it, boxing it, locking on it or taking a field's address all disqualify it, and
-anything the analysis cannot follow is refused rather than guessed at. An
-object that escapes is reached through the field helper below instead.
-
-That works because of an invariant worth naming: the backend declines any method
-that allocates, so no collection can run while compiled code executes, and this
-collector never moves an object in any case. Both would have to change together
-for the pointer to go stale.
-
-**An array created *inside* the method is still declined.** `new int[n]`
-allocates, which is exactly what the invariant above forbids — so `sieve` and
-`sort` in the benchmark suite, which allocate their arrays as locals, are
-interpreted. That is why `arrays` was added beside them rather than instead of
-them: one measures what the backend does with an array, the others measure how
-often a real program hands it one it cannot take.
-
-**A bounds failure cannot throw from compiled code**, which has no frame for the
-interpreter to unwind. It writes a flag into a slot past the arguments and
-returns, and the tier raises `IndexOutOfRangeException` on its behalf. Stores
-that already happened stay done — the same as .NET, where the exception aborts
-the method rather than rolling it back.
-
-**What it still does not reach.** Allocation, exception handling, floating point
-and object field access. `double[]` is not taken either: only `int[]`, because a
-wider set means more element widths in the emitter for no more coverage of the
-loops that matter.
-
-**Inlining is branch-free, and reaches through several levels of call.** A
-`call` no longer disqualifies a method: a small static callee is spliced into
-its caller, which is often the difference between a real method compiling and
-being declined. A callee that is *itself* built from smaller callees is
-flattened before it is spliced, up to three levels deep.
-
-That last part is not a refinement, it is the difference between the optimisation
-working and not. One level handles a caller whose callees are leaves; code is
-written with a helper built out of smaller helpers, and against that shape a
-one-level inliner leaves the caller entirely interpreted. The `inlined`
-benchmark was 3.6× .NET for exactly that reason and is 0.7× now.
-
-What is still refused: a callee containing **any branch** — a helper with an
-`if` in it is not spliced — and any instance method. Both the depth and the
-size of the result are bounded, so a method cannot quietly compile to something
-enormous; past the budget the splicing is abandoned and the method is compiled,
-or declined, as written. `--no-inline` turns the whole thing off, and the output
-must be identical either way.
-
-**The AArch64 and RISC-V backends have a tier, `LeafTier`.** Both compile
-integer methods: integer arguments, locals and result, no objects or exception
-clauses, and calls only to static methods of the same shape -- recursion,
-mutual recursion and calls between helpers included. Integer arrays may be
-parameters and locals: the tier passes each as the same `[data, length]`
-descriptor x86-64 uses, and `ldlen`, every integer `ldelem`/`stelem` width and
-the bounds check (`IndexOutOfRangeException`) are compiled, and so are element
-addresses (`ldelema`, then `ldind`/`stind`: a tuple swap, `a[i] += x`, a
-`ref int` local). Nothing in this tier allocates -- `newarr` and objects are
-still declined -- and
-because its code has no safe points, no collection can run while it holds an
-array's storage. Compiled code is
-`fn(args, table, stack_limit)`: the argument slots plus a trap slot, a table
-of (code, table) pairs for the callees, and the lowest stack address recursion
-may reach (256 KiB below where the tier entered; past it the code raises
-`StackOverflowException`). A callee is compiled with its caller, and a caller
-whose callee the backend declines is declined too. `LeafTier::for_this_machine`
-drives the backend of the running architecture: it counts calls, compiles on
-the threshold-th call (or the first, when the body loops), commits the code
-through `CodePage` and calls it. Buitenzorg's clrhost installs it on its ARM64
-and RISC-V kernels, where it has run under QEMU against .NET's answers.
-Everything outside that subset stays interpreted; the x86-64 tier remains the
-richer one.
-
-**Integer arithmetic in compiled code is .NET's on every backend.** An `int`
-lives sign-extended in a 64-bit register, so `crate::widths` finds the
-arithmetic on `int`s (a best-effort type walk; an operand it cannot type
-leaves the instruction as it was) and the walk narrows add/sub/mul/neg/shl
-back to 32 bits, takes shift counts modulo 32 and zero-extends before `>>>`.
-Before every integer `div`/`rem` a zero divisor raises `DivideByZeroException`
-and `MinValue / -1` raises `OverflowException`. Before this, x86-64 compiled
-code let `int.MaxValue + 1` stay positive and killed the process on a division
-by zero (`idiv` faults); AArch64 and RISC-V answered 0 and -1. Conformance
-`JitArithmeticChecks.cs`.
-
-**The x86-64 tier's recursion budget is the embedder's.** Compiled code counts
-the stack its frames use and raises `StackOverflowException` past 16 MiB per
-entry from the interpreter -- right for a desktop thread, too much for a
-smaller stack, where deep recursion ran off the end instead.
-`rustclr_jit::set_stack_budget(bytes)` lowers it (Buitenzorg: 1 MiB).
-
-**Code memory is write-xor-execute.** A page is mapped readable and writable,
-filled, and only then flipped to readable and executable. It is never both at
-once. In an environment that forbids executable mappings outright, compilation
-fails and everything is interpreted.
+Programs that draw and lay out rather than compute gain less, because more of
+their time is the framework's: the self-tests of Buitenzorg's 47 managed
+applications take 86.5 s interpreted and 30.7 s compiled.
 
 This is [Milestone 4](../Plan.md).
-
-
-### Floating point compiles
-
-`double` arithmetic, comparison, negation and conversion all compile:
-`a + b`, `a < b`, `-a`, `(double)n` and `(int)d` on scalars.
-
-**IL's arithmetic opcodes do not say which kind they are.** `add` is `add`
-whether its operands are integers or doubles, and the difference lives in the
-types that reached it. An interpreter can look at the values it holds; a
-compiler cannot. So a pass walks the instruction stream keeping an abstract
-stack of kinds and records, for each arithmetic instruction, which one it is —
-and **declines the method** when it cannot follow the stream, rather than
-picking a kind. An integer `add` emitted for a double produces a number,
-silently, and the wrong one.
-
-**Doubles need no new register class.** A slot is eight bytes and so is a
-`double`, so floats travel through slots and general-purpose registers as bit
-patterns; only the arithmetic moves them into xmm and straight back out. That
-is why this was a type-inference problem rather than a register-allocation one.
-
-**`double[]` compiles too**, when the array arrives as a *parameter* — a dot
-product over 512 elements runs **37× faster** compiled than interpreted, with
-the same answer. An eight-byte element needs no sign extension, so the load is
-a plain 64-bit move where `int[]` has to widen 32 bits to 64; the bounds check
-is the same one, and still throws `IndexOutOfRangeException`.
-
-**A compiled method can allocate.** `new int[n]`, `new double[n]` and
-`new bool[n]` inside a compiled method work, which is what finally makes
-`matrix` and `sieve` compile — **21.5×** and **20.3×** faster, same checksums.
-Both allocate their arrays as locals, and that used to disqualify them outright.
-
-One caveat about those numbers: they are measured with `--jit-threshold 1`.
-`Sieve` and `Matrix` are each called *once* by the benchmark, so at the default
-threshold they never compile at all and the suite still reports the interpreted
-time. The speedup is real and the tiering policy is what decides whether a given
-program sees it.
-
-Three facts make it sound, and it needs all three:
-
-* **`Heap::alloc` does not collect.** It allocates and records pressure. A
-  collection happens where the runtime asks for one — between two interpreted
-  instructions, or at a compiled method's loop back-edge — never underneath an
-  allocation. So an allocation can never pull the ground out from under the
-  code that requested it.
-* **A compiled method cannot return a reference.** Its return type must be an
-  integer or a float, so every object it allocates is unreachable the moment
-  the call ends and nothing has to be handed back.
-* **Allocation is bounded, but by pruning rather than by refusal.** A `newarr`
-  inside a loop used to be declined outright, because compiled code never
-  collected and an unbounded loop would exhaust a heap the interpreter would
-  not. It is allowed where the method reaches a safe point: each poll releases
-  the allocations the frame can no longer reach, so memory tracks what is
-  *live* rather than what has been allocated. A method that cannot poll — a
-  back-edge with a non-empty evaluation stack — is still declined on the old
-  rule.
-* **A raw pointer into array storage stays valid.** It used to rest on "nothing
-  collects during a call", which is no longer true. It now rests on two things
-  that are: this collector never moves an object, and any array the frame can
-  still reach is named by the safe point's frame map and therefore rooted.
-
-A program that runs interpreted and fails compiled is the one difference this
-runtime will not accept, so the bound is measured rather than argued: a test
-runs the same compiled loop at ten times the trip count and fails if the peak
-heap follows it.
-
-When the heap genuinely cannot satisfy a request, compiled code takes the same
-trap path a failed bounds check takes and the tier raises the exception.
-
-**What is still declined:** any method that uses `float` at all (a `float`
-parameter, local, result, constant, conversion or array). A slot holds a double,
-and .NET rounds a `float` result to single precision after every operation;
-compiled code that left that rounding out would answer with digits .NET does
-not have, so the method stays interpreted, where the rounding is done. Also
-`rem` on doubles, which is IEEE remainder and has had no single x86 instruction
-since SSE replaced x87's `fprem`; `decimal`; and anything else the integer path
-already declines.
-
-**Floating point to integer saturates**, compiled and interpreted, as .NET has
-done since .NET 9: `(int)1e12` is `int.MaxValue`, `(int)double.NaN` is 0,
-`(long)-1e30` is `long.MinValue`. `cvttsd2si` alone answers the "integer
-indefinite" value for all three, so the code generator clamps first.
 
 ### `float` is single precision
 
@@ -968,8 +665,8 @@ equality all work on decimals.
 
 Formatting is exact for `""`, `G`, `F`, `N` and `P`. Other formats (`C`, `E`,
 custom patterns such as `"#,##0.00"`) go through `double`, which is exact to 15
-significant digits. JSON numbers are read through `double` as well. The native
-code generator declines methods that use `decimal`; they are interpreted.
+significant digits. JSON numbers are read through `double` as well. In a
+compiled method the interpreter does the `decimal` arithmetic.
 
 ---
 
@@ -1552,9 +1249,9 @@ front, a heap that quietly grows has not been bounded at all.
 
 | | |
 | --- | --- |
-| Ahead-of-time compilation | Needs Arm and RISC-V code generators that *execute*; only x86-64 does |
+| Ahead-of-time compilation | Not written. The code generators it would use run on all three machines, but into pages of the running process, with addresses in them |
 | The Pico, Netduino and Nucleo-F401RE | Their images build; none has been flashed, because no board was connected |
-| The RISC-V and AArch64 code generators on a board | Both emit, and both have their exact bytes asserted against a disassembler; `LeafTier` runs them where an OS provides code pages (Buitenzorg). The Maix Go is now an RV64 board that could run one — what is in the way is that `rustclr-jit` is `std`-only (`cargo build -p rustclr-jit --target riscv64gc-unknown-none-elf` cannot find `std`) and that `codepage.rs` takes its executable pages from `mmap`/`VirtualAlloc`, which bare metal has neither of |
+| The RISC-V and AArch64 code generators on a board | Both run: under Buitenzorg's kernels in QEMU, where the OS provides code pages, and emulated in the tests (`--features emulate`). No physical Arm or RISC-V machine has run them yet. The Maix Go is an RV64 board that could; `codepage.rs` takes its executable pages from the OS, which bare metal does not have |
 
 This table used to have a first row saying IL execution did not run on hardware
 at all — that the chip could read an assembly and manage a heap but not execute

@@ -161,6 +161,11 @@ impl<'a> TypeDefRow<'a> {
         )
     }
 
+    /// Whether the static constructor may run early; see ECMA-335 II.10.5.3.2.
+    pub fn is_before_field_init(&self) -> bool {
+        self.flags & type_attributes::BEFORE_FIELD_INIT != 0
+    }
+
     pub fn is_explicit_layout(&self) -> bool {
         self.flags & type_attributes::LAYOUT_MASK == type_attributes::EXPLICIT_LAYOUT
     }

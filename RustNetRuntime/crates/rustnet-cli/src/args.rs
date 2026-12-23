@@ -19,6 +19,8 @@ pub enum Command {
         jit: bool,
         /// Calls before a method is compiled; `None` uses the backend default.
         jit_threshold: Option<u32>,
+        /// Another machine's code generator, emulated.
+        jit_arch: Option<String>,
         /// Splice small static callees into their callers. On by default.
         inline: bool,
         /// Substitute Rust natives for the methods that have one. On by default.
@@ -43,7 +45,8 @@ pub enum Command {
     /// Summarise an assembly's metadata.
     Info { assembly: String, verbose: bool },
     /// Report what the code generator can compile.
-    Jit { assembly: String },
+    /// `rustnet jit`: for which machine, and where to write the code.
+    Jit { assembly: String, arch: Option<String>, code: Option<String> },
     /// Run under the sampling profiler and report where the time went.
     Profile {
         assembly: String,
@@ -107,6 +110,7 @@ pub fn parse(argv: &[String]) -> Result<Command, ParseError> {
             let mut max_instructions = None;
             let mut jit = true;
             let mut jit_threshold = None;
+            let mut jit_arch = None;
             let mut inline = true;
             let mut intrinsics = true;
             let mut minimal_bcl = false;
@@ -165,6 +169,12 @@ pub fn parse(argv: &[String]) -> Result<Command, ParseError> {
                                 .map_err(|_| ParseError(format!("`{v}` is not a number")))?,
                         );
                     }
+                    "--jit-arch" => {
+                        let v = rest.next().ok_or_else(|| {
+                            ParseError("--jit-arch needs `arm64` or `riscv64`".into())
+                        })?;
+                        jit_arch = Some(v.to_string());
+                    }
                     "--max-instructions" => {
                         let v = rest.next().ok_or_else(|| {
                             ParseError("--max-instructions needs a value".into())
@@ -191,6 +201,7 @@ pub fn parse(argv: &[String]) -> Result<Command, ParseError> {
                 max_instructions,
                 jit,
                 jit_threshold,
+                jit_arch,
                 inline,
                 intrinsics,
                 minimal_bcl,
@@ -297,12 +308,22 @@ pub fn parse(argv: &[String]) -> Result<Command, ParseError> {
         }
 
         "jit" => {
-            let assembly = argv[1..]
-                .iter()
-                .find(|a| !a.starts_with('-'))
-                .cloned()
-                .ok_or_else(|| ParseError("jit needs an assembly path".into()))?;
-            Ok(Command::Jit { assembly })
+            let (mut assembly, mut arch, mut code) = (None, None, None);
+            let mut rest = argv[1..].iter();
+            while let Some(arg) = rest.next() {
+                let place = match arg.as_str() {
+                    "--arch" => &mut arch,
+                    "--code" => &mut code,
+                    other if other.starts_with('-') => return Err(ParseError(format!("unknown option `{other}`"))),
+                    _ => {
+                        assembly = Some(arg.clone());
+                        continue;
+                    }
+                };
+                *place = Some(rest.next().cloned().ok_or_else(|| ParseError(format!("{arg} needs a value")))?);
+            }
+            let assembly = assembly.ok_or_else(|| ParseError("jit needs an assembly path".into()))?;
+            Ok(Command::Jit { assembly, arch, code })
         }
 
         "debug" => {
@@ -411,10 +432,13 @@ USAGE
 COMMANDS
     run <assembly> [--stats] [--trace] [--max-instructions N]
                    [--no-jit] [--no-inline] [--no-intrinsics] [--bcl full|minimal]
-                   [--jit-threshold N] [--board NAME] [-- args...]
+                   [--jit-threshold N] [--jit-arch arm64|riscv64]
+                   [--board NAME] [-- args...]
         Execute an assembly's entry point on RustCLR. Hot methods the code
         generator can take are compiled to machine code; --no-jit interprets
         everything and --no-inline compiles without splicing small callees.
+        --jit-arch runs another machine's code generator under emulation,
+        which is slow and needs a build with `--features emulate`.
         --no-intrinsics runs the IL of every method a Rust native could
         stand in for. All of them must produce identical output. --bcl minimal installs only
         the bindings a small board can hold, so a program can be checked
@@ -431,9 +455,12 @@ COMMANDS
     verify <assembly>
         Load the assembly and report every member that will not resolve.
 
-    jit <assembly>
-        Report which methods the native code generator compiles, and why it
+    jit <assembly> [--arch x64|arm64|riscv64] [--code FILE]
+        Report which methods the native code generator compiles, which
+        instructions of theirs the interpreter runs for them, and why it
         declines the rest. A declined method is interpreted, not a failure.
+        --code writes the machine code to a file, one method after another,
+        for a disassembler to look at.
 
     profile <assembly> [--top N] [--period-us N] [--json] [--ops] [--jit] [-- args...]
         Run under the sampling profiler: where the time went, by method, and

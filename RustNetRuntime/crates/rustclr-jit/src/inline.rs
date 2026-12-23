@@ -1,13 +1,9 @@
-//! Inlining, so a method that calls a small one can still be compiled.
+//! Inlining: a call to a small method becomes the method.
 //!
-//! The baseline backends decline any method containing a `call`. That is a
-//! sharper limit than it sounds: a body of pure integer arithmetic is refused
-//! outright if it factors one line into a helper, which is exactly what
-//! well-written code does. Inlining the helper turns such a method back into a
-//! leaf, and it is then compiled like any other.
-//!
-//! This consumes [`MethodAnalysis::is_inline_candidate`], which has existed
-//! since the crate did and had no consumer until now.
+//! A call between compiled methods costs an argument array, a table lookup and
+//! two trips through a prologue. For `int Scale(int x) => x * 3`, or a property
+//! that returns a field, that is many times the work the method does, and C#
+//! is written out of such methods.
 //!
 //! # Branch-free callees, and a full renumber
 //!
@@ -41,36 +37,56 @@
 //! remapped to fresh ones above those, and its trailing `ret` is dropped: the
 //! value it would have returned is simply left on the stack, which is where the
 //! caller expects it.
+//!
+//! # What an instance method owes its caller
+//!
+//! `callvirt` on null throws before the method runs. A property getter throws
+//! the same exception a moment later, reading its field, and nobody can tell
+//! the difference — provided nothing else happened in between. So an instance
+//! method is spliced only when the first thing it does that could be observed
+//! is to touch a field of `this`.
 
 #[allow(unused_imports)]
 use crate::prelude::*;
-use crate::translate::is_supported;
+use crate::sigs::{Types, OPAQUE};
 use rustclr_core::opcode::{decode_all, Instruction, Op, Operand};
-use rustclr_core::{Loader, MethodId, MethodKind};
+use rustclr_core::{AssemblyId, CctorState, Loader, MethodId, MethodKind, TypeId, TypeKind};
 use rustclr_metadata::TypeSig;
 
 /// The result of inlining: a rewritten instruction stream and the locals it
 /// needs beyond the caller's own.
 pub struct Inlined {
     pub instructions: Vec<Instruction>,
-    /// Local slots appended for inlined arguments and bodies.
+    /// Local slots appended for inlined arguments and bodies, resolved.
     pub extra_locals: Vec<TypeSig>,
+    /// The types whose methods were spliced in, which have static constructors
+    /// a call would have run.
+    pub inits: Vec<TypeId>,
     /// How many call sites were replaced.
     pub sites: usize,
+    /// Where each instruction came from, in order.
+    pub origins: Vec<Origin>,
+    /// Where the instruction at each of the caller's offsets went.
+    pub moved: HashMap<u32, u32>,
 }
 
-/// Rewrites `instructions`, splicing in every call this can safely inline.
-///
-/// Returns `None` when nothing was inlined, so a caller can keep the original
-/// stream rather than paying for a copy.
+/// Where an instruction came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// The method itself, at this offset.
+    Own(u32),
+    /// A call of this method, which it replaced.
+    Spliced(MethodId),
+}
+
 /// How many times a *callee* may itself be flattened before it is spliced.
 ///
 /// Zero is the original inliner: a caller whose callees are leaves. That is not
 /// how code is written — a helper is built out of smaller helpers — and with
-/// zero the caller of such a helper stays interpreted, which is what made the
-/// `inlined` benchmark 3.6× .NET. Three is enough for the ordinary shapes and
-/// bounds the recursion for a method that calls itself; the size budgets below
-/// stop it paying for depth with code.
+/// zero the caller of such a helper pays for every call in it, which is what
+/// made the `inlined` benchmark 3.6× .NET. Three is enough for the ordinary
+/// shapes and bounds the recursion for a method that calls itself; the size
+/// budgets below stop it paying for depth with code.
 const MAX_INLINE_DEPTH: u32 = 3;
 
 /// Instructions a *flattened* callee may reach before it is refused.
@@ -89,18 +105,28 @@ const MAX_FLATTENED_INSTRUCTIONS: usize = 96;
 /// the method is compiled — or declined — as it was written.
 const MAX_INLINED_CALLER_INSTRUCTIONS: usize = 4096;
 
+/// Rewrites `instructions`, splicing in every call this can safely inline.
+///
+/// Returns `None` when nothing was inlined, so a caller can keep the original
+/// stream rather than paying for a copy. `apart` are the methods not to splice:
+/// those with an instruction only the interpreter can run, which it can only do
+/// in a frame of their own.
 pub fn inline_calls(
     loader: &Loader,
     caller: MethodId,
     instructions: &[Instruction],
+    types: &mut Types,
+    apart: &HashSet<MethodId>,
 ) -> Option<Inlined> {
-    inline_within(loader, caller, instructions, MAX_INLINE_DEPTH)
+    inline_within(loader, caller, instructions, types, apart, MAX_INLINE_DEPTH)
 }
 
 fn inline_within(
     loader: &Loader,
     caller: MethodId,
     instructions: &[Instruction],
+    types: &mut Types,
+    apart: &HashSet<MethodId>,
     fuel: u32,
 ) -> Option<Inlined> {
     let info = loader.registry.method(caller);
@@ -113,43 +139,48 @@ fn inline_within(
     // the former can be a branch target.
     let mut from: Vec<Option<u32>> = Vec::with_capacity(instructions.len());
     let mut extra_locals: Vec<TypeSig> = Vec::new();
-    let mut next_local = body.locals.len();
+    let mut inits: Vec<TypeId> = Vec::new();
     let mut sites = 0;
+    let mut origins: Vec<Origin> = Vec::with_capacity(instructions.len());
+    // The type a `constrained.` prefix names says how to make the call after it.
+    let mut constrained = false;
 
     for ins in instructions {
-        let inlinable = if ins.op == Op::Call {
+        let plain = !core::mem::replace(&mut constrained, ins.op == Op::Constrained);
+        let inlinable = if plain && matches!(ins.op, Op::Call | Op::Callvirt) {
             ins.operand
                 .as_token()
+                .filter(|t| !loader.is_open(info.assembly, *t))
                 .and_then(|t| loader.resolve_method_token(assembly, t))
-                .and_then(|target| candidate_within(loader, target, fuel))
+                .filter(|target| !apart.contains(target))
+                .and_then(|target| {
+                    Some((target, candidate(loader, target, info.assembly, ins.op, types, apart, fuel)?))
+                })
         } else {
             None
         };
 
-        let Some(callee) = inlinable else {
+        let Some((target, callee)) = inlinable else {
             from.push(Some(ins.offset));
+            origins.push(Origin::Own(ins.offset));
             out.push(ins.clone());
             continue;
         };
 
         // Fresh locals: one per argument, then one per local the callee has.
-        let arg_base = next_local;
-        for _ in 0..callee.arg_count {
-            extra_locals.push(TypeSig::I8);
-            next_local += 1;
-        }
-        let local_base = next_local;
-        for _ in 0..callee.locals {
-            extra_locals.push(TypeSig::I8);
-            next_local += 1;
-        }
+        let arg_base = body.locals.len() + extra_locals.len();
+        let local_base = arg_base + callee.args.len();
+        let arg_count = callee.args.len();
+        extra_locals.extend(callee.args);
+        extra_locals.extend(callee.locals);
+        inits.extend(callee.inits);
 
         // A branch may target the call itself, so the first instruction that
         // replaces it inherits its offset for the remap table.
         let mut provenance = Some(ins.offset);
 
         // The stack yields the arguments in reverse, so store the last first.
-        for index in (0..callee.arg_count).rev() {
+        for index in (0..arg_count).rev() {
             from.push(provenance.take());
             out.push(spliced(Op::Stloc, Operand::Var((arg_base + index) as u32)));
         }
@@ -171,6 +202,7 @@ fn inline_within(
             from.push(Some(offset));
             out.push(spliced(Op::Nop, Operand::None));
         }
+        origins.resize(out.len(), Origin::Spliced(target));
         sites += 1;
     }
 
@@ -178,8 +210,8 @@ fn inline_within(
         return None;
     }
 
-    renumber(&mut out, &from, instructions);
-    Some(Inlined { instructions: out, extra_locals, sites })
+    let moved = renumber(&mut out, &from, instructions);
+    Some(Inlined { instructions: out, extra_locals, inits, sites, origins, moved })
 }
 
 /// Renumbers the stream one instruction per offset and remaps branch targets.
@@ -188,7 +220,8 @@ fn inline_within(
 /// their being byte positions — they are identifiers for `depth_at`, for the
 /// label map and for branch fixups — but they must stay dense and ordered,
 /// because the depth analysis walks to a successor as `offset + length`.
-fn renumber(out: &mut [Instruction], from: &[Option<u32>], original: &[Instruction]) {
+/// Answers where each old offset went.
+fn renumber(out: &mut [Instruction], from: &[Option<u32>], original: &[Instruction]) -> HashMap<u32, u32> {
     let mut map: HashMap<u32, u32> = HashMap::new();
     for (index, old) in from.iter().enumerate() {
         if let Some(old) = old {
@@ -221,6 +254,7 @@ fn renumber(out: &mut [Instruction], from: &[Option<u32>], original: &[Instructi
             _ => {}
         }
     }
+    map
 }
 
 /// Builds a spliced instruction. Its offset is assigned by [`renumber`].
@@ -231,97 +265,178 @@ fn spliced(op: Op, operand: Operand) -> Instruction {
 /// A callee that may be spliced, decoded and checked.
 struct Candidate {
     body: Vec<Instruction>,
-    arg_count: usize,
-    locals: usize,
+    args: Vec<TypeSig>,
+    locals: Vec<TypeSig>,
+    inits: Vec<TypeId>,
 }
 
-/// Whether a method can be inlined here, and its decoded body if so.
-fn candidate_within(loader: &Loader, method: MethodId, fuel: u32) -> Option<Candidate> {
+/// Whether a method can be inlined here, and its body if so.
+fn candidate(
+    loader: &Loader,
+    method: MethodId,
+    into: AssemblyId,
+    call: Op,
+    types: &mut Types,
+    apart: &HashSet<MethodId>,
+    fuel: u32,
+) -> Option<Candidate> {
     let info = loader.registry.method(method);
     let MethodKind::Il(body) = &info.kind else { return None };
     // Splicing a runtime-async body would hand the caller its raw result
     // where the caller expects a task.
-    if info.is_runtime_async() {
+    if info.is_runtime_async() || !body.exception_clauses.is_empty() {
+        return None;
+    }
+    if call == Op::Callvirt && crate::dispatch::is_overridable(loader, method) {
+        return None;
+    }
+    // Which construction's static constructor would run is not something the
+    // shared body knows.
+    let owner = loader.registry.ty(info.declaring_type);
+    if owner.cctor.is_some() && (owner.generic_param_count != 0 || !owner.generic_args.is_empty()) {
         return None;
     }
 
-    // Static only: an instance call would need `this` threaded through as well,
-    // and the backends decline instance methods anyway.
-    if info.signature.has_this || !body.exception_clauses.is_empty() {
+    // Judged before it is decoded in full: most callees are too big, and this
+    // question is asked at every call site.
+    if body.il.len() > 32 && fuel == 0 {
         return None;
     }
-    // Signature and locals only. The opcode check comes *after* flattening,
-    // because a callee that contains a call is exactly the case worth
-    // flattening and the stricter screen would turn it away first.
-    if !crate::translate::shape_might_compile_after_inlining(&loader.registry, method) {
-        return None;
-    }
-
     let mut instructions = decode_all(&body.il).ok()?;
-    let mut locals = body.locals.len();
+    let args = types.args(loader, info);
+    let mut locals: Vec<TypeSig> = body.locals.iter().map(|l| types.resolve(loader, info.assembly, l)).collect();
+    if args.iter().chain(&locals).any(|a| *a == OPAQUE) || types.ret(loader, info) == OPAQUE {
+        return None;
+    }
+    // A call would have run the static constructor first.
+    let mut inits: Vec<TypeId> = Vec::new();
+    match owner.cctor_state {
+        _ if owner.cctor.is_none() => {}
+        CctorState::Done | CctorState::Running => {}
+        CctorState::NotRun if owner.before_field_init => inits.push(info.declaring_type),
+        _ => return None,
+    }
 
     // A callee built out of smaller callees is flattened before it is judged.
     // Without this the inliner is one level deep, and a helper that calls two
-    // other helpers — the ordinary way arithmetic gets factored — leaves its
-    // caller interpreted.
-    let has_calls = instructions.iter().any(|i| i.op == Op::Call);
+    // other helpers — the ordinary way arithmetic gets factored — is called.
+    let has_calls = instructions.iter().any(|i| matches!(i.op, Op::Call | Op::Callvirt));
     if has_calls {
-        if fuel == 0 {
+        if fuel == 0 || instructions.len() > MAX_FLATTENED_INSTRUCTIONS {
             return None;
         }
-        let flattened = inline_within(loader, method, &instructions, fuel - 1)?;
+        let flattened = inline_within(loader, method, &instructions, types, apart, fuel - 1)?;
         if flattened.instructions.len() > MAX_FLATTENED_INSTRUCTIONS {
             return None;
         }
-        locals += flattened.extra_locals.len();
+        locals.extend(flattened.extra_locals);
+        inits.extend(flattened.inits);
         instructions = flattened.instructions;
-    }
-
-    // Small, loop-free and exception-free. Measured, not assumed: the branch
-    // check below would catch a loop anyway, but a fabricated analysis would
-    // make `is_inline_candidate` answer a question it was not asked.
-    let returns_value = !info.returns_void();
-    let analysis = crate::verify::analyse(
-        &instructions,
-        // Splicing can only deepen the stack, so the declared figure is a
-        // floor rather than a limit once a body has been flattened.
-        body.max_stack.saturating_add(8),
-        &body.exception_clauses,
-        |ins| if ins.op == Op::Ret && returns_value { -1 } else { 0 },
-    )
-    .ok()?;
-    // A leaf keeps the budget it always had. A flattened body was already
-    // bounded above, and its `il_size` describes the original stream rather
-    // than what came out of the splice, so it would be measuring the wrong
-    // thing here.
-    if has_calls {
-        if analysis.has_loops || analysis.has_exception_handling {
-            return None;
-        }
-    } else if !analysis.is_inline_candidate() {
+    } else if body.il.len() > 32 {
+        // A flattened body is bounded above; a leaf keeps the budget of
+        // [`crate::MethodAnalysis::is_inline_candidate`].
         return None;
     }
 
     // Branch-free, so nothing inside needs its offsets renumbered and nothing
-    // outside can name an instruction within it.
-    if instructions.iter().any(|i| is_branch(i.op) || !is_supported(i.op)) {
+    // outside can name an instruction within it -- and one `ret`, at the end,
+    // or dropping it would change the control flow rather than just the frame.
+    let (last, rest) = instructions.split_last()?;
+    if last.op != Op::Ret || !rest.iter().all(|i| splices(i, info.assembly == into)) {
         return None;
     }
-    // Exactly one `ret`, and it must be last, or dropping it would change the
-    // control flow rather than just the frame.
-    match instructions.last() {
-        Some(last) if last.op == Op::Ret => {}
-        _ => return None,
-    }
-    if instructions.iter().filter(|i| i.op == Op::Ret).count() != 1 {
+    if info.signature.has_this
+        && loader.registry.ty(info.declaring_type).kind != TypeKind::ValueType
+        && call == Op::Callvirt
+        && !touches_this_first(&instructions)
+    {
         return None;
     }
+    let body = zero_locals_read_first(instructions, &locals)?;
+    Some(Candidate { body, args, locals, inits })
+}
 
-    Some(Candidate {
-        body: instructions,
-        arg_count: info.signature.params.len(),
-        locals,
-    })
+/// Whether an instruction means the same in the caller's stream, once its
+/// arguments and locals are renumbered. A token only does in the assembly that
+/// wrote it.
+fn splices(ins: &Instruction, same_assembly: bool) -> bool {
+    use Op::*;
+    match ins.op {
+        Ldfld | Ldflda | Stfld | Ldsfld | Stsfld | Newobj | Newarr | Ldelema | Initobj | Ldobj | Stobj | Isinst
+        | Castclass => same_assembly,
+        // Calls that survived flattening, and everything the backend has no
+        // code for: the caller would be declined for the callee's sake.
+        op => !is_branch(op) && op != Ret && ins.operand.as_token().is_none() && !matches!(op, Throw | Rethrow | Tail | Constrained | Volatile),
+    }
+}
+
+/// Whether the first thing a body does that a caller could notice is to touch a
+/// field of `this`, which throws on null exactly as the call would have.
+fn touches_this_first(instructions: &[Instruction]) -> bool {
+    use Op::*;
+    // For each stack slot, whether it is `this`.
+    let mut stack: Vec<bool> = Vec::new();
+    for ins in instructions {
+        match ins.op {
+            Nop => {}
+            Ldarg0 => stack.push(true),
+            Ldarg1 | Ldarg2 | Ldarg3 | LdargS | Ldarg | LdcI4M1 | LdcI40 | LdcI41 | LdcI42 | LdcI43 | LdcI44
+            | LdcI45 | LdcI46 | LdcI47 | LdcI48 | LdcI4S | LdcI4 | LdcI8 | LdcR8 | Ldnull => stack.push(false),
+            // Arithmetic that cannot fault. The result is never `this`.
+            Add | Sub | Mul | And | Or | Xor | Shl | Shr | ShrUn | Ceq | Cgt | CgtUn | Clt | CltUn => {
+                stack.pop();
+                stack.pop();
+                stack.push(false);
+            }
+            ConvI1 | ConvI2 | ConvI4 | ConvI8 | ConvU1 | ConvU2 | ConvU4 | ConvU8 | ConvR8 | Neg | Not => {}
+            Ldfld => return stack.last() == Some(&true),
+            Stfld => return stack.len() >= 2 && stack[stack.len() - 2],
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Makes a body independent of what its locals held before.
+///
+/// Every local of a method starts at zero, and the caller's prologue zeroes the
+/// ones added for an inlined body -- once, where the body may run many times.
+/// C# never reads a local it has not assigned, but other compilers do, so a
+/// local whose first access is a read is cleared at the top of the body.
+fn zero_locals_read_first(instructions: Vec<Instruction>, locals: &[TypeSig]) -> Option<Vec<Instruction>> {
+    let mut seen: BTreeSet<usize> = BTreeSet::new();
+    let mut clears = Vec::new();
+    for ins in &instructions {
+        let Some(n) = crate::kinds::local_index(ins) else { continue };
+        if !seen.insert(n) {
+            continue;
+        }
+        if matches!(ins.op, Op::Stloc0 | Op::Stloc1 | Op::Stloc2 | Op::Stloc3 | Op::StlocS | Op::Stloc) {
+            continue;
+        }
+        let zero = match locals.get(n)? {
+            TypeSig::I8 | TypeSig::U8 => spliced(Op::LdcI8, Operand::I64(0)),
+            TypeSig::R4 | TypeSig::R8 => spliced(Op::LdcR8, Operand::F64(0.0)),
+            TypeSig::Object | TypeSig::SzArray(_) => spliced(Op::Ldnull, Operand::None),
+            // A struct is cleared through its address, by a token this has no
+            // way to write -- unless that is what the body is about to do.
+            TypeSig::ValueType(_) => continue_if_cleared(&instructions, ins)?,
+            _ => spliced(Op::LdcI40, Operand::None),
+        };
+        if zero.op != Op::Nop {
+            clears.push(zero);
+            clears.push(spliced(Op::Stloc, Operand::Var(n as u32)));
+        }
+    }
+    clears.extend(instructions);
+    Some(clears)
+}
+
+/// A no-op when the instruction after a struct's `ldloca` writes all of it.
+fn continue_if_cleared(instructions: &[Instruction], at: &Instruction) -> Option<Instruction> {
+    let next = instructions.iter().skip_while(|i| i.offset != at.offset).nth(1)?;
+    let whole = matches!(at.op, Op::LdlocaS | Op::Ldloca) && next.op == Op::Initobj;
+    whole.then(|| spliced(Op::Nop, Operand::None))
 }
 
 fn is_branch(op: Op) -> bool {
@@ -362,29 +477,25 @@ fn is_branch(op: Op) -> bool {
 /// Rewrites one callee instruction into the caller's local numbering.
 fn remap(ins: &Instruction, arg_base: usize, local_base: usize) -> (Op, Operand) {
     use Op::*;
-    let var = |n: usize| Operand::Var(n as u32);
-    match ins.op {
-        Ldarg0 => (Ldloc, var(arg_base)),
-        Ldarg1 => (Ldloc, var(arg_base + 1)),
-        Ldarg2 => (Ldloc, var(arg_base + 2)),
-        Ldarg3 => (Ldloc, var(arg_base + 3)),
-        LdargS | Ldarg => (Ldloc, var(arg_base + ins.operand.as_var().unwrap_or(0) as usize)),
-        StargS | Starg => (Stloc, var(arg_base + ins.operand.as_var().unwrap_or(0) as usize)),
-
-        Ldloc0 => (Ldloc, var(local_base)),
-        Ldloc1 => (Ldloc, var(local_base + 1)),
-        Ldloc2 => (Ldloc, var(local_base + 2)),
-        Ldloc3 => (Ldloc, var(local_base + 3)),
-        LdlocS | Ldloc => (Ldloc, var(local_base + ins.operand.as_var().unwrap_or(0) as usize)),
-
-        Stloc0 => (Stloc, var(local_base)),
-        Stloc1 => (Stloc, var(local_base + 1)),
-        Stloc2 => (Stloc, var(local_base + 2)),
-        Stloc3 => (Stloc, var(local_base + 3)),
-        StlocS | Stloc => (Stloc, var(local_base + ins.operand.as_var().unwrap_or(0) as usize)),
-
-        other => (other, ins.operand.clone()),
-    }
+    let (n, address, store) = match (crate::kinds::arg_index(ins), crate::kinds::local_index(ins)) {
+        (Some(n), _) => {
+            (arg_base + n, matches!(ins.op, LdargaS | Ldarga), matches!(ins.op, StargS | Starg))
+        }
+        (_, Some(n)) => (
+            local_base + n,
+            matches!(ins.op, LdlocaS | Ldloca),
+            matches!(ins.op, Stloc0 | Stloc1 | Stloc2 | Stloc3 | StlocS | Stloc),
+        ),
+        _ => return (ins.op, ins.operand.clone()),
+    };
+    let op = if address {
+        Ldloca
+    } else if store {
+        Stloc
+    } else {
+        Ldloc
+    };
+    (op, Operand::Var(n as u32))
 }
 
 #[cfg(test)]
@@ -465,5 +576,33 @@ mod tests {
         // Anything else passes through untouched.
         let ins = Instruction { offset: 0, length: 1, op: Op::Mul, operand: Operand::None };
         assert_eq!(remap(&ins, 4, 9), (Op::Mul, Operand::None));
+    }
+
+    fn body(il: &[u8]) -> Vec<Instruction> {
+        decode_all(il).unwrap()
+    }
+
+    #[test]
+    fn only_a_body_that_faults_on_null_by_itself_stands_in_for_the_null_check() {
+        // ldarg.0; ldfld; ret -- a getter
+        assert!(touches_this_first(&body(&[0x02, 0x7B, 1, 0, 0, 4, 0x2A])));
+        // ldarg.0; ldarg.1; ldc.i4.1; add; stfld; ret -- a setter
+        assert!(touches_this_first(&body(&[0x02, 0x03, 0x17, 0x58, 0x7D, 1, 0, 0, 4, 0x2A])));
+        // ldc.i4.3; ret -- would answer for null
+        assert!(!touches_this_first(&body(&[0x19, 0x2A])));
+        // ldarg.1; ldfld; ret -- faults, but on another object
+        assert!(!touches_this_first(&body(&[0x03, 0x7B, 1, 0, 0, 4, 0x2A])));
+        // ldc.i4.1; stsfld; ldarg.0; ldfld; ret -- after something visible
+        assert!(!touches_this_first(&body(&[0x17, 0x80, 1, 0, 0, 4, 0x02, 0x7B, 1, 0, 0, 4, 0x2A])));
+    }
+
+    #[test]
+    fn a_local_read_before_it_is_written_is_cleared_each_time() {
+        // ldloc.0; ldc.i4.1; add; stloc.0; ldloc.0; ret
+        let read_first = zero_locals_read_first(body(&[0x06, 0x17, 0x58, 0x0A, 0x06, 0x2A]), &[TypeSig::I4]).unwrap();
+        assert_eq!((read_first[0].op, read_first[1].op), (Op::LdcI40, Op::Stloc));
+        // ldc.i4.1; stloc.0; ldloc.0; ret
+        let written_first = zero_locals_read_first(body(&[0x17, 0x0A, 0x06, 0x2A]), &[TypeSig::I4]).unwrap();
+        assert_eq!(written_first[0].op, Op::LdcI41);
     }
 }

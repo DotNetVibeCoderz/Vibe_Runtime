@@ -353,6 +353,11 @@ pub struct RuntimeType {
     pub generic_definition: Option<TypeId>,
     pub cctor: Option<MethodId>,
     pub cctor_state: CctorState,
+    /// The static constructor is only field initialisers, and may run any time
+    /// before the first of those fields is used. C# marks every type so that
+    /// does not spell out a `static X()`; one that does runs exactly when the
+    /// program first touches the type.
+    pub before_field_init: bool,
     /// Declared size for explicit-layout / interop types.
     pub explicit_size: Option<u32>,
     pub packing_size: Option<u16>,

@@ -96,6 +96,20 @@ impl CompiledMethod {
     }
 }
 
+/// One run through a frame's `finally` blocks: on the way out of a `try`, or on
+/// the way to a handler.
+struct Unwind {
+    /// The offset of the block that is running.
+    running: u32,
+    /// Those still to run after it, in order.
+    pending: Vec<u32>,
+    /// Where control resumes once every one has run. [`PROPAGATE`] means
+    /// "continue unwinding the exception".
+    resume: u32,
+    /// The exception that is on its way; none for a `leave`.
+    exception: Option<Box<ExecutionError>>,
+}
+
 /// One activation record.
 pub struct Frame {
     pub method: MethodId,
@@ -108,17 +122,16 @@ pub struct Frame {
     pub stack: Vec<Value>,
     /// Index into `code.instructions`.
     pc: usize,
-    /// IL offsets of finally handlers still to run, in execution order.
-    pending_finallies: Vec<u32>,
-    /// Where control resumes once every queued finally has run.
-    /// [`PROPAGATE`] means "continue unwinding the in-flight exception".
-    finally_resume: Option<u32>,
-    /// Exception being propagated while those finally blocks run.
-    in_flight: Option<Box<ExecutionError>>,
-    /// Exceptions of the catch handlers this frame is inside, innermost last.
-    /// `throw;` rethrows the last one. Kept apart from `in_flight`, which a
-    /// `leave` out of a try *inside* the handler (a `lock` in a catch) clears.
-    handling: Vec<Box<ExecutionError>>,
+    /// The `finally` blocks this frame is inside, innermost last, each with
+    /// what is still to be done once it ends. A stack, because a `finally` can
+    /// itself leave a `try`, or throw and catch, while an exception waits.
+    unwinds: Vec<Unwind>,
+    /// The catch handlers this frame is inside, innermost last: the offset of
+    /// each and its exception. `throw;` rethrows the last one.
+    handling: Vec<(u32, Box<ExecutionError>)>,
+    /// Set once an exception has run this frame's `finally` blocks and goes on
+    /// to its caller: nothing here is asked again (a filter would run twice).
+    passed_through: bool,
     /// `constrained.` prefix token awaiting the next `callvirt`.
     constrained: Option<Token>,
     /// The closed construction this call was made *through*, when the call site
@@ -148,7 +161,60 @@ pub struct Frame {
     pub(crate) async_task: Handle,
 }
 
-/// Sentinel `finally_resume` meaning "resume unwinding" rather than "branch".
+impl Frame {
+    /// The exceptions this frame holds on to besides its values.
+    fn exceptions(&self, out: &mut Vec<Handle>) {
+        let waiting = self.unwinds.iter().filter_map(|u| u.exception.as_ref());
+        for error in waiting.chain(self.handling.iter().map(|(_, e)| e)) {
+            if let ExecutionError::Exception { object, .. } = error.as_ref() {
+                out.push(*object);
+            }
+        }
+    }
+
+    /// Forgets the handlers and `finally` blocks that control leaves by going
+    /// to `destination`.
+    fn settle_handlers(&mut self, destination: u32) {
+        if self.unwinds.is_empty() && self.handling.is_empty() {
+            return;
+        }
+        let clauses = &self.code.exception_clauses;
+        let inside = |handler: u32| {
+            clauses.iter().any(|c| c.handler_offset == handler && c.handler_contains(destination))
+        };
+        while self.unwinds.last().is_some_and(|u| !inside(u.running)) {
+            self.unwinds.pop();
+        }
+        while self.handling.last().is_some_and(|(at, _)| !inside(*at)) {
+            self.handling.pop();
+        }
+    }
+}
+
+/// What the receiver of a [`NativeSite`]'s call has to be.
+#[derive(Debug)]
+enum Receiver {
+    /// The method is static.
+    None,
+    /// An object of exactly this type: one derived from it may have its own.
+    Exactly(TypeId),
+    /// A pointer to the struct whose method it is.
+    Pointer,
+}
+
+/// A call instruction that reaches the same native half every time it runs. See
+/// [`Interpreter::native_site`].
+#[derive(Debug)]
+pub struct NativeSite {
+    method: MethodId,
+    /// What the call site says the declaring type's parameters are.
+    type_args: Vec<TypeId>,
+    receiver: Receiver,
+    /// Which instruction of the method it is.
+    index: usize,
+}
+
+/// Sentinel [`Unwind::resume`] meaning "resume unwinding" rather than "branch".
 pub(crate) const PROPAGATE: u32 = u32::MAX;
 
 /// How many instructions run between two looks at `Interpreter::cancel` when
@@ -209,35 +275,29 @@ pub trait NativeTier: Send {
 
     /// Offers a call to the backend.
     ///
-    /// `None` means "not compiled — interpret it". `Some(Ok(result))` means the
+    /// `None` means "not compiled -- interpret it", and that `args` is still
+    /// everything there is to know about the call. `Some(Ok(result))` means the
     /// method ran natively; the inner `Option` is its return value, absent for
-    /// a void method. `Some(Err(..))` means it ran and *faulted* — an array
-    /// index out of range, say — which is not the same as declining: the method
-    /// has already had its effects and must not be run again.
+    /// a void method. `Some(Err(..))` means it ran and *faulted* -- an array
+    /// index out of range, say -- which is not the same as declining: the
+    /// method has already had its effects and must not be run again.
     ///
-    /// `heap` is here because a backend may need to look through a handle to
-    /// the storage behind it. It is a [`SharedHeap`], so a backend reads it
-    /// through a closure and holds no borrow of its own; it reads to marshal
-    /// arguments and never allocates, which is the property that makes it safe
-    /// to hold a pointer into an object for the duration of a compiled call.
-    /// `mutators` is the safepoint registry, and `interpreter_roots` produces
-    /// the roots of the frames *below* this call. Both are needed because a
-    /// compiled method may now reach a safe point in the middle of a loop: the
-    /// thread that parks there is this one, and the collection it parks for
-    /// needs its whole root set — the compiled frame's handles, which the
-    /// backend knows how to find, *and* the interpreter frames underneath,
-    /// which it does not.
+    /// The backend gets the interpreter itself, because compiled code comes
+    /// back to it: for a static constructor, for a collection, and for every
+    /// instruction it has no code for ([`Interpreter::host_run`]). What the
+    /// interpreter then runs may call compiled code again, which is why this
+    /// takes `&self`: a backend must hold no borrow of itself across the call.
     ///
-    /// The closure is only called if a collection is actually requested, so
-    /// walking those frames costs nothing on the ordinary path.
+    /// `args` lives until the call returns, but in no frame: a backend that can
+    /// be collected under reports what they hold ([`NativeActivation`]).
+    /// `construction` is the generic construction the call site named, which a
+    /// frame made for the call has to be told ([`Interpreter::host_enter`]).
     fn try_execute(
-        &mut self,
-        loader: &Loader,
-        heap: &SharedHeap,
+        &self,
+        interp: &mut Interpreter,
         method: MethodId,
         args: &[Value],
-        mutators: &Mutators,
-        interpreter_roots: &mut dyn FnMut() -> Vec<Handle>,
+        construction: Option<TypeId>,
     ) -> Option<ExecResult<Option<Value>>>;
 
     /// True when `method` will certainly be declined (the backend already
@@ -246,17 +306,6 @@ pub trait NativeTier: Send {
     /// backend takes, and this keeps them at interpreter speed.
     fn skips(&self, _method: MethodId) -> bool {
         false
-    }
-
-    /// A type whose static constructor must have run before `method` is
-    /// offered to [`NativeTier::try_execute`], if one has not.
-    ///
-    /// Compiled code that reads a static of another type cannot run that
-    /// type's constructor, because it cannot call the interpreter. Asked until
-    /// the answer is `None`; a type named here whose constructor throws is left
-    /// failed, and the tier is expected to decline the call.
-    fn needs_init(&mut self, _loader: &Loader, _method: MethodId) -> Option<TypeId> {
-        None
     }
 
     /// Methods compiled and bytes emitted, for `--stats`.
@@ -275,6 +324,22 @@ pub trait NativeTier: Send {
         None
     }
 }
+
+/// A call into compiled code that has not returned, for the collector.
+///
+/// Compiled frames are on the machine's stack, where [`Interpreter::roots`]
+/// cannot look. Whoever made them says how to: `roots` adds every handle the
+/// frames behind `context` keep alive. It is only called while the thread is
+/// inside the interpreter or parked, so none of those frames is running.
+#[derive(Clone, Copy)]
+pub struct NativeActivation {
+    pub context: *mut (),
+    pub roots: unsafe fn(context: *mut (), out: &mut Vec<Handle>),
+}
+
+// SAFETY: an activation is on the stack of the thread that made it, and the
+// interpreter that lists it does not change threads while it is there.
+unsafe impl Send for NativeActivation {}
 
 /// A natively implemented method.
 ///
@@ -396,7 +461,17 @@ pub struct Interpreter {
     /// `newobj` of a value type. Rooted, so the collector leaves them alone.
     pub(crate) struct_cells: Vec<Handle>,
     /// Optional native code generator. `None` means everything is interpreted.
+    ///
+    /// Not to be replaced while a program runs: calls into it may be under way.
     pub native_tier: Option<Box<dyn NativeTier>>,
+    /// What the call site about to enter a method named as its construction.
+    site_construction: Option<TypeId>,
+    /// Calls into compiled code this thread is inside, outermost first.
+    pub native_activations: Vec<NativeActivation>,
+    /// Bytes of machine stack compiled code may use on this thread, where that
+    /// is not the backend's own default: a thread the program started has much
+    /// less than the one the program started on.
+    pub native_stack: Option<usize>,
     /// How runtime-async methods make and complete tasks. Installed by the
     /// base class library, which owns the task's layout; `None` means a
     /// runtime-async method cannot run, and says so.
@@ -664,7 +739,10 @@ impl Interpreter {
             fused_enabled: fuse_from_environment(),
             vec_pool: Vec::new(),
             struct_cells: Vec::new(),
+            site_construction: None,
             native_tier: None,
+            native_activations: Vec::new(),
+            native_stack: None,
             async_runtime: None,
             frame_floor: 0,
             code_cache: Vec::new(),
@@ -1253,7 +1331,7 @@ impl Interpreter {
             //
             // `pending_newobj` is the instance a constructor is running
             // against: allocated, handed to the constructor as `this`, and not
-            // yet pushed anywhere. `in_flight` is the exception being
+            // yet pushed anywhere. `unwinds` has the exception being
             // dispatched, which lives in a Rust field while filters and
             // finally blocks run — and those run *managed code*, which
             // allocates.
@@ -1271,15 +1349,15 @@ impl Interpreter {
             if !frame.async_task.is_null() {
                 out.push(frame.async_task);
             }
-            if let Some(error) = &frame.in_flight {
-                if let ExecutionError::Exception { object, .. } = error.as_ref() {
-                    out.push(*object);
-                }
-            }
+            frame.exceptions(&mut out);
         }
         out.extend(self.dispatching.iter().copied());
         for v in &self.native_roots {
             v.trace_handles(&mut out);
+        }
+        for a in &self.native_activations {
+            // SAFETY: whoever listed it takes it off before it returns.
+            unsafe { (a.roots)(a.context, &mut out) };
         }
         out.extend(self.struct_cells.iter().copied());
         self.loader.static_roots(&mut out);
@@ -1348,9 +1426,11 @@ impl Interpreter {
         worker.limits = self.limits.clone();
         // Without this every pool worker and every `Thread.Start` thread
         // interpreted: arithmetic that compiled on the main thread ran ~30×
-        // slower inside `Parallel.For`. Absent if the parent is inside a
-        // compiled call at this instant, in which case the thread interprets.
+        // slower inside `Parallel.For`.
         worker.native_tier = self.native_tier.as_ref().and_then(|tier| tier.fork());
+        // A thread gets 2 MiB of stack from every host here, and the
+        // interpreter needs some of it.
+        worker.native_stack = Some(1 << 20);
 
         // One set of monitors, or `lock` would exclude nothing.
         worker.monitors = self.monitors.clone();
@@ -1972,6 +2052,7 @@ impl Interpreter {
     ) -> ExecResult<Option<Value>> {
         let base = self.frames.len();
         let previous_floor = core::mem::replace(&mut self.frame_floor, base);
+        self.site_construction = construction;
         let result = match self.enter(method, args) {
             Ok(Entered::Native(v)) => Ok(v),
             Ok(Entered::Frame) => {
@@ -2041,11 +2122,54 @@ impl Interpreter {
         !matches!(self.loader.registry.method(method).kind, MethodKind::Il(_))
     }
 
+    /// The arguments of a call with each managed pointer replaced by what it
+    /// points at, for a tier that cannot follow one.
+    ///
+    /// `None` when the copy could come to differ from the original while the
+    /// call runs: two pointers into one variable, or a pointer to a field and
+    /// a method that looks at fields (`aliased`). What the call leaves behind
+    /// the copy goes back with [`Self::store_through`].
+    pub fn lend(&mut self, args: &[Value], aliased: bool) -> Option<Vec<Value>> {
+        /// The variable a pointer leads into, and whether it is in a frame.
+        fn variable(r: &ByRef) -> (bool, u64, u64) {
+            match r {
+                ByRef::Local { frame, index } => (true, *frame as u64, 2 * *index as u64),
+                ByRef::Arg { frame, index } => (true, *frame as u64, 2 * *index as u64 + 1),
+                ByRef::Field { object, .. } | ByRef::Boxed { object } => (false, object.to_bits(), 0),
+                ByRef::ArrayElement { array, index } => (true, array.to_bits(), *index as u64),
+                ByRef::Static { slot, .. } => (false, u64::MAX, *slot as u64),
+                ByRef::StructField { base, .. } => variable(base),
+            }
+        }
+        let mut seen = Vec::new();
+        let mut out = args.to_vec();
+        for value in &mut out {
+            let Value::Ref(r) = value else { continue };
+            if let ByRef::ArrayElement { array, .. } = r {
+                // Compiled code addresses a primitive element where it is.
+                let flat = self.heap.with::<ClrArray, _>(*array, |a| a.storage.element_width().is_some());
+                if flat == Some(true) {
+                    continue;
+                }
+            }
+            let place = variable(r);
+            if seen.contains(&place) || (aliased && !place.0) {
+                return None;
+            }
+            seen.push(place);
+            let r = r.clone();
+            *value = self.load_indirect(r).ok()?;
+        }
+        Some(out)
+    }
+
     fn enter(&mut self, method: MethodId, args: Vec<Value>) -> ExecResult<Entered> {
         self.stats.calls += 1;
+        // Taken first: what follows may enter other methods.
+        let construction = self.site_construction.take();
 
         let declaring = self.loader.registry.method(method).declaring_type;
-        self.ensure_cctor(declaring)?;
+        self.ensure_cctor_holding(declaring, &args)?;
 
         let kind_is_il = matches!(self.loader.registry.method(method).kind, MethodKind::Il(_));
         if !kind_is_il {
@@ -2082,61 +2206,24 @@ impl Interpreter {
             }
         }
 
-        // Offer the call to the code generator before building a frame. A
-        // compiled method needs no interpreter state at all, so this is where
-        // the saving is: no frame, no locals vector, no decode loop.
-        if !runtime_async && self.native_tier.as_ref().is_some_and(|t| !t.skips(method)) {
-            // The tier and the roots it may ask for are borrowed from the same
-            // interpreter, so the pieces it needs are moved out for the call
-            // and put back after. Splitting the borrow any other way would
-            // mean the roots closure could not see the frames.
-            let mut tier = self.native_tier.take().expect("checked above");
-            while let Some(type_id) = tier.needs_init(&self.loader, method) {
-                self.native_tier = Some(tier);
-                let ran = self.ensure_cctor(type_id).is_ok();
-                tier = self.native_tier.take().expect("put back above");
-                if !ran {
-                    break;
+        // Offer the call to the code generator before building a frame, which
+        // is where the saving is: no frame, no locals vector, no decode loop.
+        if !runtime_async {
+            if let Some(tier) = self.native_tier.as_deref().filter(|t| !t.skips(method)) {
+                let tier: *const dyn NativeTier = tier;
+                // SAFETY: the tier is not replaced while a program runs, and a
+                // `Box` does not move what it holds. It is reached through a
+                // pointer because the interpreter it belongs to is lent to it.
+                if let Some(outcome) = unsafe { (*tier).try_execute(self, method, &args, construction) } {
+                    self.stats.native_tier_calls += 1;
+                    self.recycle(args);
+                    return outcome.map(Entered::Native);
                 }
-            }
-            let mutators = self.mutators.clone();
-            let frames = &self.frames;
-            let loader = &self.loader;
-            let interned = &self.interned;
-            let literals = &self.literal_cache;
-            let cells = &self.struct_cells;
-            let type_objects = &self.type_objects;
-            let mut roots = || {
-                let mut out = Vec::new();
-                for frame in frames {
-                    for v in frame.args.iter().chain(&frame.locals).chain(&frame.stack) {
-                        v.trace_handles(&mut out);
-                    }
-                    if !frame.async_task.is_null() {
-                        out.push(frame.async_task);
-                    }
-                }
-                loader.static_roots(&mut out);
-                out.extend(interned.values().copied());
-                out.extend(literals.values().copied());
-                out.extend(cells.iter().copied());
-                out.extend(type_objects.values().copied());
-                out
-            };
-            let outcome =
-                tier.try_execute(loader, &self.heap, method, &args, &mutators, &mut roots);
-            self.native_tier = Some(tier);
-            if let Some(outcome) = outcome {
-                self.stats.native_tier_calls += 1;
-                return outcome.map(Entered::Native);
             }
         }
 
         if self.frames.len() >= self.limits.max_frames {
-            return Err(ExecutionError::exception(
-                ClrExceptionKind::StackOverflow,
-                format!("managed call depth exceeded {} frames", self.limits.max_frames),
-            ));
+            return Err(self.too_deep());
         }
 
         let code = match self.code_cache.get(method.index()) {
@@ -2167,6 +2254,13 @@ impl Interpreter {
             }
         }
 
+        self.push_frame(method, code, args);
+        Ok(Entered::Frame)
+    }
+
+    /// Makes a frame for `method`, ready to run its first instruction.
+    fn push_frame(&mut self, method: MethodId, code: CodeRef, args: Vec<Value>) {
+        let assembly = self.loader.registry.method(method).assembly;
         // Missing arguments are a verifier error, but tolerate them as defaults
         // so a malformed call reports as a stack imbalance rather than panicking.
         let mut args = args;
@@ -2191,10 +2285,9 @@ impl Interpreter {
             locals,
             stack,
             pc: 0,
-            pending_finallies: Vec::new(),
-            finally_resume: None,
-            in_flight: None,
+            unwinds: Vec::new(),
             handling: Vec::new(),
+            passed_through: false,
             constrained: None,
             construction: None,
             pending_newobj: None,
@@ -2220,10 +2313,215 @@ impl Interpreter {
         if let Some(profiler) = self.profiler.as_mut() {
             profiler.entered(method);
         }
-        Ok(Entered::Frame)
     }
 
-    /// Runs a method that has no IL body: native, P/Invoke or runtime-provided.
+    // -- hosting compiled code ------------------------------------------------
+    //
+    // A compiled method has no frame here. When it meets an instruction it has
+    // no code for, it borrows one: a frame of its own method, whose evaluation
+    // stack gets the operands, in which that single instruction runs and from
+    // whose stack the result is taken. Everything an instruction may ask of
+    // its frame -- the assembly its tokens belong to, where an exception
+    // happened -- is then what it would have been.
+
+    /// Makes a frame for a compiled activation of `method`. Answers where it is
+    /// among [`Self::frames`]; it stays there until [`Self::host_leave`].
+    ///
+    /// `construction` is what the call site named, if the activation was
+    /// entered from one that named any.
+    pub fn host_enter(
+        &mut self,
+        method: MethodId,
+        args: Vec<Value>,
+        construction: Option<TypeId>,
+    ) -> ExecResult<usize> {
+        if self.frames.len() >= self.limits.max_frames {
+            return Err(self.too_deep());
+        }
+        let code = match self.code_cache.get(method.index()) {
+            Some(Some(c)) => CodeRef(Arc::as_ptr(c)),
+            _ => CodeRef(Arc::as_ptr(&self.compile(method)?)),
+        };
+        self.push_frame(method, code, args);
+        if construction.is_some() {
+            self.frame().construction = construction;
+        }
+        Ok(self.frames.len() - 1)
+    }
+
+    /// Drops the frame at `at`, which has to be the last one.
+    pub fn host_leave(&mut self, at: usize) {
+        debug_assert_eq!(self.frames.len(), at + 1, "a hosted frame outlived the one below it");
+        self.frames.truncate(at + 1);
+        if let Some(frame) = self.frames.pop() {
+            self.recycle(frame.args);
+            self.recycle(frame.locals);
+            self.recycle(frame.stack);
+        }
+    }
+
+    /// The frame [`Self::host_enter`] made.
+    #[inline]
+    pub fn host(&mut self, at: usize) -> &mut Frame {
+        &mut self.frames[at]
+    }
+
+    /// Runs the instruction at IL offset `offset` in the frame at `at`, and
+    /// whatever it calls, to the end. Its operands are on the frame's
+    /// evaluation stack and its result is left there. `constrained` is the
+    /// prefix before it, if it has one.
+    ///
+    /// Answers whether control goes on to the next instruction: `false` after
+    /// a branch that was taken.
+    ///
+    /// An exception the instruction raises comes back as the error, whatever
+    /// handlers the method has: finding the one that applies is the compiled
+    /// code's business. The frame is the last one again either way.
+    pub fn host_run(&mut self, at: usize, offset: u32, constrained: Option<Token>) -> ExecResult<bool> {
+        debug_assert_eq!(self.frames.len(), at + 1, "only the last frame can run");
+        // What `run_until` looks at between instructions, which a compiled
+        // loop around this one would otherwise never do.
+        if let Some(cancel) = self.cancel.as_ref() {
+            if cancel.load(core::sync::atomic::Ordering::Relaxed) {
+                return Err(ExecutionError::Cancelled);
+            }
+        }
+        if let Some(budget) = self.limits.max_instructions {
+            if self.stats.instructions_executed >= budget {
+                return Err(ExecutionError::InstructionBudgetExceeded(budget));
+            }
+        }
+        let frame = &mut self.frames[at];
+        let index = frame.code.index_for(offset)?;
+        // Not `code_cache`'s borrow but the method's own: see `step`.
+        let code: *const CompiledMethod = frame.code.0;
+        frame.pc = index + 1;
+        frame.constrained = constrained;
+        // SAFETY: as in `step`: a compiled method lives as long as the
+        // interpreter.
+        let instruction = unsafe { &(&*code).instructions[index] };
+        if self.attention {
+            self.watch_step(at, instruction, false);
+        }
+        self.stats.instructions_executed += 1;
+
+        // Returning into this frame is returning to managed code, so results
+        // are pushed on its stack; returning out of it is not possible.
+        let base = at + 1;
+        let previous_floor = core::mem::replace(&mut self.frame_floor, at);
+        let outcome = match self.execute(instruction) {
+            Ok(_) if self.frames.len() > base => self.run_until(base),
+            Ok(_) => Ok(None),
+            // Thrown on the way into a call, by a frame that was pushed.
+            Err(e) if e.is_managed_exception() && self.frames.len() > base => {
+                match self.dispatch_exception(e, base) {
+                    Ok(None) if self.frames.len() > base => self.run_until(base),
+                    other => other,
+                }
+            }
+            Err(e) => Err(e),
+        };
+        self.frame_floor = previous_floor;
+        self.frames.truncate(base);
+        match outcome {
+            Ok(value) => {
+                // A runtime-async callee that parked, or faulted: its task.
+                if let Some(value) = value {
+                    self.frames[at].stack.push(value);
+                }
+                Ok(self.frames[at].pc == index + 1)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The call at IL offset `offset` of the method hosted at `at`, if it is of
+    /// a native half and nothing about it depends on who is calling or, short
+    /// of its receiver's type, on what with. [`Self::host_native`] then makes
+    /// the call without looking any of that up again.
+    pub fn native_site(&mut self, at: usize, offset: u32) -> Option<NativeSite> {
+        debug_assert_eq!(self.frames.len(), at + 1, "only the last frame can run");
+        let index = self.frames[at].code.index_for(offset).ok()?;
+        let instruction = &self.frames[at].code.instructions[index];
+        if !matches!(instruction.op, Op::Call | Op::Callvirt) {
+            return None;
+        }
+        let token = instruction.operand.as_token()?;
+        let method = self.fixed_native(token)?;
+        let info = self.loader.registry.method(method);
+        let (declaring, has_this) = (info.declaring_type, info.signature.has_this);
+        let kind = self.loader.registry.ty(declaring).kind;
+        let receiver = match kind {
+            _ if !has_this => Receiver::None,
+            TypeKind::Interface | TypeKind::Delegate => return None,
+            _ if kind.is_value_like() => Receiver::Pointer,
+            _ => Receiver::Exactly(declaring),
+        };
+        self.loader.native_keys(method).iter().find(|key| self.natives.contains_key(*key))?;
+        self.ensure_cctor(declaring).ok()?;
+        let type_args = self.call_site_type_arguments(token);
+        Some(NativeSite { method, type_args, receiver, index })
+    }
+
+    /// Makes the call of `site`, in the frame hosted at `at`. `Err` gives the
+    /// arguments back: this time it is not so simple, and the instruction has
+    /// to run.
+    pub fn host_native(
+        &mut self,
+        at: usize,
+        site: &NativeSite,
+        args: Vec<Value>,
+    ) -> Result<ExecResult<Option<Value>>, Vec<Value>> {
+        debug_assert_eq!(self.frames.len(), at + 1, "only the last frame can run");
+        let simple = !self.attention
+            && match site.receiver {
+                Receiver::None => true,
+                Receiver::Exactly(ty) => {
+                    let object = args.first().and_then(|v| v.as_handle());
+                    object.is_some_and(|h| !h.is_null() && self.type_of(h) == Some(ty))
+                }
+                Receiver::Pointer => matches!(args.first(), Some(Value::Ref(_))),
+            };
+        if !simple {
+            return Err(args);
+        }
+        if self.cancel.as_ref().is_some_and(|c| c.load(core::sync::atomic::Ordering::Relaxed)) {
+            return Ok(Err(ExecutionError::Cancelled));
+        }
+        self.frames[at].pc = site.index + 1;
+        self.stats.instructions_executed += 1;
+        self.stats.calls += 1;
+        if !site.type_args.is_empty() {
+            let mut staged = self.type_args_pool.pop().unwrap_or_default();
+            staged.extend_from_slice(&site.type_args);
+            self.stage_type_arguments(staged);
+        }
+        let previous_floor = core::mem::replace(&mut self.frame_floor, at);
+        let result = self.call_non_il(site.method, &args);
+        self.frame_floor = previous_floor;
+        // A native may have attached a debugger, a profiler or a device.
+        self.refresh_attention();
+        self.recycle(args);
+        Ok(result)
+    }
+
+    /// An empty vector for a call's arguments, out of the pool.
+    pub fn argument_vec(&mut self) -> Vec<Value> {
+        self.frame_vec()
+    }
+
+    fn too_deep(&self) -> ExecutionError {
+        ExecutionError::exception(
+            ClrExceptionKind::StackOverflow,
+            format!("managed call depth exceeded {} frames", self.limits.max_frames),
+        )
+    }
+
+    /// Writes a value through a managed pointer.
+    pub fn store_through(&mut self, r: ByRef, value: Value) -> ExecResult<()> {
+        self.store_indirect(r, value)
+    }
+
     /// Type arguments for the *next* non-IL call, taken from its call site.
     ///
     /// Consumed by `call_non_il`, so they belong to one call and cannot leak
@@ -2389,6 +2687,19 @@ impl Interpreter {
     }
 
     /// Runs the static constructor of a type if it has not run yet.
+    /// The same, on the way into a call whose arguments are in no frame yet.
+    /// A static constructor is managed code: it allocates, and may collect.
+    pub fn ensure_cctor_holding(&mut self, type_id: TypeId, args: &[Value]) -> ExecResult<()> {
+        if type_id.is_valid() && self.loader.registry.ty(type_id).cctor_state != CctorState::NotRun {
+            return self.ensure_cctor(type_id);
+        }
+        let mark = self.native_roots.len();
+        self.native_roots.extend(args.iter().cloned());
+        let outcome = self.ensure_cctor(type_id);
+        self.native_roots.truncate(mark);
+        outcome
+    }
+
     pub fn ensure_cctor(&mut self, type_id: TypeId) -> ExecResult<()> {
         if !type_id.is_valid() {
             return Ok(());
@@ -2967,7 +3278,7 @@ impl Interpreter {
     }
 
     #[inline]
-    fn recycle(&mut self, mut v: Vec<Value>) {
+    pub fn recycle(&mut self, mut v: Vec<Value>) {
         if self.vec_pool.len() < 256 && v.capacity() <= 256 {
             v.clear();
             self.vec_pool.push(v);

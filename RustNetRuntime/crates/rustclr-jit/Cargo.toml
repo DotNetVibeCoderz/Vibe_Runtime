@@ -14,6 +14,9 @@ default = ["std"]
 # `alloc`, and executable memory comes from hooks the embedder installs
 # (`codepage::set_hooks`).
 std = ["rustclr-core/std", "rustclr-metadata/std"]
+# Runs the AArch64 and RISC-V code generators' output on any host, by
+# interpreting it. For testing them.
+emulate = ["std"]
 
 [dependencies]
 rustclr-core = { path = "../rustclr-core", version = "0.1.0", default-features = false }

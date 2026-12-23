@@ -18,7 +18,7 @@ use crate::prelude::*;
 
 impl Interpreter {
     /// Turns a thrown object into a propagating error.
-    pub(super) fn exception_from_handle(&mut self, handle: Handle) -> ExecutionError {
+    pub fn exception_from_handle(&mut self, handle: Handle) -> ExecutionError {
         let type_name = self.type_name_of(handle);
         // the runtime's own exceptions are ClrException; `new MyException("..")`
         // is a plain object whose first field (System.Exception's) holds the
@@ -97,7 +97,11 @@ impl Interpreter {
 
         while self.frames.len() > base_depth {
             let offset = self.frame_ref().executing_offset();
-            let clauses = self.frame_ref().code.exception_clauses.clone();
+            let clauses = if self.frame_ref().passed_through {
+                Vec::new()
+            } else {
+                self.frame_ref().code.exception_clauses.clone()
+            };
 
             // Innermost clauses come first in the table, which is the order a
             // handler search must respect.
@@ -142,20 +146,24 @@ impl Interpreter {
 
             if !finallies.is_empty() {
                 // Run the finally blocks first; propagation resumes afterwards.
+                let first = finallies.remove(0);
                 let frame = self.frame();
-                frame.in_flight = Some(Box::new(error.clone()));
-                frame.pending_finallies = finallies;
-                frame.finally_resume = Some(catch_target.unwrap_or(PROPAGATE));
-                let first = self.frame().pending_finallies.remove(0);
-                self.frame().stack.clear();
+                frame.settle_handlers(first);
+                frame.unwinds.push(Unwind {
+                    running: first,
+                    pending: finallies,
+                    resume: catch_target.unwrap_or(PROPAGATE),
+                    exception: Some(Box::new(error)),
+                });
+                frame.stack.clear();
                 self.branch_to(first)?;
                 return Ok(None);
             }
 
             if let Some(handler) = catch_target {
                 let frame = self.frame();
-                frame.handling.push(Box::new(error.clone()));
-                frame.in_flight = Some(Box::new(error));
+                frame.settle_handlers(handler);
+                frame.handling.push((handler, Box::new(error)));
                 // A catch handler starts with just the exception on the stack.
                 frame.stack.clear();
                 frame.stack.push(Value::Obj(exception_object));
@@ -180,6 +188,13 @@ impl Interpreter {
         }
 
         Err(error)
+    }
+
+    /// Runs the filter block at IL offset `offset` of the method hosted at
+    /// `at`, which has to be the last frame. See [`Self::host_enter`].
+    pub fn host_filter(&mut self, at: usize, offset: u32, exception: Handle) -> bool {
+        debug_assert_eq!(self.frames.len(), at + 1);
+        self.run_filter(offset, exception).unwrap_or(false)
     }
 
     /// Runs a filter block and reports whether it selected its handler.
@@ -218,10 +233,9 @@ impl Interpreter {
             locals: template.locals.clone(),
             stack: Vec::with_capacity(4),
             pc: 0,
-            pending_finallies: Vec::new(),
-            finally_resume: None,
-            in_flight: None,
+            unwinds: Vec::new(),
             handling: Vec::new(),
+            passed_through: false,
             constrained: None,
             // A filter runs in the frame it is filtering for, so it answers
             // `!N` from the same construction that frame does.
@@ -289,94 +303,59 @@ impl Interpreter {
 
         // Every finally whose try region we are leaving, innermost first.
         // Read in place: every `foreach` leaves a try, and cloning the clause
-        // list here was an allocation per loop. When there is one, the list is
-        // built in the frame's own (reused) vector, which it replaces anyway.
-        let leaves_a_finally = |c: &&rustclr_metadata::ExceptionClause| {
+        // list here was an allocation per loop. One `finally` needs no list.
+        let frame = self.frame();
+        let mut leaving = frame.code.exception_clauses.iter().filter(|c| {
             matches!(c.kind, HandlerKind::Finally) && c.try_contains(offset) && !c.try_contains(target)
-        };
-        let any = self.frame_ref().code.exception_clauses.iter().any(|c| leaves_a_finally(&c));
+        });
+        let first = leaving.next().map(|c| c.handler_offset);
+        let pending: Vec<u32> = leaving.map(|c| c.handler_offset).collect();
 
         // `leave` empties the evaluation stack (III.3.55).
-        self.frame().stack.clear();
-        self.frame().in_flight = None;
+        frame.stack.clear();
         // Leaving a catch handler ends its exception's handling.
-        let exited = self
-            .frame_ref()
-            .code
-            .exception_clauses
-            .iter()
-            .filter(|c| {
-                matches!(c.kind, HandlerKind::Catch(_) | HandlerKind::Filter(_))
-                    && c.handler_contains(offset)
-                    && !c.handler_contains(target)
-            })
-            .count();
-        for _ in 0..exited {
-            self.frame().handling.pop();
+        frame.settle_handlers(first.unwrap_or(target));
+        if let Some(running) = first {
+            frame.unwinds.push(Unwind { running, pending, resume: target, exception: None });
         }
-
-        if !any {
-            self.branch_to(target)?;
-            return Ok(StepOutcome::Continue);
-        }
-
-        let mut pending = core::mem::take(&mut self.frame().pending_finallies);
-        pending.clear();
-        pending.extend(
-            self.frame_ref()
-                .code
-                .exception_clauses
-                .iter()
-                .filter(leaves_a_finally)
-                .map(|c| c.handler_offset),
-        );
-
-        let first = pending.remove(0);
-        let frame = self.frame();
-        frame.pending_finallies = pending;
-        frame.finally_resume = Some(target);
-        self.branch_to(first)?;
+        self.branch_to(first.unwrap_or(target))?;
         Ok(StepOutcome::Continue)
     }
 
     /// `endfinally`: advance the queued-finally state machine.
     pub(super) fn do_endfinally(&mut self) -> ExecResult<StepOutcome> {
-        if !self.frame_ref().pending_finallies.is_empty() {
-            let next = self.frame().pending_finallies.remove(0);
-            self.frame().stack.clear();
+        let frame = self.frame();
+        let Some(mut unwind) = frame.unwinds.pop() else {
+            // `endfinally` outside a protected region: fall through rather
+            // than abort, matching how the CLR treats a stray handler exit.
+            return Ok(StepOutcome::Continue);
+        };
+        if !unwind.pending.is_empty() {
+            let next = unwind.pending.remove(0);
+            frame.stack.clear();
+            frame.settle_handlers(next);
+            unwind.running = next;
+            frame.unwinds.push(unwind);
             self.branch_to(next)?;
             return Ok(StepOutcome::Continue);
         }
-
-        match self.frame().finally_resume.take() {
-            Some(PROPAGATE) => {
-                let pending = self.frame().in_flight.take();
-                match pending {
-                    Some(e) => Err(*e),
-                    None => Ok(StepOutcome::Continue),
-                }
-            }
-            Some(target) => {
-                self.frame().stack.clear();
-                // A finally that ran on the way to a catch hands control there.
-                let carrying = self.frame().in_flight.clone();
-                if let Some(e) = &carrying {
-                    self.frame().handling.push(e.clone());
-                }
-                if let Some(e) = carrying {
-                    if let ExecutionError::Exception { object, .. } = e.as_ref() {
-                        let obj = *object;
-                        self.frame().stack.push(Value::Obj(obj));
-                    }
-                }
-                self.branch_to(target)?;
-                Ok(StepOutcome::Continue)
-            }
-            None => {
-                // `endfinally` outside a protected region: fall through rather
-                // than abort, matching how the CLR treats a stray handler exit.
-                Ok(StepOutcome::Continue)
-            }
+        if unwind.resume == PROPAGATE {
+            frame.passed_through = true;
+            return match unwind.exception {
+                Some(e) => Err(*e),
+                None => Ok(StepOutcome::Continue),
+            };
         }
+        frame.stack.clear();
+        frame.settle_handlers(unwind.resume);
+        // A finally that ran on the way to a catch hands control there.
+        if let Some(e) = unwind.exception {
+            if let ExecutionError::Exception { object, .. } = e.as_ref() {
+                frame.stack.push(Value::Obj(*object));
+            }
+            frame.handling.push((unwind.resume, e));
+        }
+        self.branch_to(unwind.resume)?;
+        Ok(StepOutcome::Continue)
     }
 }

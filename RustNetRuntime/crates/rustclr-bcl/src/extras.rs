@@ -531,6 +531,34 @@ fn register_numbers(interp: &mut Interpreter) {
         }
         Ok(Some(Value::I64(v.clamp(lo, hi))))
     });
+    // The unsigned ones, which a value on the stack does not say it is: they
+    // fell to the untyped halves and `Math.Max(5u, 0xF0000000)` was 5.
+    interp.register_native("System.Math::Max(uint,uint)", |i, a| {
+        Ok(Some(Value::I32((arg_i32(i, a, 0)? as u32).max(arg_i32(i, a, 1)? as u32) as i32)))
+    });
+    interp.register_native("System.Math::Min(uint,uint)", |i, a| {
+        Ok(Some(Value::I32((arg_i32(i, a, 0)? as u32).min(arg_i32(i, a, 1)? as u32) as i32)))
+    });
+    interp.register_native("System.Math::Max(ulong,ulong)", |i, a| {
+        Ok(Some(Value::I64((arg_i64(i, a, 0)? as u64).max(arg_i64(i, a, 1)? as u64) as i64)))
+    });
+    interp.register_native("System.Math::Min(ulong,ulong)", |i, a| {
+        Ok(Some(Value::I64((arg_i64(i, a, 0)? as u64).min(arg_i64(i, a, 1)? as u64) as i64)))
+    });
+    interp.register_native("System.Math::Clamp(uint,uint,uint)", |i, a| {
+        let (x, lo, hi) = (arg_i32(i, a, 0)? as u32, arg_i32(i, a, 1)? as u32, arg_i32(i, a, 2)? as u32);
+        if lo > hi {
+            return Err(crate::numerics::bad_clamp(&lo.to_string(), &hi.to_string()));
+        }
+        Ok(Some(Value::I32(x.clamp(lo, hi) as i32)))
+    });
+    interp.register_native("System.Math::Clamp(ulong,ulong,ulong)", |i, a| {
+        let (x, lo, hi) = (arg_i64(i, a, 0)? as u64, arg_i64(i, a, 1)? as u64, arg_i64(i, a, 2)? as u64);
+        if lo > hi {
+            return Err(crate::numerics::bad_clamp(&lo.to_string(), &hi.to_string()));
+        }
+        Ok(Some(Value::I64(x.clamp(lo, hi) as i64)))
+    });
     interp.register_native("System.Math::Clamp(double,double,double)", |i, a| {
         let (v, lo, hi) = (arg_f64(i, a, 0)?, arg_f64(i, a, 1)?, arg_f64(i, a, 2)?);
         match crate::numerics::clamp_f64(v, lo, hi) {

@@ -16,14 +16,19 @@
 //!
 //! # Status
 //!
-//! [`X64Backend`] emits real x86-64 machine code into write-xor-execute pages
-//! for leaf methods doing integer arithmetic — no calls, no allocation, no
-//! exception handling, no floating point. [`JitTier`] applies it after a method
-//! has been called enough times to be worth compiling, and everything it
-//! declines keeps running in the interpreter.
+//! [`X64Backend`], [`Arm64Backend`] and [`RiscVBackend`] emit machine code into
+//! write-xor-execute pages. All three compile the same methods, because
+//! everything above the instruction encodings is shared ([`translate`]):
+//! arithmetic, arrays, objects, structs, statics, boxes, exception handling,
+//! and calls -- direct, virtual and through interfaces -- between compiled
+//! methods.
 //!
-//! AArch64 and RISC-V backends do not exist yet. `can_compile` reports what is
-//! actually handled rather than implying more.
+//! An instruction they have no code for (a string built, a delegate made, a
+//! call into the framework's native half) is run by the interpreter in the
+//! middle of the compiled method ([`host`]). Whole methods are declined only
+//! when they suspend, or use the few opcodes C# does not emit. [`JitTier`]
+//! applies the machine's own backend after a method has been called enough
+//! times to be worth compiling.
 
 extern crate alloc as alloc_crate;
 
@@ -51,27 +56,33 @@ pub(crate) mod prelude {
 use crate::prelude::*;
 
 pub mod alloc;
+pub mod code;
+pub mod compile;
 pub mod devirt;
+pub mod dispatch;
+pub mod eh;
 pub mod escape;
-pub mod floats;
 pub mod aarch64;
 pub mod codepage;
+#[cfg(feature = "emulate")]
+pub mod emulate;
+pub mod host;
 pub mod inline;
-pub mod leaf;
+pub mod kinds;
+pub mod plan;
 pub mod riscv64;
+pub mod sigs;
 pub mod tier;
 pub mod translate;
 pub mod verify;
-pub mod widths;
 
-static STACK_BUDGET: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
+static STACK_BUDGET: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(16 * 1024 * 1024);
 
-/// How many bytes of machine stack compiled recursion on x86-64 may use
-/// below each entry from the interpreter before it raises
-/// `StackOverflowException`. The default (16 MiB) suits a desktop thread; an
-/// embedder whose threads have less stack than that must lower it, or deep
-/// recursion runs off the stack instead (Buitenzorg's clrhost: a 16 MiB
-/// interpreter stack, 2 MiB per worker thread).
+/// How many bytes of machine stack compiled recursion may use below each entry
+/// from the interpreter before it raises `StackOverflowException`. The default
+/// (16 MiB) suits a desktop thread; an embedder whose threads have less stack
+/// than that must lower it, or deep recursion runs off the stack instead
+/// (Buitenzorg's clrhost: a 16 MiB interpreter stack, 2 MiB per worker thread).
 pub fn set_stack_budget(bytes: usize) {
     STACK_BUDGET.store(bytes, core::sync::atomic::Ordering::Relaxed);
 }
@@ -83,12 +94,21 @@ pub mod x64;
 
 pub use codepage::{CodePage, CodePageError};
 pub use verify::{analyse, MethodAnalysis, VerifyError, UNRESOLVED_CALL};
-pub use aarch64::Arm64Backend;
-pub use inline::inline_calls;
-pub use leaf::LeafTier;
-pub use riscv64::RiscVBackend;
-pub use tier::JitTier;
-pub use x64::{NativeMethod, X64Backend};
+pub use compile::{Arch, Jit, NativeBody};
+
+/// The code generator for each machine. Any of them can compile on any host;
+/// only the host's own, or an emulated one, can run what comes out.
+pub type X64Backend = Jit<x64::X64>;
+pub type Arm64Backend = Jit<aarch64::Arm64>;
+pub type RiscVBackend = Jit<riscv64::RiscV64>;
+
+/// The tier for the machine this was built for.
+#[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
+pub type JitTier = tier::NativeCodeTier<x64::X64>;
+#[cfg(target_arch = "aarch64")]
+pub type JitTier = tier::NativeCodeTier<aarch64::Arm64>;
+#[cfg(target_arch = "riscv64")]
+pub type JitTier = tier::NativeCodeTier<riscv64::RiscV64>;
 
 use rustclr_core::{Loader, MethodId, MethodKind, TypeRegistry};
 
@@ -104,33 +124,19 @@ pub enum Tier {
 }
 
 /// The result of compiling one method.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct CompiledCode {
     pub method: MethodId,
     pub tier: Tier,
     /// Emitted machine code, empty for the interpreted tier.
     pub bytes: Vec<u8>,
     pub analysis: MethodAnalysis,
-    /// Classes this body allocates or tests against, numbered as its code
-    /// refers to them. Empty unless the body needed any.
-    pub object_shapes: Vec<(rustclr_core::TypeId, usize, rustclr_core::TypeId)>,
-    /// Whether the body contains a `newarr` this backend emitted.
-    pub allocates_arrays: bool,
-    /// Frame offsets of the slots a collection must read as roots.
-    pub reference_slots: Vec<i32>,
-    /// Frame offsets of the slots holding an array descriptor address.
-    pub array_slots: Vec<i32>,
-    /// The description compiled code hands a safe point, at a stable address.
-    ///
-    /// Boxed and built before the code is emitted, because the emitted
-    /// prologue bakes this address into the frame record it writes.
-    pub frame_map: Option<Box<crate::alloc::FrameMap>>,
     /// The methods this body calls, in the order its code indexes them.
     ///
     /// The tier turns these into entry addresses before the body first runs.
     pub call_table: Vec<MethodId>,
-    /// Whether the body polls for a collection at its loop back-edges.
-    pub polls: bool,
+    /// What running the code takes. `None` for the interpreted tier.
+    pub native: Option<NativeBody>,
 }
 
 /// Why a method could not be compiled by a backend.
@@ -142,6 +148,8 @@ pub enum CompileError {
     Invalid(VerifyError),
     /// The backend does not implement something the method uses.
     Unsupported(String),
+    /// A branch could not reach its target in its short form.
+    TooFar,
 }
 
 impl core::fmt::Display for CompileError {
@@ -150,6 +158,7 @@ impl core::fmt::Display for CompileError {
             Self::NoBody => write!(f, "method has no IL body"),
             Self::Invalid(e) => write!(f, "IL verification failed: {e}"),
             Self::Unsupported(what) => write!(f, "backend does not support {what}"),
+            Self::TooFar => write!(f, "a branch does not reach its target"),
         }
     }
 }
@@ -240,13 +249,8 @@ impl Compiler for InterpreterTier {
             tier: Tier::Interpreted,
             bytes: Vec::new(),
             analysis,
-            object_shapes: Vec::new(),
-            allocates_arrays: false,
-            reference_slots: Vec::new(),
-            array_slots: Vec::new(),
-            frame_map: None,
             call_table: Vec::new(),
-            polls: false,
+            native: None,
         })
     }
 }
@@ -274,9 +278,19 @@ pub(crate) fn call_stack_delta(
             }
         }
         Op::Jmp => 0,
-        Op::Call | Op::Callvirt | Op::Newobj | Op::Calli => {
+        Op::Calli => {
+            let site = ins.operand.as_token().and_then(|t| loader.call_site_signature(assembly, t));
+            let Some(site) = site else { return verify::UNRESOLVED_CALL };
+            let returns = !matches!(site.return_type.unwrap_modifiers(), rustclr_metadata::TypeSig::Void);
+            // And the pointer.
+            returns as i32 - site.params.len() as i32 - site.has_this as i32 - 1
+        }
+        Op::Call | Op::Callvirt | Op::Newobj => {
             let Some(token) = ins.operand.as_token() else { return 0 };
             let Some(callee) = loader.resolve_method_token(assembly, token) else {
+                if let Some((pops, pushes)) = loader.unresolved_call(assembly.id, token, ins.op == Op::Newobj) {
+                    return pushes as i32 - pops as i32;
+                }
                 // Reported separately as an unresolved member. Signal it so the
                 // analysis stops trusting the running depth rather than
                 // inventing a stack error on top of a resolution failure.

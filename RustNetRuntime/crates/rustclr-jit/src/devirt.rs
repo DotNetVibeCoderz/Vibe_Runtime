@@ -78,7 +78,7 @@ pub fn plan(
 
 /// The complete set of answers `declared` can give, or `None` when that set
 /// cannot be known or cannot be emitted.
-fn cases_for(loader: &Loader, declared: MethodId) -> Option<Cases> {
+pub(crate) fn cases_for(loader: &Loader, declared: MethodId) -> Option<Cases> {
     let info = loader.registry.method(declared);
     // A receiver and nothing else, returning a value. An override taking
     // arguments would need them marshalled per branch, which is the general

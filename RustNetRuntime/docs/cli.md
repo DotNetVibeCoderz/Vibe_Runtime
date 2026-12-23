@@ -160,10 +160,11 @@ when nothing was found, 1 otherwise, so it fits in a build script.
 
 ## jit
 
-Report what the native code generator can compile, and why it declines the rest.
+Report what the native code generator compiles, which instructions it leaves to
+the interpreter, and why it declines the rest.
 
 ```bash
-rustnet jit <assembly>
+rustnet jit <assembly> [--arch x64|arm64|riscv64] [--code FILE]
 ```
 
 ```console
@@ -171,22 +172,32 @@ $ rustnet jit Benchmarks.dll
 Code generation for Benchmarks
 Backend: x86-64 baseline
 
-  JIT  Benchmarks.Program::FibIterative(int)  (226 bytes)
-  JIT  Benchmarks.Program::Collatz(int)  (277 bytes)
-  JIT  Benchmarks.Program::Mix(long)  (195 bytes)
-  JIT  Benchmarks.Program::Gcd(int,int)  (131 bytes)
+  JIT+ Benchmarks.Program::Strings(int)  (1194 bytes)
+         IL_000E: a call to `System.Int32::ToString()`, whose signature the backend cannot carry
+         IL_0013: a call to `System.String::Concat(string,string)`, which is not IL
+         IL_0029: a call to `System.String::IndexOf(string)`, whose signature the backend cannot carry
+  JIT  Benchmarks.Program::Matrix(int)  (2035 bytes)
+  JIT  Benchmarks.Program::Sort(int)  (1242 bytes)
+  JIT  Benchmarks.Program::QuickSort(int[],int,int)  (1687 bytes)
+  ...
 
-  --   Benchmarks.Program::Fib(int): uses call
-  --   Benchmarks.Program::Sieve(int): local 0 is not an integer
-  --   Benchmarks.Program::Exceptions(int): has exception handling
-  --   Node::.ctor(): is an instance method
-
-4 compiled, 20 interpreted, 829 bytes emitted.
+68 compiled, 0 interpreted, 88837 bytes emitted.
+27 of the compiled ones (JIT+) have the interpreter run the instructions listed under them.
 ```
 
+`JIT` is a method that is machine code throughout. Under `JIT+` are the
+instructions the interpreter runs for it, one at a time, while the rest of the
+method is machine code. `--` is a method that is declined.
+
 **A declined method is not a failure.** It is interpreted, exactly as it was
-before the backend existed. The reasons are listed because they are actionable:
-they are the backend's to-do list, ordered by what a real program actually hits.
+before the backend existed. Nor does being listed as compiled mean it will be:
+`run` compiles what is called often enough or loops, and leaves a method alone
+whose work would mostly be the interpreter's.
+
+`--arch` answers for another machine; the methods are the same, the bytes are
+not. `--code` writes the machine code, one method after another, for a
+disassembler: `llvm-objcopy -I binary -O elf64-littleaarch64 --rename-section
+.data=.text,code code.bin code.o`, then `llvm-objdump -d code.o`.
 
 ---
 

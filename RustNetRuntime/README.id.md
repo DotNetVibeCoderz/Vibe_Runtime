@@ -393,128 +393,48 @@ konstruktor, named field, dan named property. `typeof(T)` atas parameter
 generic yang sudah di-*erase* melempar exception alih-alih menjawab
 `System.Object`.
 
-**Sebagian metode dikompilasi menjadi kode mesin.** `rustclr-jit` menghasilkan
-x86-64 ke dalam halaman write-xor-execute untuk metode yang mengerjakan
-aritmetika `int` *dan* `double`. Di IL, `add` adalah opcode yang sama untuk
-keduanya, jadi sebuah pass penentuan tipe menyimpulkan mana yang dimaksud dari
-nilai-nilai yang sampai ke sana, dan **menolak metodenya ketika tidak sanggup
-mengikuti alirannya** alih-alih menebak — tebakan yang salah akan mengembalikan
-pola bit sebuah double sebagai bilangan bulat, dan begitulah bug itu benar-benar
-ditemukan. Pada benchmark `kernels` hasilnya **11,0× lebih cepat** daripada
-interpretasi — 269 ms berbanding 2.971 ms, yang memindahkannya dari 20× .NET
-ke sekitar satu setengah kali.
+**Metode dikompilasi menjadi kode mesin, apa pun isinya.** `rustclr-jit` adalah
+satu penghasil kode untuk x86-64, AArch64 dan RISC-V. Bilangan bulat, `float`
+dan `double`, array, field, struct, static, `ref`, box, cast, panggilan (statik,
+instance, virtual, interface) dan `try`/`catch`/`finally` menjadi kode mesin.
+Instruksi yang tidak punya padanannya -- merangkai string, memanggil `List<T>`,
+membuat delegate -- dijalankan interpreter di tengah metode terkompilasi,
+sehingga satu baris seperti itu tidak lagi membuat seluruh metode
+diinterpretasi. Dari 34.811 metode di fixture Conformance, dua aplikasi, serta
+seluruh Avalonia dan SkiaSharp, tidak ada yang ditolak. Yang ditolak adalah
+metode runtime-async: ia menangguhkan frame-nya, dan hanya interpreter yang bisa
+melakukannya.
 
 **Metode yang badannya berulang dikompilasi pada panggilan pertama**, bukan
 menunggu hitungan panggilan yang tak akan pernah tercapai oleh satu panggilan
-berdurasi panjang. Selebihnya tetap menunggu 32 panggilan. Perubahan itulah yang
-memindahkan `sieve` dan `matrix` dari sekitar 1.500 ms ke bawah 100 ms.
+berdurasi panjang. Selebihnya menunggu 32 panggilan. Metode yang sebagian besar
+kerjanya tetap akan diserahkan ke interpreter dibiarkan diinterpretasi.
 
-**Callee kecil di-*inline***, sehingga sebuah `call` tidak lagi membuat metode
-ditolak. Benchmark `inlined` memakai aritmetika yang sama dengan `kernels`
-tetapi dipecah menjadi metode pembantu, sebagaimana kode nyata ditulis: 1.629 ms
-diinterpretasi, 400 ms dikompilasi — **2,9× di antaranya murni dari inliner**,
-karena dengan `--no-inline` run yang sama memakan 1.148 ms. Hanya callee statik
-tanpa percabangan yang disisipkan, dan hanya satu tingkat.
+**Tipe disimpulkan, tidak pernah ditebak.** `add` di IL adalah opcode yang sama
+untuk `int` dan `double`; sebuah pass mengikuti apa yang sampai ke tiap
+instruksi, dan menolak metodenya bila tidak bisa. Kode terkompilasi memegang
+referensi heap hanya sebagai handle buram dan mencapai field objek lewat helper:
+heap menyimpan nilai dalam enum Rust yang tata letaknya tidak dijamin bahasanya,
+dan kode yang mengasumsikannya akan gagal berupa *angka yang salah*.
 
-**Array ikut dikompilasi.** Sebuah `int[]`, `double[]` atau `bool[]` — baik
-sebagai parameter maupun sebagai local — diserahkan ke kode terkompilasi sebagai
-pointer data dan panjang, sehingga `a[i]` menjadi satu pemeriksaan batas dan
-satu muatan berindeks-berskala, bukan pencarian handle. Benchmark `arrays`
-berjalan **89,8× lebih cepat** setelah dikompilasi — 18.401 ms berbanding
-205 ms, jarak terlebar di seluruh rangkaian.
+**Callee kecil di-*inline* sampai tiga tingkat**, objek yang tak pernah keluar
+dari metodenya diganti oleh field-fieldnya, dan panggilan virtual yang hanya
+punya satu jawaban langsung menuju ke sana -- asumsi yang dicabut, juga pada
+kode yang sedang berjalan, bila tipe yang dimuat belakangan menambah jawaban
+lain.
 
-**Kode terkompilasi mencapai safe point, sehingga boleh mengalokasikan di dalam
-loop.** Ini pembatasan struktural terakhir pada backend. Kode terkompilasi tak
-punya tempat untuk dihentikan, sehingga pengumpulan sampah tak bisa berjalan
-selagi ia dieksekusi, sehingga loop yang mengalokasikan bisa menghabiskan heap
-yang tidak akan dihabiskan oleh interpreter — dan aturannya dulu hanyalah
-menolak.
+**Kode terkompilasi bisa dihentikan di setiap back-edge loop**, untuk
+pengumpulan milik thread lain dan untuk tekanan alokasinya sendiri, sehingga
+memori sebuah loop datar, bukan sebanding dengan jumlah putarannya. Ada tes yang
+menjalankan loop yang sama sepuluh kali lebih panjang dan gagal bila puncak
+heap-nya ikut naik. Panggilan terkompilasi memakai stack mesin dalam anggaran
+byte; melewatinya menghasilkan `StackOverflowException`.
 
-Kini metode terkompilasi memeriksa di setiap back-edge loop, baik untuk
-pengumpulan milik thread lain *maupun* untuk tekanan alokasinya sendiri, karena
-dengan satu thread tak ada lagi yang akan meminta. Referensi hidup di frame
-ditemukan dengan membaca offset byte yang ditetapkan saat metode dikompilasi:
-poll-nya diletakkan di tempat stack evaluasi kosong, sehingga satu-satunya slot
-yang penting adalah local dan argumen, dan jenisnya berasal dari tipe yang
-dideklarasikan. Tak ada yang disimpulkan dari aliran instruksi. Back-edge yang
-dicapai dengan stack tak kosong tidak mendapat safe point, dan metode itu tetap
-memakai aturan lama.
-
-Setiap safe point juga melepaskan apa yang sudah selesai dipakai loop, sehingga
-**memori loop terkompilasi datar, bukan sebanding dengan jumlah putarannya**.
-Itu bukan detail sepele: versi pertama dari ini menahan setiap alokasi tetap
-hidup selama panggilan berlangsung — lolos semua uji kebenaran, dan justru lebih
-buruk daripada menolak mengompilasi. Ada tes yang menjalankan loop yang sama
-sepuluh kali lebih panjang dan gagal bila puncak heap-nya ikut naik.
-
-**Satu metode terkompilasi memanggil metode terkompilasi lain.** Rekursi lebih
-dulu — inliner tak bisa menghapusnya, karena menyisipkan metode ke dalam dirinya
-sendiri tidak berhenti — lalu menyusul kasus umumnya. Panggilannya tak langsung,
-lewat tabel alamat masuk yang diisi runtime sebelum si pemanggil berjalan, sebab
-alamat sebuah callee belum ada ketika pemanggilnya dikompilasi dan dua metode
-bisa saling memanggil. Itulah yang membuat `kernels` terkompilasi, yang metode
-pembantunya mengandung loop sehingga tak pernah bisa disisipkan pada kedalaman
-inlining berapa pun.
-
-Panggilan terkompilasi berjalan di stack *mesin*, jadi runtime menghitung
-**byte** yang dipakainya dan menolak melewati anggaran alih-alih crash. Byte,
-bukan frame: ukuran frame berbeda-beda, sehingga hitungan frame apa pun akan
-terlalu longgar bagi frame besar atau terlalu ketat bagi frame kecil — dan
-hitungan yang ada sebelumnya diam-diam keduanya. Runtime memesan stack besar
-untuk kode terkelola alih-alih berharap host menyediakannya, karena program yang
-jalan saat ditafsirkan tidak boleh gagal saat dikompilasi.
-
-**Panggilan virtual yang semua jawabannya diketahui menjadi sebuah
-perbandingan.** Analisis hierarki kelas biasanya tidak bisa membuktikan apa pun
-di sini, karena `Assembly.Load` bisa memasukkan subtipe belakangan — jadi ia
-hanya dipercaya ketika hal itu mustahil: ketika tipe pendeklarasinya tidak
-terlihat dari luar assembly-nya sendiri, sehingga tidak bisa diturunkan dari
-luar. Kelas bersarang `private` adalah kasus yang lazim. Setiap override juga
-harus melipat menjadi konstanta. Barulah panggilan itu menjadi pencarian tipe
-runtime si receiver dan serangkaian perbandingan, tanpa panggilan sama sekali —
-yang membawa `virtual` dari 1.923 ms menjadi 103 ms.
-
-Tipe si receiver diambil lewat helper, bukan dibaca dari memori objeknya, jadi
-tak ada bagian tata letak heap yang diasumsikan — satu-satunya yang dipegang
-kode terkompilasi adalah handle, token 64-bit buram yang tak bisa ia
-dereferensi. Receiver yang tak cocok dengan penjaga mana pun akan **trap**: di
-sini tidak ada on-stack replacement, sehingga badan metode yang sudah
-mengalokasikan tak punya jalan pulang yang sahih ke interpreter, dan bukti
-hierarki yang ternyata keliru harus mengatakannya, bukan mengembalikan angka.
-
-**Field sebuah objek di heap dicapai lewat panggilan helper, bukan lewat load
-inline.** Heap menyimpan nilai dalam enum Rust dengan payload ter-box, yang
-tata letaknya tidak dijamin bahasanya — memancarkan kode mesin yang membacanya
-akan menjadikan tata letak itu bagian dari ABI backend ini, dan gagalnya berupa
-*angka yang salah* pada hari sebuah kompiler menyusun ulang variannya. Sebuah
-panggilan memang lebih mahal daripada satu load, tetapi tidak bisa salah dengan
-cara seperti itu. Field `int`, `long`, `double` dan referensi bisa menyeberang;
-field bertipe struct ditolak.
-
-Jenis yang dideklarasikan **diperiksa**, bukan sekadar dipakai untuk
-mengonversi. Referensi yang disimpan sebagai angka akan bolak-balik dengan
-sempurna melalui kode terkompilasi namun tak terlihat oleh pengumpul sampah,
-yang menelusuri referensi dan bukan bilangan bulat — sehingga rantai di
-bawahnya tersapu selagi kode terkompilasi masih menyusurinya. Itu jawaban salah
-yang tiba jauh setelah kesalahannya, jadi helper-nya menolak bentuk yang tidak
-cocok dengan tipe yang dideklarasikan field itu.
-
-**Objek yang tak pernah lolos berhenti ada.** Kode terkompilasi tidak membaca
-field dari objek di heap, dan memang tidak akan pernah — field tersimpan di
-`Vec<Value>`, dan `Value` adalah enum Rust yang tata letaknya tidak dijamin oleh
-bahasanya, sehingga memancarkan kode yang membacanya akan menjadikan tata letak
-itu bagian dari ABI si JIT, dan gagalnya berupa angka yang salah, bukan crash.
-Sebagai gantinya, ketika sebuah objek terbukti tak pernah meninggalkan metode
-yang membuatnya, setiap fieldnya menjadi local biasa: `ldfld` menjadi `ldloc`.
-Itulah yang membawa `fields` dari 3.173 ms — baris paling lambat di seluruh
-rangkaian — menjadi 104 ms. Pembuktiannya sengaja dibuat sempit, dan objek yang
-dioper ke metode lain, dikembalikan, di-box atau dijadikan target `lock` ditolak
-alih-alih ditebak.
-
-Yang masih diinterpretasi disebutkan persis oleh `rustnet jit <assembly>`:
-`float[]`, `rem` pada double, exception handling, dan akses field objek.
-`rustnet run --no-jit` menginterpretasi semuanya, dan harus mencetak byte yang
-sama — ada differential test yang menjaminnya.
+`rustnet jit <assembly>` menyebutkan metode mana yang dikompilasi dan apa yang
+dimintanya dari interpreter. `rustnet run --no-jit` menginterpretasi semuanya
+dan `rustnet run --no-inline` mengompilasi tanpa menyisipkan; semuanya harus
+mencetak byte yang sama -- ada differential test yang menjaminnya. Selengkapnya
+di [docs/limitations.md](docs/limitations.md#what-the-native-code-generator-takes).
 
 **Fitur lanjutan C#.** 21 dari 21 fitur yang diuji menghasilkan keluaran identik
 di kedua runtime: garbage collection, `IDisposable`/`using`, `async`/`await`,
@@ -543,17 +463,10 @@ masing-masing. Call site yang menyebut definisi *terbuka* tetap ditolak: tidak
 ada apa pun di sana yang tahu argumennya, jadi runtime mengatakannya alih-alih
 menebak.
 
-Penghasil kode native hanya untuk x86-64; **backend AArch64 dan RISC-V belum
-pernah mengeksekusi satu instruksi pun.** Keduanya menyandikan IL yang sama
-lewat translasi bersama yang sama dan diperiksa dengan disassembly, tetapi tak
-ada papan yang pernah tersambung — dan backend yang belum pernah dieksekusi
-namun mengaku bekerja lebih buruk daripada tidak ada backend sama sekali.
-
-Yang masih ditolak backend x86-64: **penanganan exception**, karena frame
-terkompilasi tak bisa di-unwind oleh interpreter; **metode instance**, yang
-konvensi pemanggilannya tidak membawa receiver; `float[]`; `rem` pada double;
-dan panggilan virtual lewat hierarki yang bisa diperluas assembly lain. Ini juga
-bukan on-stack replacement: metode yang sedang berjalan tidak bisa ditukar.
+Penghasil kode native bukan on-stack replacement: metode yang sedang berjalan
+tidak bisa ditukar. Frame terkompilasi tidak muncul di `Exception.StackTrace`.
+Kode AArch64 dan RISC-V berjalan di QEMU (Buitenzorg) dan di emulator milik tes;
+belum ada papan fisik yang menjalankannya.
 
 `Monitor.Pulse` membangunkan *semua* penunggu, bukan satu. Itu janji yang lebih
 lemah daripada .NET, dan sudah ditoleransi oleh `Wait` yang ditulis dalam loop
@@ -723,25 +636,6 @@ adalah kesetaraan referensi. Custom attribute juga sudah didekode — argumen
 konstruktor, named field, dan named property. `typeof(T)` atas parameter
 generic yang sudah di-*erase* melempar exception alih-alih menjawab
 `System.Object`.
-
-**Sebagian metode dikompilasi menjadi kode mesin.** `rustclr-jit` menghasilkan
-x86-64 ke dalam halaman write-xor-execute untuk aritmetika `int` dan `double`,
-akses elemen `int[]`/`double[]`/`bool[]`, alokasi array, dan rekursi. Pada
-benchmark `kernels` hasilnya **11,0× lebih cepat** daripada interpretasi —
-269 ms berbanding 2.971 ms, jauh dari 20× .NET semula. Callee kecil
-di-*inline*, sehingga sebuah `call` tidak lagi membuat metode ditolak.
-
-**Backend AArch64 dan RISC-V ada, tetapi belum pernah dieksekusi.** Keduanya
-meng-*encode* IL yang sama melalui translasi bersama yang sama seperti x86-64
-dan diperiksa dengan cara membongkar (disassemble) keluarannya, tetapi belum
-ada satu pun metode terkompilasi yang pernah berjalan di sana. Hanya x86-64
-yang dipakai saat runtime.
-
-Jangkauannya masih sempit, dan `rustnet jit <assembly>` menyebutkan persis
-seberapa sempit: apa pun yang memakai array, alokasi, atau exception
-handling tetap diinterpretasi. `rustnet run --no-jit` menginterpretasi
-semuanya, dan harus mencetak byte yang sama — ada differential test yang
-menjaminnya.
 
 **Fitur lanjutan C#.** 21 dari 21 fitur yang diuji menghasilkan keluaran identik
 di kedua runtime: garbage collection, `IDisposable`/`using`, `async`/`await`,

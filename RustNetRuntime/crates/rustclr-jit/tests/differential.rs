@@ -16,39 +16,45 @@ const FIXTURE: &str = concat!(
     "/../../tests/fixtures/Conformance/bin/Release/net10.0/Conformance.dll"
 );
 
-/// Runs the fixture, optionally with the code generator installed.
-fn run(compile_everything: bool) -> Option<String> {
+/// Every code generator this build can run, with everything compiled on its
+/// first call: the host's own, and with `--features emulate` the others too.
+fn tiers() -> Vec<Box<dyn rustclr_core::NativeTier>> {
+    vec![
+        Box::new(JitTier::with_threshold(1)),
+        #[cfg(feature = "emulate")]
+        Box::new(rustclr_jit::tier::NativeCodeTier::<rustclr_jit::aarch64::Arm64>::with_threshold(1)),
+        #[cfg(feature = "emulate")]
+        Box::new(rustclr_jit::tier::NativeCodeTier::<rustclr_jit::riscv64::RiscV64>::with_threshold(1)),
+    ]
+}
+
+/// Runs the fixture, optionally with a code generator installed.
+fn run(tier: Option<Box<dyn rustclr_core::NativeTier>>) -> Option<String> {
     if !std::path::Path::new(FIXTURE).exists() {
         eprintln!("skipping: conformance fixture not built");
         return None;
     }
     let mut interp = Interpreter::with_host(Box::new(CaptureHost::new()));
     rustclr_bcl::install(&mut interp);
-    if compile_everything {
-        // Threshold 1 compiles on the first call, so the compiled path is
-        // actually taken rather than left cold by a short-running fixture.
-        interp.native_tier = Some(Box::new(JitTier::with_threshold(1)));
-    }
+    let name = tier.as_ref().map_or("the interpreter", |t| t.name());
+    interp.native_tier = tier;
     let assembly = interp.loader.load_from_file(FIXTURE).expect("fixture loads");
     let outcome = interp.run_entry_point(assembly);
     let output = interp.captured_output().unwrap_or_default();
     if let Err(e) = outcome {
-        panic!(
-            "fixture failed with {}: {e}\n{output}",
-            if compile_everything { "the code generator" } else { "the interpreter" }
-        );
+        panic!("fixture failed with {name}: {e}\n{output}");
     }
     Some(output)
 }
 
 #[test]
 fn compiled_and_interpreted_output_is_identical() {
-    let Some(interpreted) = run(false) else { return };
-    let Some(compiled) = run(true) else { return };
-    assert_eq!(
-        interpreted, compiled,
-        "the code generator disagrees with the interpreter"
-    );
+    let Some(interpreted) = run(None) else { return };
+    for tier in tiers() {
+        let name = tier.name();
+        let Some(compiled) = run(Some(tier)) else { return };
+        assert_eq!(interpreted, compiled, "the {name} disagrees with the interpreter");
+    }
     assert!(
         interpreted.contains("failures=0"),
         "the fixture itself reported failures:\n{interpreted}"
@@ -96,8 +102,7 @@ fn declining_a_method_is_not_an_error() {
     interp.run_entry_point(assembly).expect("declined methods are interpreted");
 }
 
-/// The point of the inliner: a method the backend used to decline is compiled
-/// now, and still produces the same answer.
+/// The point of the inliner: calls to small methods are gone.
 ///
 /// Counting compiled methods across the whole fixture would be the obvious
 /// check and is a misleading one — inlining `Scale` into `Blend` means `Scale`
@@ -105,7 +110,7 @@ fn declining_a_method_is_not_an_error() {
 /// can go down while the inliner is working perfectly. So this names the
 /// method and asks the backend about it directly.
 #[test]
-fn inlining_widens_what_the_backend_will_take() {
+fn inlining_removes_the_calls() {
     if !std::path::Path::new(FIXTURE).exists() {
         eprintln!("skipping: conformance fixture not built");
         return;
@@ -128,21 +133,14 @@ fn inlining_widens_what_the_backend_will_take() {
 
     let mut plain = X64Backend::new();
     plain.inline = false;
-    assert!(
-        !plain.can_compile(&interp.loader.registry, blend),
-        "Blend contains calls, so without inlining the backend must decline it"
-    );
+    let calling = plain.compile(&interp.loader, blend).expect("calls compile");
+    assert_eq!(calling.call_table.len(), 2, "Blend calls two methods");
 
     let mut inlining = X64Backend::new();
     assert!(inlining.inline, "inlining is on by default");
-    assert!(
-        inlining.can_compile(&interp.loader.registry, blend),
-        "with inlining, Blend should get past the screen"
-    );
-    let compiled = inlining
-        .compile(&interp.loader, blend)
-        .expect("and should then actually emit");
-    assert!(!compiled.bytes.is_empty(), "no machine code came out");
+    let compiled = inlining.compile(&interp.loader, blend).expect("so does arithmetic");
+    assert!(compiled.call_table.is_empty(), "with inlining, Blend calls nothing");
+    assert!(compiled.bytes.len() < calling.bytes.len(), "and is smaller for it");
 }
 
 /// Inlining must not change what the program prints.
@@ -190,22 +188,27 @@ fn a_looping_method_compiles_without_waiting_for_a_call_count() {
         eprintln!("skipping: conformance fixture not built");
         return;
     }
-    let mut interp = Interpreter::with_host(Box::new(CaptureHost::new()));
-    rustclr_bcl::install(&mut interp);
-    // The *default* threshold, which is the point: no flag and no repeated
-    // calls, and it compiles anyway because the bodies loop.
-    let tier = JitTier::new();
-    assert!(tier.threshold > 1, "the default must not be compile-everything");
-    interp.native_tier = Some(Box::new(tier));
+    // The stack compiled code counts on by default, which a test thread has
+    // not (`set_stack_budget`); `rustnet` runs programs on one like this.
+    let run = || {
+        let mut interp = Interpreter::with_host(Box::new(CaptureHost::new()));
+        rustclr_bcl::install(&mut interp);
+        // The *default* threshold, which is the point: no flag and no repeated
+        // calls, and it compiles anyway because the bodies loop.
+        let tier = JitTier::new();
+        assert!(tier.threshold > 1, "the default must not be compile-everything");
+        interp.native_tier = Some(Box::new(tier));
 
-    let assembly = interp.loader.load_from_file(FIXTURE).expect("fixture loads");
-    interp.run_entry_point(assembly).expect("fixture runs");
+        let assembly = interp.loader.load_from_file(FIXTURE).expect("fixture loads");
+        interp.run_entry_point(assembly).expect("fixture runs");
 
-    let (compiled, _) = interp.native_tier.as_ref().expect("a tier").stats();
-    assert!(
-        compiled > 0,
-        "a method with a loop should compile on its first call, not wait for a count"
-    );
+        let (compiled, _) = interp.native_tier.as_ref().expect("a tier").stats();
+        assert!(
+            compiled > 0,
+            "a method with a loop should compile on its first call, not wait for a count"
+        );
+    };
+    std::thread::Builder::new().stack_size(64 << 20).spawn(run).expect("a thread").join().expect("it passes");
 }
 
 /// No method of a real assembly may be turned away by the *verifier*.
@@ -381,9 +384,10 @@ fn devirtualisation_fires_and_refuses() {
 
     let mut plain = X64Backend::new();
     plain.devirtualise = false;
+    let given = plain.compile(&interp.loader, sum_sides).expect("compiles").native.expect("to machine code").given;
     assert!(
-        plain.compile(&interp.loader, sum_sides).is_err(),
-        "without devirtualisation a virtual call must be declined"
+        given.iter().any(|(_, why)| why.contains("virtual call")),
+        "without devirtualisation a virtual call is the interpreter's: {given:?}"
     );
 
     let mut guarded = X64Backend::new();
@@ -392,6 +396,8 @@ fn devirtualisation_fires_and_refuses() {
         .compile(&interp.loader, sum_sides)
         .expect("with devirtualisation it should compile");
     assert!(!compiled.bytes.is_empty(), "no machine code came out");
+    let given = compiled.native.expect("to machine code").given;
+    assert!(given.is_empty(), "and with it, nobody's but its own: {given:?}");
 
     // Two implementations, so two guards.
     let body = match &interp.loader.registry.method(sum_sides).kind {
@@ -468,6 +474,12 @@ fn a_compiled_loop_survives_collection() {
         return;
     }
 
+    for tier in tiers() {
+        survives_collection(tier);
+    }
+}
+
+fn survives_collection(tier: Box<dyn rustclr_core::NativeTier>) {
     let mut interp = Interpreter::with_host(Box::new(CaptureHost::new()));
     rustclr_bcl::install(&mut interp);
     // Collect as often as the policy allows, so a compiled body is interrupted
@@ -481,7 +493,7 @@ fn a_compiled_loop_survives_collection() {
         minimum_heap: 4 * 1024,
         growth_factor: 1.0,
     }));
-    interp.native_tier = Some(Box::new(JitTier::with_threshold(1)));
+    interp.native_tier = Some(tier);
     interp.loader.load_from_file(FIXTURE).expect("fixture loads");
 
     let cases = [
@@ -578,23 +590,6 @@ fn two_compiled_methods_may_call_each_other() {
     );
 }
 
-/// Compiling *everything* must still print what the interpreter prints.
-///
-/// The ordinary differential test compiles at threshold 1 too, but this runs
-/// the whole fixture end to end the way the CLI does. It is here because the
-/// call-table bugs above only appeared once enough methods compiled to call
-/// each other, and neither showed up at the default threshold at all.
-#[test]
-fn the_whole_fixture_agrees_with_everything_compiled() {
-    let Some(interpreted) = run(false) else { return };
-    let Some(compiled) = run(true) else { return };
-    assert_eq!(
-        interpreted, compiled,
-        "compiling every method changed what the program prints"
-    );
-    assert!(interpreted.contains("failures=0"), "the fixture itself failed");
-}
-
 /// The backend must decline a loop that allocates when it cannot poll.
 ///
 /// The permission and the obligation are the same change: allocation in a loop
@@ -636,7 +631,7 @@ fn allocation_in_a_loop_requires_a_safe_point() {
 
     // It has a loop, and every back-edge lands with the stack empty — so it
     // gets safe points, and therefore permission to allocate inside the loop.
-    let sites = rustclr_jit::translate::safepoints(&instructions, &analysis)
+    let sites = rustclr_jit::translate::safepoints(&instructions, &analysis, true, false)
         .expect("its back-edges are at depth zero");
     assert!(!sites.is_empty(), "the method loops, so it must have a safe point");
 

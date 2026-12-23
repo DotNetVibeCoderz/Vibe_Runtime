@@ -83,6 +83,7 @@ pub fn run(
     max_instructions: Option<u64>,
     jit: bool,
     jit_threshold: Option<u32>,
+    jit_arch: Option<String>,
     inline: bool,
     intrinsics: bool,
     minimal_bcl: bool,
@@ -114,15 +115,8 @@ pub fn run(
         // Methods the backend declines keep running in the interpreter, so
         // enabling this can only change how fast a program runs, never what it
         // prints. `--no-jit` exists to make that checkable.
-        let mut tier = match jit_threshold {
-            Some(t) => rustclr_jit::JitTier::with_threshold(t),
-            None => rustclr_jit::JitTier::new(),
-        };
-        // Same reasoning as above one level down: inlining widens what the
-        // backend accepts without changing any answer, and `--no-inline` is how
-        // that claim gets checked rather than asserted.
-        tier.set_inline(inline);
-        interp.native_tier = Some(Box::new(tier));
+        // The same goes for inlining, one level down, and `--no-inline`.
+        interp.native_tier = Some(tier(jit_arch.as_deref(), jit_threshold, inline)?);
     }
 
     let id = interp.loader.load_from_file(assembly)?;
@@ -399,19 +393,55 @@ fn render_operand(interp: &Interpreter, operand: &Operand) -> String {
     }
 }
 
+/// The native tier `run` was asked for.
+fn tier(arch: Option<&str>, threshold: Option<u32>, inline: bool) -> Result<Box<dyn rustclr_core::NativeTier>> {
+    fn configured<A: rustclr_jit::Arch>(
+        mut tier: rustclr_jit::tier::NativeCodeTier<A>,
+        threshold: Option<u32>,
+        inline: bool,
+    ) -> Box<dyn rustclr_core::NativeTier> {
+        tier.threshold = threshold.unwrap_or(tier.threshold);
+        tier.set_inline(inline);
+        Box::new(tier)
+    }
+    match arch {
+        None => Ok(configured(rustclr_jit::JitTier::new(), threshold, inline)),
+        #[cfg(feature = "emulate")]
+        Some("arm64") => {
+            Ok(configured(rustclr_jit::tier::NativeCodeTier::<rustclr_jit::aarch64::Arm64>::new(), threshold, inline))
+        }
+        #[cfg(feature = "emulate")]
+        Some("riscv64") => {
+            Ok(configured(rustclr_jit::tier::NativeCodeTier::<rustclr_jit::riscv64::RiscV64>::new(), threshold, inline))
+        }
+        Some(other) => Err(format!(
+            "no emulated `{other}`: `arm64` and `riscv64` exist in a build with `--features emulate`"
+        )
+        .into()),
+    }
+}
+
 /// Reports what the native code generator can and cannot take.
 ///
 /// A declined method is not a failure — it is interpreted, exactly as before.
 /// The point of listing them is that the *reasons* are actionable: they are the
 /// backend's to-do list, in the order a real program cares about.
-pub fn jit(assembly: &str) -> Result<i32> {
+pub fn jit(assembly: &str, arch: Option<&str>, code: Option<&str>) -> Result<i32> {
+    match arch.unwrap_or("x64") {
+        "x64" => jit_with(assembly, "x86-64", rustclr_jit::X64Backend::new(), code),
+        "arm64" => jit_with(assembly, "AArch64", rustclr_jit::Arm64Backend::new(), code),
+        "riscv64" => jit_with(assembly, "RISC-V (RV64)", rustclr_jit::RiscVBackend::new(), code),
+        other => Err(format!("no backend for `{other}`: there is `x64`, `arm64` and `riscv64`").into()),
+    }
+}
+
+fn jit_with(assembly: &str, arch: &str, mut backend: impl rustclr_jit::Compiler, file: Option<&str>) -> Result<i32> {
     let mut interp = runtime(Vec::new());
     let id = interp.loader.load_from_file(assembly)?;
     rustclr_interop::install(&mut interp);
 
     println!("Code generation for {}", interp.loader.assembly(id).name);
-    println!("Backend: x86-64 baseline
-");
+    println!("Backend: {arch} baseline\n");
 
     let methods: Vec<rustclr_core::MethodId> = interp
         .loader
@@ -421,106 +451,45 @@ pub fn jit(assembly: &str) -> Result<i32> {
         .map(|m| m.id)
         .collect();
 
-    use rustclr_jit::Compiler as _;
-    let mut backend = rustclr_jit::X64Backend::new();
-    let mut compiled = 0usize;
-    let mut declined: Vec<(String, String)> = Vec::new();
-
-    for method in methods {
-        let name = interp.loader.registry.method(method).qualified_name.clone();
-        if !backend.can_compile(&interp.loader.registry, method) {
-            declined.push((name, describe_decline(&interp, method)));
-            continue;
-        }
-        match backend.compile(&interp.loader, method) {
+    let name = |m: rustclr_core::MethodId| interp.loader.registry.method(m).qualified_name.clone();
+    let (mut bytes, mut helped) = (0, 0);
+    let mut declined = Vec::new();
+    let mut emitted = Vec::new();
+    for method in &methods {
+        match backend.compile(&interp.loader, *method) {
             Ok(code) => {
-                println!("  JIT  {name}  ({} bytes)", code.bytes.len());
-                compiled += 1;
+                let given = code.native.as_ref().map_or(&[][..], |n| &n.given);
+                let mark = if given.is_empty() { "JIT " } else { "JIT+" };
+                println!("  {mark} {}  ({} bytes)", name(*method), code.bytes.len());
+                for (offset, why) in given {
+                    println!("         IL_{offset:04X}: {why}");
+                }
+                helped += !given.is_empty() as usize;
+                bytes += code.bytes.len();
+                if file.is_some() {
+                    emitted.extend_from_slice(&code.bytes);
+                }
             }
-            Err(e) => declined.push((name, e.to_string())),
+            Err(reason) => declined.push((name(*method), reason)),
         }
     }
-
     if !declined.is_empty() {
         println!();
         for (name, reason) in &declined {
             println!("  --   {name}: {reason}");
         }
     }
-
+    let compiled = methods.len() - declined.len();
     println!(
-        "
-{compiled} compiled, {} interpreted, {} bytes emitted.",
+        "\n{compiled} compiled, {} interpreted, {bytes} bytes emitted.\n\
+         {helped} of the compiled ones (JIT+) have the interpreter run the instructions listed under them.",
         declined.len(),
-        backend.bytes_emitted
     );
+    if let Some(file) = file {
+        std::fs::write(file, &emitted)?;
+        println!("The code is in {file}.");
+    }
     Ok(0)
-}
-
-/// Why the baseline backend turned a method down, in the order it checks.
-fn describe_decline(interp: &Interpreter, method: rustclr_core::MethodId) -> String {
-    let info = interp.loader.registry.method(method);
-    let MethodKind::Il(body) = &info.kind else {
-        return "no IL body".into();
-    };
-    if !body.exception_clauses.is_empty() {
-        return "has exception handling".into();
-    }
-    if !rustclr_jit::translate::receiver_ok(&interp.loader.registry, info) {
-        return "is an instance method of a struct".into();
-    }
-    if !info.returns_void()
-        && !is_integer_sig(&info.signature.return_type)
-        && !rustclr_jit::translate::is_reference_sig(&info.signature.return_type)
-    {
-        return "returns a type that is neither a number nor a class reference".into();
-    }
-    // An `int[]` parameter is accepted — the backend takes arrays that arrive
-    // as arguments. This explanation used to test integers only and reported
-    // "parameter 0 is not an integer" for a method the backend declined for a
-    // different reason entirely, which is worse than no explanation.
-    if let Some(i) = info
-        .signature
-        .params
-        .iter()
-        .position(|p| !is_integer_sig(p) && !is_supported_array(p))
-    {
-        return format!("parameter {i} is neither a number nor an array the backend takes");
-    }
-    // Arrays are allowed as locals now that compiled code can allocate; this
-    // explanation still said otherwise, and a stale explanation is worse than
-    // none — it sends a reader looking for the wrong thing.
-    if let Some(i) = body.locals.iter().position(|l| !is_integer_sig(l) && !is_supported_array(l)) {
-        return format!("local {i} is neither a number nor an array the backend takes");
-    }
-    match rustclr_core::opcode::decode_all(&body.il) {
-        Ok(instructions) => {
-            let mut unsupported: Vec<String> = instructions
-                .iter()
-                .filter(|i| {
-                    !rustclr_jit::x64::is_supported(i.op)
-                        && !rustclr_jit::translate::is_array_op(i.op)
-                })
-                .map(|i| i.op.name().to_string())
-                .collect();
-            unsupported.sort();
-            unsupported.dedup();
-            if unsupported.is_empty() {
-                "declined by the backend".into()
-            } else {
-                format!("uses {}", unsupported.join(", "))
-            }
-        }
-        Err(e) => format!("undecodable IL: {e}"),
-    }
-}
-
-fn is_integer_sig(sig: &rustclr_core::metadata::TypeSig) -> bool {
-    use rustclr_core::metadata::TypeSig as T;
-    matches!(
-        sig.unwrap_modifiers(),
-        T::Boolean | T::Char | T::I1 | T::U1 | T::I2 | T::U2 | T::I4 | T::U4 | T::I8 | T::U8
-    )
 }
 
 pub fn verify(assembly: &str) -> Result<i32> {
@@ -641,7 +610,7 @@ pub fn build(project: &str, configuration: &str, then_run: bool) -> Result<i32> 
         .ok_or("build succeeded but no output assembly was found under bin/")?;
 
     println!("Running {} on RustCLR…\n", assembly.display());
-    run(&assembly.to_string_lossy(), Vec::new(), false, false, None, true, None, true, true, false, None, None, rustclr_core::SchedulerKind::default())
+    run(&assembly.to_string_lossy(), Vec::new(), false, false, None, true, None, None, true, true, false, None, None, rustclr_core::SchedulerKind::default())
 }
 
 /// Finds the first `.dll` under a build output directory.
@@ -665,134 +634,53 @@ pub fn capabilities() -> Result<i32> {
     println!("RustCLR runtime capabilities\n");
     println!("Execution");
     println!("  IL interpreter               yes");
-    println!("  native JIT backend           x86-64. SCALAR ARITHMETIC AND int[]:");
-    println!("                               integer AND double arithmetic, comparison,");
-    println!("                               branching, negation, conversion between the");
-    println!("                               two, arguments, locals, and element access");
-    println!("                               on an int[], double[] or bool[] - in a");
-    println!("                               parameter or a local - bounds-checked.");
-    println!("                               IL's `add` is `add` for both kinds, so a");
-    println!("                               pass infers which from the types that reach");
-    println!("                               it and DECLINES the method when it cannot");
-    println!("                               follow the stream - never guesses.");
-    println!("                               ALLOCATION works: new int[n], new double[n]");
-    println!("                               and new bool[n] inside a compiled method,");
-    println!("                               because allocating does not itself collect");
-    println!("                               and a compiled method cannot return a");
-    println!("                               reference - so nothing it allocates");
-    println!("                               outlives the call.");
-    println!("                               SAFE POINTS: a compiled method polls at every");
-    println!("                               loop back-edge, so it can be stopped mid-body.");
-    println!("                               Two reasons to stop: another thread wants to");
-    println!("                               collect, or this call has allocated enough to");
-    println!("                               want one itself. Both are needed - with a");
-    println!("                               single thread nothing else ever asks.");
-    println!("                               That is what makes ALLOCATION IN A LOOP legal:");
-    println!("                               the frame's live arrays and references are");
-    println!("                               described by offsets fixed at compile time, so");
-    println!("                               a collection can see them, and everything the");
-    println!("                               loop has finished with is released there. A");
-    println!("                               loop's memory is flat, not proportional to its");
-    println!("                               trip count.");
-    println!("                               A back-edge reached with anything still on the");
-    println!("                               evaluation stack gets NO safe point, and such a");
-    println!("                               method may not allocate in a loop - the old");
-    println!("                               rule, kept for the case the map cannot describe.");
-    println!("                               DECLINED: float[]; `rem` on doubles;");
-    println!("                               exception handling.");
-    println!("                               FIELD ACCESS on a heap object goes through a");
-    println!("                               HELPER CALL, never an inline load. The heap's");
-    println!("                               value representation is a Rust enum with boxed");
-    println!("                               payloads and no layout the language promises,");
-    println!("                               so emitting code that read it would fail as a");
-    println!("                               WRONG NUMBER the day a compiler reordered the");
-    println!("                               variants. A call costs more and cannot be wrong");
-    println!("                               that way. int, long, double and reference");
-    println!("                               fields cross; a struct field is REFUSED.");
-    println!("                               The declared kind is CHECKED, not just used to");
-    println!("                               convert: a reference stored as a number would");
-    println!("                               round-trip perfectly and be invisible to the");
-    println!("                               collector.");
-    println!("                               SCALAR REPLACEMENT: an object that provably");
-    println!("                               never leaves the method that made it stops");
-    println!("                               existing - each field becomes a local, and");
-    println!("                               ldfld/stfld become ldloc/stloc. Compiled code");
-    println!("                               never reads a field out of a heap object,");
-    println!("                               because that would make the Rust layout of");
-    println!("                               Value part of this backend's ABI and fail as");
-    println!("                               a wrong number rather than a crash.");
-    println!("                               The proof is narrow ON PURPOSE: newobj outside");
-    println!("                               any loop, a constructor that only chains to");
-    println!("                               Object's, scalar fields only, one local, and");
-    println!("                               used ONLY by ldfld/stfld/dup. Passing it to a");
-    println!("                               method, returning, boxing, locking or taking a");
-    println!("                               field's address all REFUSE.");
-    println!("                               GUARDED DEVIRTUALISATION: a callvirt whose");
-    println!("                               every possible answer is known becomes a type");
-    println!("                               compare and a branch - no call at all.");
-    println!("                               Trusted ONLY when the declaring type is not");
-    println!("                               visible outside its assembly, so nothing");
-    println!("                               loaded later can override it; a public");
-    println!("                               hierarchy is REFUSED even when it looks ideal.");
-    println!("                               Each override must fold to a constant.");
-    println!("                               The receiver's type comes from a helper, never");
-    println!("                               from reading the object - compiled code holds");
-    println!("                               only a handle, an opaque token it cannot");
-    println!("                               dereference. A receiver no guard matches TRAPS:");
-    println!("                               there is no on-stack replacement, so a body");
-    println!("                               that already allocated cannot return to the");
-    println!("                               interpreter, and a wrong proof must say so.");
-    println!("                               A null receiver throws NullReferenceException,");
-    println!("                               told apart from that trap on purpose.");
-    println!("                               RECURSION compiles: a method that calls");
-    println!("                               ITSELF gets a real calling convention, which");
-    println!("                               the inliner cannot provide - splicing a");
-    println!("                               method into itself does not terminate.");
-    println!("                               A call to ANOTHER compiled method goes through");
-    println!("                               a TABLE of entry addresses the runtime fills in");
-    println!("                               before the caller runs - the callee's address");
-    println!("                               does not exist when the caller is compiled, and");
-    println!("                               two methods may call each other. Each entry");
-    println!("                               names the callee AND the callee's own table,");
-    println!("                               because a callee reads its table from the");
-    println!("                               argument array its caller builds.");
-    println!("                               Compiled calls run on the MACHINE stack, so the");
-    println!("                               runtime counts the BYTES they occupy and");
-    println!("                               refuses past a budget rather than crashing.");
-    println!("                               Bytes, not frames: frames differ in size, so a");
-    println!("                               frame count is too generous for a large one and");
-    println!("                               too mean for a small one. The CLI reserves a");
-    println!("                               large stack for managed code rather than hoping");
-    println!("                               the host gave it one.");
-    println!("                               TIERING: a method whose body LOOPS compiles");
-    println!("                               on its first call; a loop-free one waits for");
-    println!("                               the call count. A single call that runs for");
-    println!("                               seconds never crossed a count, and the body");
-    println!("                               is the only signal available beforehand.");
-    println!("                               Not on-stack replacement: a method already");
-    println!("                               running cannot be swapped.");
-    println!("                               Everything else is interpreted, and");
-    println!("                               `rustnet jit <assembly>` says which is which.");
-    println!("  array bounds                 checked. Compiled code cannot throw, so a");
-    println!("                               failure flags and returns and the tier raises");
-    println!("                               IndexOutOfRangeException; stores already made");
-    println!("                               stay made, as on .NET.");
+    println!("  native JIT backend           x86-64, AArch64 and RISC-V (RV64) from one code");
+    println!("                               generator; each runs on its own machine where the");
+    println!("                               OS provides code pages, and under emulation in a");
+    println!("                               build with `--features emulate`.");
+    println!("                               WHAT IT TAKES: any method but a runtime-async one");
+    println!("                               and those that use `jmp`, `arglist` or typed");
+    println!("                               references. Arithmetic, branches, locals, arrays,");
+    println!("                               fields, structs, managed pointers, boxes, casts,");
+    println!("                               calls and virtual calls, Math.Max/Min/Abs and");
+    println!("                               string indexing are machine code.");
+    println!("                               THE REST OF A METHOD - a string built, a delegate");
+    println!("                               made, a List<T> called, a type parameter asked");
+    println!("                               about - is run by the interpreter one instruction");
+    println!("                               at a time, in a frame lent to the compiled");
+    println!("                               method. `rustnet jit <assembly>` lists which.");
+    println!("                               VALUES compiled code cannot hold (Span<T>,");
+    println!("                               Nullable<T>, framework structs) live in that");
+    println!("                               frame. The types that reach an instruction decide");
+    println!("                               who runs it; nothing is guessed.");
+    println!("                               EXCEPTIONS: catch, filters, finally, fault and");
+    println!("                               rethrow, in the order .NET runs them.");
+    println!("                               VIRTUAL CALLS go straight to the one override");
+    println!("                               there is, or through a table by the receiver's");
+    println!("                               type; loading a type that adds another withdraws");
+    println!("                               the assumption, also while compiled code runs.");
+    println!("                               SCALAR REPLACEMENT: an object that provably never");
+    println!("                               leaves the method that made it is never made.");
+    println!("                               A field of a heap object is reached through a");
+    println!("                               HELPER CALL, never an inline load: the layout of");
+    println!("                               the heap's values is not the backend's to assume.");
+    println!("  safe points                  at loop back-edges: another thread wants to");
+    println!("                               collect, or this call allocated enough to. The");
+    println!("                               live references are described at compile time.");
+    println!("  array bounds                 checked, as every other fault the CLR defines:");
+    println!("                               null, division, overflow, casts, bounds.");
+    println!("  machine stack                compiled calls use it, counted in bytes against");
+    println!("                               a budget; deep recursion goes on interpreted and");
+    println!("                               ends as StackOverflowException, not as a crash.");
     println!("  code memory                  write-xor-execute; never both at once");
-    println!("  tiering                      compile after 32 calls; --no-jit disables");
-    println!("  inlining                     yes - branch-free static callees. A callee");
-    println!("                               that is ITSELF built from smaller callees is");
-    println!("                               flattened before it is spliced, three levels");
-    println!("                               deep: one level only handles a caller whose");
-    println!("                               callees are leaves, and code is written with");
-    println!("                               helpers built out of helpers. Depth AND the");
-    println!("                               size of the result are both bounded. A callee");
-    println!("                               with any branch, or any instance method, is");
-    println!("                               REFUSED. --no-inline disables");
-    println!("  AArch64, RISC-V backends     EMIT ONLY, NEVER EXECUTED. Both encode the");
-    println!("                               same IL the x86-64 backend does and are");
-    println!("                               checked by disassembly, but no compiled");
-    println!("                               method has ever run on either architecture.");
-    println!("                               Only x86-64 is dispatched to at runtime.");
+    println!("  tiering                      compile after 32 calls, or on the first when the");
+    println!("                               body loops. A method whose work would mostly be");
+    println!("                               the interpreter's stays interpreted unless the");
+    println!("                               threshold is 0. --no-jit disables. Not on-stack");
+    println!("                               replacement: a running method is not swapped.");
+    println!("  inlining                     yes - small callees, three levels deep, bounded");
+    println!("                               in depth and in the size of the result.");
+    println!("                               --no-inline disables");
     println!("  managed call depth limit     {}", interp.limits.max_frames);
     println!("  debugger hooks               yes - breakpoints by (method, IL offset),");
     println!("                               step into/over/out, and a view of every");
@@ -1298,13 +1186,6 @@ Collections and LINQ");
 
     println!("\nBuilt by Gravicode Studios, led by Kang Fadhil.");
     Ok(0)
-}
-
-/// Whether the backend takes an array of this type in a slot.
-fn is_supported_array(sig: &rustclr_core::metadata::TypeSig) -> bool {
-    rustclr_jit::translate::is_integer_array(sig)
-        || rustclr_jit::translate::is_integer_byref(sig)
-        || rustclr_jit::translate::is_double_array(sig)
 }
 
 /// `rustnet debug` — run under the debugger hooks.

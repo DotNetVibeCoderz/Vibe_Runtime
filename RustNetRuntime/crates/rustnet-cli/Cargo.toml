@@ -12,6 +12,11 @@ rust-version.workspace = true
 name = "rustnet"
 path = "src/main.rs"
 
+[features]
+# `run --jit-arch`: another machine's machine code, interpreted. For testing the
+# code generators whose machine is not this one.
+emulate = ["rustclr-jit/emulate"]
+
 [dependencies]
 rustclr-flashfs = { path = "../rustclr-flashfs" }
 rustclr-device = { path = "../rustclr-device" }

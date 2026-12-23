@@ -76,6 +76,7 @@ fn run() -> ExitCode {
             max_instructions,
             jit,
             jit_threshold,
+            jit_arch,
             inline,
             intrinsics,
             minimal_bcl,
@@ -90,6 +91,7 @@ fn run() -> ExitCode {
             max_instructions,
             jit,
             jit_threshold,
+            jit_arch,
             inline,
             intrinsics,
             minimal_bcl,
@@ -101,7 +103,7 @@ fn run() -> ExitCode {
         Command::Info { assembly, verbose } => commands::info(&assembly, verbose),
         Command::Disasm { assembly, filter } => commands::disasm(&assembly, filter.as_deref()),
         Command::Verify { assembly } => commands::verify(&assembly),
-        Command::Jit { assembly } => commands::jit(&assembly),
+        Command::Jit { assembly, arch, code } => commands::jit(&assembly, arch.as_deref(), code.as_deref()),
         Command::Profile { assembly, args, top, period_us, json, ops, jit, board } => {
             commands::profile(&assembly, args, top, period_us, json, ops, jit, board.as_deref())
         }

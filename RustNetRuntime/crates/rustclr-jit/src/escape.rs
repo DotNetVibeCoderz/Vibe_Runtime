@@ -1,15 +1,11 @@
 //! Scalar replacement: an object that never escapes becomes its fields.
 //!
-//! The backend declines `ldfld` and `stfld`, which is why the `fields` and
-//! `virtual` benchmarks are the slowest rows in the table. The obvious fix is
-//! to teach compiled code to read a field out of a heap object — and it is the
-//! wrong one. Fields live in a `Vec<Value>`, and `Value` is a Rust enum with
-//! boxed payloads whose layout the language does not promise. Emitting machine
-//! code that reads it would make that layout part of this backend's ABI: a
-//! future compiler is free to reorder the variants, and the failure would be a
-//! wrong number rather than a crash.
+//! A field of a heap object costs compiled code a call: fields live in a
+//! `Vec<Value>`, and `Value` is a Rust enum whose layout the language does not
+//! promise, so a helper reads it rather than emitted code that would make that
+//! layout part of this backend's ABI.
 //!
-//! So this takes the other road. When an object provably never leaves the
+//! This removes the call where it can. When an object provably never leaves the
 //! method that made it, it does not need to exist at all: each of its fields
 //! becomes an ordinary local, `ldfld` becomes `ldloc`, and `stfld` becomes
 //! `stloc`. No layout is assumed, no reference is ever held by compiled code,
@@ -28,8 +24,8 @@
 //!   nothing else. A constructor that does work would have to be inlined
 //!   first, and this pass does not do that.
 //! - Its type derives directly from `System.Object` and every instance field
-//!   is a scalar the backend already handles. Inherited or reference-typed
-//!   fields are refused rather than partially handled.
+//!   is of a type the backend can keep in a local. Inherited fields are refused
+//!   rather than partially handled.
 //! - The reference is stored to exactly one local, and **every** use of that
 //!   local is the target of a `ldfld`, a `stfld` or a `dup` feeding one. Being
 //!   passed to a call, returned, boxed, compared, locked, or having its
@@ -46,7 +42,8 @@
 #[allow(unused_imports)]
 use crate::prelude::*;
 use rustclr_core::opcode::{Instruction, Op, Operand};
-use rustclr_core::{FieldId, Loader, MethodId, TypeKind};
+use crate::sigs::Types;
+use rustclr_core::{Loader, MethodId, TypeKind};
 use rustclr_metadata::TypeSig;
 
 /// The result of scalarising: a rewritten stream and the locals it needs.
@@ -56,12 +53,6 @@ pub struct Scalarised {
     pub extra_locals: Vec<TypeSig>,
     /// How many objects stopped existing.
     pub objects: usize,
-    /// Locals that held those objects and are now dead.
-    ///
-    /// Their declared type is still a class, which every shape gate refuses.
-    /// Nothing reads or writes them any more, so the caller substitutes a
-    /// scalar rather than teaching each gate about liveness.
-    pub dead_locals: Vec<u32>,
 }
 
 /// One slot of the abstract evaluation stack.
@@ -94,6 +85,7 @@ pub fn scalarise(
     method: MethodId,
     instructions: &[Instruction],
     local_count: usize,
+    types: &mut Types,
 ) -> Option<Scalarised> {
     let info = loader.registry.method(method);
     let assembly = loader.assembly(info.assembly);
@@ -114,12 +106,12 @@ pub fn scalarise(
         }
         // The replacement locals are zeroed once, by the prologue. A `newobj`
         // that runs again would need them zeroed again.
-        if crate::translate::inside_a_loop(instructions, ins.offset) {
+        if inside_a_loop(instructions, ins.offset) {
             continue;
         }
         let Some(token) = ins.operand.as_token() else { continue };
         let Some(ctor) = loader.resolve_method_token(assembly, token) else { continue };
-        let Some(fields) = scalarisable_fields(loader, ctor) else { continue };
+        let Some(fields) = scalarisable_fields(loader, ctor, types) else { continue };
 
         // The reference has to go straight into a local, or the analysis below
         // would have to track it across statements.
@@ -136,8 +128,8 @@ pub fn scalarise(
 
         let base = (local_count + extra_locals.len()) as u32;
         let mut slots = Vec::with_capacity(fields.len());
-        for (n, field) in fields.iter().enumerate() {
-            extra_locals.push(loader.registry.field(*field).signature.clone());
+        for (n, sig) in fields.into_iter().enumerate() {
+            extra_locals.push(sig);
             slots.push(base + n as u32);
         }
         replaced.insert(local, slots);
@@ -310,15 +302,14 @@ pub fn scalarise(
         })
         .collect();
 
-    let mut dead_locals: Vec<u32> = replaced.keys().copied().collect();
-    dead_locals.sort_unstable();
+    Some(Scalarised { instructions: rewritten, extra_locals, objects: replaced.len() })
+}
 
-    Some(Scalarised {
-        instructions: rewritten,
-        extra_locals,
-        objects: replaced.len(),
-        dead_locals,
-    })
+/// Whether an instruction sits between a backward branch and its target.
+fn inside_a_loop(instructions: &[Instruction], offset: u32) -> bool {
+    instructions
+        .iter()
+        .any(|ins| ins.offset >= offset && crate::kinds::targets(ins).into_iter().any(|target| target <= offset))
 }
 
 /// Pops one slot, treating the region below this block as non-object.
@@ -365,10 +356,10 @@ fn branch_targets(instructions: &[Instruction]) -> BTreeSet<u32> {
     targets
 }
 
-/// The instance fields of the type `ctor` constructs, when the whole object
-/// can be replaced by locals — otherwise `None`.
-fn scalarisable_fields(loader: &Loader, ctor: MethodId) -> Option<Vec<FieldId>> {
-    if !is_trivial_ctor(loader, ctor) {
+/// The types of the fields of what `ctor` constructs, resolved and in slot
+/// order, when the whole object can be replaced by locals — otherwise `None`.
+fn scalarisable_fields(loader: &Loader, ctor: MethodId, types: &mut Types) -> Option<Vec<TypeSig>> {
+    if !loader.constructor_does_nothing(ctor) {
         return None;
     }
     let ty = loader.registry.ty(loader.registry.method(ctor).declaring_type);
@@ -388,24 +379,14 @@ fn scalarisable_fields(loader: &Loader, ctor: MethodId) -> Option<Vec<FieldId>> 
     }
     // Slots must be dense from zero, or the field-slot-to-local mapping would
     // not line up.
+    let mut fields = Vec::with_capacity(ty.instance_fields.len());
     for (n, field) in ty.instance_fields.iter().enumerate() {
         let f = loader.registry.field(*field);
-        if f.slot as usize != n || f.is_static || !crate::translate::is_scalar_sig(&f.signature) {
+        let sig = types.resolve(loader, ty.assembly, &f.signature);
+        if f.slot as usize != n || f.is_static || !crate::sigs::is_supported(&sig) {
             return None;
         }
+        fields.push(sig);
     }
-    Some(ty.instance_fields.clone())
-}
-
-/// Whether a constructor does nothing but chain to `System.Object`'s.
-///
-/// Lives on the loader rather than here: the interpreter asks the same
-/// question on every `newobj`, and two copies of a rule this load-bearing is
-/// how they start disagreeing.
-pub fn constructor_does_nothing(loader: &Loader, ctor: MethodId) -> bool {
-    loader.constructor_does_nothing(ctor)
-}
-
-fn is_trivial_ctor(loader: &Loader, ctor: MethodId) -> bool {
-    loader.constructor_does_nothing(ctor)
+    Some(fields)
 }

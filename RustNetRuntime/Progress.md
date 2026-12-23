@@ -19,6 +19,42 @@ PrimeSieve     IDENTICAL   (written by Jack from a prompt)
 SensorGateway  IDENTICAL   (edited by Jack from a prompt)
 ```
 
+## 2026-12-23 — The JIT takes every method that does not suspend
+
+Until now a method was compiled whole or not at all, so one string literal, one
+`try` or one `List<T>` kept a method interpreted, and the AArch64 and RISC-V
+tier took integers and arrays only.
+
+- **One translation, three machines.** `translate.rs` serves x86-64, AArch64
+  and RISC-V; `LeafTier` is gone. RISC-V code uses no FPU instructions
+  (`double` goes through helpers), because an embedder's kernel may not save
+  FPU state.
+- **The interpreter runs what compiled code cannot**, one instruction at a time
+  in a frame lent to the method (`host.rs`). Over 29 assemblies (Conformance, two
+  applications, all of Avalonia and SkiaSharp) 34,811 methods compile and none is
+  declined.
+- **New as machine code:** exception handling (`eh.rs`), `float`, structs and their
+  methods, managed pointers, statics, generics, boxes, casts, `calli`, truly virtual
+  and interface calls (`dispatch.rs`), allocation on every machine, `Math.Max/Min/Abs`,
+  `string.Length`, `s[i]`.
+- **`--jit-arch arm64|riscv64`** runs another machine's code under emulation (a build
+  with `--features emulate`); `rustnet jit --arch --code` writes it for a disassembler.
+- **Interpreter and library bugs this found, fixed for interpreted code too:**
+  an exception passing through a `finally` that contains a `try` or a `foreach` was
+  swallowed; `throw;` could rethrow the wrong exception after an inner handler; an
+  exception filter could be asked twice; any array passed `is X[]` for any `X`;
+  `Math.Max/Min/Clamp` compared `uint` and `ulong` as signed.
+- Known gaps: compiled frames are missing from `Exception.StackTrace`;
+  `MethodInfo.MakeGenericMethod` is not implemented (never was).
+
+```
+Conformance    checks=1188 failures=0 on .NET and in 8 modes: default, --no-inline,
+               threshold 0, --no-jit, and arm64/riscv64 emulated at both thresholds
+workspace      537 passed, 0 failed
+disassembly    2.4 M instructions of the three backends, none unknown to LLVM
+47 app self-tests   86.5 s interpreted, 62.4 s before, 30.7 s now
+```
+
 ## 2026-12-13 — System.Drawing and SkiaSharp; line-level stepping
 
 Found by Buitenzorg OS wanting apps that draw with the two libraries .NET

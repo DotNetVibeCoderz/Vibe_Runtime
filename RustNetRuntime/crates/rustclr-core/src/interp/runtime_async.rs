@@ -80,12 +80,8 @@ impl GcObject for SuspendedFrame {
         if let Some(pending) = frame.pending_newobj {
             handles.push(pending);
         }
-        // Suspended inside a `catch` block: the exception being handled.
-        if let Some(error) = &frame.in_flight {
-            if let ExecutionError::Exception { object, .. } = error.as_ref() {
-                handles.push(*object);
-            }
-        }
+        // Suspended inside a `catch` or `finally`: the exception it is for.
+        frame.exceptions(&mut handles);
         tracer.edges(handles);
     }
 

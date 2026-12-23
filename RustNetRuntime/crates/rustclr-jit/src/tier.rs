@@ -1,68 +1,123 @@
 //! Tiering: interpret first, compile what turns out to be hot.
 //!
 //! Compiling costs time and memory, and most methods in a program run once.
-//! So nothing is compiled up front. Each call to a compilable method increments
-//! a counter, and the [`JitTier::threshold`]th call triggers compilation; from
-//! then on the method runs as machine code.
+//! So nothing is compiled up front. Each call to a method increments a counter,
+//! and the [`NativeCodeTier::threshold`]th call triggers compilation; from then
+//! on the method runs as machine code. A method with a loop is compiled on its
+//! first call, because that one call may be the whole program.
 //!
-//! A method the backend declines is recorded once and never reconsidered, so
-//! the cost of declining is a hash lookup rather than a repeated analysis.
+//! # Calls between compiled methods
+//!
+//! Go through a table each method has of its callees. An entry is empty until
+//! the callee is compiled, which happens when *it* has been called often
+//! enough; until then, and if that never happens, the interpreter makes the
+//! call. Only a callee that is handed the address of one of its caller's
+//! variables has to be compiled along with the caller, because the interpreter
+//! could not follow such an address ([`NativeBody::must`]).
+//!
+//! # Running and compiling at once
+//!
+//! What compiled code has the interpreter do may call another method, which is
+//! offered here again, and compiled. So nothing here is borrowed while compiled
+//! code runs, and nothing it stands on moves or goes away: methods are boxed,
+//! and one that is replaced is kept until no call is under way.
 
+use crate::alloc::{self, AllocSink, ElementTypes, ELEMENTS};
+use crate::codepage::CodePage;
+use crate::compile::{Arch, Jit, NativeBody};
 #[allow(unused_imports)]
 use crate::prelude::*;
-use crate::x64::{NativeMethod, X64Backend};
+use crate::sigs::{scalar_word, Types, OPAQUE};
+use crate::translate::{Elem, TAIL, TAIL_PARENT, TAIL_RESULT, TAIL_SINK, TAIL_TABLE};
 use crate::Compiler;
+use core::cell::{Cell, RefCell};
+use rustclr_core::gc::Handle;
+use rustclr_core::opcode::Op;
 use rustclr_core::{
-    ArrayStorage, ClrArray, ClrExceptionKind, ExecResult, ExecutionError, Loader, MethodId,
-    NativeTier, Value,
+    ByRef, CctorState, ExecResult, Interpreter, Loader, MethodId, MethodKind, NativeActivation, NativeTier, TypeId,
+    Value,
 };
-use rustclr_core::gc::{Handle, SharedHeap};
-use rustclr_metadata::TypeSig;
+use rustclr_metadata::{Token, TypeSig};
 
-/// The interpret-then-compile policy.
-pub struct JitTier {
-    backend: X64Backend,
-    /// Calls before a method is compiled.
-    pub threshold: u32,
-    counts: HashMap<MethodId, u32>,
-    compiled: HashMap<MethodId, NativeMethod>,
-    /// Methods the backend cannot take, so they are not analysed again.
-    declined: HashSet<MethodId>,
-    /// The same as a bit per method index: what `skips` reads on every call,
-    /// without a map lookup.
-    declined_bits: Vec<u64>,
-    /// Whether a method's body loops, decoded once and remembered.
-    loops: HashMap<MethodId, bool>,
-    /// Methods whose call tables are being resolved, to break a cycle.
-    resolving: HashSet<MethodId>,
-    /// Methods whose call tables are filled in and ready to be called through.
-    resolved: HashSet<MethodId>,
-    /// Scratch buffers for marshalling one call's arguments.
-    ///
-    /// Two heap allocations per call is not much until a benchmark makes a
-    /// quarter of a million of them. They are *moved out* of the tier for the
-    /// duration of a call rather than borrowed, so a nested `try_execute` —
-    /// which nothing does today — would allocate its own rather than write
-    /// into a buffer whose addresses compiled code is still holding.
-    scratch_marshalled: Vec<i64>,
-    scratch_descriptors: Vec<[i64; 2]>,
-    /// The backend's class numbering and each class's starting field values,
-    /// rebuilt only when a compilation added a class. Shared with every sink.
-    shape_cache: Option<ShapeCache>,
+/// A compiled method.
+struct Native {
+    method: MethodId,
+    page: CodePage,
+    body: NativeBody,
+    /// The methods the call table leads to, in order.
+    calls: Vec<MethodId>,
+    /// Two words an entry: the callee's code, and its own table. Allocated at
+    /// its final size when the method is compiled, because other tables name
+    /// this one by address.
+    table: Box<[i64]>,
+    /// Whether it can run: everything it must have is compiled too.
+    linked: bool,
+    /// Words for the structs among its arguments, whatever its `ref` arguments
+    /// point at, and a struct result.
+    area: usize,
 }
 
-type ShapeCache = (
-    Arc<Vec<(rustclr_core::TypeId, usize, rustclr_core::TypeId)>>,
-    Arc<Vec<Vec<Value>>>,
-);
+/// Where a method stands.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum State {
+    /// Called this often, and interpreted so far.
+    Cold(u32),
+    /// Due, but something has to run first. Asked again at once.
+    Due,
+    /// Compiled and linked: its place in `natives`.
+    Ready(u32),
+    /// Interpreted when the interpreter calls it, for good. Compiled code may
+    /// still have a compiled version of its own.
+    Declined,
+}
 
-impl Default for JitTier {
+/// What to do about a call.
+enum Next {
+    Interpret,
+    /// Run this type's static constructor and ask again.
+    Init(TypeId),
+    Run(*const Native),
+}
+
+/// The interpret-then-compile policy, for one kind of machine code.
+pub struct NativeCodeTier<A> {
+    /// Calls before a method is compiled.
+    pub threshold: u32,
+    inner: RefCell<Inner<A>>,
+    /// Calls into compiled code that have not returned.
+    active: Cell<usize>,
+    /// The lowest address this thread's stack may reach, while one has not.
+    bottom: Cell<i64>,
+}
+
+struct Inner<A> {
+    backend: Jit<A>,
+    states: Vec<State>,
+    /// Boxed, because calls under way point at them. A place is emptied when
+    /// its method is replaced.
+    #[allow(clippy::vec_box)]
+    natives: Vec<Option<Box<Native>>>,
+    by_method: HashMap<MethodId, u32>,
+    /// Replaced, but perhaps still running.
+    #[allow(clippy::vec_box)]
+    retired: Vec<Box<Native>>,
+    /// Every table entry that leads to a method, or will once it is compiled.
+    entries: HashMap<MethodId, Vec<*mut i64>>,
+    /// How many types were loaded when the assumptions were last checked.
+    types_seen: usize,
+}
+
+// SAFETY: the pointers are into what the same value owns, and it is only ever
+// used by the thread whose interpreter it belongs to.
+unsafe impl<A> Send for Inner<A> {}
+
+impl<A: Arch> Default for NativeCodeTier<A> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl JitTier {
+impl<A: Arch> NativeCodeTier<A> {
     pub fn new() -> Self {
         Self::with_threshold(32)
     }
@@ -71,620 +126,614 @@ impl JitTier {
     /// tests and `rustnet jit` want.
     pub fn with_threshold(threshold: u32) -> Self {
         Self {
-            backend: X64Backend::new(),
             threshold,
-            counts: HashMap::new(),
-            compiled: HashMap::new(),
-            declined: HashSet::new(),
-            declined_bits: Vec::new(),
-            loops: HashMap::new(),
-            resolving: HashSet::new(),
-            resolved: HashSet::new(),
-            scratch_marshalled: Vec::new(),
-            scratch_descriptors: Vec::new(),
-            shape_cache: None,
+            inner: RefCell::new(Inner {
+                backend: Jit::new(),
+                states: Vec::new(),
+                natives: Vec::new(),
+                by_method: HashMap::new(),
+                retired: Vec::new(),
+                entries: HashMap::new(),
+                types_seen: 0,
+            }),
+            active: Cell::new(0),
+            bottom: Cell::new(0),
         }
     }
 
-    /// The class table every sink of this tier allocates from.
-    ///
-    /// One table for the whole tier, because a compiled callee allocates
-    /// through its caller's sink: when each method numbered its own classes, a
-    /// callee building class B through a caller that knew only class A read
-    /// A's slot -- or nothing -- for B.
-    fn shapes(&mut self, loader: &Loader) -> ShapeCache {
-        let entries = self.backend.object_shapes();
-        if let Some(cache) = &self.shape_cache {
-            if cache.0.len() == entries.len() {
-                return cache.clone();
-            }
-        }
-        let fields = entries.iter().map(|(ty, _, _)| loader.default_instance_fields(*ty)).collect();
-        let cache = (Arc::new(entries.to_vec()), Arc::new(fields));
-        self.shape_cache = Some(cache.clone());
-        cache
-    }
-
-    /// Whether the backend inlines small callees. See [`X64Backend::inline`].
+    /// Whether the backend inlines small callees. See [`Jit::inline`].
     pub fn set_inline(&mut self, inline: bool) {
-        self.backend.inline = inline;
-    }
-
-    fn decline(&mut self, method: MethodId) {
-        self.declined.insert(method);
-        let (word, bit) = (method.index() / 64, method.index() % 64);
-        if self.declined_bits.len() <= word {
-            self.declined_bits.resize(word + 1, 0);
-        }
-        self.declined_bits[word] |= 1 << bit;
+        self.inner.get_mut().backend.inline = inline;
     }
 
     pub fn compiled_count(&self) -> usize {
-        self.compiled.len()
+        self.inner.borrow().by_method.len()
     }
 
     pub fn declined_count(&self) -> usize {
-        self.declined.len()
+        self.inner.borrow().states.iter().filter(|s| **s == State::Declined).count()
     }
 
-    /// Compiles `method` now, whatever its call count.
+    /// Compiles `method`, whatever its call count, if it was not yet, and says
+    /// why it cannot be if it cannot.
+    pub fn compile_now(&self, loader: &Loader, method: MethodId) -> Result<(), String> {
+        self.inner.borrow_mut().build(loader, method)
+    }
+
+    /// What a compiled method leaves to the interpreter: at which offset, and
+    /// why.
+    pub fn given(&self, method: MethodId) -> Vec<(u32, String)> {
+        let inner = self.inner.borrow();
+        inner.native(method).map(|n| n.body.given.clone()).unwrap_or_default()
+    }
+
+    /// [`AllocSink::tier`]: types were loaded while compiled code was running.
     ///
-    /// Returns `false` when the backend declines it — which is not an error.
-    pub fn compile_now(&mut self, loader: &Loader, method: MethodId) -> bool {
-        if self.compiled.contains_key(&method) {
-            return true;
+    /// # Safety
+    ///
+    /// `tier` is a tier of this type, which nobody holds a borrow of.
+    unsafe fn recheck(tier: *const (), loader: &Loader) {
+        // SAFETY: the caller's promise.
+        unsafe { (*(tier as *const Self)).inner.borrow_mut().types_changed(loader) }
+    }
+
+    /// Whether there is so little of the stack left that calls had better be
+    /// interpreted: compiled code calling the interpreter calling compiled code
+    /// uses a great deal more of it than either alone.
+    fn crowded(&self, budget: i64) -> bool {
+        let here = 0u8;
+        let own = &here as *const u8 as i64 - self.bottom.get() < budget / 2;
+        own || A::own_stack().is_some_and(|(here, bottom)| here - bottom < 1 << 20)
+    }
+}
+
+impl<A: Arch> Inner<A> {
+    fn state(&mut self, method: MethodId) -> &mut State {
+        if self.states.len() <= method.index() {
+            self.states.resize(method.index() + 1, State::Cold(0));
         }
-        if self.declined.contains(&method) {
-            return false;
+        &mut self.states[method.index()]
+    }
+
+    fn native(&self, method: MethodId) -> Option<&Native> {
+        self.natives[*self.by_method.get(&method)? as usize].as_deref()
+    }
+
+    fn decline(&mut self, method: MethodId) {
+        self.backend.refused.insert(method);
+        *self.state(method) = State::Declined;
+    }
+
+    fn build(&mut self, loader: &Loader, method: MethodId) -> Result<(), String> {
+        if self.by_method.contains_key(&method) {
+            return Ok(());
         }
         if !self.backend.can_compile(&loader.registry, method) {
-            self.decline(method);
-            return false;
+            return Err("a method without IL to compile, or no way to run what comes out".into());
         }
-        match self.backend.compile_native(loader, method) {
-            Ok(native) => {
-                self.compiled.insert(method, native);
-                true
+        let code = self.backend.compile(loader, method).map_err(|e| e.to_string())?;
+        let page = CodePage::commit(&code.bytes).map_err(|e| e.to_string())?;
+        let body = code.native.ok_or("nothing to run")?;
+        if body.entry_only {
+            self.backend.refused.insert(method);
+        }
+        // SAFETY: no helper is running.
+        let area = area_of(unsafe { &(*self.backend.tables()).types }, &body);
+        let table = vec![0; 2 * code.call_table.len()].into_boxed_slice();
+        self.by_method.insert(method, self.natives.len() as u32);
+        self.natives.push(Some(Box::new(Native {
+            method,
+            page,
+            body,
+            calls: code.call_table,
+            table,
+            linked: false,
+            area,
+        })));
+        Ok(())
+    }
+
+    /// Compiles `method`, and whatever has to be compiled with it.
+    ///
+    /// A callee that has to be and cannot is refused, and everything built
+    /// around a call of it built again without.
+    fn group(&mut self, loader: &Loader, method: MethodId) -> Result<Vec<MethodId>, String> {
+        'again: loop {
+            let mut group = vec![method];
+            let mut next = 0;
+            while let Some(&current) = group.get(next) {
+                next += 1;
+                let built = self.build(loader, current);
+                let usable = current == method || !self.backend.refused.contains(&current);
+                if built.is_err() || !usable {
+                    if current == method {
+                        built?;
+                    }
+                    self.backend.refused.insert(current);
+                    for m in group {
+                        if self.native(m).is_some_and(|n| n.body.must.contains(&current)) {
+                            self.drop_native(m);
+                        }
+                    }
+                    continue 'again;
+                }
+                for callee in &self.native(current).expect("just built").body.must {
+                    if !group.contains(callee) {
+                        group.push(*callee);
+                    }
+                }
             }
-            Err(_) => {
-                // A method that passes `can_compile` but fails to emit is a
-                // backend gap, not a program error: record it and interpret.
-                self.decline(method);
-                false
+            return Ok(group);
+        }
+    }
+
+    /// Forgets a compiled method. What is running keeps running.
+    fn drop_native(&mut self, method: MethodId) {
+        let Some(at) = self.by_method.remove(&method) else { return };
+        let Some(native) = self.natives[at as usize].take() else { return };
+        let table = native.table.as_ptr_range();
+        for callee in &native.calls {
+            if let Some(entries) = self.entries.get_mut(callee) {
+                entries.retain(|e| !table.contains(&(*e as *const i64)));
             }
+        }
+        if native.linked {
+            self.retired.push(native);
+        }
+    }
+
+    /// Gets a method that is due ready to run.
+    fn prepare(&mut self, loader: &Loader, method: MethodId, threshold: u32) -> Next {
+        let Ok(group) = self.group(loader, method) else {
+            self.decline(method);
+            return Next::Interpret;
+        };
+        for m in &group {
+            for ty in self.native(*m).expect("in the group").body.inits.clone() {
+                match loader.registry.ty(ty).cctor_state {
+                    CctorState::Done | CctorState::Running => {}
+                    CctorState::NotRun => {
+                        *self.state(method) = State::Due;
+                        return Next::Init(ty);
+                    }
+                    CctorState::Failed => {
+                        self.decline(method);
+                        return Next::Interpret;
+                    }
+                }
+            }
+        }
+        // A method that would spend its time asking the interpreter is better
+        // left to it altogether.
+        let (own, asked) = self.native(method).expect("just built").body.work;
+        if threshold > 0 && asked > own {
+            self.drop_native(method);
+            self.decline(method);
+            return Next::Interpret;
+        }
+        for m in &group {
+            self.link(*m);
+        }
+        let at = self.by_method[&method];
+        // The interpreter answers a one-field getter faster than it can enter
+        // compiled code. As a callee of compiled code it is compiled.
+        if threshold > 0 && is_accessor(loader, method) {
+            *self.state(method) = State::Declined;
+            return Next::Interpret;
+        }
+        *self.state(method) = State::Ready(at);
+        Next::Run(&**self.natives[at as usize].as_ref().expect("just linked"))
+    }
+
+    /// Fills in the table of a method, and every table that leads to it.
+    fn link(&mut self, method: MethodId) {
+        let at = self.by_method[&method] as usize;
+        let native = self.natives[at].as_mut().expect("compiled");
+        if native.linked {
+            return;
+        }
+        native.linked = true;
+        let address = [native.page.as_ptr() as i64, native.table.as_ptr() as i64];
+        let calls = native.calls.clone();
+        let table = native.table.as_mut_ptr();
+        for (i, callee) in calls.iter().enumerate() {
+            // SAFETY: the table has two words for each callee.
+            let entry = unsafe { table.add(2 * i) };
+            let code = match self.native(*callee) {
+                Some(n) if n.linked && !n.body.entry_only => [n.page.as_ptr() as i64, n.table.as_ptr() as i64],
+                _ => [0, 0],
+            };
+            // SAFETY: as above.
+            unsafe { entry.cast::<[i64; 2]>().write(code) };
+            self.entries.entry(*callee).or_default().push(entry);
+        }
+        if self.native(method).is_some_and(|n| n.body.entry_only) {
+            return;
+        }
+        for entry in self.entries.get(&method).into_iter().flatten() {
+            // SAFETY: `drop_native` takes out the entries of a table that goes.
+            unsafe { entry.cast::<[i64; 2]>().write(address) };
+        }
+    }
+
+    /// Takes in types loaded since the last call.
+    fn types_changed(&mut self, loader: &Loader) {
+        self.types_seen = loader.registry.type_count();
+        // An array type may exist now that did not when its element was met.
+        // SAFETY: no helper is running.
+        let tables = unsafe { &mut *self.backend.tables() };
+        if tables.elements.is_none() {
+            tables.elements = element_types(loader);
+        }
+        let base = loader.core().array;
+        for (array, element) in tables.elements.iter_mut().flatten() {
+            if *array == base {
+                *array = loader.registry.find_sz_array(*element).unwrap_or(base);
+            }
+        }
+        for class in &mut tables.classes {
+            if class.array == base {
+                class.array = loader.registry.find_sz_array(class.type_id).unwrap_or(base);
+            }
+        }
+        if !self.backend.hierarchy.refresh(loader) {
+            return;
+        }
+        // Some virtual call may now reach a method its caller does not know.
+        let mut wrong: Vec<MethodId> = Vec::new();
+        for native in self.natives.iter_mut().flatten() {
+            let mut stale = false;
+            for a in &native.body.assumptions {
+                if !self.backend.hierarchy.holds(loader, a) {
+                    stale = true;
+                    if let Some(i) = a.entry {
+                        native.table[2 * i..2 * i + 2].fill(0);
+                    }
+                }
+            }
+            if stale {
+                wrong.push(native.method);
+            }
+        }
+        for method in wrong {
+            self.drop_native(method);
+            if matches!(self.state(method), State::Ready(_)) {
+                *self.state(method) = State::Due;
+            }
+        }
+    }
+
+    /// What to do about a call of `method`, which is counted.
+    fn next(&mut self, loader: &Loader, method: MethodId, threshold: u32) -> Next {
+        if self.types_seen != loader.registry.type_count() {
+            self.types_changed(loader);
+        }
+        let state = self.state(method);
+        match *state {
+            State::Ready(at) => Next::Run(&**self.natives[at as usize].as_ref().expect("a ready method is compiled")),
+            State::Declined => Next::Interpret,
+            State::Cold(calls) => {
+                *state = State::Cold(calls + 1);
+                if calls + 1 < threshold.max(1) && !(calls == 0 && loops(loader, method)) {
+                    return Next::Interpret;
+                }
+                self.prepare(loader, method, threshold)
+            }
+            State::Due => self.prepare(loader, method, threshold),
         }
     }
 }
 
-impl NativeTier for JitTier {
+/// Words of memory a call of this method needs besides its argument array.
+fn area_of(types: &Types, body: &NativeBody) -> usize {
+    let words = |sig: &TypeSig| match sig {
+        TypeSig::ByRef(inner) => types.struct_words(inner).unwrap_or(1),
+        sig => types.struct_words(sig).unwrap_or(0),
+    };
+    body.args.iter().map(words).sum::<usize>() + words(&body.ret)
+}
+
+/// `T[]` and `T` for every primitive compiled code allocates arrays of. `None`
+/// without a framework to look them up in.
+fn element_types(loader: &Loader) -> Option<ElementTypes> {
+    let mut out = [(TypeId::INVALID, TypeId::INVALID); ELEMENTS.len()];
+    for (slot, primitive) in out.iter_mut().zip(ELEMENTS) {
+        let element = loader.registry.find_type_by_name(primitive.full_name())?;
+        *slot = (loader.registry.find_sz_array(element).unwrap_or(loader.core().array), element);
+    }
+    Some(out)
+}
+
+/// A getter or setter of one field and nothing else.
+fn is_accessor(loader: &Loader, method: MethodId) -> bool {
+    let MethodKind::Il(body) = &loader.registry.method(method).kind else { return false };
+    if body.il.len() > 10 {
+        return false;
+    }
+    let Ok(instructions) = rustclr_core::opcode::decode_all(&body.il) else { return false };
+    instructions.len() <= 4 && instructions.iter().any(|i| matches!(i.op, Op::Ldfld | Op::Stfld))
+}
+
+/// Whether a method's body can run for a long time in one call.
+fn loops(loader: &Loader, method: MethodId) -> bool {
+    let MethodKind::Il(body) = &loader.registry.method(method).kind else { return false };
+    // Undecodable IL is not compilable either; saying "no loop" leaves the
+    // count in charge.
+    rustclr_core::opcode::decode_all(&body.il)
+        .is_ok_and(|all| all.iter().any(|ins| crate::kinds::targets(ins).into_iter().any(|t| t <= ins.offset)))
+}
+
+impl<A: Arch> NativeTier for NativeCodeTier<A> {
     fn name(&self) -> &'static str {
-        "x86-64 baseline (tiered)"
+        A::NAME
     }
 
     fn skips(&self, method: MethodId) -> bool {
-        self.declined_bits.get(method.index() / 64).is_some_and(|w| w & (1 << (method.index() % 64)) != 0)
+        self.inner.borrow().states.get(method.index()) == Some(&State::Declined)
     }
 
     fn fork(&self) -> Option<Box<dyn NativeTier>> {
-        let mut tier = JitTier::with_threshold(self.threshold);
-        tier.set_inline(self.backend.inline);
+        let mut tier = Self::with_threshold(self.threshold);
+        tier.set_inline(self.inner.borrow().backend.inline);
         Some(Box::new(tier))
     }
 
     fn try_execute(
-        &mut self,
-        loader: &Loader,
-        heap: &SharedHeap,
+        &self,
+        interp: &mut Interpreter,
         method: MethodId,
         args: &[Value],
-        mutators: &rustclr_core::gc::safepoint::Mutators,
-        interpreter_roots: &mut dyn FnMut() -> Vec<rustclr_core::gc::Handle>,
+        construction: Option<TypeId>,
     ) -> Option<ExecResult<Option<Value>>> {
-        if self.declined.contains(&method) {
+        let budget = interp.native_stack.unwrap_or_else(crate::stack_budget) as i64;
+        if self.active.get() == 0 {
+            let here = 0u8;
+            self.bottom.set(&here as *const u8 as i64 - budget);
+            self.inner.borrow_mut().retired.clear();
+        } else if self.crowded(budget) {
             return None;
         }
-
-        if !self.compiled.contains_key(&method) {
-            let count = self.counts.entry(method).or_insert(0);
-            *count += 1;
-            // A call count is a proxy for "this method is worth compiling", and
-            // it is the wrong proxy for a method that loops: `Sieve` and
-            // `Matrix` are each called *once* and run for seconds, so they
-            // never crossed the threshold however long they ran. Compiling on
-            // the first call when the body contains a backward branch fixes
-            // that, and costs a few microseconds when the loop turns out to be
-            // short — against seconds when it is not.
-            //
-            // This is not on-stack replacement: the decision is made before the
-            // call, so a method already running cannot be swapped. A loop-free
-            // method still waits for the count, because compiling one that is
-            // called once is pure loss.
-            if *count < self.threshold.max(1) && !self.loops(loader, method) {
-                return None;
-            }
-            if !self.compile_now(loader, method) {
-                return None;
-            }
-        }
-
-        // Every callee this body reaches has to be compiled before it runs,
-        // because its calls are indirect through a table of their entries.
-        // Done here rather than during compilation: two methods may call each
-        // other, and compiling one to finish the other would not terminate.
-        if !self.resolve_call_table(loader, method) {
-            // A callee turned out not to compile after all. The caller was
-            // emitted around a call that can never be filled in, so it is
-            // discarded and the method is interpreted — which is a decision to
-            // make once, not on every call.
-            self.compiled.remove(&method);
-            self.decline(method);
-            return None;
-        }
-
-        let shapes = self.shapes(loader);
-        // In argument order: an instance method's `this` is argument 0.
-        let params = crate::translate::arg_sigs(loader.registry.method(method));
-        let native = self.compiled.get(&method)?;
-
-        // An `int[]` argument becomes a two-word descriptor — data pointer and
-        // length — and its argument slot carries the descriptor's address.
-        // The descriptors live in this vector for exactly the duration of the
-        // call, and it is sized up front so no reallocation can move one while
-        // the compiled code holds its address.
-        //
-        // Taking a raw pointer into the managed heap is sound here for a reason
-        // worth stating rather than assuming: nothing collects while compiled
-        // code runs, and this collector never moves an object in any case.
-        //
-        // Compiled code can allocate now, which sounds like it breaks the
-        // first half and does not: `Heap::alloc` records pressure and returns,
-        // and it is the *interpreter* that collects, between instructions.
-        // Compiled code has no between-instructions. See `crate::alloc`.
-        let mut descriptors: Vec<[i64; 2]> = core::mem::take(&mut self.scratch_descriptors);
-        descriptors.clear();
-        descriptors.reserve(native.arg_count);
-        // Array arguments reach compiled code as a raw pointer into the
-        // array's storage. Nothing else roots them while the call runs — the
-        // interpreter pushes no frame for a compiled method — so a collection
-        // reached from inside the method would sweep the storage the pointer
-        // names. They are pinned for the duration of the call instead.
-        let mut argument_handles: Vec<rustclr_core::gc::Handle> = Vec::new();
-        // A class-typed parameter is a handle, passed as its bits and pinned
-        // like an array; only an array parameter becomes a descriptor.
-        let is_reference = |i: usize| params.get(i).is_some_and(crate::translate::is_reference_sig);
-        for i in 0..native.arg_count {
-            if let Value::Obj(handle) = args.get(i)? {
-                if !is_reference(i) {
-                    descriptors.push(int_array_descriptor(heap, *handle)?);
+        let native = loop {
+            let next = self.inner.borrow_mut().next(&interp.loader, method, self.threshold);
+            match next {
+                Next::Interpret => return None,
+                Next::Run(native) => break native,
+                Next::Init(ty) => {
+                    if interp.ensure_cctor_holding(ty, args).is_err() {
+                        // Whoever uses the type raises that again.
+                        self.inner.borrow_mut().decline(method);
+                        return None;
+                    }
                 }
-                argument_handles.push(*handle);
             }
-        }
-
-        let mut marshalled: Vec<i64> = core::mem::take(&mut self.scratch_marshalled);
-        marshalled.clear();
-        marshalled.reserve(native.arg_count + 3);
-        let mut next = 0usize;
-        for i in 0..native.arg_count {
-            match args.get(i)? {
-                Value::Obj(handle) if is_reference(i) => marshalled.push(handle.to_bits() as i64),
-                Value::Null if is_reference(i) => marshalled.push(0),
-                Value::Obj(_) => {
-                    let address = descriptors[next].as_ptr() as i64;
-                    next += 1;
-                    marshalled.push(address);
-                }
-                // Anything that is neither an integer nor an array means the
-                // caller and the compiled signature disagree, which
-                // `can_compile` should have prevented.
-                other => marshalled.push(as_i64(other)?),
-            }
-        }
-        // One slot past the arguments is the trap flag the emitted bounds
-        // checks write to. Pushing it unconditionally also keeps the pointer
-        // valid for a method with no arguments at all, which the emitted
-        // prologue still dereferences.
-        marshalled.push(0);
-
-        // And one past *that* is the allocation context. The sink roots what
-        // the call allocates at its safe points and lets go when it returns;
-        // whatever the result reaches is the interpreter's from then on.
-        // Only a body that can allocate gets an allocation context. Building
-        // one resolves three types by name and searches for three array
-        // constructions, and a method that never allocates has no use for the
-        // answer — which described almost every compiled method in the
-        // benchmark suite, called a quarter of a million times each.
-        // A body that polls needs one too, even if it holds nothing: the poll
-        // parks through the sink, and without it a loop never stops for
-        // another thread's collection. So does a body that calls, since its
-        // callee may poll through the same sink.
-        let parks = native.polls || !native.call_table.is_empty();
-        let needs_context = native.allocates || !native.reference_slots.is_empty()
-            || !argument_handles.is_empty() || parks;
-        let mut sink = needs_context.then(|| self.array_types(loader)).flatten().map(
-            |mut types| {
-                // The classes this body names, in its own numbering. Copied per
-                // call rather than shared, because the indices the emitted code
-                // uses belong to this method and no other.
-                // The tier's numbering, not this method's: callees allocate
-                // through this sink too. See `shapes`.
-                types.objects = shapes.0.clone();
-                types.object_fields = shapes.1.clone();
-                let mut sink = crate::alloc::AllocSink::new(heap.clone(), types);
-                for handle in &argument_handles {
-                    sink.borrow(*handle);
-                }
-                sink
-            },
-        );
-        marshalled.push(
-            sink.as_mut()
-                .map(|s| s as *mut crate::alloc::AllocSink as i64)
-                .unwrap_or(0),
-        );
-        // And one past that, the recursion depth. Compiled recursion runs on
-        // the machine stack, which cannot be grown or unwound the way the
-        // interpreter's frame budget can, so compiled code counts its own
-        // depth and refuses rather than overrunning it. The count starts
-        // where only the embedder's budget is left before the code's own
-        // limit (see [`crate::set_stack_budget`]).
-        let budget = crate::stack_budget().min(crate::x64::MAX_COMPILED_STACK_BYTES as usize) as i64;
-        marshalled.push(crate::x64::MAX_COMPILED_STACK_BYTES as i64 - budget);
-
-        // Then the safepoint flag, and the sink to park through.
-        //
-        // The flag is read at every loop back-edge, so it is the address of a
-        // plain word rather than anything the poll has to lock. The sink is
-        // only touched when that word is non-zero, and it is the *same*
-        // pointer the allocation helpers use — one object, so a safe point can
-        // prune the allocation list using the frame description without two
-        // aliasing pointers to state that must change together.
-        if let Some(sink) = sink.as_mut() {
-            if parks || !native.reference_slots.is_empty() || !native.array_slots.is_empty() {
-                sink.safepoint = Some(crate::alloc::SafepointState {
-                    mutators: mutators.clone(),
-                    interpreter_roots,
-                });
-            }
-        }
-        marshalled.push(mutators.stopping_flag() as i64);
-        marshalled.push(
-            sink.as_mut()
-                .map(|s| s as *mut crate::alloc::AllocSink<'_> as i64)
-                .unwrap_or(0),
-        );
-        marshalled.push(sink.as_ref().map(|s| s.pressure_flag() as i64).unwrap_or(0));
-        // The parent frame record. Null here: the frame below a compiled call
-        // entered from the interpreter is an *interpreted* one, and its roots
-        // come from the closure rather than from a record.
-        marshalled.push(0);
-        // And the table of callee entries, which `resolve_call_table` filled.
-        marshalled.push(
-            native
-                .call_addresses
-                .as_ref()
-                .map(|t| t.as_ptr() as i64)
-                .unwrap_or(0),
-        );
-
-        // SAFETY: `marshalled` holds `arg_count` values plus the trap slot,
-        // which is exactly what the emitted code reads. Each array slot points
-        // at a descriptor that outlives the call.
-        let raw = unsafe { native.call(&marshalled) };
-
-        // Read the trap and hand the buffers back before anything can return.
-        // The sink is dropped here too. A reference result is still only bits
-        // in `raw`; nothing collects before `widen` turns it into a value the
-        // interpreter roots, because collections happen between interpreted
-        // instructions and at safe points, and this thread is at neither.
-        let trap = marshalled[native.arg_count];
-        let returns_value = native.returns_value;
-        // A field access reports through the sink rather than the trap slot: a
-        // helper has the sink and not the frame. Folded in here so both kinds
-        // of failure take the same path out.
-        let field_fault = sink.as_ref().map(|s| s.fault).unwrap_or(0);
-        drop(sink);
-        marshalled.clear();
-        descriptors.clear();
-        self.scratch_marshalled = marshalled;
-        self.scratch_descriptors = descriptors;
-
-        // A failed bounds check cannot throw from compiled code — there is no
-        // frame for the interpreter to unwind — so it flags and returns, and
-        // the exception is raised here. Declining instead would be wrong:
-        // stores that already happened stay done, and re-running the method
-        // interpreted would repeat them.
-        if field_fault == crate::alloc::FIELD_FAULT_NULL {
-            return Some(Err(ExecutionError::null_reference()));
-        }
-        if field_fault != 0 {
-            return Some(Err(ExecutionError::exception(
-                ClrExceptionKind::InvalidOperation,
-                "compiled code read a field whose shape it did not expect",
-            )));
-        }
-
-        match trap {
-            0 => {}
-            1 => {
-                return Some(Err(ExecutionError::exception(
-                    ClrExceptionKind::IndexOutOfRange,
-                    "Index was outside the bounds of the array.",
-                )))
-            }
-            // The heap could not satisfy an allocation. Declining and
-            // re-running interpreted would be wrong for the same reason a
-            // failed bounds check cannot: stores already made stay made.
-            2 => {
-                return Some(Err(ExecutionError::exception(
-                    ClrExceptionKind::InvalidOperation,
-                    "The managed heap could not satisfy an allocation from compiled code.",
-                )))
-            }
-            // Compiled recursion went deeper than the machine stack can be
-            // trusted for. The interpreter raises the same exception at its own
-            // frame budget, so a program sees one answer either way.
-            3 => {
-                return Some(Err(ExecutionError::exception(
-                    ClrExceptionKind::StackOverflow,
-                    "Compiled recursion exceeded the depth this runtime allows.",
-                )))
-            }
-            // A devirtualised call site met a receiver no guard matched.
-            //
-            // Class-hierarchy analysis said that could not happen, so reaching
-            // here means the analysis was wrong rather than the program being
-            // unusual — and saying so plainly is the whole point. Reporting it
-            // as one of the traps above would send a reader looking for a bug
-            // that is not there.
-            5 => {
-                return Some(Err(ExecutionError::exception(
-                    ClrExceptionKind::InvalidOperation,
-                    "A devirtualised call met a receiver type its guards did not cover;                      the code generator's hierarchy analysis was wrong.",
-                )))
-            }
-            // A virtual call on a null receiver, which is an ordinary program
-            // error rather than anything to do with compilation.
-            6 => return Some(Err(ExecutionError::null_reference())),
-            crate::translate::TRAP_DIVIDE_BY_ZERO => return Some(Err(divide_by_zero())),
-            crate::translate::TRAP_OVERFLOW => return Some(Err(arithmetic_overflow())),
-            // An unknown code means the emitter wrote one this does not know
-            // about, which is a bug in this crate. Say that, rather than
-            // borrowing whichever message happens to be last.
-            other => {
-                return Some(Err(ExecutionError::exception(
-                    ClrExceptionKind::InvalidOperation,
-                    format!("compiled code raised an unrecognised trap ({other})"),
-                )))
-            }
-        }
-
-        if !returns_value {
-            return Some(Ok(None));
-        }
-        let info = loader.registry.method(method);
-        Some(Ok(Some(widen(&info.signature.return_type, raw))))
+        };
+        self.active.set(self.active.get() + 1);
+        // SAFETY: a compiled method stays where it is while `active` is not
+        // zero, and is not written to but through its table and cells.
+        let outcome = unsafe { self.run(interp, &*native, args, construction) };
+        self.active.set(self.active.get() - 1);
+        outcome
     }
 
     fn stats(&self) -> (usize, usize) {
-        (self.backend.methods_compiled, self.backend.bytes_emitted)
+        let inner = self.inner.borrow();
+        (inner.backend.methods_compiled, inner.backend.bytes_emitted)
     }
 }
 
-impl JitTier {
-    /// Whether the method's body contains a backward branch.
+/// Room below a compiled frame that starts at the limit: for the frame itself,
+/// and for what it then has the interpreter do.
+const MARGIN: i64 = 128 << 10;
+
+impl<A: Arch> NativeCodeTier<A> {
+    /// Runs a compiled method.
     ///
-    /// The cheapest signal that a single call could run for a long time, and
-    /// the only one available before the call happens. Decoded once per method
-    /// and remembered, because this is asked on a hot path.
-    fn loops(&mut self, loader: &Loader, method: MethodId) -> bool {
-        if let Some(known) = self.loops.get(&method) {
-            return *known;
+    /// # Safety
+    ///
+    /// `native` stays compiled until this returns.
+    unsafe fn run(
+        &self,
+        interp: &mut Interpreter,
+        native: &Native,
+        args: &[Value],
+        construction: Option<TypeId>,
+    ) -> Option<ExecResult<Option<Value>>> {
+        let body = &native.body;
+        let n = body.args.len();
+        if args.len() != n {
+            return None;
         }
-        let answer = match &loader.registry.method(method).kind {
-            rustclr_core::MethodKind::Il(body) => {
-                match rustclr_core::opcode::decode_all(&body.il) {
-                    Ok(instructions) => instructions.iter().any(|ins| {
-                        ins.operand.as_target().is_some_and(|t| t <= ins.offset)
-                    }),
-                    // Undecodable IL is not compilable either; saying "no loop"
-                    // leaves the count in charge, and `compile_now` refuses.
-                    Err(_) => false,
+        let tables = self.inner.borrow().backend.tables();
+        // SAFETY: only added to, and never while a helper or this function has
+        // a reference in use: each of these is let go before anything runs.
+        let types = || unsafe { &(*tables).types };
+
+        // Compiled code cannot follow a pointer to a frame's variable, a field
+        // or a box, so it gets a copy of what is there.
+        let copies = !body.entry_only && args.iter().any(|a| matches!(a, Value::Ref(_)));
+        let lent = if copies { Some(interp.lend(args, body.touches_fields)?) } else { None };
+        let passed: &[Value] = lent.as_deref().unwrap_or(args);
+
+        // Almost every call fits on the stack.
+        let mut few_words = [0i64; 16];
+        let mut many_words = Vec::new();
+        let words: &mut [i64] = if n + TAIL <= few_words.len() {
+            &mut few_words[..n + TAIL]
+        } else {
+            many_words.resize(n + TAIL, 0);
+            &mut many_words
+        };
+        // Structs and `ref` targets. Not touched through this vector again
+        // until the call is over: compiled code holds addresses into it.
+        let mut area = vec![0i64; native.area];
+
+        let interp: *mut Interpreter = interp;
+        // SAFETY: the interpreter and the tables outlive the call.
+        let mut sink = unsafe { AllocSink::new(interp, tables) };
+
+        // Refuses, rather than guesses, when a value is not what the signature
+        // says; the interpreter then runs the call and reports whatever is odd.
+        let mut used = 0;
+        let mut writable: Vec<(usize, usize)> = Vec::new();
+        for (i, (sig, value)) in body.args.iter().zip(passed).enumerate() {
+            let types = types();
+            words[i] = match (sig, value) {
+                // In the hosted frame, as it came.
+                (sig, _) if *sig == OPAQUE || body.entry_only && matches!(sig, TypeSig::ByRef(_)) => 0,
+                (sig @ TypeSig::SzArray(_), Value::Obj(h)) => sink.array_of(*h, alloc::kind_of(sig)?)?,
+                (TypeSig::SzArray(_), Value::Null) => 0,
+                (TypeSig::ValueType(Token(layout)), value) => {
+                    let into = &mut area[used..used + types.layouts[*layout as usize].words];
+                    types.flatten(*layout, value, into)?;
+                    used += into.len();
+                    into.as_ptr() as i64
+                }
+                (TypeSig::ByRef(inner), Value::Ref(ByRef::ArrayElement { array, index })) => {
+                    let kind = alloc::KIND_ARRAY + alloc::element_code(inner) as i64;
+                    let descriptor = sink.array_of(*array, kind)?;
+                    if descriptor == 0 || types.struct_words(inner).is_some() {
+                        return None;
+                    }
+                    // SAFETY: `array_of` answers with the address of a
+                    // descriptor the sink owns, or zero.
+                    let descriptor = unsafe { *(descriptor as *const alloc::Descriptor) };
+                    let width = Elem::of(inner).width() as i64;
+                    if *index as i64 >= descriptor.length || descriptor.extent != descriptor.length * width {
+                        return None;
+                    }
+                    descriptor.data + *index as i64 * width
+                }
+                (TypeSig::ByRef(inner), value) => {
+                    let size = types.struct_words(inner).unwrap_or(1);
+                    let into = &mut area[used..used + size];
+                    match &**inner {
+                        TypeSig::ValueType(Token(layout)) => types.flatten(*layout, value, into)?,
+                        scalar => into[0] = scalar_word(scalar, value)?,
+                    }
+                    writable.push((i, used));
+                    used += size;
+                    into.as_ptr() as i64
+                }
+                (sig, value) => scalar_word(sig, value)?,
+            };
+        }
+        let before = if writable.is_empty() { Vec::new() } else { area.clone() };
+
+        if body.entry_only {
+            // SAFETY: nothing else is using the interpreter.
+            match unsafe { body.host.enter(&mut *interp, args.to_vec(), construction) } {
+                Ok(at) => sink.entry_host = at as i64 + 1,
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        sink.host_limit = self.bottom.get();
+        sink.stack_limit = A::own_stack().map_or(self.bottom.get() + MARGIN, |(_, bottom)| bottom + (64 << 10));
+        sink.arguments = args;
+        // SAFETY: as above.
+        sink.types_seen = unsafe { (*interp).loader.registry.type_count() };
+        sink.tier = (self as *const Self as *const (), Self::recheck);
+        sink.scan(words);
+        sink.scan(&area);
+        let context: *mut AllocSink = &mut sink;
+        words[n + TAIL_SINK] = context as i64;
+        words[n + TAIL_PARENT] = 0;
+        words[n + TAIL_TABLE] = native.table.as_ptr() as i64;
+        words[n + TAIL_RESULT] = area[used..].as_mut_ptr() as i64;
+
+        // SAFETY: the page holds what this backend emitted for this method,
+        // which reads `n` arguments and `TAIL` words of context and no more.
+        // Everything they point at -- the sink, the area, the table and the
+        // tables behind it -- outlives the call. The interpreter is told of the
+        // frames for as long as they are there, and nobody holds a reference to
+        // it meanwhile.
+        let raw = unsafe {
+            (*interp).native_activations.push(NativeActivation {
+                context: context as *mut (),
+                roots: alloc::activation_roots,
+            });
+            let raw = A::run(native.page.as_ptr() as *const u8, words.as_mut_ptr());
+            (*interp).native_activations.pop();
+            raw
+        };
+        // Compiled code wrote through the pointers, which the compiler of this
+        // function knows nothing about.
+        let area = core::hint::black_box(area);
+        let sink = core::hint::black_box(&mut sink);
+        // SAFETY: the frames are gone, and the reference to it that the caller
+        // lent is this function's again.
+        let interp = unsafe { &mut *interp };
+        let types = types();
+
+        let mut opaque = Value::Null;
+        if sink.entry_host != 0 {
+            let at = sink.entry_host as usize - 1;
+            opaque = core::mem::replace(&mut interp.host(at).locals[body.host.result()], Value::Null);
+            interp.host_leave(at);
+        }
+        for (i, at) in writable {
+            let TypeSig::ByRef(inner) = &body.args[i] else { continue };
+            let size = types.struct_words(inner).unwrap_or(1);
+            if area[at..at + size] == before[at..at + size] {
+                continue;
+            }
+            if let Value::Ref(r) = &args[i] {
+                if let Err(e) = interp.store_through(r.clone(), value_of(types, inner, &area[at..at + size])) {
+                    return Some(Err(e));
                 }
             }
-            _ => false,
-        };
-        self.loops.insert(method, answer);
-        answer
-    }
+        }
 
-    /// The array types compiled code may allocate.
-    ///
-    /// `None` when the framework contract is not loaded, which leaves the sink
-    /// absent and any `newarr` in compiled code taking the trap path — a
-    /// refusal rather than a wrong answer.
-    /// Compiles everything `method` can reach and fills in every call table.
-    ///
-    /// Two passes, and the split is the whole point. A table entry names both
-    /// the callee's entry *and the callee's own table*, because a callee reads
-    /// its table out of the argument array its caller builds. With one pass and
-    /// a cycle — two methods calling each other — the first would have to name
-    /// a table the second had not allocated yet, and would name null. So every
-    /// reachable method is compiled and its table *allocated* first; only then
-    /// are the addresses written, by which point every one of them exists.
-    ///
-    /// Returns false if anything reachable cannot be compiled, which makes the
-    /// caller unusable: it was emitted around calls that would never be filled.
-    fn resolve_call_table(&mut self, loader: &Loader, method: MethodId) -> bool {
-        if self.resolved.contains(&method) {
-            return true;
+        match sink.trap {
+            0 => {}
+            // It did nothing yet, for want of stack.
+            alloc::TRAP_DEEP => return None,
+            // Whatever the program answers with is as good as anything: the
+            // interpreter looks at its exit code first.
+            alloc::TRAP_EXIT => {}
+            // Nothing can be re-run now, whatever went wrong: stores that
+            // already happened stay done, so a fault is an exception and not a
+            // refusal.
+            trap => return Some(Err(crate::eh::raised(trap, sink))),
         }
-        let mut reachable = Vec::new();
-        if !self.reach(loader, method, &mut reachable) {
-            return false;
-        }
-        // Every table now exists at its final address, so the pairs can name
-        // each other however the calls happen to cycle.
-        for owner in &reachable {
-            let targets = match self.compiled.get(owner) {
-                Some(native) => native.call_table.clone(),
-                None => return false,
-            };
-            let mut pairs = Vec::with_capacity(targets.len() * 2);
-            for target in &targets {
-                let Some(callee) = self.compiled.get(target) else { return false };
-                let table = callee
-                    .call_addresses
-                    .as_ref()
-                    .map(|t| t.as_ptr() as i64)
-                    .unwrap_or(0);
-                pairs.push(callee.entry());
-                pairs.push(table);
-            }
-            // Written *into* the existing allocation, never replaced: another
-            // method's table already names this one by address, and a fresh
-            // box would leave that pointing at freed memory. That is a jump
-            // through a dangling pointer rather than a wrong answer, and it is
-            // exactly how the first version of this crashed.
-            match self.compiled.get_mut(owner) {
-                Some(native) => match native.call_addresses.as_mut() {
-                    Some(slots) if slots.len() == pairs.len() => {
-                        slots.copy_from_slice(&pairs);
-                    }
-                    _ => return false,
-                },
-                None => return false,
-            }
-            self.resolved.insert(*owner);
-        }
-        true
-    }
-
-    /// Compiles `method` and everything it can reach, allocating each one's
-    /// table at its final size so its address is settled.
-    fn reach(
-        &mut self,
-        loader: &Loader,
-        method: MethodId,
-        found: &mut Vec<MethodId>,
-    ) -> bool {
-        if !self.compiled.contains_key(&method) && !self.compile_now(loader, method) {
-            return false;
-        }
-        if !self.resolving.insert(method) {
-            // Already on the path: a cycle, and its table is already allocated.
-            return true;
-        }
-        let targets = match self.compiled.get(&method) {
-            Some(native) => native.call_table.clone(),
-            None => {
-                self.resolving.remove(&method);
-                return false;
-            }
-        };
-        // Allocated before descending, so a cycle coming back round finds an
-        // address rather than a hole.
-        if let Some(native) = self.compiled.get_mut(&method) {
-            if native.call_addresses.is_none() {
-                native.call_addresses = Some(vec![0i64; targets.len() * 2].into_boxed_slice());
-            }
-        }
-        found.push(method);
-        for target in targets {
-            if !self.reach(loader, target, found) {
-                self.resolving.remove(&method);
-                return false;
-            }
-        }
-        self.resolving.remove(&method);
-        true
-    }
-
-    fn array_types(&self, loader: &Loader) -> Option<crate::alloc::ArrayTypes> {
-        let int_element = loader.registry.find_type_by_name("System.Int32")?;
-        let double_element = loader.registry.find_type_by_name("System.Double")?;
-        let bool_element = loader.registry.find_type_by_name("System.Boolean")?;
-        // `find_sz_array` only knows the constructions something has already
-        // named. `System.Double[]` may be absent when nothing has built one
-        // yet, so the base `System.Array` stands in — the same fallback
-        // `Interpreter::alloc_value_array` uses, and enough for an array whose
-        // elements are read by width rather than by type.
-        let fallback = loader.core().array;
-        Some(crate::alloc::ArrayTypes {
-            int_array: loader.registry.find_sz_array(int_element).unwrap_or(fallback),
-            int_element,
-            double_array: loader.registry.find_sz_array(double_element).unwrap_or(fallback),
-            double_element,
-            bool_array: loader.registry.find_sz_array(bool_element).unwrap_or(fallback),
-            bool_element,
-            extra: crate::alloc::EXTRA_ELEMENTS
-                .iter()
-                .filter_map(|(kind, primitive)| {
-                    let element = loader.registry.find_type_by_name(primitive.full_name())?;
-                    let array = loader.registry.find_sz_array(element).unwrap_or(fallback);
-                    Some((*kind, array, element))
-                })
-                .collect(),
-            // Filled in per call from the tier's shared table.
-            objects: Arc::new(Vec::new()),
-            object_fields: Arc::new(Vec::new()),
-        })
+        Some(Ok(match &body.ret {
+            TypeSig::Void => None,
+            sig if *sig == OPAQUE => Some(opaque),
+            TypeSig::SzArray(_) => Some(widen(&TypeSig::Object, alloc::handle_of(raw))),
+            sig @ TypeSig::ValueType(_) => Some(value_of(types, sig, &area[used..])),
+            sig => Some(widen(sig, raw)),
+        }))
     }
 }
 
-/// An evaluation-stack value as a machine word.
-///
-/// A `double` goes across as its bit pattern, which is what compiled code
-/// expects: floats travel through slots and general-purpose registers as bits
-/// there, and only the arithmetic moves them into xmm.
-/// The exceptions an integer `div`/`rem` raises, worded as .NET words them.
-pub(crate) fn divide_by_zero() -> ExecutionError {
-    ExecutionError::exception(rustclr_core::ClrExceptionKind::DivideByZero, "Attempted to divide by zero.")
-}
-
-pub(crate) fn arithmetic_overflow() -> ExecutionError {
-    ExecutionError::exception(rustclr_core::ClrExceptionKind::Overflow, "Arithmetic operation resulted in an overflow.")
-}
-
-pub(crate) fn as_i64(v: &Value) -> Option<i64> {
-    match v {
-        Value::I32(n) => Some(*n as i64),
-        Value::I64(n) | Value::NativeInt(n) => Some(*n),
-        Value::F(f) => Some(f.to_bits() as i64),
-        _ => None,
+/// A struct or a scalar out of the words compiled code kept it in.
+fn value_of(types: &Types, sig: &TypeSig, words: &[i64]) -> Value {
+    match sig {
+        TypeSig::ValueType(Token(layout)) => types.rebuild(*layout, words),
+        sig => widen(sig, words[0]),
     }
 }
 
-/// Rebuilds the evaluation-stack value a return type calls for.
+/// Rebuilds the evaluation-stack value a resolved type calls for.
 ///
 /// The stack type matters: an `int` result must come back as `Value::I32`, or
 /// the very next `add` would promote to 64-bit and diverge from the
 /// interpreter. Narrow types are truncated exactly as `conv` would.
-pub(crate) fn widen(return_type: &TypeSig, raw: i64) -> Value {
-    match return_type.unwrap_modifiers() {
-        TypeSig::Boolean => Value::I32((raw != 0) as i32),
+pub(crate) fn widen(sig: &TypeSig, raw: i64) -> Value {
+    match sig.unwrap_modifiers() {
+        TypeSig::Boolean => Value::I32((raw as u8 != 0) as i32),
         TypeSig::I1 => Value::I32(raw as i8 as i32),
         TypeSig::U1 => Value::I32(raw as u8 as i32),
         TypeSig::I2 => Value::I32(raw as i16 as i32),
         TypeSig::U2 | TypeSig::Char => Value::I32(raw as u16 as i32),
-        TypeSig::I4 => Value::I32(raw as i32),
-        TypeSig::U4 => Value::I32(raw as u32 as i32),
-        TypeSig::I8 | TypeSig::U8 => Value::I64(raw),
-        // A float result arrives as its bit pattern, and reading it back as an
+        TypeSig::I4 | TypeSig::U4 => Value::I32(raw as i32),
+        // A float arrives as its bit pattern, and reading it back as an
         // integer was a silent wrong answer of the worst kind: the *bits* were
         // right, so a method returning 1.0 handed back 4.6e18 and every check
         // downstream compared two numbers that were both wrong in the same way.
-        TypeSig::R8 => Value::F(f64::from_bits(raw as u64)),
-        // `conv.r4` rounds through `f32`; the stack type stays `F`.
-        TypeSig::R4 => Value::F(f64::from_bits(raw as u64) as f32 as f64),
-        // A reference comes back as its handle's bits.
-        TypeSig::Class(_) | TypeSig::Object => {
-            if raw == 0 {
-                Value::Null
-            } else {
-                Value::Obj(rustclr_core::gc::Handle::from_bits(raw as u64))
-            }
-        }
+        TypeSig::R4 | TypeSig::R8 => Value::F(f64::from_bits(raw as u64)),
+        // A handle's bits.
+        TypeSig::Object | TypeSig::SzArray(_) if raw == 0 => Value::Null,
+        TypeSig::Object | TypeSig::SzArray(_) => Value::Obj(Handle::from_bits(raw as u64)),
         _ => Value::I64(raw),
     }
 }
@@ -694,9 +743,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_narrow_return_type_comes_back_as_int32() {
-        // A compiled body leaves 64 bits in rax; the stack type decides how
-        // much of it is the answer.
+    fn a_narrow_type_comes_back_as_int32() {
+        // A compiled body leaves 64 bits in a register; the stack type decides
+        // how much of it is the answer.
         assert_eq!(widen(&TypeSig::I4, -1), Value::I32(-1));
         assert_eq!(widen(&TypeSig::I8, -1), Value::I64(-1));
         assert_eq!(widen(&TypeSig::Boolean, 5), Value::I32(1));
@@ -704,52 +753,27 @@ mod tests {
         assert_eq!(widen(&TypeSig::I2, 0xFFFF), Value::I32(-1));
     }
 
+    /// The round trip is what has to hold: whatever goes in as a word must
+    /// come back unchanged. Getting one side right and not the other is how a
+    /// method returning 1.0 came back as 4.6e18 — correct bits, read as the
+    /// wrong kind.
     #[test]
-    fn numbers_marshal_into_a_register_and_references_do_not() {
-        assert_eq!(as_i64(&Value::I32(7)), Some(7));
-        assert_eq!(as_i64(&Value::I64(7)), Some(7));
-        assert_eq!(as_i64(&Value::Null), None, "a reference is not a machine word");
-        // A double crosses as its bit pattern. This used to be `None`, which
-        // was right while the backend had no float support and is the wrong
-        // answer now.
-        assert_eq!(as_i64(&Value::F(1.0)), Some(0x3FF0_0000_0000_0000));
-    }
-
-    /// The round trip is what has to hold: whatever `as_i64` sends in, `widen`
-    /// must bring back unchanged. Getting one side right and not the other is
-    /// how a method returning 1.0 came back as 4.6e18 — correct bits, read as
-    /// the wrong kind.
-    #[test]
-    fn a_double_survives_the_round_trip() {
+    fn every_scalar_survives_the_round_trip() {
         for value in [0.0, 1.0, -1.0, 0.25, 2.9289682539682538, f64::MIN, f64::MAX] {
-            let raw = as_i64(&Value::F(value)).expect("a double is a machine word");
+            let raw = scalar_word(&TypeSig::R8, &Value::F(value)).expect("a double is a machine word");
             assert_eq!(widen(&TypeSig::R8, raw), Value::F(value), "{value} round-trips");
         }
+        let handle = Value::Obj(Handle::from_bits(0x7_0000_0003));
+        let raw = scalar_word(&TypeSig::Object, &handle).unwrap();
+        assert_eq!(widen(&TypeSig::Object, raw), handle);
+        assert_eq!(scalar_word(&TypeSig::I4, &Value::Null), None, "a reference is not a number");
+        assert_eq!(scalar_word(&TypeSig::Object, &Value::I32(3)), None, "nor a number a reference");
     }
 
     #[test]
     fn the_default_threshold_leaves_cold_methods_interpreted() {
-        let tier = JitTier::new();
+        let tier = crate::JitTier::new();
         assert!(tier.threshold > 1, "compiling everything on first call defeats tiering");
         assert_eq!(tier.compiled_count(), 0);
     }
-}
-
-/// The `{ data pointer, length }` an `int[]` handle stands for.
-///
-/// `None` when the handle is not an `int[]` — a null reference, or an array of
-/// something else. The caller treats that as "cannot marshal", which sends the
-/// call back to the interpreter rather than guessing at a layout.
-pub(crate) fn int_array_descriptor(heap: &SharedHeap, handle: Handle) -> Option<[i64; 2]> {
-    if handle.is_null() {
-        return None;
-    }
-    // Every integer width and `double[]` share the descriptor shape; the
-    // compiled code knows how wide an element is because the *opcode* says
-    // so. A reference array is still not marshalled from the interpreter.
-    heap.with::<ClrArray, _>(handle, |array| match &array.storage {
-        ArrayStorage::Refs(_) => None,
-        storage => crate::alloc::storage_descriptor(storage),
-    })
-    .flatten()
 }
