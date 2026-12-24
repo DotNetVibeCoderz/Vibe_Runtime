@@ -5,7 +5,8 @@
 //! nothing else.
 //!
 //! * **With `std`** (the default) every item is a plain re-export of std's,
-//!   so a desktop build is exactly what it was before this crate existed.
+//!   except `available_parallelism`, which `DOTNET_PROCESSOR_COUNT` overrides
+//!   as it does on .NET.
 //! * **Without `std`** the same items are implemented here over a handful of
 //!   functions the *embedder* supplies once at start-up ([`Hooks`],
 //!   [`install`]): start a thread, wait for one, block on a 32-bit word with
@@ -34,6 +35,16 @@ pub mod sync {
 #[cfg(feature = "std")]
 pub mod thread {
     pub use std::thread::*;
+
+    /// The CPUs to count on: `DOTNET_PROCESSOR_COUNT` if it is set, as on
+    /// .NET, else what the system says.
+    pub fn available_parallelism() -> std::io::Result<core::num::NonZeroUsize> {
+        let set = std::env::var("DOTNET_PROCESSOR_COUNT").ok().and_then(|n| n.trim().parse().ok());
+        match set {
+            Some(n) => Ok(n),
+            None => std::thread::available_parallelism(),
+        }
+    }
 }
 
 #[cfg(feature = "std")]

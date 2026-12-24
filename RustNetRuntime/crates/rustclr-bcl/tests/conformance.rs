@@ -5,6 +5,8 @@
 //! behaviour matched, and a `FAIL <label>` line for each one that did not. That
 //! makes a regression here point straight at the construct that broke.
 
+mod common;
+
 use rustclr_core::{CaptureHost, Interpreter};
 
 const FIXTURE: &str = concat!(
@@ -34,7 +36,7 @@ fn run_with(scheduler: rustclr_core::SchedulerKind) -> Option<(String, Interpret
     interp.scheduler = scheduler;
     let assembly = interp.loader.load_from_file(FIXTURE).expect("fixture loads");
 
-    match interp.run_entry_point(assembly) {
+    match common::run_with_room(&mut interp, assembly) {
         Ok(_) => {}
         Err(e) => {
             let output = interp.captured_output().unwrap_or_default();

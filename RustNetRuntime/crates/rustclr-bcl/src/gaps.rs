@@ -274,53 +274,6 @@ fn register_runtime(interp: &mut Interpreter) {
     interp.register_native("System.Threading.Thread::GetApartmentState()", |_i, _a| Ok(Some(Value::I32(1))));
     interp.register_native("System.Threading.Thread::TrySetApartmentState/1", |_i, _a| Ok(Some(Value::I32(0))));
     interp.register_native("System.Threading.Thread::SetApartmentState/1", |_i, _a| Ok(None));
-    // ThreadPool.QueueUserWorkItem<T>(Action<T>, T, bool): runs at once, as
-    // the other QueueUserWorkItem overloads do (see `threading`).
-    interp.register_native("System.Threading.ThreadPool::QueueUserWorkItem/3", |i, a| {
-        let callback = arg(i, a, 0)?;
-        let state = arg(i, a, 1)?;
-        invoke(i, &callback, vec![state])?;
-        Ok(Some(Value::I32(1)))
-    });
-    interp.register_native("System.Threading.ThreadPool::UnsafeQueueUserWorkItem/3", |i, a| {
-        let callback = arg(i, a, 0)?;
-        let state = arg(i, a, 1)?;
-        invoke(i, &callback, vec![state])?;
-        Ok(Some(Value::I32(1)))
-    });
-}
-
-/// Calls every target of a delegate with `args`; the last result.
-pub(crate) fn invoke(i: &mut Interpreter, delegate: &Value, args: Vec<Value>) -> ExecResult<Option<Value>> {
-    let Some(h) = delegate.as_handle().filter(|h| !h.is_null()) else {
-        return Err(ExecutionError::null_reference());
-    };
-    let Some(targets) = i.heap.with::<ClrDelegate, _>(h, |d| d.targets.clone()) else {
-        return Err(ExecutionError::null_reference());
-    };
-    let mut result = None;
-    for t in targets {
-        let is_static = i.loader.registry.method(t.method).is_static();
-        let mut call = Vec::with_capacity(args.len() + 1);
-        let mut method = t.method;
-        if !t.receiver.is_null() {
-            call.push(Value::Obj(t.receiver));
-        }
-        call.extend(args.iter().cloned());
-        // A static method's bound first argument is its first parameter; what
-        // an instance method runs on is none of them.
-        if is_static {
-            call = crate::reflection::as_arguments(i, method, call);
-        } else if !call.is_empty() {
-            let rest = call.split_off(1);
-            call.extend(crate::reflection::as_arguments(i, method, rest));
-            if let Some(h) = call[0].as_handle().filter(|h| !h.is_null()) {
-                method = i.resolve_virtual_target(h, method)?;
-            }
-        }
-        result = i.invoke_in_construction(method, call, t.construction)?;
-    }
-    Ok(result)
 }
 
 // -- Delegate ----------------------------------------------------------------

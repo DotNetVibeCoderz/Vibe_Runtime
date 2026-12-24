@@ -5,6 +5,8 @@
 //! actually spends its time in is the one that comes out on top, that calls are
 //! counted exactly, and that an allocation is charged to the type that made it.
 
+mod common;
+
 use rustclr_core::{profile::Profiler, CaptureHost, Interpreter};
 
 const FIXTURE: &str = concat!(
@@ -29,7 +31,7 @@ fn calls_are_counted_exactly() {
     // Sampling is turned effectively off — a period longer than the run — so
     // this measures counting alone.
     interp.profiler = Some(Profiler::new(&interp.loader.registry, u64::MAX / 4));
-    interp.run_entry_point(id).expect("the fixture runs");
+    common::run_with_room(&mut interp, id).expect("the fixture runs");
 
     let report = interp.profiler.as_ref().unwrap().report(&interp.loader.registry);
     let fib = report
@@ -50,7 +52,7 @@ fn calls_are_counted_exactly() {
 fn an_allocation_is_charged_to_the_type_that_made_it() {
     let Some((mut interp, id)) = interpreter() else { return };
     interp.profiler = Some(Profiler::new(&interp.loader.registry, u64::MAX / 4));
-    interp.run_entry_point(id).expect("the fixture runs");
+    common::run_with_room(&mut interp, id).expect("the fixture runs");
 
     let report = interp.profiler.as_ref().unwrap().report(&interp.loader.registry);
     let node = report
@@ -87,7 +89,7 @@ fn every_allocation_on_the_profiled_thread_is_attributed() {
     let Some((mut interp, id)) = interpreter() else { return };
     interp.profiler = Some(Profiler::new(&interp.loader.registry, u64::MAX / 4));
     let before = rustclr_gc::SharedHeap::allocations_on_this_thread();
-    interp.run_entry_point(id).expect("the fixture runs");
+    common::run_with_room(&mut interp, id).expect("the fixture runs");
     let on_this_thread = rustclr_gc::SharedHeap::allocations_on_this_thread() - before;
 
     let report = interp.profiler.as_ref().unwrap().report(&interp.loader.registry);
@@ -129,7 +131,7 @@ fn a_single_threaded_program_is_attributed_exactly() {
     rustclr_bcl::install(&mut interp);
     let id = interp.loader.load_from_file(hello).expect("the fixture loads");
     interp.profiler = Some(Profiler::new(&interp.loader.registry, u64::MAX / 4));
-    interp.run_entry_point(id).expect("the fixture runs");
+    common::run_with_room(&mut interp, id).expect("the fixture runs");
 
     let report = interp.profiler.as_ref().unwrap().report(&interp.loader.registry);
     let (count, bytes) = report.total_allocations();
@@ -144,7 +146,7 @@ fn sampling_finds_the_method_the_program_is_in() {
     // 200µs: short enough to gather samples from a two-second run, long enough
     // that the clock reads do not dominate.
     interp.profiler = Some(Profiler::new(&interp.loader.registry, 200_000));
-    interp.run_entry_point(id).expect("the fixture runs");
+    common::run_with_room(&mut interp, id).expect("the fixture runs");
     let now = interp.host.monotonic_nanos();
     interp.profiler.as_mut().unwrap().finish(now);
 
@@ -179,7 +181,7 @@ fn nothing_is_recorded_when_no_profiler_is_attached() {
     // The hook has to be inert, not merely cheap: a run without a profiler
     // must not leave one behind or half-fill one.
     let Some((mut interp, id)) = interpreter() else { return };
-    interp.run_entry_point(id).expect("the fixture runs");
+    common::run_with_room(&mut interp, id).expect("the fixture runs");
     assert!(interp.profiler.is_none(), "a profiler appeared from nowhere");
     assert!(
         interp.heap.stats().total_allocations > 0,
@@ -215,7 +217,7 @@ fn time_inside_a_native_is_charged_to_the_native() {
     let id = interp.loader.load_from_file(FIXTURE).expect("the fixture loads");
     interp.register_native("System.Math::Sqrt(double)", slow_sqrt);
     interp.profiler = Some(Profiler::new(&interp.loader.registry, 1_000_000));
-    interp.run_entry_point(id).expect("the fixture runs");
+    common::run_with_room(&mut interp, id).expect("the fixture runs");
 
     let report = interp.profiler.as_ref().unwrap().report(&interp.loader.registry);
     let sqrt = report

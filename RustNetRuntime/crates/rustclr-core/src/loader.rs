@@ -2669,6 +2669,12 @@ impl Loader {
             }
         }
 
+        // How long the initial data of a field of such a type is.
+        let mut laid_sizes: HashMap<u32, u32> = HashMap::new();
+        for row in 1..=md.row_count(TableId::ClassLayout) {
+            let laid = md.class_layout(row).map_err(ExecutionError::Metadata)?;
+            laid_sizes.insert(laid.parent.row(), laid.class_size);
+        }
         // `[FieldOffset(4)]`.
         let mut offsets: HashMap<u32, u32> = HashMap::new();
         for row in 1..=md.row_count(TableId::FieldLayout) {
@@ -2708,6 +2714,7 @@ impl Loader {
                     assembly.field_strings.insert(field_row, bytes.to_vec());
                 }
 
+                let data_type = if field_rvas.contains_key(&field_row) { sig.clone() } else { TypeSig::Void };
                 let field_id = self.registry.add_field(
                     FieldInfo {
                         id: FieldId::INVALID,
@@ -2729,12 +2736,18 @@ impl Loader {
 
                 if let Some(rva) = field_rvas.get(&field_row) {
                     // Array-initialiser bytes live in the image, not the heap.
-                    // Metadata does not record their length, so keep the rest
-                    // of the containing section and let the consumer take the
-                    // prefix it needs. Fields with an RVA are rare — one per
-                    // array literal — so this costs little.
+                    // Their length is the field's type's: `int`, or the
+                    // `__StaticArrayInitTypeSize=64` the compiler made for it.
+                    // Without one, the rest of the section, of which the
+                    // consumer takes the prefix it needs. (Always keeping the
+                    // rest cost System.Data and System.Xml 113 MB.)
                     if let Ok(slice) = pe.slice_from_rva(*rva) {
-                        assembly.field_data.insert(field_row, slice.to_vec());
+                        let length = match data_type {
+                            TypeSig::ValueType(t) if t.table() == Some(TableId::TypeDef) => laid_sizes.get(&t.row()).map_or(0, |n| *n as usize),
+                            ref primitive => fixed_element_size(primitive) as usize,
+                        };
+                        let kept = if length == 0 { slice } else { &slice[..length.min(slice.len())] };
+                        assembly.field_data.insert(field_row, kept.to_vec());
                     }
                 }
 

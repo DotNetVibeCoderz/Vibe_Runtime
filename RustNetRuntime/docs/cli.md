@@ -28,6 +28,9 @@ rustnet run <assembly> [--stats] [--trace] [--max-instructions N]
 | `--loop-threshold N` | Turns of its loops before an interpreted method is taken over by compiled code while it runs. Default 1024; `0` for never |
 | `-- args...` | Everything after `--` reaches the program as `Main`'s arguments |
 
+`DOTNET_PROCESSOR_COUNT=N` in the environment sets `Environment.ProcessorCount`
+and the size of the thread pool, as on .NET.
+
 ```console
 $ rustnet run Conformance.dll --stats --jit-threshold 1
 checks=361 failures=0

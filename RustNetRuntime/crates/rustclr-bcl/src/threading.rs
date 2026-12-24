@@ -127,26 +127,33 @@ fn register_thread(interp: &mut Interpreter) {
         let this = arg_handle(i, a, 0)?;
         Ok(Some(Value::I32(matches!(thread_slot(i, this, BACKGROUND), Value::I32(1)) as i32)))
     });
-    interp.register_native("System.Threading.Thread::get_IsThreadPoolThread()", |_i, _a| Ok(Some(Value::I32(0))));
+    // Only a thread itself can be asked: a pool's thread has a `Thread` object
+    // once it has said `Thread.CurrentThread`.
+    interp.register_native("System.Threading.Thread::get_IsThreadPoolThread()", |i, a| {
+        let this = arg_handle(i, a, 0)?;
+        Ok(Some(Value::I32(matches!(thread_slot(i, this, POOLED), Value::I32(1)) as i32)))
+    });
 
-    // `ThreadPool.QueueUserWorkItem` has the same shape and the same caveat.
-    interp.register_native("System.Threading.ThreadPool::QueueUserWorkItem/1", |i, a| {
-        let callback = arg(i, a, 0)?;
-        invoke_delegate(i, callback, Some(Value::Null))?;
-        Ok(Some(Value::I32(1)))
+    interp.register_native("System.Threading.ThreadPool::get_ThreadCount()", |i, _a| {
+        #[cfg(feature = "threads")]
+        return Ok(Some(Value::I32(i.pool_threads() as i32)));
+        #[cfg(not(feature = "threads"))]
+        {
+            let _ = i;
+            Ok(Some(Value::I32(0)))
+        }
     });
-    interp.register_native("System.Threading.ThreadPool::QueueUserWorkItem/2", |i, a| {
-        let callback = arg(i, a, 0)?;
-        let state = arg(i, a, 1)?;
-        invoke_delegate(i, callback, Some(state))?;
-        Ok(Some(Value::I32(1)))
-    });
+    interp.register_native("System.Threading.ThreadPool::QueueUserWorkItem/1", |i, a| queue_user_work(i, a));
+    interp.register_native("System.Threading.ThreadPool::QueueUserWorkItem/2", |i, a| queue_user_work(i, a));
+    interp.register_native("System.Threading.ThreadPool::QueueUserWorkItem/3", |i, a| queue_user_work(i, a));
+    interp.register_native("System.Threading.ThreadPool::UnsafeQueueUserWorkItem/3", |i, a| queue_user_work(i, a));
 }
 
 /// Slots on a `Thread` object beyond the delegate (0) and the OS id (1).
 const MANAGED_ID: usize = 2;
 const NAME: usize = 3;
 const BACKGROUND: usize = 4;
+const POOLED: usize = 5;
 const CURRENT_THREAD: &str = "rustclr_bcl::threading::current_thread";
 
 fn thread_slot(i: &mut Interpreter, this: rustclr_gc::Handle, slot: usize) -> Value {
@@ -176,8 +183,40 @@ fn current_thread(i: &mut Interpreter) -> ExecResult<Option<Value>> {
     };
     let h = i.alloc_object(ty);
     set_thread_slot(i, h, MANAGED_ID, Value::I32(crate::runtime::managed_thread_id()));
+    #[cfg(feature = "threads")]
+    if i.pool_worker_index().is_some() {
+        set_thread_slot(i, h, POOLED, Value::I32(1));
+        set_thread_slot(i, h, BACKGROUND, Value::I32(1));
+    }
     adopt_thread(i, h);
     Ok(Some(Value::Obj(h)))
+}
+
+/// `ThreadPool.QueueUserWorkItem(callback[, state[, preferLocal]])`: on the
+/// pool, or here and now where there are no threads. Nobody holds a task to
+/// look at, so an exception that leaves the callback ends the program.
+fn queue_user_work(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
+    let callback = arg(i, a, 0)?;
+    let Some(delegate) = callback.as_handle().filter(|h| !h.is_null()) else {
+        return Err(ExecutionError::exception(ClrExceptionKind::ArgumentNull, "Value cannot be null. (Parameter 'callBack')"));
+    };
+    let state = if a.len() > 1 { arg(i, a, 1)? } else { Value::Null };
+    #[cfg(feature = "threads")]
+    {
+        let mut held = vec![delegate];
+        state.trace_handles(&mut held);
+        crate::tasks::queue_rooted(i, core::time::Duration::ZERO, &held, move |worker| {
+            if let Err(e) = invoke_delegate(worker, callback, Some(state)) {
+                worker.report_unhandled(&e);
+            }
+        });
+    }
+    #[cfg(not(feature = "threads"))]
+    {
+        let _ = delegate;
+        invoke_delegate(i, callback, Some(state))?;
+    }
+    Ok(Some(Value::I32(1)))
 }
 
 /// Makes `h` this interpreter's `Thread.CurrentThread`.

@@ -428,15 +428,17 @@ pub struct TypeRegistry {
     events: Vec<Arc<EventInfo>>,
     /// The events a type declares, for the types that do.
     declared_events: HashMap<TypeId, Vec<u32>>,
+    // The look-up tables are shared the same way: 60,000 methods' tokens were
+    // a megabyte and a half of every worker's copy.
     /// `full_name` to id, for the current load set.
-    by_name: HashMap<String, TypeId>,
+    by_name: Arc<HashMap<String, TypeId>>,
     /// The types whose name another assembly's type had first. Two assemblies
     /// may each define a public type of one name; a reference says which.
-    namesakes: HashMap<String, Vec<TypeId>>,
+    namesakes: Arc<HashMap<String, Vec<TypeId>>>,
     /// `(assembly, metadata token)` to id, the authoritative key.
-    by_token: HashMap<(AssemblyId, u32), TypeId>,
-    method_by_token: HashMap<(AssemblyId, u32), MethodId>,
-    field_by_token: HashMap<(AssemblyId, u32), FieldId>,
+    by_token: Arc<HashMap<(AssemblyId, u32), TypeId>>,
+    method_by_token: Arc<HashMap<(AssemblyId, u32), MethodId>>,
+    field_by_token: Arc<HashMap<(AssemblyId, u32), FieldId>>,
     /// Constructed array types, keyed by element.
     sz_arrays: HashMap<TypeId, TypeId>,
 }
@@ -564,7 +566,7 @@ impl TypeRegistry {
         let key = (ty.assembly, ty.token.raw());
         self.types.push(Arc::new(ty));
         self.add_type_alias(full, id);
-        self.by_token.insert(key, id);
+        Arc::make_mut(&mut self.by_token).insert(key, id);
         id
     }
 
@@ -591,7 +593,7 @@ impl TypeRegistry {
         m.id = id;
         let key = (m.assembly, m.token.raw());
         self.methods.push(Arc::new(m));
-        self.method_by_token.insert(key, id);
+        Arc::make_mut(&mut self.method_by_token).insert(key, id);
         id
     }
 
@@ -600,7 +602,7 @@ impl TypeRegistry {
         f.id = id;
         let key = (assembly, f.token.raw());
         self.fields.push(Arc::new(f));
-        self.field_by_token.insert(key, id);
+        Arc::make_mut(&mut self.field_by_token).insert(key, id);
         id
     }
 
@@ -654,10 +656,10 @@ impl TypeRegistry {
     /// `TypeRef` to it binds by `Namespace.Outer+Nested`. The loader adds that
     /// spelling here so the reference resolves.
     pub fn add_type_alias(&mut self, full_name: String, id: TypeId) {
-        let first = *self.by_name.entry(full_name.clone()).or_insert(id);
+        let first = *Arc::make_mut(&mut self.by_name).entry(full_name.clone()).or_insert(id);
         // Within one assembly it is a nested type, known by its bare name.
         if first != id && full_name.contains(['.', '+']) && self.types[first.index()].assembly != self.types[id.index()].assembly {
-            self.namesakes.entry(full_name).or_default().push(id);
+            Arc::make_mut(&mut self.namesakes).entry(full_name).or_default().push(id);
         }
     }
 

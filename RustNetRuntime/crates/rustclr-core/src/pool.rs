@@ -70,6 +70,16 @@
 //! finds work queued but nothing finished raises the limit whatever the
 //! contention says, so a job spinning on a flag another queued job sets is
 //! slowed, not hung.
+//!
+//! # How many workers there are
+//!
+//! One per CPU at first. A worker that blocks inside a job is no use to the
+//! queue, so whenever *no* worker is able to run and something is queued or
+//! waits for a deadline, another is started, up to a ceiling. The ones started
+//! that way leave again after [`RETIRE_AFTER`] without a job: each has its own
+//! copy of what the loader learned while the program ran, 5 to 8 MB in the
+//! conformance program, and one that blocked sixteen workers once paid for
+//! them until it ended.
 
 use crate::host::Host;
 #[cfg(feature = "std")]
@@ -110,7 +120,13 @@ struct Inner {
     running: AtomicUsize,
     /// Ceiling on growth. Unbounded growth turns a program that blocks a lot
     /// into a program that runs out of threads.
-    ceiling: usize,
+    /// Run-queue slots no worker has, for growth to take.
+    free: Mutex<Vec<usize>>,
+    /// The threads growth started, by slot, and the slots whose worker left.
+    /// The timer thread joins those: on a host where a thread's stack is freed
+    /// by joining it, a worker that comes and goes would leak one each time.
+    grown: Mutex<Vec<(usize, rustclr_thread::thread::JoinHandle<()>)>>,
+    left: Mutex<Vec<usize>>,
     lock: Mutex<()>,
     work_available: Condvar,
     /// Workers allowed to run a job at once. Moved by [`govern`].
@@ -162,7 +178,9 @@ impl TaskPool {
             shutdown: AtomicBool::new(false),
             workers: AtomicUsize::new(0),
             running: AtomicUsize::new(0),
-            ceiling,
+            free: Mutex::new((size..ceiling).rev().collect()),
+            grown: Mutex::new(Vec::new()),
+            left: Mutex::new(Vec::new()),
             lock: Mutex::new(()),
             work_available: Condvar::new(),
             limit: AtomicUsize::new(size),
@@ -180,10 +198,13 @@ impl TaskPool {
             let mut interp = parent.worker(host());
             let inner = Arc::clone(&inner);
             inner.workers.fetch_add(1, Ordering::AcqRel);
+            // Counted from here on, not from when the thread gets to run: a
+            // submit meanwhile would find nobody running and start another.
+            inner.running.fetch_add(1, Ordering::SeqCst);
             let pool = TaskPool { inner: Arc::clone(&inner) };
             rustclr_thread::thread::Builder::new()
                 .name(format!("rustclr-task-{index}"))
-                .spawn(move || pool.run_worker(&mut interp, index))
+                .spawn(move || pool.run_worker_body(&mut interp, index))
                 .expect("a task worker starts");
         }
 
@@ -204,8 +225,9 @@ impl TaskPool {
     /// Runs `job` once `delay` has passed.
     ///
     /// Counted as outstanding straight away, so a thread waiting on the task
-    /// this will complete knows something is still coming.
-    pub fn schedule(&self, delay: rustclr_thread::time::Duration, job: Job) {
+    /// this will complete knows something is still coming. `from` is the
+    /// interpreter asking; see [`Self::ensure_runner`].
+    pub fn schedule(&self, delay: rustclr_thread::time::Duration, job: Job, from: &Interpreter) {
         self.inner.outstanding.fetch_add(1, Ordering::AcqRel);
         let due = rustclr_thread::time::Instant::now() + delay;
         {
@@ -213,6 +235,7 @@ impl TaskPool {
             timers.push((due, job));
         }
         self.inner.timer_wake.notify_one();
+        self.ensure_runner(from);
     }
 
     pub fn worker_count(&self) -> usize {
@@ -245,10 +268,12 @@ impl TaskPool {
 
     /// Queues a job. `worker` is the submitting thread's worker index, if it
     /// is one of this pool's workers; its job then goes on its own queue.
-    pub fn submit(&self, job: Job, worker: Option<usize>) {
+    /// `from` is that thread's interpreter; see [`Self::ensure_runner`].
+    pub fn submit(&self, job: Job, worker: Option<usize>, from: &Interpreter) {
         self.inner.outstanding.fetch_add(1, Ordering::AcqRel);
         self.inner.queue.push(job, worker);
         self.wake_one_if_needed();
+        self.ensure_runner(from);
     }
 
     /// Wakes a sleeping worker, unless one already woken is still looking.
@@ -283,33 +308,76 @@ impl TaskPool {
         if !self.inner.queue.is_empty() {
             self.wake_one_if_needed();
         }
-        let left = self.inner.running.fetch_sub(1, Ordering::AcqRel);
-        // `left` is the value *before* the decrement, so one means this was the
-        // last one running.
-        if left <= 1 && !self.inner.queue.is_empty() {
+        self.inner.running.fetch_sub(1, Ordering::SeqCst);
+        self.ensure_runner(parent);
+        Blocking { pool: self }
+    }
+
+    /// Starts a worker when every one there is blocks and something waits for
+    /// one, now or at a deadline.
+    ///
+    /// Asked by whoever could make that so: a worker about to block, and
+    /// anyone who queues. (It used to be the blocking worker alone. Work queued
+    /// *after* all of them had blocked then waited for one to come back --
+    /// forever, when it was the work they were blocked on.)
+    fn ensure_runner(&self, parent: &Interpreter) {
+        let inner = &self.inner;
+        if inner.running.load(Ordering::SeqCst) == 0
+            && (!inner.queue.is_empty() || !inner.timers.lock().expect("the timer list is poisoned").is_empty())
+        {
             self.grow_from(parent);
         }
-        Blocking { pool: self }
     }
 
     /// Starts one more worker, if the ceiling allows.
     fn grow_from(&self, parent: &Interpreter) {
-        let workers = self.inner.workers.load(Ordering::Acquire);
-        if workers >= self.inner.ceiling {
-            return;
-        }
+        let inner = &self.inner;
+        let Some(index) = inner.free.lock().expect("the task pool is poisoned").pop() else { return };
+        // Counted before it is built, which takes a moment: another thread
+        // asking meanwhile need not start one too.
+        inner.running.fetch_add(1, Ordering::SeqCst);
         // A worker built from a blocked one: same heap, same statics, its own
         // frames and its own copy of the loader.
         let mut interp = parent.worker(parent.new_host());
-        self.inner.workers.fetch_add(1, Ordering::AcqRel);
-        self.inner.running.fetch_add(1, Ordering::AcqRel);
-        let pool = TaskPool { inner: Arc::clone(&self.inner) };
-        // `workers` was read before the increment, so it is this worker's
-        // index, and below the ceiling the queue was sized for.
-        let index = workers;
-        let _ = rustclr_thread::thread::Builder::new()
-            .name(format!("rustclr-task-{workers}"))
+        inner.workers.fetch_add(1, Ordering::AcqRel);
+        let pool = TaskPool { inner: Arc::clone(inner) };
+        let started = rustclr_thread::thread::Builder::new()
+            .name(format!("rustclr-task-{index}"))
             .spawn(move || pool.run_worker_body(&mut interp, index));
+        match started {
+            Ok(thread) => inner.grown.lock().expect("the task pool is poisoned").push((index, thread)),
+            Err(_) => {
+                inner.workers.fetch_sub(1, Ordering::AcqRel);
+                inner.running.fetch_sub(1, Ordering::SeqCst);
+                inner.free.lock().expect("the task pool is poisoned").push(index);
+            }
+        }
+    }
+
+    /// Lets worker `index` go, if growth started it and another is still able
+    /// to run. Called with `lock` held and the worker counted as a sleeper, so
+    /// a submit either finds it counted and signals under `lock`, or is seen
+    /// by the look at the queue here.
+    fn retire(&self, index: usize) -> bool {
+        let inner = &self.inner;
+        if index < inner.size {
+            return false;
+        }
+        let others = |r: usize| (r > 1).then(|| r - 1);
+        if inner.running.fetch_update(Ordering::SeqCst, Ordering::SeqCst, others).is_err() {
+            return false;
+        }
+        inner.sleepers.fetch_sub(1, Ordering::SeqCst);
+        if !inner.queue.is_empty() {
+            inner.sleepers.fetch_add(1, Ordering::SeqCst);
+            inner.running.fetch_add(1, Ordering::SeqCst);
+            return false;
+        }
+        // Before the interpreter goes, which is a registered mutator: whoever
+        // asks whether anything may still arrive must not count one too few.
+        inner.workers.fetch_sub(1, Ordering::AcqRel);
+        inner.left.lock().expect("the task pool is poisoned").push(index);
+        true
     }
 
     /// Runs one queued job on `interp`, if there is one.
@@ -331,16 +399,12 @@ impl TaskPool {
         }
     }
 
-    fn run_worker(&self, interp: &mut Interpreter, index: usize) {
-        self.inner.running.fetch_add(1, Ordering::AcqRel);
-        self.run_worker_body(interp, index);
-    }
-
     fn run_worker_body(&self, interp: &mut Interpreter, index: usize) {
         interp.mark_as_pool_worker(self.clone(), index);
         let inner = &self.inner;
         // Whether this worker was woken and has not yet found a job.
         let mut searching = false;
+        let mut last_job = rustclr_thread::time::Instant::now();
         loop {
             if inner.shutdown.load(Ordering::Acquire) {
                 return;
@@ -369,6 +433,7 @@ impl TaskPool {
                 inner.busy.fetch_sub(1, Ordering::SeqCst);
                 inner.completed.fetch_add(1, Ordering::Relaxed);
                 inner.outstanding.fetch_sub(1, Ordering::AcqRel);
+                last_job = rustclr_thread::time::Instant::now();
                 continue;
             }
             if searching {
@@ -420,7 +485,7 @@ impl TaskPool {
                 inner.sleepers.fetch_add(1, Ordering::SeqCst);
                 let barred = inner.busy.load(Ordering::SeqCst) >= inner.limit.load(Ordering::SeqCst);
                 if (inner.queue.is_empty() || barred) && !inner.shutdown.load(Ordering::Acquire) {
-                    let (_guard, timeout) = inner
+                    let (guard, timeout) = inner
                         .work_available
                         .wait_timeout(guard, rustclr_thread::time::Duration::from_millis(50))
                         .expect("the task pool is poisoned");
@@ -429,7 +494,10 @@ impl TaskPool {
                     if !timeout.timed_out() {
                         searching = true;
                         inner.searching.fetch_add(1, Ordering::SeqCst);
+                    } else if last_job.elapsed() >= RETIRE_AFTER && self.retire(index) {
+                        return;
                     }
+                    drop(guard);
                 }
                 inner.sleepers.fetch_sub(1, Ordering::SeqCst);
             }
@@ -473,6 +541,9 @@ struct Governor {
 /// 50 µs no faster, and a channel ping-pong — whose hops the spinning workers
 /// compete with for the heap — about 15% slower.
 const IDLE_SPIN: rustclr_thread::time::Duration = rustclr_thread::time::Duration::from_micros(15);
+
+/// How long a worker started by growth stays without a job.
+const RETIRE_AFTER: rustclr_thread::time::Duration = rustclr_thread::time::Duration::from_secs(3);
 
 /// How often the governor looks.
 const GOVERNOR_TICK: rustclr_thread::time::Duration = rustclr_thread::time::Duration::from_millis(20);
@@ -562,6 +633,16 @@ fn run_timers(inner: Arc<Inner>) {
         }
         if rustclr_thread::time::Instant::now() >= next_tick {
             govern(&inner, &mut governor);
+            let left = core::mem::take(&mut *inner.left.lock().expect("the task pool is poisoned"));
+            for index in left {
+                let mut grown = inner.grown.lock().expect("the task pool is poisoned");
+                let thread = grown.iter().position(|(i, _)| *i == index).map(|at| grown.swap_remove(at).1);
+                drop(grown);
+                if let Some(thread) = thread {
+                    let _ = thread.join();
+                }
+                inner.free.lock().expect("the task pool is poisoned").push(index);
+            }
             next_tick = rustclr_thread::time::Instant::now() + GOVERNOR_TICK;
         }
         let mut due_now = Vec::new();
@@ -613,7 +694,7 @@ pub struct Blocking<'a> {
 
 impl Drop for Blocking<'_> {
     fn drop(&mut self) {
-        self.pool.inner.running.fetch_add(1, Ordering::AcqRel);
+        self.pool.inner.running.fetch_add(1, Ordering::SeqCst);
         // Back in its job, and holding a slot again — over the limit for a
         // moment, possibly, which is the price of never stranding the job it
         // waited for. Without this `busy` only ever fell, wrapped below zero,

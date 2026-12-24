@@ -303,6 +303,16 @@ thread compiles what it runs hot rather than sharing one tier, because a
 compiled method's call table holds addresses inside its own tier, and sharing
 one between threads would put a lock on every compiled call.
 
+**The pool has one worker per CPU** (`DOTNET_PROCESSOR_COUNT` changes the
+number, as on .NET) and starts another only when every worker waits and
+something is queued or due, up to eight per CPU and at least 16. The extra ones
+leave after three seconds without a job. .NET adds threads sooner, by watching
+how fast work completes, so `ThreadPool.SetMinThreads` is recorded here and
+has no effect. A worker costs memory of its own: its copy of what the program
+loaded while it ran, its caches and its compiled code, 5 to 8 MB in the
+conformance program. `ThreadPool.PendingWorkItemCount` and
+`CompletedWorkItemCount` are always 0.
+
 **`RUSTCLR_GC_STRESS=<bytes>`** makes every heap collect each time that many
 bytes have been allocated. It is a diagnostic: a collection must never change
 what a program prints, and collecting constantly is how a missing root stops

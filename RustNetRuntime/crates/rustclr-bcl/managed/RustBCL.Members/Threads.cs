@@ -59,7 +59,6 @@ static class System_Threading_Thread
 static class System_Threading_ThreadPool
 {
     static int s_least = Environment.ProcessorCount, s_most = 32767, s_leastIO = 1, s_mostIO = 1000;
-    public static int get_ThreadCount() => Environment.ProcessorCount;
     public static long get_PendingWorkItemCount() => 0;
     public static long get_CompletedWorkItemCount() => 0;
     public static void GetMaxThreads(out int workerThreads, out int completionPortThreads) => (workerThreads, completionPortThreads) = (s_most, s_mostIO);

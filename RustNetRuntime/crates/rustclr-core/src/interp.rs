@@ -464,7 +464,8 @@ pub struct Interpreter {
     pub host: Box<dyn Host>,
     pub limits: Limits,
     pub stats: ExecutionStats,
-    natives: HashMap<String, NativeFn>,
+    /// Shared with the program's other threads.
+    natives: Arc<HashMap<String, NativeFn>>,
     /// The native bound to each method, by method index, once looked up:
     /// `Some(None)` records a method with no native.
     native_cache: Vec<Option<Option<NativeFn>>>,
@@ -793,7 +794,7 @@ impl Interpreter {
             host,
             limits: Limits::default(),
             stats: ExecutionStats::default(),
-            natives: HashMap::new(),
+            natives: Arc::new(HashMap::new()),
             native_cache: Vec::new(),
             trivial_cache: Vec::new(),
             zero_cache: core::cell::RefCell::new(Vec::new()),
@@ -882,7 +883,7 @@ impl Interpreter {
 
     /// Registers a native implementation under a binding key.
     pub fn register_native(&mut self, key: impl Into<String>, f: NativeFn) {
-        self.natives.insert(key.into(), f);
+        Arc::make_mut(&mut self.natives).insert(key.into(), f);
         // A binding added later can satisfy a method an earlier lookup missed.
         self.native_cache.clear();
     }
@@ -1810,6 +1811,12 @@ impl Interpreter {
         pool
     }
 
+    /// The threads the pool has now: none before the first task.
+    #[cfg(feature = "threads")]
+    pub fn pool_threads(&self) -> usize {
+        self.pool.as_ref().map_or(0, |p| p.worker_count())
+    }
+
     /// Queues managed work on the pool.
     #[cfg(feature = "threads")]
     pub fn queue_work(
@@ -1817,7 +1824,8 @@ impl Interpreter {
         job: Box<dyn FnOnce(&mut Interpreter) + Send>,
     ) {
         let worker = self.pool_worker_index();
-        self.task_pool().submit(job, worker);
+        let pool = self.task_pool();
+        pool.submit(job, worker, self);
     }
 
     /// This thread's slot in the pool's run queue, if it is a pool worker.
@@ -1833,7 +1841,8 @@ impl Interpreter {
         delay: core::time::Duration,
         job: Box<dyn FnOnce(&mut Interpreter) + Send>,
     ) {
-        self.task_pool().schedule(delay, job);
+        let pool = self.task_pool();
+        pool.schedule(delay, job, self);
     }
 
     /// Announces this thread blocked until the guard drops.
@@ -1858,6 +1867,20 @@ impl Interpreter {
     pub fn report_fatal(&self, error: &ExecutionError) {
         if matches!(error, ExecutionError::Exception { .. }) {
             return;
+        }
+        if let Some(pool) = &self.pool {
+            pool.record_fatal(error.clone());
+        }
+    }
+
+    /// The same for an exception nobody will ever be handed, which ends a .NET
+    /// program: one that left a `ThreadPool.QueueUserWorkItem` callback.
+    #[cfg(feature = "threads")]
+    pub fn report_unhandled(&self, error: &ExecutionError) {
+        if let ExecutionError::Exception { object, .. } = error {
+            if !object.is_null() {
+                self.heap.pin(*object);
+            }
         }
         if let Some(pool) = &self.pool {
             pool.record_fatal(error.clone());
@@ -1915,6 +1938,10 @@ impl Interpreter {
             let this: &Self = self;
             monitors.enter(object, &mut |wait| {
                 let guard = mutators.blocked_with(this.roots());
+                #[cfg(feature = "threads")]
+                let pool = this.pool.clone().filter(|_| this.is_pool_worker);
+                #[cfg(feature = "threads")]
+                let _away = pool.as_ref().map(|p| p.worker_blocking(this));
                 wait();
                 drop(guard);
             });
@@ -1935,8 +1962,14 @@ impl Interpreter {
         let monitors = self.monitors.clone();
         let mutators = self.mutators.clone();
         let roots = self.roots();
+        // A worker that waits for a pulse is lost to the pool like one in any
+        // other wait, and the job that pulses may still be queued.
+        #[cfg(feature = "threads")]
+        let pool = self.pool.clone().filter(|_| self.is_pool_worker);
         monitors.wait(object, timeout, &mut |wait| {
             let guard = mutators.blocked_with(roots.clone());
+            #[cfg(feature = "threads")]
+            let _away = pool.as_ref().map(|p| p.worker_blocking(self));
             wait();
             drop(guard);
         })

@@ -19,6 +19,25 @@ PrimeSieve     IDENTICAL   (written by Jack from a prompt)
 SensorGateway  IDENTICAL   (edited by Jack from a prompt)
 ```
 
+## 2026-12-24 — Memory: arrays from literals, shared tables, a pool that shrinks
+
+- **The conformance program's peak fell from 613 MB to about 340 MB** with two CPUs (on
+  Buitenzorg, whose smoke tests give the machine 512 MB):
+  - the initial data of an array literal is as long as its field's type; the loader kept
+    everything to the end of the PE section for each one, 113 MB for `System.Data` and
+    `System.Xml` together;
+  - the look-up tables of the registry and the table of natives are shared between a
+    thread's copies until one of them adds something;
+  - a pool worker started because the others were blocked leaves after three seconds
+    without a job.
+- **A program whose pool workers all waited could stop for good.** `Monitor.Wait` (and so
+  `ManualResetEventSlim`, `lock`) did not count as blocking for the pool, and work queued
+  after the last worker had blocked started nobody.
+- `ThreadPool.QueueUserWorkItem` runs its callback on the pool (it ran it before
+  returning); an exception that leaves one ends the program. `Thread.IsThreadPoolThread`
+  and `ThreadPool.ThreadCount` tell the truth. `DOTNET_PROCESSOR_COUNT` is honoured.
+- `cargo run --example heap_profile` (rustclr-bcl) shows which stacks hold a program's memory.
+
 ## 2026-12-24 — .NET's own XML, Data and JSON; every number through `INumber<T>`
 
 - **`System.Xml`, `System.Data`, `System.Text.Json`, PLINQ, Dataflow, Pipelines**: .NET's own

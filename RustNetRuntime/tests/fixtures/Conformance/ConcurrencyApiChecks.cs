@@ -14,8 +14,41 @@ namespace Conformance;
 // not promise (a bag, several writers) is checked as a sum or a sorted list.
 static partial class Program
 {
+    /// Work queued while every pool worker waits still runs, or a program whose
+    /// workers wait for that work never ends.
+    static void PoolWaitChecks()
+    {
+        bool Opens(Action<ManualResetEventSlim, ManualResetEvent> open)
+        {
+            using var gate = new ManualResetEventSlim();
+            using var opened = new ManualResetEvent(false);
+            var waiting = new Task[Environment.ProcessorCount + 2];
+            using var started = new CountdownEvent(Environment.ProcessorCount);
+            for (int n = 0; n < waiting.Length; n++) waiting[n] = Task.Run(() => { if (!started.IsSet) try { started.Signal(); } catch (InvalidOperationException) { } gate.Wait(); });
+            started.Wait(5000);
+            open(gate, opened);
+            bool in_time = opened.WaitOne(10000);
+            gate.Set();
+            Task.WaitAll(waiting);
+            return in_time;
+        }
+        Check("a task queued while every worker waits", Opens((gate, opened) => Task.Run(() => { gate.Set(); opened.Set(); })));
+        Check("a delay that ends while every worker waits", Opens((gate, opened) => Task.Delay(20).ContinueWith(_ => { gate.Set(); opened.Set(); })));
+        using var ran = new ManualResetEventSlim();
+        string seen = "";
+        int me = Environment.CurrentManagedThreadId;
+        ThreadPool.QueueUserWorkItem(o => { seen = $"{o} {Environment.CurrentManagedThreadId != me} {Thread.CurrentThread.IsThreadPoolThread} {Thread.CurrentThread.IsBackground}"; ran.Set(); }, "item");
+        ran.Wait(5000);
+        CheckStr("QueueUserWorkItem runs on a pool thread", seen, "item True True True");
+        ran.Reset();
+        ThreadPool.QueueUserWorkItem<int>(n => { seen = "typed " + n; ran.Set(); }, 5, false);
+        ran.Wait(5000);
+        CheckStr("QueueUserWorkItem<T>", seen + Thread.CurrentThread.IsThreadPoolThread, "typed 5False");
+    }
+
     static void ConcurrencyApiChecks()
     {
+        PoolWaitChecks();
         ConcurrentQueueChecks();
         ConcurrentStackChecks();
         ConcurrentBagChecks();
