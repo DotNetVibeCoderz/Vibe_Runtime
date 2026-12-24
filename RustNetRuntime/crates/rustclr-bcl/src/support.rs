@@ -229,7 +229,7 @@ fn display_handle(interp: &mut Interpreter, h: Handle) -> String {
             // Kept as a double, whose own digits are more than it has.
             "System.Single" => return crate::culture::plain(format_single(inner.as_f64().unwrap_or(0.0) as f32)),
             "System.UInt32" => return (inner.as_i32().unwrap_or(0) as u32).to_string(),
-            "System.UInt64" => return (inner.as_i64().unwrap_or(0) as u64).to_string(),
+            "System.UInt64" | "System.UIntPtr" => return (inner.as_i64().unwrap_or(0) as u64).to_string(),
             _ => {}
         }
         if let Some(text) = own_text(interp, type_id, &inner) {
@@ -593,9 +593,15 @@ impl<T> Locked<T> {
         Locked { busy: core::sync::atomic::AtomicBool::new(false), value: core::cell::UnsafeCell::new(v) }
     }
     pub(crate) fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        #[cfg(target_has_atomic = "8")]
         while self.busy.compare_exchange(false, true, core::sync::atomic::Ordering::Acquire, core::sync::atomic::Ordering::Relaxed).is_err() {
             core::hint::spin_loop();
         }
+        // A core without the instruction (ESP32-C3, Cortex-M0) runs one thread.
+        #[cfg(not(target_has_atomic = "8"))]
+        assert!(!self.busy.load(core::sync::atomic::Ordering::Relaxed), "a lock taken twice");
+        #[cfg(not(target_has_atomic = "8"))]
+        self.busy.store(true, core::sync::atomic::Ordering::Relaxed);
         // SAFETY: the flag gives this closure exclusive access.
         let r = f(unsafe { &mut *self.value.get() });
         self.busy.store(false, core::sync::atomic::Ordering::Release);

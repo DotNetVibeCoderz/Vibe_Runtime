@@ -40,6 +40,8 @@
   <ItemGroup>
     <None Include="../icon/rustnet-128.png" Pack="true" PackagePath="icon.png" Visible="false" />
     <None Include="README.md" Pack="true" PackagePath="README.md" />
+    <None Include="../../THIRD-PARTY-NOTICES.md" Pack="true" PackagePath="THIRD-PARTY-NOTICES.md" Visible="false" />
+    <None Include="../../crates/rustclr-bcl/managed/library/*.dotnet.txt" Pack="true" PackagePath="licenses/" Visible="false" />
     <None Include="$(NativeDir)/**/*" Pack="true" PackagePath="tools/$(TargetFramework)/any/native/" Visible="false" />
   </ItemGroup>
 

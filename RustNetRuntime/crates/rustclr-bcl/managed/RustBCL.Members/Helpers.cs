@@ -1,4 +1,5 @@
 using System;
+using System.Numerics;
 
 namespace RustBCL.Members;
 
@@ -34,15 +35,34 @@ static class Wrong
 }
 
 /// <summary>Any number into an integer, for CreateChecked and its two companions (0, 1 and 2).</summary>
+/// <summary>Its members may ask a number of any type, a program's own among them, what it is as another.</summary>
+interface IAsk<TSelf> : INumberBase<TSelf> where TSelf : INumberBase<TSelf>
+{
+    internal static TTo Ask<TTo, TFrom>(TFrom value, int how) where TTo : INumberBase<TTo> where TFrom : INumberBase<TFrom> =>
+        (how == 0 ? TFrom.TryConvertToChecked(value, out TTo r) : how == 1 ? TFrom.TryConvertToSaturating(value, out r) : TFrom.TryConvertToTruncating(value, out r))
+            ? r : throw new NotSupportedException("Specified method is not supported.");
+}
+
 static class Into
 {
-    public static long Signed<T>(T value, long min, long max, int how)
+    static TTo Ask<TTo, TFrom>(TFrom value, int how) where TTo : INumberBase<TTo> where TFrom : INumberBase<TFrom> => IAsk<int>.Ask<TTo, TFrom>(value, how);
+
+    /// <summary>A number of a type C# has a word for: the value, or what its type says it is as a TTo.</summary>
+    public static object Known<TTo, TFrom>(TFrom value, int how) where TTo : INumberBase<TTo> where TFrom : INumberBase<TFrom>
     {
         object o = value;
+        return Plain(o) ? o : Ask<TTo, TFrom>(value, how);
+    }
+
+    static bool Plain(object o) => o.GetType().IsPrimitive || o is decimal;
+
+    public static long Signed<TTo, T>(T value, long min, long max, int how) where TTo : INumberBase<TTo> where T : INumberBase<T>
+    {
+        object o = Known<TTo, T>(value, how);
         switch (o)
         {
             case double d: d = Math.Truncate(d); return d >= min && d < -(double)min ? (long)d : how == 0 ? throw Over() : d != d ? 0 : d < 0 ? min : max;
-            case float f: return Signed((double)f, min, max, how);
+            case float f: return Signed<TTo, double>(f, min, max, how);
             case decimal m: m = decimal.Truncate(m); return m >= min && m <= max ? (long)m : how == 0 ? throw Over() : m < 0 ? min : max;
             case ulong or nuint when Bits(o) > long.MaxValue: return how == 0 ? throw Over() : how == 1 ? max : unchecked((long)Bits(o));
         }
@@ -50,13 +70,13 @@ static class Into
         return how == 2 || n >= min && n <= max ? n : how == 0 ? throw Over() : n < 0 ? min : max;
     }
 
-    public static ulong Unsigned<T>(T value, ulong max, int how)
+    public static ulong Unsigned<TTo, T>(T value, ulong max, int how) where TTo : INumberBase<TTo> where T : INumberBase<T>
     {
-        object o = value;
+        object o = Known<TTo, T>(value, how);
         switch (o)
         {
             case double d: return d > -1 && d < (max == ulong.MaxValue ? 18446744073709551616.0 : max + 1.0) ? (ulong)d : how == 0 ? throw Over() : d > 0 ? max : 0;
-            case float f: return Unsigned((double)f, max, how);
+            case float f: return Unsigned<TTo, double>(f, max, how);
             case decimal m: m = decimal.Truncate(m); return m >= 0 && m <= max ? (ulong)m : how == 0 ? throw Over() : m < 0 ? 0 : max;
             case ulong or nuint: ulong u = Bits(o); return how == 2 || u <= max ? u : how == 0 ? throw Over() : max;
         }
@@ -64,15 +84,21 @@ static class Into
         return how == 2 || n >= 0 && (ulong)n <= max ? unchecked((ulong)n) : how == 0 ? throw Over() : n < 0 ? 0 : max;
     }
 
-    public static double Real<T>(T value) => (object)value switch
+    public static double Real<TTo, T>(T value, int how) where TTo : INumberBase<TTo> where T : INumberBase<T>
     {
-        double d => d,
-        float f => f,
-        decimal m => (double)m,
-        ulong u => u,
-        nuint p => (double)(ulong)p,
-        object o => Whole(o),
-    };
+        object o = Known<TTo, T>(value, how);
+        return o switch
+        {
+            double d => d,
+            float f => f,
+            decimal m => typeof(TTo) == typeof(float) ? (float)m : (double)m,
+            ulong u => typeof(TTo) == typeof(float) ? (float)u : u,
+            nuint p => typeof(TTo) == typeof(float) ? (float)(ulong)p : (double)(ulong)p,
+            long n => typeof(TTo) == typeof(float) ? (float)n : n,
+            nint n => typeof(TTo) == typeof(float) ? (float)(long)n : (long)n,
+            _ => Whole(o),
+        };
+    }
 
     static ulong Bits(object o) => o is ulong u ? u : (ulong)(nuint)o;
 

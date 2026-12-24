@@ -1202,7 +1202,7 @@ mod random_generic {
         fn read(&self, v: &Value) -> i128 {
             let raw = match v {
                 Value::I32(x) => *x as i64,
-                Value::I64(x) => *x,
+                Value::I64(x) | Value::NativeInt(x) => *x,
                 _ => 0,
             };
             self.wrap(raw as i128)

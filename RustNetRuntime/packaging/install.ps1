@@ -99,7 +99,7 @@ if (Test-Path $codegenSource) {
     Write-Host "  IDE          $codegenTarget\CodeGen.exe"
 }
 
-foreach ($item in @('docs', 'samples')) {
+foreach ($item in @('docs', 'samples', 'licenses')) {
     $source = Join-Path $here $item
     if (Test-Path $source) {
         $target = Join-Path $root $item
@@ -108,7 +108,7 @@ foreach ($item in @('docs', 'samples')) {
         Write-Host ("  {0,-13}{1}" -f $item, $target)
     }
 }
-foreach ($file in @('README.md', 'README.id.md', 'LICENSE', 'VERSION')) {
+foreach ($file in @('README.md', 'README.id.md', 'LICENSE', 'THIRD-PARTY-NOTICES.md', 'VERSION')) {
     $source = Join-Path $here $file
     if (Test-Path $source) { Copy-Item $source (Join-Path $root $file) -Force }
 }

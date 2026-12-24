@@ -12,6 +12,7 @@ FlowChecks.Run();
 GenericCallChecks.Run();
 JsonChecks.Run();
 LayoutChecks.Run();
+NumberChecks.Run();
 TaskEdgeChecks.Run();
 TextFormatChecks.Run();
 XmlChecks.Run();

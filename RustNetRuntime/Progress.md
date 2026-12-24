@@ -19,6 +19,36 @@ PrimeSieve     IDENTICAL   (written by Jack from a prompt)
 SensorGateway  IDENTICAL   (edited by Jack from a prompt)
 ```
 
+## 2026-12-24 — .NET's own XML, Data and JSON; every number through `INumber<T>`
+
+- **`System.Xml`, `System.Data`, `System.Text.Json`, PLINQ, Dataflow, Pipelines**: .NET's own
+  assemblies (MIT), cut down to the types a program can reach and packed into one file of
+  2.3 MB (`tools/dotnet-library`, `managed/library/library.pack`), run as they are. An
+  assembly is loaded when a method that needs it is about to run. A build without the
+  `library` feature offers the pack from a file.
+- **Members in C#**: a framework member with no native can be a static method of a class
+  named after the type, in `RustBCL.Members` or `RustBCL.Types` (`Loader::stand_in`). Some
+  4,700 of the 5,155 public members of native types are answered now.
+- **Generic math**: the interfaces are .NET's. `decimal`, `Half`, `Int128`, `BigInteger` and
+  `Complex` answer all of their members, as do a program's own types; 21,545 calls compared
+  with .NET, 21 differ and are processor-specific there.
+- **`INumber<T>` arithmetic is compiled** (`rustclr-jit/src/numbers.rs`): in a generic method
+  whose type argument is a built-in number, `a + b`, `T.Zero`, `a < b`, `T.CreateTruncating(x)`
+  and the like become the plain IL instructions. `Sum<int>` over 200,000 elements: 190 ms
+  became 0.6. `JitNumberChecks.cs`, 29 checks.
+- **`Parse` and `TryParse`** of every number go through one reader that follows .NET's
+  (`parsing.rs`): styles, symbols, and the text of the errors.
+- **Default interface members** another interface has a body for: `string IA.N() => "B"` in an
+  `IB : IA`, static ones included; `T` in such a body.
+- **Fixed on the way**: an idle pool thread did not tell the collector of the struct cells it
+  kept, so a constructor could write to a swept one; a reference to an assembly that was
+  itself being read stayed unbound; conversion operators that differ only in `checked`;
+  `Path.GetTempFileName` could give two programs the same file; a class derived from
+  `Encoding` keeps its code page and its own fields, and one derived from `UTF8Encoding`
+  no longer calls itself without end.
+- Tests: `tests/fixtures/Framework`, whose text is recorded on .NET: 1,222 lines in nine
+  modes. Conformance: 2,442 checks, workspace: 552 tests.
+
 ## 2026-12-24 — `dynamic`
 
 - **`dynamic`**: the binder of C# (`Microsoft.CSharp.RuntimeBinder`), `System.Dynamic`

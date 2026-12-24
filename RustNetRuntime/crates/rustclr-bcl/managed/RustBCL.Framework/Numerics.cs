@@ -24,6 +24,30 @@ namespace System.Numerics
             return value + 1;
         }
 
+        public static bool IsPow2(ulong value) => value != 0 && (value & (value - 1)) == 0;
+        public static bool IsPow2(nint value) => value > 0 && (value & (value - 1)) == 0;
+        public static bool IsPow2(nuint value) => value != 0 && (value & (value - 1)) == 0;
+        public static nuint RoundUpToPowerOf2(nuint value) => (nuint)RoundUpToPowerOf2((ulong)value);
+        public static int PopCount(nuint value) => PopCount((ulong)value);
+        public static int LeadingZeroCount(nuint value) => LeadingZeroCount((ulong)value);
+        public static int TrailingZeroCount(long value) => TrailingZeroCount((ulong)value);
+        public static int TrailingZeroCount(nint value) => TrailingZeroCount((ulong)(long)value);
+        public static int TrailingZeroCount(nuint value) => TrailingZeroCount((ulong)value);
+        public static int Log2(nuint value) => Log2((ulong)value);
+        public static nuint RotateLeft(nuint value, int offset) => (nuint)RotateLeft((ulong)value, offset);
+        public static nuint RotateRight(nuint value, int offset) => (nuint)RotateRight((ulong)value, offset);
+
+        // Castagnoli's polynomial, as the processors that have an instruction for it.
+        public static uint Crc32C(uint crc, byte data)
+        {
+            crc ^= data;
+            for (int i = 0; i < 8; i++) crc = (crc & 1) != 0 ? crc >> 1 ^ 0x82F63B78u : crc >> 1;
+            return crc;
+        }
+        public static uint Crc32C(uint crc, ushort data) => Crc32C(Crc32C(crc, (byte)data), (byte)(data >> 8));
+        public static uint Crc32C(uint crc, uint data) => Crc32C(Crc32C(crc, (ushort)data), (ushort)(data >> 16));
+        public static uint Crc32C(uint crc, ulong data) => Crc32C(Crc32C(crc, (uint)data), (uint)(data >> 32));
+
         public static bool IsPow2(int value) => value > 0 && (value & (value - 1)) == 0;
         public static bool IsPow2(uint value) => value != 0 && (value & (value - 1)) == 0;
         public static bool IsPow2(long value) => value > 0 && (value & (value - 1)) == 0;

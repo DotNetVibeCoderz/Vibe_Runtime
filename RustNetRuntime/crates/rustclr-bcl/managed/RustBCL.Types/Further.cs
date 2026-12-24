@@ -152,8 +152,20 @@ namespace RustBCL.Further
         public static unsafe void ThrowIfNull(void* argument, string paramName) { if (argument == null) throw new ArgumentNullException(paramName); }
     }
 
+    static class System_Boolean
+    {
+        public static bool Parse(string s, IFormatProvider provider) => bool.Parse(s);
+        public static bool Parse(ReadOnlySpan<char> s, IFormatProvider provider) => bool.Parse(s);
+        public static bool TryParse(string s, IFormatProvider provider, out bool result) => bool.TryParse(s, out result);
+        public static bool TryParse(ReadOnlySpan<char> s, IFormatProvider provider, out bool result) => bool.TryParse(s, out result);
+    }
+
     static class System_String
     {
+        public static string Parse(string s, IFormatProvider provider) => s ?? throw new ArgumentNullException("s");
+        public static string Parse(ReadOnlySpan<char> s, IFormatProvider provider) => s.Length > 0x3FFFFFDF ? throw new FormatException("The input string was too long.") : s.ToString();
+        public static bool TryParse(string s, IFormatProvider provider, out string result) { result = s; return s != null; }
+        public static bool TryParse(ReadOnlySpan<char> s, IFormatProvider provider, out string result) { result = s.ToString(); return true; }
         public static void CopyTo(string s, Span<char> destination) => s.AsSpan().CopyTo(destination);
         public static bool TryCopyTo(string s, Span<char> destination) => s.AsSpan().TryCopyTo(destination);
         public static string Normalize(string s) => Normal.Form(s, NormalizationForm.FormC);
@@ -223,7 +235,7 @@ namespace RustBCL.Further
         internal static DateTime GetEquivalentDateTime(DateOnly value) => value.ToDateTime(default);
     }
 
-    static class System_Decimal
+    static partial class System_Decimal
     {
         public static int GetBits(decimal d, Span<int> destination)
         {

@@ -366,6 +366,20 @@ namespace System.Numerics
         }
 
         public byte[] ToByteArray() => ToByteArray(false, false);
+        public bool TryWriteBytes(Span<byte> destination, out int bytesWritten, bool isUnsigned = false, bool isBigEndian = false)
+        {
+            byte[] all = ToByteArray(isUnsigned, isBigEndian);
+            bool fits = all.AsSpan().TryCopyTo(destination);
+            bytesWritten = fits ? all.Length : 0;
+            return fits;
+        }
+        public bool TryFormat(Span<char> destination, out int charsWritten, ReadOnlySpan<char> format = default, IFormatProvider provider = null)
+        {
+            string all = ToString(format.ToString(), provider);
+            bool fits = all.AsSpan().TryCopyTo(destination);
+            charsWritten = fits ? all.Length : 0;
+            return fits;
+        }
         public byte[] ToByteArray(bool isUnsigned = false, bool isBigEndian = false)
         {
             if (isUnsigned && _sign < 0) throw new OverflowException("Negative values do not have an unsigned representation.");
@@ -389,6 +403,8 @@ namespace System.Numerics
             return _sign < 0 ? -c : c;
         }
         public int CompareTo(long other) => CompareTo(new BigInteger(other));
+        public int CompareTo(ulong other) => CompareTo(new BigInteger(other));
+        public bool Equals(ulong other) => CompareTo(other) == 0;
         public int CompareTo(object obj) => obj == null ? 1 : obj is BigInteger b ? CompareTo(b) : throw new ArgumentException("The parameter must be a BigInteger.", nameof(obj));
         public static int Compare(BigInteger left, BigInteger right) => left.CompareTo(right);
         public bool Equals(BigInteger other) => CompareTo(other) == 0;
@@ -422,6 +438,32 @@ namespace System.Numerics
 
         // ---- conversions -----------------------------------------------------------------
 
+        public static bool operator ==(BigInteger left, ulong right) => left.CompareTo(right) == 0;
+        public static bool operator !=(BigInteger left, ulong right) => left.CompareTo(right) != 0;
+        public static bool operator <(BigInteger left, ulong right) => left.CompareTo(right) < 0;
+        public static bool operator >(BigInteger left, ulong right) => left.CompareTo(right) > 0;
+        public static bool operator <=(BigInteger left, ulong right) => left.CompareTo(right) <= 0;
+        public static bool operator >=(BigInteger left, ulong right) => left.CompareTo(right) >= 0;
+        public static bool operator ==(ulong left, BigInteger right) => 0 == right.CompareTo(left);
+        public static bool operator !=(ulong left, BigInteger right) => 0 != right.CompareTo(left);
+        public static bool operator <(ulong left, BigInteger right) => 0 < right.CompareTo(left);
+        public static bool operator >(ulong left, BigInteger right) => 0 > right.CompareTo(left);
+        public static bool operator <=(ulong left, BigInteger right) => 0 <= right.CompareTo(left);
+        public static bool operator >=(ulong left, BigInteger right) => 0 >= right.CompareTo(left);
+
+        public static bool IsEvenInteger(BigInteger value) => value.IsEven;
+        public static bool IsOddInteger(BigInteger value) => !value.IsEven;
+        public static BigInteger Clamp(BigInteger value, BigInteger min, BigInteger max) => min > max ? throw new ArgumentException("'" + min + "' cannot be greater than " + max + ".") : value < min ? min : value > max ? max : value;
+        public static BigInteger MaxMagnitude(BigInteger x, BigInteger y) { int c = Abs(x).CompareTo(Abs(y)); return c > 0 || c == 0 && x._sign > 0 ? x : y; }
+        public static BigInteger MinMagnitude(BigInteger x, BigInteger y) { int c = Abs(x).CompareTo(Abs(y)); return c < 0 || c == 0 && x._sign < 0 ? x : y; }
+
+        public static implicit operator BigInteger(char value) => new BigInteger((ulong)value);
+        public static implicit operator BigInteger(nint value) => new BigInteger((long)value);
+        public static implicit operator BigInteger(nuint value) => new BigInteger((ulong)value);
+        public static explicit operator char(BigInteger value) => checked((char)(int)value);
+        public static explicit operator nint(BigInteger value) => (nint)(long)value;
+        public static explicit operator nuint(BigInteger value) => (nuint)(ulong)value;
+        public static explicit operator BigInteger(Complex value) => value.Imaginary != 0 ? throw new OverflowException("Arithmetic operation resulted in an overflow.") : new BigInteger(value.Real);
         public static implicit operator BigInteger(byte value) => new BigInteger((long)value);
         public static implicit operator BigInteger(sbyte value) => new BigInteger((long)value);
         public static implicit operator BigInteger(short value) => new BigInteger((long)value);
@@ -443,10 +485,10 @@ namespace System.Numerics
         }
         long Signed(string what, ulong most) { ulong v = Low(what, most, most + 1); return _sign < 0 ? -(long)(v - 1) - 1 : (long)v; }
 
-        public static explicit operator sbyte(BigInteger value) => value._sign == 0 ? (sbyte)0 : (sbyte)value.Signed("a signed byte", 127);
-        public static explicit operator byte(BigInteger value) => (byte)value.Low("an unsigned byte", byte.MaxValue, 0);
-        public static explicit operator short(BigInteger value) => value._sign == 0 ? (short)0 : (short)value.Signed("an Int16", 32767);
-        public static explicit operator ushort(BigInteger value) => (ushort)value.Low("a UInt16", ushort.MaxValue, 0);
+        public static explicit operator sbyte(BigInteger value) => checked((sbyte)(int)value);
+        public static explicit operator byte(BigInteger value) => checked((byte)(int)value);
+        public static explicit operator short(BigInteger value) => checked((short)(int)value);
+        public static explicit operator ushort(BigInteger value) => checked((ushort)(int)value);
         public static explicit operator int(BigInteger value) => value._sign == 0 ? 0 : (int)value.Signed("an Int32", int.MaxValue);
         public static explicit operator uint(BigInteger value) => (uint)value.Low("a UInt32", uint.MaxValue, 0);
         public static explicit operator long(BigInteger value) => value._sign == 0 ? 0 : value.Signed("an Int64", long.MaxValue);
@@ -474,35 +516,41 @@ namespace System.Numerics
         public static bool TryParse(string value, out BigInteger result) => TryParse(value, NumberStyles.Integer, null, out result);
         public static bool TryParse(ReadOnlySpan<char> value, out BigInteger result) => TryParse(value.ToString(), NumberStyles.Integer, null, out result);
         public static bool TryParse(ReadOnlySpan<char> value, NumberStyles style, IFormatProvider provider, out BigInteger result) => TryParse(value.ToString(), style, provider, out result);
+        public static bool TryParse(string value, IFormatProvider provider, out BigInteger result) => TryParse(value, NumberStyles.Integer, provider, out result);
+        public static bool TryParse(ReadOnlySpan<char> value, IFormatProvider provider, out BigInteger result) => TryParse(value.ToString(), NumberStyles.Integer, provider, out result);
+        public static BigInteger Parse(ReadOnlySpan<char> value, IFormatProvider provider) => Parse(value.ToString(), NumberStyles.Integer, provider);
         public static bool TryParse(string value, NumberStyles style, IFormatProvider provider, out BigInteger result)
         {
             result = default;
             if (value == null) return false;
-            string s = value.Trim();
-            if ((style & NumberStyles.AllowHexSpecifier) != 0)
+            if ((style & (NumberStyles.AllowHexSpecifier | NumberStyles.AllowBinarySpecifier)) != 0)
             {
-                if (s.Length == 0) return false;
-                var bytes = new byte[(s.Length + 1) / 2 + 1];
-                for (int i = 0; i < s.Length; i++)
+                string t = (style & NumberStyles.AllowLeadingWhite) != 0 ? value.TrimStart() : value;
+                if ((style & NumberStyles.AllowTrailingWhite) != 0) t = t.TrimEnd();
+                if (t.Length == 0) return false;
+                int bits = (style & NumberStyles.AllowHexSpecifier) != 0 ? 4 : 1, size = t.Length * bits;
+                var bytes = new byte[size / 8 + 1];
+                bool minus = false;
+                for (int i = 0; i < t.Length; i++)
                 {
-                    int x = Uri.IsHexDigit(s[s.Length - 1 - i]) ? Uri.FromHex(s[s.Length - 1 - i]) : -1;
-                    if (x < 0) return false;
-                    bytes[i >> 1] |= (byte)(x << ((i & 1) * 4));
+                    int x = Uri.IsHexDigit(t[i]) ? Uri.FromHex(t[i]) : 16, at = size - (i + 1) * bits;
+                    if (x >= 1 << bits) return false;
+                    if (i == 0) minus = x >> bits - 1 != 0; // the top digit has the sign
+                    bytes[at >> 3] |= (byte)(x << (at & 7));
                 }
-                if (Uri.FromHex(s[0]) >= 8) // the top digit has the sign
-                    for (int i = s.Length; i < bytes.Length * 2; i++) bytes[i >> 1] |= (byte)(0xF << ((i & 1) * 4));
+                if (minus) for (int at = size; at < bytes.Length * 8; at++) bytes[at >> 3] |= (byte)(1 << (at & 7));
                 result = new BigInteger(bytes);
                 return true;
             }
-            bool negative = false;
-            if (s.StartsWith('-') || s.StartsWith('+'))
-            {
-                if ((style & NumberStyles.AllowLeadingSign) == 0) return false;
-                negative = s[0] == '-';
-                s = s.Substring(1);
-            }
-            if ((style & NumberStyles.AllowThousands) != 0) s = s.Replace(NumberFormatInfo.GetInstance(provider).NumberGroupSeparator, "");
-            if (s.Length == 0) return false;
+            // Its sign, how many digits are before the point, and the digits.
+            string s = Written(value, (int)style, provider);
+            if (s == null) return false;
+            bool negative = s[0] == '-';
+            int gap = s.IndexOf(' '), whole = int.Parse(s.AsSpan(1, gap - 1), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture);
+            s = s.Substring(gap + 1);
+            if (whole < s.Length) return false;
+            if (s.Length == 0) return true;
+            s = s.PadRight(whole, '0');
             var digits = new uint[s.Length / 9 + 2];
             int used = 0;
             for (int at = 0; at < s.Length;)
@@ -525,6 +573,9 @@ namespace System.Numerics
             result = new BigInteger(negative ? -1 : 1, digits);
             return true;
         }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.InternalCall)]
+        static extern string Written(string text, int style, IFormatProvider provider);
 
         string Decimals()
         {

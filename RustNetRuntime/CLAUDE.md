@@ -4,8 +4,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Status: milestones 1-3 and 5 complete, 4 and 6 partly done, and it works
 
-The runtime executes real Roslyn-compiled assemblies. `cargo test --workspace` runs 537 tests;
-the conformance fixture prints `checks=2413 failures=0` on RustCLR, byte-identical to `dotnet`,
+The runtime executes real Roslyn-compiled assemblies. `cargo test --workspace` runs 552 tests;
+the conformance fixture prints `checks=2442 failures=0` on RustCLR, byte-identical to `dotnet`,
 `ModernSyntax` prints `checks=35 failures=0`, and `Net11` — the one `net11.0` fixture, built
 with `runtime-async=on` — prints `checks=96 failures=0`. Generic collections, LINQ and
 `async`/`await` all run, `Span<T>` and `unsafe` pointers work, and reflection works on
@@ -59,8 +59,9 @@ and resumes it on whichever thread completes the task — `interp/runtime_async.
 unions, labeled `break`/`continue` and `with(...)` run; so do `FullJoin`,
 `Random.NextInteger<T>`, `DivisionRounding`, `ToUpperOrdinal` and the `Rune` overloads.
 Getting there needed **static abstract interface members**, which had never worked, and
-**generic math on primitives**: a call through `INumber<T>` — an interface RustBCL does
-not define — goes to `GenericMath::*` natives keyed by member name and arity.
+**generic math**: the interfaces are .NET's, from the library pack; `static_answer`
+(`interp/exec.rs`) says who answers for a type: a `GenericMath::*` native for primitives,
+the type's method, its C# in `RustBCL.Further`, `AnyNumber`, the interface's own body.
 `docs/limitations.md` lists what of .NET 11 is not in.
 
 **Concurrency is real.** `Thread.Start` spawns an OS thread; `Task.Run` and
@@ -280,9 +281,20 @@ Before claiming a runtime change works, run a real assembly through both runtime
 
 ```bash
 cd tests/fixtures/Conformance && dotnet build -c Release
-dotnet bin/Release/net10.0/Conformance.dll                    # expect: checks=2413 failures=0
+dotnet bin/Release/net10.0/Conformance.dll                    # expect: checks=2442 failures=0
 ../../../target/debug/rustnet.exe run bin/Release/net10.0/Conformance.dll
 ```
+
+`tests/fixtures/Framework` covers what is .NET's own IL or written in C# (XML, Data, JSON,
+tasks, cultures, numbers): 1,222 lines recorded on .NET, printed as `checks=1222 failures=0`.
+Run both suites in every tier: `--no-jit`, `--jit-threshold 0`, `--no-inline`, and
+`--jit-arch arm64|riscv64|riscv64-soft`.
+
+`RUSTCLR_TRACE_THROW=1` prints a stack where an exception is thrown, `[raised]` where the
+runtime made it. `cargo run -p rustclr-bcl --example missing_members` lists framework
+members nothing answers; a new one is a native, or a static method in `RustBCL.Members` or
+`RustBCL.Types` in a class named after the type (`Loader::stand_in`). Whole assemblies of
+.NET come from `tools/dotnet-library`; regenerate `library.pack` after changing its recipe.
 
 The same applies to `samples/UserDirectory`. Output must match byte for byte — a CRLF/LF
 mismatch in `Console.WriteLine` was caught exactly this way.

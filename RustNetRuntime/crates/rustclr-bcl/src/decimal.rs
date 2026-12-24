@@ -290,6 +290,13 @@ impl Dec {
             if up {
                 q = u_add(&q, &u_from(1));
             }
+            // One that does not come out even ends in no zeros.
+            let mut whole = Dec::fit(neg, scale as u32, q)?;
+            while whole.scale > 0 && whole.mant % 10 == 0 {
+                whole.mant /= 10;
+                whole.scale -= 1;
+            }
+            return Ok(whole);
         }
         Dec::fit(neg, scale as u32, q)
     }
@@ -299,6 +306,10 @@ impl Dec {
             return Err(DecError::DivideByZero);
         }
         let (a, b, s) = self.aligned(other);
+        // One smaller than the other is what is left, as it stands.
+        if u_cmp(&a, &b) == core::cmp::Ordering::Less {
+            return Ok(*self);
+        }
         let (_, r) = u_divrem(&a, &b);
         Dec::fit(self.neg, s, r)
     }
@@ -494,14 +505,6 @@ impl Dec {
 impl core::fmt::Display for Dec {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(&self.plain())
-    }
-}
-
-/// Whether the styles among the arguments of a parse let groups through.
-pub(crate) fn groups(a: &[Value]) -> bool {
-    match a.get(1) {
-        Some(Value::I32(styles)) if a.len() > 2 => styles & 64 != 0,
-        _ => true,
     }
 }
 
@@ -882,29 +885,6 @@ pub fn register(interp: &mut Interpreter) {
             Ok(Some(string_value(i, &x.format(&spec))))
         });
     }
-    for name in ["Parse/1", "Parse/2", "Parse/3"] {
-        interp.register_native(key(name), |i, a| {
-            let s = arg_string(i, a, 0)?;
-            let _culture = culture::scope(i, a);
-            match Dec::parse(&culture::typed(&s, groups(a))) {
-                Some(d) => ret(i, d),
-                None => Err(ExecutionError::exception(ClrExceptionKind::Format, &format!("The input string '{s}' was not in a correct format."))),
-            }
-        });
-    }
-    for name in ["TryParse/2", "TryParse/3", "TryParse/4"] {
-        interp.register_native(key(name), |i, a| {
-            let s = arg_string_or_empty(i, a, 0)?;
-            let _culture = culture::scope(i, a);
-            let parsed = Dec::parse(&culture::typed(&s, groups(a)));
-            let value = encode(i, parsed.unwrap_or(Dec::ZERO));
-            if let Some(Value::Ref(r)) = a.last() {
-                i.store_indirect_public(r.clone(), value)?;
-            }
-            Ok(Some(Value::I32(parsed.is_some() as i32)))
-        });
-    }
-
     // Convert.ToDecimal, and Convert's numeric conversions given a decimal.
     for name in ["System.Convert::ToDecimal/1", "System.Convert::ToDecimal/2"] {
         interp.register_native(name, |i, a| {
@@ -913,10 +893,7 @@ pub fn register(interp: &mut Interpreter) {
             if let Value::Obj(h) = &v {
                 if let Some(s) = i.string_value(*h) {
                     let _culture = culture::scope(i, a);
-                    return match Dec::parse(&culture::typed(&s, true)) {
-                        Some(d) => ret(i, d),
-                        None => Err(ExecutionError::exception(ClrExceptionKind::Format, &format!("The input string '{s}' was not in a correct format."))),
-                    };
+                    return crate::parsing::converted(i, "System.Decimal", &s);
                 }
             }
             let from = param(i, 0);
@@ -987,15 +964,7 @@ fn convert_any(i: &mut Interpreter, a: &[Value], target: &str) -> ExecResult<Opt
         return convert_out(i, d, target);
     }
     if let Some(text) = v.as_handle().filter(|h| !h.is_null()).and_then(|h| i.string_value(h)) {
-        let parsed = text.trim().parse::<f64>().ok();
-        let whole = text.trim().parse::<i128>().ok();
-        return match (target, parsed, whole) {
-            ("System.Double", Some(f), _) => Ok(Some(Value::F(f))),
-            ("System.Int32", _, Some(n)) if i32::try_from(n).is_ok() => Ok(Some(Value::I32(n as i32))),
-            ("System.Int64", _, Some(n)) if i64::try_from(n).is_ok() => Ok(Some(Value::I64(n as i64))),
-            ("System.UInt64", _, Some(n)) if u64::try_from(n).is_ok() => Ok(Some(Value::I64(n as u64 as i64))),
-            _ => Err(crate::support::bad_format(&text)),
-        };
+        return crate::parsing::converted(i, target, &text);
     }
     // An integer is already exact; going through a double would round a long.
     if let (Some(n), None) = (v.as_i64(), v.as_f64()) {

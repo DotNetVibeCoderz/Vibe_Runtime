@@ -22,19 +22,14 @@ bash probe.sh
 
 **21 dari 21 probe menghasilkan keluaran identik di kedua runtime.**
 
-Itu pernyataan tentang *keluaran*, bukan tentang kemampuan. Baris `async`,
-threading dan TPL ditandai ⚠️ karena probe tidak bisa membedakannya: ketiganya
-memberi jawaban yang sama dengan .NET, tanpa konkurensi sama sekali. Probe yang
-mengukur tumpang tindih waktu nyata akan gagal.
-
 ### Asynchronous & Parallel Programming
 
 | Fitur | RustCLR | Alasan |
 | --- | --- | --- |
-| `async` / `await` | ⚠️ **jalan, sinkron** | Builder dan awaiter-nya sudah ada; lihat catatan di bawah |
+| `async` / `await` | ✅ | `await` benar-benar menunda, dan thread yang menyelesaikan task melanjutkannya |
 | `Task`, `Task<T>`, `WhenAll`, `TaskCompletionSource` | ✅ | Hasil, urutan, dan propagasi exception sama dengan .NET |
-| Task Parallel Library (TPL) | ❌ | `Parallel.For` belum diimplementasikan |
-| Threading, `lock`, `Interlocked` | ⚠️ **jalan, tapi diserialkan** | Lihat catatan di bawah |
+| Task Parallel Library (TPL) | ✅ | `Parallel.For`, `ForEach`, `Invoke`, dan PLINQ berjalan di pool satu worker per core |
+| Threading, `lock`, `Interlocked` | ✅ | Thread sistem operasi sungguhan; lihat catatan di bawah |
 
 ### Memory & Resource Management
 
@@ -43,7 +38,7 @@ mengukur tumpang tindih waktu nyata akan gagal.
 | Garbage Collection | ✅ | Mark-sweep, menangani siklus, bisa diganti |
 | `IDisposable` / `using` | ✅ | Dispatch interface menemukan `Dispose` yang konkret |
 | `IAsyncDisposable` / `await using` | ✅ | Jalan, dengan `ValueTask` di bawahnya. Dispose berjalan setelah body |
-| `Span<T>`, `Memory<T>` | ❌ | Ref struct generic, dan `stackalloc` butuh `localloc` |
+| `Span<T>`, `Memory<T>` | ✅ | Di atas array, string, atau memori `stackalloc` |
 
 ### Modern Language Features (C# 12–15)
 
@@ -51,8 +46,9 @@ mengukur tumpang tindih waktu nyata akan gagal.
 | --- | --- | --- |
 | Primary Constructors (C# 12) | ✅ | Dikompilasi jadi constructor dan field biasa |
 | Collection Expressions — array | ✅ | `[1, 2, 3]` adalah `newarr` plus `InitializeArray` |
-| Collection Expressions — spread | ❌ | `[..a, b]` diturunkan lewat `Span<T>` |
-| Collection Expressions — span | ❌ | `ReadOnlySpan<char> x = ['a']` butuh `Span<T>` |
+| Collection Expressions — spread | ✅ | `[..a, b]` diturunkan lewat `Span<T>` |
+| Collection Expressions — span | ✅ | `ReadOnlySpan<char> x = ['a']` |
+| Generic math (`INumber<T>`) | ✅ | Semua anggota antarmukanya, untuk semua tipe angka dan tipe buatan sendiri |
 | Extension Members (C# 14) | ✅ | Metode statis dengan parameter penerima |
 | Interceptors | ✅ | Penulisan ulang saat kompilasi; runtime hanya melihat IL biasa |
 | Union Types | **belum ada di .NET 10** | Compiler mengurai sintaksnya; `System.Runtime.CompilerServices.IUnion` tidak ada |

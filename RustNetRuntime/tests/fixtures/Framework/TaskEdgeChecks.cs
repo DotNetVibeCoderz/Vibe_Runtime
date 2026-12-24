@@ -62,6 +62,22 @@ static class TaskEdgeChecks
             3
             7 3 System.Object 0 40
             """);
+        Printed.Compare("wait handles, GUIDs, archives of folders, bits", Handles.Passage.Body, """
+            guids 8000
+            all True False True
+            not all False kept True True
+            any 1 258 258
+            signal and wait True
+            semaphore True True False
+            True True
+            zip D/a.txt D/sub/b.txt
+            beta
+            exists
+            2
+            alpha
+            True True False False 4 4 6 2 6 57 128 5 9223372036854775810
+            f26b8303 85cc0d82 e374eefe 50d52e3a
+            """);
     }
 }
 
@@ -173,6 +189,70 @@ namespace Cuts
     }
 
     class X { public int V = 4; } class G<T> { public static T[] Y = new T[3]; }
+}
+
+namespace Handles
+{
+    using System;
+    using System.Collections.Concurrent;
+    using System.IO;
+    using System.IO.Compression;
+    using System.Linq;
+    using System.Numerics;
+    using System.Text;
+    using System.Threading;
+    using System.Threading.Tasks;
+
+    static class Passage
+    {
+        internal static void Body()
+        {
+            {
+                // Two threads never get the same GUID.
+                var seen = new ConcurrentDictionary<Guid, bool>();
+                var ts = Enumerable.Range(0, 4).Select(_ => new Thread(() => { for (int i = 0; i < 2000; i++) seen.TryAdd(Guid.NewGuid(), true); })).ToArray();
+                foreach (var t in ts) t.Start(); foreach (var t in ts) t.Join();
+                Printed.Say("guids " + seen.Count);
+            }
+            {
+                var a = new AutoResetEvent(true); var m = new ManualResetEvent(true); var none = new AutoResetEvent(false);
+                Printed.Say("all " + WaitHandle.WaitAll(new WaitHandle[] { a, m }) + " " + a.WaitOne(0) + " " + m.WaitOne(0));
+                a.Set();
+                Printed.Say("not all " + WaitHandle.WaitAll(new WaitHandle[] { a, m, none }, 20) + " kept " + a.WaitOne(0) + " " + m.WaitOne(0));
+                a.Set();
+                Printed.Say("any " + WaitHandle.WaitAny(new WaitHandle[] { none, a }, TimeSpan.FromMilliseconds(20)) + " " + WaitHandle.WaitAny(new WaitHandle[] { none, a }, TimeSpan.FromMilliseconds(20)) + " " + WaitHandle.WaitTimeout);
+                var reply = new AutoResetEvent(false);
+                var w = new Thread(() => { none.WaitOne(); reply.Set(); }); w.Start();
+                Printed.Say("signal and wait " + WaitHandle.SignalAndWait(none, reply)); w.Join();
+                var s = new Semaphore(0, 2); var got = new AutoResetEvent(true);
+                Printed.Say("semaphore " + WaitHandle.SignalAndWait(s, got, 100, false) + " " + s.WaitOne(0) + " " + s.WaitOne(0));
+                Printed.Say(WaitHandle.WaitAll(new WaitHandle[] { m }, TimeSpan.FromSeconds(1)) + " " + m.WaitOne(TimeSpan.FromSeconds(1), false));
+            }
+            {
+                string dir = Path.Combine(Path.GetTempPath(), "rclr-zip-" + Guid.NewGuid().ToString("N")), to = dir + "-to";
+                Directory.CreateDirectory(Path.Combine(dir, "sub")); File.WriteAllText(Path.Combine(dir, "a.txt"), "alpha"); File.WriteAllText(Path.Combine(dir, "sub", "b.txt"), "beta");
+                var ms = new MemoryStream();
+                ZipFile.CreateFromDirectory(dir, ms, CompressionLevel.Fastest, true);
+                ms.Position = 0;
+                using (var z = new ZipArchive(ms, ZipArchiveMode.Read, true)) Printed.Say("zip " + string.Join(" ", z.Entries.Select(e => e.FullName.Replace(Path.GetFileName(dir), "D")).OrderBy(x => x, StringComparer.Ordinal)));
+                ms.Position = 0; ZipFile.ExtractToDirectory(ms, to);
+                Printed.Say(File.ReadAllText(Path.Combine(to, Path.GetFileName(dir), "sub", "b.txt")));
+                ms.Position = 0;
+                try { ZipFile.ExtractToDirectory(ms, to); } catch (IOException) { Printed.Say("exists"); }
+                ms.Position = 0; ZipFile.ExtractToDirectory(ms, to, true);
+                string file = dir + ".zip";
+                ZipFile.CreateFromDirectory(dir, file, CompressionLevel.Optimal, false, Encoding.UTF8);
+                using (var z = ZipFile.Open(file, ZipArchiveMode.Read, Encoding.UTF8)) Printed.Say(z.Entries.Count(e => e.Length > 0));
+                ZipFile.ExtractToDirectory(file, to, Encoding.UTF8, true); Printed.Say(File.ReadAllText(Path.Combine(to, "a.txt")));
+                Directory.Delete(dir, true); Directory.Delete(to, true); File.Delete(file);
+            }
+            {
+                nuint n = 0x50; nint i = 64; long l = 48; ulong u = 1UL << 40;
+                Printed.Say($"{BitOperations.IsPow2(u)} {BitOperations.IsPow2(i)} {BitOperations.IsPow2(n)} {BitOperations.IsPow2((nint)(-8))} {BitOperations.TrailingZeroCount(l)} {BitOperations.TrailingZeroCount(n)} {BitOperations.TrailingZeroCount(i)} {BitOperations.PopCount(n)} {BitOperations.Log2(n)} {BitOperations.LeadingZeroCount(n)} {BitOperations.RoundUpToPowerOf2(n)} {BitOperations.RotateLeft(n, 60)} {BitOperations.RotateRight(n, 5)}");
+                Printed.Say($"{BitOperations.Crc32C(0u, (byte)1):x} {BitOperations.Crc32C(7u, (ushort)0x1234):x} {BitOperations.Crc32C(7u, 0x12345678u):x} {BitOperations.Crc32C(7u, 0x123456789abcdef0ul):x}");
+            }
+        }
+    }
 }
 
 }

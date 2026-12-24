@@ -15,7 +15,7 @@
 //! listed here is not guessed at: the call fails as it did before, naming the
 //! member.
 
-use crate::ranges::tuple;
+use crate::ranges::tuple_of;
 use crate::support::*;
 use rustclr_core::types::Primitive as P;
 use crate::fmath::fract;
@@ -88,7 +88,7 @@ impl Kind {
     fn read_int(self, v: &Value) -> i128 {
         let raw = match v {
             Value::I32(x) => *x as i64,
-            Value::I64(x) => *x,
+            Value::I64(x) | Value::NativeInt(x) => *x,
             Value::F(f) => *f as i64,
             _ => 0,
         };
@@ -98,7 +98,7 @@ impl Kind {
         match v {
             Value::F(f) => *f,
             Value::I32(x) => *x as f64,
-            Value::I64(x) => *x as f64,
+            Value::I64(x) | Value::NativeInt(x) => *x as f64,
             _ => 0.0,
         }
     }
@@ -112,6 +112,12 @@ impl Kind {
         }
         Ok(self.int(v))
     }
+}
+
+/// A quotient and a remainder, of the type asked about.
+fn pair(i: &mut Interpreter, a: Value, b: Value) -> ExecResult<Option<Value>> {
+    let of: Vec<_> = crate::extras::type_arg(i, 0).into_iter().flat_map(|t| [t, t]).collect();
+    tuple_of(i, &of, a, b)
 }
 
 fn overflow() -> ExecutionError {
@@ -195,6 +201,10 @@ pub(crate) fn register(interp: &mut Interpreter) {
             if k.is_int() {
                 let (v, lo, hi) = (k.read_int(&v), k.read_int(&lo), k.read_int(&hi));
                 if lo > hi {
+                    if crate::extras::type_arg(i, 0).is_some_and(|t| i.loader.registry.ty(t).primitive == Some(P::Char)) {
+                        let c = |x: i128| String::from(char::from_u32(x as u32).unwrap_or('\u{fffd}'));
+                        return Err(ExecutionError::exception(ClrExceptionKind::Argument, &format!("'{}' cannot be greater than {}.", c(lo), c(hi))));
+                    }
                     return Err(clamp_error(&k.int(lo), &k.int(hi)));
                 }
                 return Ok(Some(k.int(v.clamp(lo, hi))));
@@ -216,7 +226,8 @@ pub(crate) fn register(interp: &mut Interpreter) {
         "op_OnesComplement/1" => |i, a| {
             let k = Kind::of(i, 0)?;
             if !k.is_int() {
-                return Err(ExecutionError::Unsupported("~ on a floating type".into()));
+                let v = arg(i, a, 0)?;
+                return Ok(Some(from_pattern(k, !pattern(k, &v))));
             }
             let v = k.read_int(&arg(i, a, 0)?);
             Ok(Some(k.int(!v)))
@@ -281,7 +292,7 @@ pub(crate) fn register(interp: &mut Interpreter) {
                     return Err(overflow());
                 }
             }
-            tuple(i, k.int(x / y), k.int(x % y))
+            pair(i, k.int(x / y), k.int(x % y))
         },
         "Divide/3" => |i, a| {
             let (q, _, shape) = crate::net11::divide(i, a)?;
@@ -293,7 +304,7 @@ pub(crate) fn register(interp: &mut Interpreter) {
         },
         "DivRem/3" => |i, a| {
             let (q, r, shape) = crate::net11::divide(i, a)?;
-            tuple(i, shape.value(q), shape.value(r))
+            pair(i, shape.value(q), shape.value(r))
         },
         "CreateChecked/1" => |i, a| create(i, a, Create::Checked),
         "CreateSaturating/1" => |i, a| create(i, a, Create::Saturating),
@@ -360,10 +371,21 @@ fn arith(i: &mut Interpreter, a: &[Value], op: Op, checked: bool) -> ExecResult<
     Ok(Some(if checked { k.checked(r)? } else { k.int(r) }))
 }
 
+/// The bits of a floating-point number, and one of these bits.
+fn pattern(k: Kind, v: &Value) -> i128 {
+    let f = Kind::read_f(v);
+    if k == Kind::F32 { (f as f32).to_bits() as i128 } else { f.to_bits() as i128 }
+}
+
+fn from_pattern(k: Kind, bits: i128) -> Value {
+    Value::F(if k == Kind::F32 { f32::from_bits(bits as u32) as f64 } else { f64::from_bits(bits as u64) })
+}
+
 fn bits(i: &mut Interpreter, a: &[Value], f: fn(i128, i128) -> i128) -> ExecResult<Option<Value>> {
     let k = Kind::of(i, 0)?;
     if !k.is_int() {
-        return Err(ExecutionError::Unsupported("a bitwise operator on a floating type".into()));
+        let (x, y) = (arg(i, a, 0)?, arg(i, a, 1)?);
+        return Ok(Some(from_pattern(k, f(pattern(k, &x), pattern(k, &y)))));
     }
     let (x, y) = (k.read_int(&arg(i, a, 0)?), k.read_int(&arg(i, a, 1)?));
     Ok(Some(k.int(f(x, y))))
@@ -415,7 +437,7 @@ fn extreme(i: &mut Interpreter, a: &[Value], max: bool) -> ExecResult<Option<Val
 fn clamp_error(lo: &Value, hi: &Value) -> ExecutionError {
     let show = |v: &Value| match v {
         Value::I32(x) => format!("{x}"),
-        Value::I64(x) => format!("{x}"),
+        Value::I64(x) | Value::NativeInt(x) => format!("{x}"),
         Value::F(f) => format!("{f}"),
         _ => String::new(),
     };

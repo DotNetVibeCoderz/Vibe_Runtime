@@ -101,10 +101,9 @@ should run:
 rustnet run bin/Release/net10.0/YourApp.dll
 ```
 
-If `verify` reports missing framework members, that is expected for anything
-using `Span<T>`, TPL or a framework type RustBCL has not implemented yet — see
-[limitations.md](limitations.md). Generic collections, LINQ and `async`/`await`
-all run.
+If `verify` reports missing framework members, the program names something
+RustBCL does not have — see [limitations.md](limitations.md). It still runs up to
+the call that needs it.
 
 ---
 

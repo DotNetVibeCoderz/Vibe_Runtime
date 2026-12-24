@@ -102,7 +102,8 @@ namespace System
                 }
                 return over ? 2 : 0;
             }
-            if (!System.Numerics.BigInteger.TryParse(s, style, provider, out var n)) return 1;
+            if (!System.Numerics.BigInteger.TryParse(s, style, provider, out var n))
+                return (style & NumberStyles.AllowDecimalPoint) != 0 && double.TryParse(s, style | NumberStyles.AllowExponent, provider, out double part) && double.IsFinite(part) ? 2 : 1;
             bool minus = n.Sign < 0;
             if (minus) n = -n;
             if (n > System.Numerics.BigInteger.Pow(2, 128) - 1) return 2;
@@ -118,7 +119,7 @@ namespace System
             return minus && !n.IsZero ? 2 : 0;
         }
 
-        public static Int128 Signed<T>(T value, int how)
+        public static Int128 Signed<T>(T value, int how) where T : System.Numerics.INumberBase<T>
         {
             object o = value;
             switch (o)
@@ -129,12 +130,13 @@ namespace System
                     double d = Real(o);
                     return how == 0 ? checked((Int128)d) : double.IsNaN(d) ? default : (Int128)d;
                 case decimal m: return (Int128)m;
+                case var _ when !o.GetType().IsPrimitive: return (Int128)RustBCL.Further.Cast.Made(typeof(Int128), value, how);
                 case ulong or nuint: return new Int128(0, o is ulong w ? w : (ulong)(nuint)o);
             }
             return (Int128)Whole(o);
         }
 
-        public static UInt128 Unsigned<T>(T value, int how)
+        public static UInt128 Unsigned<T>(T value, int how) where T : System.Numerics.INumberBase<T>
         {
             object o = value;
             switch (o)
@@ -144,6 +146,7 @@ namespace System
                 case double or float or Half:
                     double d = Real(o);
                     return how == 0 ? checked((UInt128)d) : (UInt128)d;
+                case var _ when !o.GetType().IsPrimitive && o is not decimal: return (UInt128)RustBCL.Further.Cast.Made(typeof(UInt128), value, how);
                 case decimal m: return m < 0 ? how == 0 ? throw Over() : default : (UInt128)m;
                 case ulong or nuint: return new UInt128(0, o is ulong w ? w : (ulong)(nuint)o);
             }

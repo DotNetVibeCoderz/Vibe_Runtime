@@ -16,15 +16,14 @@ use rustclr_core::{
     ByRef, ClrArray, ExecResult, ExecutionError, Interpreter, StructValue, Value,
 };
 
-/// A pair, of the types the running method was given when it was given two.
-pub(crate) fn tuple(i: &mut Interpreter, a: Value, b: Value) -> ExecResult<Option<Value>> {
+/// A pair of these two types.
+pub(crate) fn tuple_of(i: &mut Interpreter, of: &[rustclr_core::TypeId], a: Value, b: Value) -> ExecResult<Option<Value>> {
     let tuple = i
         .loader
         .registry
         .find_type_by_name("System.ValueTuple`2")
         .ok_or_else(|| ExecutionError::Unsupported("System.ValueTuple`2 is not loaded".into()))?;
-    let of = i.method_arguments().to_vec();
-    let type_id = if of.len() == 2 { i.loader.construct_generic(tuple, &of) } else { tuple };
+    let type_id = if of.len() == 2 { i.loader.construct_generic(tuple, of) } else { tuple };
     Ok(Some(Value::Struct(rustclr_core::StructRef::new(rustclr_core::StructValue { type_id, fields: vec![a, b] }))))
 }
 

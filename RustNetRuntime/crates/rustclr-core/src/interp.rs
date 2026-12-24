@@ -371,6 +371,17 @@ unsafe impl Send for NativeActivation {}
 /// for a void method.
 pub type NativeFn = fn(&mut Interpreter, &[Value]) -> ExecResult<Option<Value>>;
 
+/// What `constrained. T call I::M` runs for one `T`.
+#[derive(Clone, Copy)]
+pub(crate) enum StaticAnswer {
+    Method(MethodId),
+    /// A body in another of the type's interfaces, as this construction has it:
+    /// `string IA.Name() => "B"` in an `IB : IA`.
+    Inherited(MethodId, TypeId),
+    /// One of RustBCL's `GenericMath` natives, told the type arguments.
+    Number(NativeFn),
+}
+
 /// A native that stands in for a method which *has* an IL body.
 ///
 /// A [`NativeFn`] is the only implementation of a method; an intrinsic is a
@@ -651,6 +662,10 @@ pub struct Interpreter {
     /// instruction runs and every thread holds its own copy of it; this is
     /// per-interpreter state and belongs with the other per-interpreter caches.
     trivial_ctors: crate::rowmap::RowMap<bool>,
+    /// What answers a static interface member for a type, once asked.
+    static_answers: HashMap<(TypeId, MethodId), StaticAnswer>,
+    /// The construction of a generic interface a type implements.
+    implemented: HashMap<(TypeId, TypeId), Option<TypeId>>,
     /// What a constructor reference of a framework generic makes, by assembly
     /// and row, where every frame means the same by it.
     made_constructions: HashMap<(u32, u32), TypeId>,
@@ -799,6 +814,8 @@ impl Interpreter {
             frame_floor: 0,
             code_cache: Vec::new(),
             trivial_ctors: crate::rowmap::RowMap::new(),
+            static_answers: HashMap::new(),
+            implemented: HashMap::new(),
             made_constructions: HashMap::new(),
             tested_constructions: HashMap::new(),
 
@@ -2992,7 +3009,13 @@ impl Interpreter {
                 // An interface member the receiver's type has in C# only.
                 let on = args.first().and_then(|v| v.as_handle()).and_then(|h| self.live_type_of(h));
                 if let Some(stand_in) = on.and_then(|on| self.loader.stand_in_on(on, method)) {
-                    return self.invoke(stand_in, args.to_vec());
+                    let mut args = args.to_vec();
+                    // A number's takes the number, which came here in a box.
+                    if on.is_some_and(|on| self.loader.registry.ty(on).kind.is_value_like()) {
+                        let inner = args[0].as_handle().and_then(|h| self.heap.with::<ClrBox, _>(h, |b| b.value.clone()));
+                        args[0] = inner.unwrap_or_else(|| args[0].clone());
+                    }
+                    return self.invoke(stand_in, args);
                 }
                 Err(self.missing(method, args))
             }

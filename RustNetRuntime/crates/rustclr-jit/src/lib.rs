@@ -69,6 +69,7 @@ pub mod emulate;
 pub mod host;
 pub mod inline;
 pub mod kinds;
+pub mod numbers;
 pub mod plan;
 pub mod riscv64;
 pub mod sigs;

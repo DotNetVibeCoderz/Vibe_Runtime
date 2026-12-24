@@ -140,6 +140,10 @@ pub(crate) fn register(interp: &mut Interpreter) {
     native!(UNSAFE, "BitCast/1", |i, a| {
         let v = arg(i, a, 0)?;
         let (Some(from), Some(to)) = (type_arg(i, 0), type_arg(i, 1)) else { return Ok(Some(v)) };
+        // A `Span<char>` for a `Span<TChar>` in code that knows them to be one.
+        if from == to {
+            return Ok(Some(v));
+        }
         let bytes = i.bytes_of_values(from, &[v]).ok_or_else(unusable)?;
         let found = i.values_of_bytes(to, &bytes).and_then(|v| v.into_iter().next());
         found.map(Some).ok_or_else(|| ExecutionError::exception(ClrExceptionKind::NotSupported, "Specified method is not supported."))

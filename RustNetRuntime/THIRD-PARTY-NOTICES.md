@@ -19,4 +19,5 @@ messages are .NET's.
 
 The full text is in `crates/rustclr-bcl/managed/library/LICENSE.dotnet.txt`, and
 the notices for what .NET itself takes from others in
-`THIRD-PARTY-NOTICES.dotnet.txt` beside it.
+`THIRD-PARTY-NOTICES.dotnet.txt` beside it. An installed `rustnet` has both in
+`licenses/`.

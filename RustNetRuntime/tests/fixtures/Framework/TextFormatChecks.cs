@@ -350,6 +350,16 @@ static class TextFormatChecks
             True True
             True True
             """);
+        Printed.Compare("encodings of one's own", Encodings.Passage.Body, """
+            1 False geser3 100,101,102 kebun EncoderReplacementFallback DecoderReplacementFallback
+            65000 False geser3 100,101,102 kebun EncoderReplacementFallback DecoderReplacementFallback
+            0 False geser3 100,101,102 kebun EncoderReplacementFallback DecoderReplacementFallback
+            1252 False geser9 106,107,108 kebun EncoderExceptionFallback DecoderReplacementFallback
+            65001 7 Loud 0 héé€ utf-8
+            65001 3
+            DecoderFallbackException
+            False True 65001 28591 utf-16BE
+            """);
         Printed.Compare("spans and errors", Spans.P.Body, """
             a 1
             b True
@@ -587,6 +597,39 @@ namespace Small
     }
 
     enum E : byte { A, B = 5 } class C { public const int I = 4; public const string S = "s"; public const string N = null; public const E Q = E.B; public const double D = 1.5; public const char H = 'x'; public const long L = 5; public const bool T = true; public const decimal M = 1.5m; public static readonly int R = 2; }
+}
+
+namespace Encodings
+{
+    using System;
+    using System.Text;
+
+    static class Passage
+    {
+        internal static void Body()
+        {
+            foreach (var e in new[] { new My(1), new My(65000), new My(), new My(1252, true) })
+            Printed.Say(e.CodePage + " " + e.IsSingleByte + " " + e.Info + " " + string.Join(",", e.GetBytes("abc")) + " " + e.GetString(e.GetBytes("kebun")) + " " + e.EncoderFallback.GetType().Name + " " + e.DecoderFallback.GetType().Name);
+            var l = new Loud(); Printed.Say(l.CodePage + " " + l.N + " " + l.EncodingName + " " + l.GetPreamble().Length + " " + l.GetString(l.GetBytes("héé€")) + " " + l.WebName);
+            var u = new UTF8Encoding(true, true); Printed.Say(u.CodePage + " " + u.GetPreamble().Length); try { u.GetString(new byte[] { 0xFF }); } catch (ArgumentException x) { Printed.Say(x.GetType().Name); }
+            var cl = (Encoding)Encoding.UTF8.Clone(); cl.EncoderFallback = EncoderFallback.ExceptionFallback; Printed.Say(cl.IsReadOnly + " " + Encoding.UTF8.IsReadOnly + " " + cl.CodePage + " " + Encoding.Latin1.CodePage + " " + Encoding.GetEncoding(1201).WebName);
+        }
+    }
+
+    class My : Encoding
+    {
+        int _shift = 3; string _name = "geser";
+        public My(int n) : base(n) { }
+        public My() { }
+        public My(int n, bool x) : base(n, EncoderFallback.ExceptionFallback, DecoderFallback.ReplacementFallback) { _shift = 9; }
+        public string Info => _name + _shift;
+        public override int GetByteCount(char[] c, int i, int n) => n;
+        public override int GetBytes(char[] c, int i, int n, byte[] b, int j) { for (int k = 0; k < n; k++) b[j + k] = (byte)(c[i + k] + _shift); return n; }
+        public override int GetCharCount(byte[] b, int i, int n) => n;
+        public override int GetChars(byte[] b, int i, int n, char[] c, int j) { for (int k = 0; k < n; k++) c[j + k] = (char)(b[i + k] - _shift); return n; }
+        public override int GetMaxByteCount(int n) => n; public override int GetMaxCharCount(int n) => n;
+    }
+    class Loud : UTF8Encoding { int _n = 7; public Loud() : base(false) { } public int N => _n; public override string EncodingName => "Loud"; }
 }
 
 namespace Spans

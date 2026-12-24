@@ -185,9 +185,9 @@ static class System_Decimal
     public static bool IsPositive(decimal value) => decimal.GetBits(value)[3] >= 0;
     public static decimal MaxMagnitude(decimal x, decimal y) => Abs(x) is decimal a && Abs(y) is decimal b && a > b ? x : a == b ? IsNegative(x) ? y : x : y;
     public static decimal MinMagnitude(decimal x, decimal y) => Abs(x) is decimal a && Abs(y) is decimal b && a < b ? x : a == b ? IsNegative(x) ? x : y : y;
-    public static decimal CreateChecked<TOther>(TOther value) => Made(value, false);
-    public static decimal CreateSaturating<TOther>(TOther value) => Made(value, true);
-    public static decimal CreateTruncating<TOther>(TOther value) => Made(value, true);
+    public static decimal CreateChecked<TOther>(TOther value) where TOther : INumberBase<TOther> => Made(Into.Known<decimal, TOther>(value, 0), false);
+    public static decimal CreateSaturating<TOther>(TOther value) where TOther : INumberBase<TOther> => Made(Into.Known<decimal, TOther>(value, 1), true);
+    public static decimal CreateTruncating<TOther>(TOther value) where TOther : INumberBase<TOther> => Made(Into.Known<decimal, TOther>(value, 2), true);
     public static TInteger ConvertToInteger<TInteger>(decimal value) where TInteger : IBinaryInteger<TInteger> => TInteger.CreateSaturating(value);
     public static TInteger ConvertToIntegerNative<TInteger>(decimal value) where TInteger : IBinaryInteger<TInteger> => TInteger.CreateSaturating(value);
 

@@ -1733,12 +1733,30 @@ impl Interpreter {
             }
             current = ty.base;
         }
+        // A body an interface has: `T` is what the receiver implements it for.
+        if self.loader.registry.ty(declaring).kind == TypeKind::Interface {
+            let of = match named {
+                Some(c) => c,
+                None => self.implemented_as(receiver, declaring)?,
+            };
+            return self.loader.registry.ty(of).generic_args.get(index as usize).copied();
+        }
         self.loader
             .registry
             .ty(receiver)
             .generic_args
             .get(index as usize)
             .copied()
+    }
+
+    /// The construction of `interface` that `receiver` implements.
+    fn implemented_as(&mut self, receiver: TypeId, interface: TypeId) -> Option<TypeId> {
+        if let Some(known) = self.implemented.get(&(receiver, interface)) {
+            return *known;
+        }
+        let of = self.loader.reflect_interfaces(receiver).into_iter().find(|i| *i == interface || self.loader.registry.ty(*i).generic_definition == Some(interface));
+        self.implemented.insert((receiver, interface), of);
+        of
     }
 
     pub(super) fn resolve_method(&mut self, token: Token) -> ExecResult<MethodId> {
@@ -1924,7 +1942,7 @@ impl Interpreter {
             };
             type_args.push(resolved);
         }
-        let native = if self.loader.registry.ty(type_id).kind == TypeKind::Primitive {
+        let native = if type_args.iter().all(|t| self.loader.registry.ty(*t).kind == TypeKind::Primitive) {
             self.native(&alloc::format!("GenericMath::{name}/{arity}"))
         } else {
             None
@@ -1933,8 +1951,21 @@ impl Interpreter {
             Some(_) => None,
             None => self.loader.registry.ty(type_id).methods.iter().copied().find(|m| {
                 let info = self.loader.registry.method(*m);
-                info.name == name && !info.signature.has_this && info.signature.params.len() == arity
+                // `INumberBase<Money>.get_Zero` is that, implemented explicitly.
+                let named = info.name == name || info.name.strip_suffix(name.as_str()).is_some_and(|before| before.ends_with(">."));
+                named && !info.signature.has_this && info.signature.params.len() == arity
             }),
+        };
+        let native = match (native, user) {
+            (None, None) => {
+                let key = alloc::format!("{}::{name}/{arity}", self.loader.registry.ty(type_id).full_name());
+                self.native(&key)
+            }
+            _ => native,
+        };
+        let user = match (native, user) {
+            (None, None) => self.loader.static_stand_in_named(type_id, &name, arity, &type_args[1..]),
+            _ => user.map(|m| self.instantiate_like(m, &type_args[1..])),
         };
         if native.is_none() && user.is_none() {
             return Ok(None);
@@ -1961,6 +1992,11 @@ impl Interpreter {
             }));
         }
         let f = native.expect("checked above");
+        Ok(Some(self.answer_as_number(f, args, type_args)?))
+    }
+
+    /// Runs one of the `GenericMath` natives for `type_args[0]`.
+    fn answer_as_number(&mut self, f: NativeFn, args: Vec<Value>, type_args: Vec<TypeId>) -> ExecResult<StepOutcome> {
         let previous_native = self.current_native.take();
         let previous_args = core::mem::replace(&mut self.current_native_type_args, type_args);
         let mark = self.native_roots.len();
@@ -1969,10 +2005,52 @@ impl Interpreter {
         self.native_roots.truncate(mark);
         self.current_native = previous_native;
         self.current_native_type_args = previous_args;
+        self.recycle(args);
         if let Some(v) = result? {
             self.push(v);
         }
-        Ok(Some(StepOutcome::Continue))
+        Ok(StepOutcome::Continue)
+    }
+
+    /// What runs for a static member of an interface when `T` is `type_id`: a
+    /// native for a primitive's arithmetic, its own method or native, the C#
+    /// that stands in for one, or the interface's own body.
+    fn static_answer(&mut self, type_id: TypeId, declared: MethodId) -> ExecResult<StaticAnswer> {
+        if let Some(known) = self.static_answers.get(&(type_id, declared)) {
+            return Ok(*known);
+        }
+        let info = self.loader.registry.method(declared);
+        let (name, arity, generic_args, interface) = (info.name.clone(), info.signature.params.len(), info.generic_args.clone(), info.declaring_type);
+        let mut answer = None;
+        // `int.CreateChecked<decimal>` is not theirs.
+        let primitive = |t: &TypeId| self.loader.registry.ty(*t).kind == TypeKind::Primitive;
+        if primitive(&type_id) && generic_args.iter().all(primitive) && self.loader.registry.ty(interface).namespace == "System.Numerics" {
+            answer = self.native(&alloc::format!("GenericMath::{name}/{arity}")).map(StaticAnswer::Number);
+        }
+        let answer = match answer {
+            Some(a) => a,
+            None => {
+                let found = self.resolve_virtual_uncached(type_id, declared)?;
+                let found = if found != declared {
+                    self.instantiate_like(found, &generic_args)
+                } else if let Some(own) = self.loader.static_stand_in(type_id, declared) {
+                    own
+                } else if let Some((body, of)) = self.loader.inherited_implementation(type_id, declared) {
+                    let answer = StaticAnswer::Inherited(self.instantiate_like(body, &generic_args), of);
+                    self.static_answers.insert((type_id, declared), answer);
+                    return Ok(answer);
+                } else {
+                    declared
+                };
+                if found == declared && self.is_native_method(declared) {
+                    let (ty, of) = (self.loader.registry.ty(type_id).full_name(), self.loader.registry.ty(interface).full_name());
+                    return Err(ExecutionError::exception(ClrExceptionKind::NotSupported, &alloc::format!("{ty} has no {of}.{name} in RustBCL.")));
+                }
+                StaticAnswer::Method(found)
+            }
+        };
+        self.static_answers.insert((type_id, declared), answer);
+        Ok(answer)
     }
 
     fn do_call(
@@ -2077,6 +2155,7 @@ impl Interpreter {
         // by-value `this` that `ldflda` could not take the address of:
         // `A + "x"` in a struct's `ToString` threw NullReferenceException).
         let mut direct: Option<MethodId> = None;
+        let mut construction = construction;
         // A static interface member through `constrained. T`: the constrained
         // type supplies the implementation (ECMA-335 III.2.1 as amended for
         // static virtual methods) — explicitly, by name and shape, or not at
@@ -2085,13 +2164,18 @@ impl Interpreter {
             let declaring = self.loader.registry.method(declared).declaring_type;
             if self.loader.registry.ty(declaring).kind == TypeKind::Interface {
                 let type_id = self.resolve_type(ct)?;
-                let found = self.resolve_virtual_uncached(type_id, declared)?;
-                let generic_args = self.loader.registry.method(declared).generic_args.clone();
-                direct = Some(if generic_args.is_empty() || found == declared {
-                    found
-                } else {
-                    self.instantiate_like(found, &generic_args)
-                });
+                match self.static_answer(type_id, declared)? {
+                    StaticAnswer::Method(found) => direct = Some(found),
+                    StaticAnswer::Inherited(found, of) => {
+                        direct = Some(found);
+                        construction = Some(of);
+                    }
+                    StaticAnswer::Number(f) => {
+                        let mut type_args = alloc::vec![type_id];
+                        type_args.extend_from_slice(&self.loader.registry.method(declared).generic_args);
+                        return self.answer_as_number(f, args, type_args);
+                    }
+                }
                 if let Some(t) = direct.filter(|t| *t != declared) {
                     let owner = self.loader.registry.method(t).declaring_type;
                     self.ensure_cctor(owner)?;
@@ -2589,6 +2673,13 @@ impl Interpreter {
                 }
                 if let Some(m) = self.native_override(owner, &name, &sig, from) {
                     return Ok(m);
+                }
+            }
+            // An interface it implements may have another body for the member. What
+            // RustBCL has for a type of its own is found when that is run.
+            if sig.has_this && self.loader.stand_in_on(actual_type, declared).is_none() {
+                if let Some((body, _)) = self.loader.inherited_implementation(actual_type, declared) {
+                    return Ok(body);
                 }
             }
             return Ok(declared);

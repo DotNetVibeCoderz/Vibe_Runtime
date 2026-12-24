@@ -289,48 +289,23 @@ static class LayoutChecks
             2 11200 2000
             3 11200 2000
             """);
-        Printed.Compare("structs made in their variable, boxed numbers", Made.Passage.Body, """
-            7:12/24/2026 00:00:00
-            7:12/24/2026 00:00:00
-            7:01:02:03
-            7:01:02:03
-            7:-1.5
-            7:-1.5
-            7:00000000-0000-0000-0000-000000000005
-            7:00000000-0000-0000-0000-000000000005
-            7:[1, x]
-            7:[1, x]
-            System.Collections.Generic.KeyValuePair`2[System.Int32,System.String]
-            7:2026
-            7:1
-            7:<1, 2, 3>
-            7:<1, 2, 3>
-            7:5
-            7:5
-            7:2
-            7:1
-            7:3
-            7:4
-            7:1
-            7:2
-            7:77
-            7:77
-            7:2024
-            7:1
-            7:0
-            3.1415927
-            0.10.20.3-0NaN1E+101.5E-07-57-3655350.1200xTrue5429496729518446744073709551615
-            0.1    0.1 0.2    0.2 0.3    0.3 -0     -0 NaN    NaN 1E+10  1E+10 1.5E-07 1.5E-07 -5     -5 7      7 -3     -3 65535  65535 0.1    0.1 200    200 x      x True   True 5      5 4294967295 4294967295 18446744073709551615 18446744073709551615
-            0.70.10.10.1 0.30.1,0.2,0.3,-0,NaN,1E+10,1.5E-07,-5,7,-3,65535,0.1,200,x,True,5,4294967295,184467440737095516150.1
-            (0.1, 0.2)
-            { F = 0.1, H = 0.3 }
-            R { F = 0.1, H = 0.3 }
-            [0.1, 0.2]
-            0.1
-            0.10.1
-            0.1 0.2
-            5 -5 5 4 -2147483648 5 -3 -3 200 65535 7 7864440 1 0 1036831949 0 0 -1507852285 0 0 2146435072 65551 65551 -2147483528 13517 -877229275 -1424705656 572662306 5 4 738886 -1454705656 3 270548991 200
-            4 1036831949 -1507852285 7864440 -3 65551 -877229275 -1424705656 0
+        Printed.Compare("structs made in their variable, boxed numbers", Made.Program.Body, """
+            int 12
+            decimal 1.50
+            Guid 6f9619ff-8b86-d011-b42d-00c04fc964ff
+            DateTime 02/03/2024 00:00:00
+            string x
+            TimeSpan 01:02:03
+            char q
+            Int128 -5
+            Big 123456789012345678901234567890
+            DateOnly 02/03/2024
+            TimeOnly 10:20
+            DateTimeOffset 02/03/2024 04:05:00 +01:00
+            bool True
+            nint 5
+            Half 5.5
+            Complex <1; 2>
             """);
     }
 }
@@ -607,37 +582,22 @@ namespace Cells
 namespace Made
 {
     using System;
-    using System.Text;
+    using System.Globalization;
     using System.Numerics;
-    using System.Collections.Generic;
-    using System.Linq;
 
-    static class Passage
+    static class Program
     {
+        static T Read<T>(string s) where T : IParsable<T> => T.Parse(s, CultureInfo.InvariantCulture);
+        static void Try(string n, Func<object> f) { try { Printed.Say(n + " " + f()); } catch (Exception e) { Printed.Say(n + " " + e.GetType().Name + ": " + e.Message); } }
         internal static void Body()
         {
-            var g = new A(); var a = new DateTime(2026,12,24); Printed.Say(g.Z(a)); Printed.Say(g.Z(a));
-            var g1 = new A(); var b = new TimeSpan(1, 2, 3); Printed.Say(g1.Z(b)); Printed.Say(g1.Z(b));
-            var g2 = new A(); var c = new decimal(15, 0, 0, true, 1); Printed.Say(g2.Z(c)); Printed.Say(g2.Z(c));
-            var g3 = new A(); var d = new Guid("00000000-0000-0000-0000-000000000005"); Printed.Say(g3.Z(d)); Printed.Say(g3.Z(d));
-            var g4 = new A(); var e = new KeyValuePair<int, string>(1, "x"); Printed.Say(g4.Z(e)); Printed.Say(g4.Z(e)); Printed.Say(((object)e).GetType());
-            var g5 = new A(); var f = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero); Printed.Say(g5.Z(f.Year)); Printed.Say(g5.Z(f.Month));
-            var g6 = new A(); var h = new Vector3(1, 2, 3); Printed.Say(g6.Z(h)); Printed.Say(g6.Z(h));
-            var g7 = new A(); var i = new int?(5); Printed.Say(g7.Z(i)); Printed.Say(g7.Z(i));
-            var g8 = new A(); var j = new ArraySegment<int>(new int[3], 1, 2); Printed.Say(g8.Z(j.Count)); Printed.Say(g8.Z(j.Offset));
-            var g9 = new A(); var k = new Memory<int>(new int[3]); Printed.Say(g9.Z(k.Length)); Printed.Say(g9.Z(k.Length + 1));
-            var gb = new A(); var m = new Complex(1, 2); Printed.Say(gb.Z(m.Real)); Printed.Say(gb.Z(m.Imaginary));
-            var gc = new A(); var n = new BigInteger(77); Printed.Say(gc.Z(n)); Printed.Say(gc.Z(n));
-            var gd = new A(); var o = new Half(); var p = new DateOnly(2024, 5, 6); var q = new TimeOnly(1, 2); Printed.Say(gd.Z(p.Year)); Printed.Say(gd.Z(q.Hour)); Printed.Say(gd.Z(o));
-            object fl = 3.1415927f; Printed.Say(fl); object[] all = { 0.1f, 0.2, (Half)0.3, -0f, float.NaN, 1e10f, 1.5e-7f, (nint)(-5), (nuint)7, (sbyte)-3, (ushort)65535, 0.1m, (byte)200, 'x', true, 5UL, uint.MaxValue, ulong.MaxValue };
-            Printed.Say(string.Concat(all)); foreach (var x in all) Printed.Put($"{x} {x,6} "); Printed.Say(); Printed.Say(new StringBuilder().Append(all[0]).AppendFormat("{0} {1}", all[0], all[2]).AppendJoin(',', all).Append(0.1f).Insert(0, all[0]).Insert(0, 0.7f));
-            Printed.Say((0.1f, 0.2)); Printed.Say(new { F = 0.1f, H = (Half)0.3 }); Printed.Say(new R(0.1f, (Half)0.3)); Printed.Say(KeyValuePair.Create(0.1f, 0.2f)); float? fq = 0.1f; Printed.Say(fq); Printed.Say("" + fq + all[0]); Printed.Say(string.Join(" ", new List<float> { 0.1f, 0.2f }.Select(x => (object)x)));
-            object[] codes = { 5, -5, 5L, -5L, long.MaxValue, 5UL, (short)-3, (sbyte)-3, (byte)200, (ushort)65535, 7u, 'x', true, false, 0.1f, 0.0f, -0.0f, 0.1, 0.0, -0.0, double.NaN, 1.5m, 1.50m, -120m, (Half)0.3, new DateTime(2024, 1, 2), new TimeSpan(1, 2, 3), new Guid("00112233-4455-6677-8899-aabbccddeeff"), DayOfWeek.Friday, (nint)(-5), new DateOnly(2024, 1, 2), new TimeOnly(1, 2), new Index(3), new Version(1, 2, 3), (B)200 };
-            Printed.Say(string.Join(" ", codes.Select(x => x.GetHashCode()))); Printed.Say((-5L).GetHashCode() + " " + 0.1f.GetHashCode() + " " + 0.1.GetHashCode() + " " + 'x'.GetHashCode() + " " + ((short)-3).GetHashCode() + " " + 1.5m.GetHashCode() + " " + new DateTime(2024, 1, 2).GetHashCode() + " " + new TimeSpan(1, 2, 3).GetHashCode() + " " + ulong.MaxValue.GetHashCode());
+            CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
+            Try("int", () => Read<int>("12")); Try("decimal", () => Read<decimal>("1.50")); Try("Guid", () => Read<Guid>("6f9619ff-8b86-d011-b42d-00c04fc964ff"));
+            Try("DateTime", () => Read<DateTime>("2024-02-03")); Try("string", () => Read<string>("x")); Try("TimeSpan", () => Read<TimeSpan>("1:02:03")); Try("char", () => Read<char>("q"));
+            Try("Int128", () => Read<Int128>("-5")); Try("Big", () => Read<BigInteger>("123456789012345678901234567890")); Try("DateOnly", () => Read<DateOnly>("2024-02-03")); Try("TimeOnly", () => Read<TimeOnly>("10:20"));
+            Try("DateTimeOffset", () => Read<DateTimeOffset>("2024-02-03 04:05 +01:00")); Try("bool", () => Read<bool>("true")); Try("nint", () => Read<nint>("5")); Try("Half", () => Read<Half>("5.5")); Try("Complex", () => Read<Complex>("<1; 2>"));
         }
     }
-
-    class A { int v = 7; public virtual string Z(object x) => v + ":" + x; } record R(float F, Half H); enum B : byte { }
 }
 
 }

@@ -140,6 +140,7 @@ pub(crate) mod fmath {
 }
 
 mod codes;
+mod parsing;
 pub mod collections;
 #[cfg_attr(not(feature = "cultures"), path = "culture_none.rs")]
 pub mod culture;
@@ -518,7 +519,7 @@ mod tests {
             "System.Object::.ctor()",
             "System.String::Concat(string,string)",
             "System.Math::Sqrt(double)",
-            "System.Int32::Parse(string)",
+            "System.Int32::Parse/1",
         ] {
             assert!(interp.has_native(key), "missing native binding: {key}");
         }

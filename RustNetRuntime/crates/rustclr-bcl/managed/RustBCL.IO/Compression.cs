@@ -501,7 +501,9 @@ namespace System.IO.Compression
     {
         public static ZipArchive OpenRead(string archiveFileName) => Open(archiveFileName, ZipArchiveMode.Read);
 
-        public static ZipArchive Open(string archiveFileName, ZipArchiveMode mode)
+        public static ZipArchive Open(string archiveFileName, ZipArchiveMode mode) => Open(archiveFileName, mode, null);
+
+        public static ZipArchive Open(string archiveFileName, ZipArchiveMode mode, Encoding entryNameEncoding)
         {
             Stream s = mode switch
             {
@@ -509,30 +511,51 @@ namespace System.IO.Compression
                 ZipArchiveMode.Create => new FileStream(archiveFileName, FileMode.Create, FileAccess.Write),
                 _ => new FileStream(archiveFileName, FileMode.OpenOrCreate, FileAccess.ReadWrite),
             };
-            return new ZipArchive(s, mode, false);
+            return new ZipArchive(s, mode, false, entryNameEncoding);
         }
 
         public static void CreateFromDirectory(string sourceDirectoryName, string destinationArchiveFileName)
             => CreateFromDirectory(sourceDirectoryName, destinationArchiveFileName, CompressionLevel.Optimal, false);
 
         public static void CreateFromDirectory(string sourceDirectoryName, string destinationArchiveFileName, CompressionLevel compressionLevel, bool includeBaseDirectory)
+            => CreateFromDirectory(sourceDirectoryName, destinationArchiveFileName, compressionLevel, includeBaseDirectory, null);
+
+        public static void CreateFromDirectory(string sourceDirectoryName, string destinationArchiveFileName, CompressionLevel compressionLevel, bool includeBaseDirectory, Encoding entryNameEncoding)
+        {
+            using var zip = Open(destinationArchiveFileName, ZipArchiveMode.Create, entryNameEncoding);
+            Fill(zip, sourceDirectoryName, compressionLevel, includeBaseDirectory);
+        }
+
+        public static void CreateFromDirectory(string sourceDirectoryName, Stream destination)
+            => CreateFromDirectory(sourceDirectoryName, destination, CompressionLevel.Optimal, false, null);
+
+        public static void CreateFromDirectory(string sourceDirectoryName, Stream destination, CompressionLevel compressionLevel, bool includeBaseDirectory)
+            => CreateFromDirectory(sourceDirectoryName, destination, compressionLevel, includeBaseDirectory, null);
+
+        public static void CreateFromDirectory(string sourceDirectoryName, Stream destination, CompressionLevel compressionLevel, bool includeBaseDirectory, Encoding entryNameEncoding)
+        {
+            using var zip = new ZipArchive(destination, ZipArchiveMode.Create, true, entryNameEncoding);
+            Fill(zip, sourceDirectoryName, compressionLevel, includeBaseDirectory);
+        }
+
+        private static void Fill(ZipArchive zip, string sourceDirectoryName, CompressionLevel compressionLevel, bool includeBaseDirectory)
         {
             string root = Path.GetFullPath(sourceDirectoryName).TrimEnd('/', '\\');
             string prefix = includeBaseDirectory ? Path.GetFileName(root) + "/" : "";
-            using var zip = Open(destinationArchiveFileName, ZipArchiveMode.Create);
-            if (includeBaseDirectory) zip.CreateEntry(prefix);
-            Add(zip, root, prefix, compressionLevel);
+            if (!Add(zip, root, prefix, compressionLevel) && includeBaseDirectory) zip.CreateEntry(prefix);
         }
 
-        private static void Add(ZipArchive zip, string dir, string prefix, CompressionLevel level)
+        // Only a folder with nothing in it gets an entry of its own. False when `dir` is one.
+        private static bool Add(ZipArchive zip, string dir, string prefix, CompressionLevel level)
         {
-            foreach (var d in Directory.GetDirectories(dir))
+            string[] files = Directory.GetFiles(dir), folders = Directory.GetDirectories(dir);
+            foreach (var f in files) zip.CreateEntryFromFile(f, prefix + Path.GetFileName(f), level);
+            foreach (var d in folders)
             {
                 string n = prefix + Path.GetFileName(d) + "/";
-                zip.CreateEntry(n);
-                Add(zip, d, n, level);
+                if (!Add(zip, d, n, level)) zip.CreateEntry(n);
             }
-            foreach (var f in Directory.GetFiles(dir)) zip.CreateEntryFromFile(f, prefix + Path.GetFileName(f), level);
+            return files.Length + folders.Length > 0;
         }
 
         public static void ExtractToDirectory(string sourceArchiveFileName, string destinationDirectoryName)
@@ -541,6 +564,30 @@ namespace System.IO.Compression
         public static void ExtractToDirectory(string sourceArchiveFileName, string destinationDirectoryName, bool overwriteFiles)
         {
             using var zip = OpenRead(sourceArchiveFileName);
+            zip.ExtractToDirectory(destinationDirectoryName, overwriteFiles);
+        }
+
+        public static void ExtractToDirectory(string sourceArchiveFileName, string destinationDirectoryName, Encoding entryNameEncoding)
+            => ExtractToDirectory(sourceArchiveFileName, destinationDirectoryName, entryNameEncoding, false);
+
+        public static void ExtractToDirectory(string sourceArchiveFileName, string destinationDirectoryName, Encoding entryNameEncoding, bool overwriteFiles)
+        {
+            using var zip = Open(sourceArchiveFileName, ZipArchiveMode.Read, entryNameEncoding);
+            zip.ExtractToDirectory(destinationDirectoryName, overwriteFiles);
+        }
+
+        public static void ExtractToDirectory(Stream source, string destinationDirectoryName)
+            => ExtractToDirectory(source, destinationDirectoryName, null, false);
+
+        public static void ExtractToDirectory(Stream source, string destinationDirectoryName, bool overwriteFiles)
+            => ExtractToDirectory(source, destinationDirectoryName, null, overwriteFiles);
+
+        public static void ExtractToDirectory(Stream source, string destinationDirectoryName, Encoding entryNameEncoding)
+            => ExtractToDirectory(source, destinationDirectoryName, entryNameEncoding, false);
+
+        public static void ExtractToDirectory(Stream source, string destinationDirectoryName, Encoding entryNameEncoding, bool overwriteFiles)
+        {
+            using var zip = new ZipArchive(source, ZipArchiveMode.Read, true, entryNameEncoding);
             zip.ExtractToDirectory(destinationDirectoryName, overwriteFiles);
         }
     }

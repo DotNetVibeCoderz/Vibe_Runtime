@@ -104,6 +104,8 @@ namespace RustBCL.Further
 
     static class System_Text_Rune
     {
+        public static bool TryFormat(Rune r, Span<char> destination, out int charsWritten, ReadOnlySpan<char> format, IFormatProvider provider) => Put.In(r.ToString(), destination, out charsWritten);
+        public static bool TryFormat(Rune r, Span<byte> utf8Destination, out int bytesWritten, ReadOnlySpan<char> format, IFormatProvider provider) => Put.In(r.ToString(), utf8Destination, out bytesWritten);
         public static OperationStatus DecodeFromUtf8(ReadOnlySpan<byte> source, out Rune result, out int bytesConsumed)
         {
             var done = Utf8.Read(source, out int value, out bytesConsumed);

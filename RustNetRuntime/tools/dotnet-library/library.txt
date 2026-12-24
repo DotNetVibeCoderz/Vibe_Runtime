@@ -29,6 +29,9 @@ core System.Runtime.Versioning.FrameworkName System.Security.SecurityElement Sys
 # Attributes are looked up by name; these are for a program that asks for one.
 core System.*Attribute System.Diagnostics.DebuggableAttribute/*
 core System.Text.CompositeFormat System.Runtime.Remoting.ObjectHandle
+# Generic math: the interfaces, with what they do by default. Who answers for a
+# type of the framework is in Interpreter::static_answer.
+core System.Numerics.I* System.IParsable`1 System.ISpanParsable`1 System.IUtf8SpanParsable`1
 
 constant System.Runtime.CompilerServices.RuntimeFeature::get_IsDynamicCodeSupported 0
 constant System.Runtime.CompilerServices.RuntimeFeature::get_IsDynamicCodeCompiled 0

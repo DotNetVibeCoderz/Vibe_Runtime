@@ -137,6 +137,9 @@ pub struct LoadedAssembly {
     /// dispatch cannot find it by matching name and shape. The `MethodImpl`
     /// table is the only thing that records the link.
     pub method_impls: HashMap<(TypeId, MethodId), MethodId>,
+    /// The interface members some interface here has a body for that extends
+    /// theirs; see [`Loader::inherited_implementation`].
+    pub overridden_defaults: alloc::collections::BTreeSet<MethodId>,
     /// The interface type arguments of an explicit implementation whose
     /// declaration names a closed construction: `(type, interface method)` to
     /// the arguments. With generics erased, `IValidator<ILogical>.Validate`
@@ -291,7 +294,6 @@ pub struct Loader {
     /// the framework: `Microsoft.Extensions.Hosting`,
     /// `System.Configuration.ConfigurationManager`. See
     /// [`Self::load_references_beside`].
-    #[cfg(feature = "std")]
     package_assemblies: alloc::collections::BTreeSet<String>,
     /// Whether the program came with a `.deps.json`.
     has_deps_json: bool,
@@ -366,6 +368,8 @@ pub struct Loader {
     framework_offers: Vec<FrameworkOffer>,
     /// Whether what is being loaded is one of them.
     loading_offer: bool,
+    /// The offers being loaded, the innermost last.
+    offers_begun: Vec<usize>,
     /// The assemblies of RustBCL's own C# that were loaded.
     own_assemblies: Vec<AssemblyId>,
     /// Generic method instantiations made at run time — a virtual call that
@@ -808,7 +812,6 @@ impl Loader {
             registry: TypeRegistry::new(),
             assemblies: Vec::new(),
             by_name: HashMap::new(),
-            #[cfg(feature = "std")]
             package_assemblies: alloc::collections::BTreeSet::new(),
             has_deps_json: false,
             supplied_assemblies: alloc::collections::BTreeSet::new(),
@@ -844,6 +847,7 @@ impl Loader {
             assignable: HashMap::new(),
             framework_offers: Vec::new(),
             loading_offer: false,
+            offers_begun: Vec::new(),
             own_assemblies: Vec::new(),
             method_instantiations: HashMap::new(),
             interface_method_opens: HashMap::new(),
@@ -1122,6 +1126,7 @@ impl Loader {
             unresolved_method_shapes: HashMap::new(),
             unresolved_method_specs: HashMap::new(),
             method_impls: HashMap::new(),
+            overridden_defaults: alloc::collections::BTreeSet::new(),
             method_impl_args: HashMap::new(),
             attributes: HashMap::new(),
             type_specs: RowMap::new(),
@@ -1369,8 +1374,6 @@ impl Loader {
             ("System", "GC"),
             ("System", "Buffer"),
             ("System.Text", "StringBuilder"),
-            ("System.Text", "Encoding"),
-
             ("System.Diagnostics", "Debug"),
             ("System.Threading", "Thread"),
             ("System.Threading", "Monitor"),
@@ -1410,6 +1413,18 @@ impl Loader {
             let base = if kind == TypeKind::ValueType { value_type } else { object };
             self.add_native_type(ns, name, kind, Some(base), synth());
         }
+
+        // The natives keep an encoding's code page and fallbacks in these
+        // slots; a program's own `class X : Encoding` has its fields after them.
+        self.add_native_type_with_fields_of_kind(
+            "System.Text",
+            "Encoding",
+            TypeKind::Class,
+            Some(object),
+            synth(),
+            &["codePage", "how", "encoderFallback", "decoderFallback"],
+            self.bcl,
+        );
 
         // Tuples. `(3, 9)` compiles to `ValueTuple`2`, whose elements are read
         // with `ldfld Item1` / `ldfld Item2` — so these need real field slots.
@@ -2453,6 +2468,7 @@ impl Loader {
             unresolved_method_shapes: HashMap::new(),
             unresolved_method_specs: HashMap::new(),
             method_impls: HashMap::new(),
+            overridden_defaults: alloc::collections::BTreeSet::new(),
             method_impl_args: HashMap::new(),
             attributes: HashMap::new(),
             type_specs: RowMap::new(),
@@ -2566,7 +2582,7 @@ impl Loader {
             let full = type_ref_full_name(&md, row).map_err(ExecutionError::Metadata)?;
             // Framework types bind to RustBCL; anything else must already be
             // loaded, or is recorded as unresolved and reported on first use.
-            if let Some(target) = self.registry.find_type_by_name(&full) {
+            if let Some(target) = self.referenced_type(&md, row, &full) {
                 assembly.type_ref_by_row.insert(row, target);
             } else if full.ends_with("Attribute") && !late.contains_key(&row) {
                 attributes.insert(row, full);
@@ -3073,6 +3089,9 @@ impl Loader {
             };
             if let (Some(body), Some(declaration)) = (body, declaration) {
                 assembly.method_impls.insert((class, declaration), body);
+                if self.registry.ty(class).kind == TypeKind::Interface {
+                    assembly.overridden_defaults.insert(declaration);
+                }
                 if mi.declaration.table() == Some(TableId::MemberRef) {
                     if let Some(args) = assembly.member_ref_type_args.get(&mi.declaration.row()) {
                         if !args.is_empty() {
@@ -3766,7 +3785,7 @@ impl Loader {
                     // Conversion operators are the one thing C# overloads by
                     // what they return: `(string)node` and `(int)node` take
                     // the same parameter.
-                    if matches!(name, "op_Explicit" | "op_Implicit") {
+                    if matches!(name, "op_Explicit" | "op_Implicit" | "op_CheckedExplicit") {
                         let (a, b) = (info.signature.return_type.unwrap_modifiers(), sig.return_type.unwrap_modifiers());
                         let same = match if info.assembly == from.id { Some(from) } else { self.assembly_opt(info.assembly) } {
                             Some(defined_in) if exact => self.type_sigs_match_exactly(a, defined_in, b, from),
@@ -4498,7 +4517,15 @@ impl Loader {
             }
             at = self.registry.ty(ty).base;
         }
-        None
+        // `T.GetByteCount()` of a number.
+        let info = self.registry.ty(receiver);
+        let interface = self.registry.ty(interface).name.clone();
+        if !crate::types::has_number_interface(&info.namespace, &info.name, &interface) {
+            return None;
+        }
+        let general = self.type_or_offer("RustBCL.Further.AnyNumber").ok().flatten()?;
+        let found = self.stand_in_among(&[general], &name, true, false, &params, None, &[receiver], &[])?;
+        Some(self.instantiate_method(found, &[receiver]))
     }
 
     /// The C# a framework type has for `ToString()`, `GetHashCode()` or
@@ -4536,20 +4563,28 @@ impl Loader {
     #[allow(clippy::too_many_arguments)]
     pub fn stand_in_for(&mut self, open: TypeId, name: &str, instance: bool, params: &[TypeId], returns: Option<TypeId>, class: &[TypeId], own: &[TypeId]) -> Option<MethodId> {
         let places = self.stand_ins_of(open);
+        self.stand_in_among(&places, name, instance, self.registry.ty(open).kind.is_value_like(), params, returns, class, own)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stand_in_among(&mut self, places: &[TypeId], name: &str, instance: bool, value: bool, params: &[TypeId], returns: Option<TypeId>, class: &[TypeId], own: &[TypeId]) -> Option<MethodId> {
         let constructs = name == ".ctor";
         let name = if constructs { "New" } else { name };
         // A struct's constructor returns the value; an object is there already.
-        let receiver = (instance && !(constructs && self.registry.ty(open).kind.is_value_like())) as usize;
+        let receiver = (instance && !(constructs && value)) as usize;
         let args = [class, own].concat();
+        // Two conversions can differ in what they return and nothing else,
+        // which C# only lets operators do: `op_Explicit_Half` is one, too.
+        let converts = matches!(name, "op_Explicit" | "op_Implicit" | "op_CheckedExplicit");
+        let called = |own: &str| own == name || converts && own.strip_prefix(name).is_some_and(|to| to.starts_with('_'));
         let candidates: Vec<MethodId> = places.iter().flat_map(|place| self.registry.ty(*place).methods.clone()).collect();
         for candidate in candidates {
             let info = self.registry.method(candidate);
-            if info.name != name || info.signature.params.len() != params.len() + receiver || info.signature.generic_param_count as usize != args.len() {
+            if !called(&info.name) || info.signature.params.len() != params.len() + receiver || info.signature.generic_param_count as usize != args.len() {
                 continue;
             }
             let (sig, at) = (info.signature.clone(), info.assembly);
-            // Two conversions can differ in what they return and nothing else.
-            if matches!(name, "op_Explicit" | "op_Implicit") && self.reflect_type_sig_with(at, &sig.return_type, &[], &args) != returns {
+            if converts && self.reflect_type_sig_with(at, &sig.return_type, &[], &args) != returns {
                 continue;
             }
             if sig.params[receiver..].iter().zip(params).all(|(ours, theirs)| self.reflect_type_sig_with(at, ours, &[], &args) == Some(*theirs)) {
@@ -5097,6 +5132,10 @@ impl Loader {
     fn collect_builtin_interfaces(&mut self, ty: TypeId, found: &mut Vec<TypeId>) {
         let info = self.registry.ty(ty);
         let vector = info.kind == TypeKind::SzArray;
+        if info.generic_args.is_empty() && !vector && self.is_own_type(ty) {
+            self.collect_number_interfaces(ty, found);
+        }
+        let info = self.registry.ty(ty);
         if !vector && self.registry.ty(info.generic_definition.unwrap_or(ty)).assembly != self.bcl {
             return;
         }
@@ -5104,7 +5143,7 @@ impl Loader {
         let pair = self.registry.find_type_by_name("System.Collections.Generic.KeyValuePair`2");
         const NAMES: &[&str] = &[
             "System.IComparable", "System.IFormattable", "System.IConvertible", "System.ICloneable",
-            "System.IComparable`1", "System.IEquatable`1",
+            "System.IComparable`1", "System.IEquatable`1", "System.ISpanFormattable", "System.IUtf8SpanFormattable",
             "System.Collections.Generic.IDictionary`2", "System.Collections.Generic.IReadOnlyDictionary`2",
             "System.Collections.Generic.ISet`1", "System.Collections.Generic.IReadOnlySet`1",
             "System.Collections.Generic.IList`1", "System.Collections.Generic.ICollection`1",
@@ -5153,6 +5192,91 @@ impl Loader {
                 found.push(closed);
             }
         }
+    }
+
+    /// `INumber<int>` and its family, the ones a program has met.
+    fn collect_number_interfaces(&mut self, ty: TypeId, found: &mut Vec<TypeId>) {
+        let info = self.registry.ty(ty);
+        let (namespace, name) = (info.namespace.clone(), info.name.clone());
+        if !crate::types::has_number_interface(&namespace, &name, "IUtf8SpanParsable") && !crate::types::has_number_interface(&namespace, &name, "IParsable") {
+            return;
+        }
+        for full in crate::types::NUMBER_INTERFACES {
+            let short = full.rsplit('.').next().unwrap_or(full);
+            if !crate::types::has_number_interface(&namespace, &name, short) {
+                continue;
+            }
+            let Some(interface) = self.registry.find_type_by_name(full) else { continue };
+            let args = self.number_interface_args(interface, ty);
+            let closed = self.construct_generic(interface, &args);
+            if !found.contains(&closed) {
+                found.push(closed);
+            }
+        }
+    }
+
+    /// What a number says for the parameters of one of those interfaces: itself,
+    /// but for a shift's count and a comparison's answer.
+    fn number_interface_args(&self, interface: TypeId, number: TypeId) -> Vec<TypeId> {
+        let info = self.registry.ty(interface);
+        let mut args = alloc::vec![number; info.generic_param_count as usize];
+        match info.name.as_str() {
+            "IShiftOperators`3" => args[1] = self.primitive_type(Primitive::Int32),
+            "IEqualityOperators`3" | "IComparisonOperators`3" => args[2] = self.primitive_type(Primitive::Boolean),
+            _ => {}
+        }
+        args
+    }
+
+    /// What a framework type answers a static interface member with that is
+    /// neither a method of its own nor a native: `decimal`'s `INumber.Zero`.
+    ///
+    /// Its stand-in class comes first (see [`Self::stand_in`]), then the one for
+    /// numbers in general, whose methods take the type as their first type
+    /// argument.
+    pub fn static_stand_in(&mut self, receiver: TypeId, method: MethodId) -> Option<MethodId> {
+        if !self.is_own_type(receiver) {
+            return None;
+        }
+        let info = self.registry.method(method);
+        let (sig, from, name, interface, own) = (info.signature.clone(), info.assembly, info.name.clone(), info.declaring_type, info.generic_args.clone());
+        let open = self.registry.ty(interface).generic_definition.unwrap_or(interface);
+        let args = self.number_interface_args(open, receiver);
+        let params: Vec<TypeId> = sig.params.iter().map(|p| self.reflect_type_sig_with(from, p, &args, &own)).collect::<Option<_>>()?;
+        let returns = self.reflect_type_sig_with(from, &sig.return_type, &args, &own);
+        self.static_stand_in_for(receiver, &name, &own, |loader, places, class| loader.stand_in_among(places, &name, false, false, &params, returns, class, &own))
+    }
+
+    /// The same for a member of an interface nothing declares, of which only the
+    /// name and the number of parameters are known.
+    pub fn static_stand_in_named(&mut self, receiver: TypeId, name: &str, arity: usize, own: &[TypeId]) -> Option<MethodId> {
+        if !self.is_own_type(receiver) {
+            return None;
+        }
+        self.static_stand_in_for(receiver, name, own, |loader, places, class| {
+            let count = class.len() + own.len();
+            places.iter().flat_map(|p| loader.registry.ty(*p).methods.iter().copied()).find(|m| {
+                let info = loader.registry.method(*m);
+                info.name == name && info.signature.params.len() == arity && info.signature.generic_param_count as usize == count
+            })
+        })
+    }
+
+    fn static_stand_in_for(&mut self, receiver: TypeId, _name: &str, own: &[TypeId], mut find: impl FnMut(&mut Self, &[TypeId], &[TypeId]) -> Option<MethodId>) -> Option<MethodId> {
+        let info = self.registry.ty(receiver);
+        let (open, class) = (info.generic_definition.unwrap_or(receiver), info.generic_args.clone());
+        let places = self.stand_ins_of(open);
+        let mut found = find(self, &places, &class).map(|m| (m, [&class[..], own].concat()));
+        if found.is_none() {
+            let info = self.registry.ty(open);
+            if !has_number_interface(&info.namespace, &info.name, "INumberBase`1") {
+                return None;
+            }
+            let general = self.type_or_offer("RustBCL.Further.AnyNumber").ok().flatten()?;
+            found = find(self, &[general], &[receiver]).map(|m| (m, [&[receiver], own].concat()));
+        }
+        let (method, args) = found?;
+        Some(if args.is_empty() { method } else { self.instantiate_method(method, &args) })
     }
 
     fn collect_interfaces(&mut self, ty: TypeId, found: &mut Vec<TypeId>) {
@@ -5397,6 +5521,14 @@ impl Loader {
         self.supplied_assemblies.insert(name.into());
     }
 
+    /// Says that `name` comes from a package rather than the program's own
+    /// project, for an embedder that finds references itself: of the library
+    /// it names, a package loads what its types are built of, and the rest
+    /// when a method needs it.
+    pub fn note_package_assembly(&mut self, name: &str) {
+        self.package_assemblies.insert(name.into());
+    }
+
     /// Whether the assembly is part of the framework: its native types, its C#,
     /// or one of the library's.
     pub fn is_framework_part(&self, id: AssemblyId) -> bool {
@@ -5477,7 +5609,9 @@ impl Loader {
         };
         let offered = Image::from_bytes(bytes).map_err(ExecutionError::Metadata)?;
         let outer = core::mem::replace(&mut self.loading_offer, true);
+        self.offers_begun.push(n);
         let loaded = self.load_image(offered);
+        self.offers_begun.pop();
         self.loading_offer = outer;
         let loaded = loaded?;
         if self.framework_offers[n].library.is_none() {
@@ -5486,23 +5620,48 @@ impl Loader {
         for i in 0..self.assemblies.len() {
             let waits = self.assemblies[i].late.as_ref().is_some_and(|l| l.types.values().any(|o| *o == n));
             if waits {
-                self.bind_late(i)?;
+                self.bind_late(i, n)?;
             }
         }
         Ok(loaded)
     }
 
-    /// Binds what assembly `i` names of the library assemblies loaded since.
-    fn bind_late(&mut self, i: usize) -> ExecResult<()> {
+    /// The type a `TypeRef` means. Usually its name says it all; where two
+    /// assemblies define a type of that name, the assembly the reference names
+    /// decides, and the framework when that one is not loaded -- a reference
+    /// assembly, or one whose types moved.
+    fn referenced_type(&self, md: &rustclr_metadata::Metadata<'_>, row: u32, full: &str) -> Option<TypeId> {
+        let found = self.registry.find_type_by_name(full)?;
+        let others = self.registry.namesakes(full);
+        if others.is_empty() {
+            return Some(found);
+        }
+        let mut scope = md.type_ref(row).ok()?.resolution_scope;
+        for _ in 0..md.row_count(TableId::TypeRef) {
+            let Some(TableId::TypeRef) = scope.table() else { break };
+            scope = md.type_ref(scope.row()).ok()?.resolution_scope;
+        }
+        let named = match scope.table() {
+            Some(TableId::AssemblyRef) => md.assembly_ref(scope.row()).ok().and_then(|a| self.by_name.get(a.name).copied()),
+            _ => None,
+        };
+        let of = |t: &TypeId| self.registry.ty(*t).assembly;
+        let all = || core::iter::once(found).chain(others.iter().copied());
+        all().find(|t| Some(of(t)) == named).or_else(|| all().find(|t| self.is_framework_part(of(t)))).or(Some(found))
+    }
+
+    /// Binds what assembly `i` names of offer `n`, which is loaded now. Another
+    /// offer may be half loaded, with its types there and no methods in them.
+    fn bind_late(&mut self, i: usize, n: usize) -> ExecResult<()> {
         let mut assembly = (*self.assemblies[i]).clone();
-        let Some(late) = assembly.late.take() else { return Ok(()) };
+        let Some(late) = assembly.late.clone() else { return Ok(()) };
         let md = late.image.metadata();
-        let mut waiting: Vec<u32> = late.types.keys().copied().collect();
+        let mut waiting: Vec<u32> = late.types.iter().filter(|(_, offer)| **offer == n).map(|(row, _)| *row).collect();
         waiting.sort_unstable();
         let mut bound: HashMap<u32, ()> = HashMap::new();
         for row in waiting {
             let full = type_ref_full_name(&md, row).map_err(ExecutionError::Metadata)?;
-            if let Some(t) = self.registry.find_type_by_name(&full) {
+            if let Some(t) = self.referenced_type(&md, row, &full) {
                 assembly.type_ref_by_row.insert(row, t);
                 assembly.missing_type_refs.remove(&row);
                 bound.insert(row, ());
@@ -5537,6 +5696,7 @@ impl Loader {
                 assembly.attributes.entry(ca.parent.raw()).or_default().push(CustomAttribute { constructor, value: ca.value.to_vec() });
             }
         }
+        assembly.late = None;
         if late.types.len() > bound.len() {
             let mut rest = (*late).clone();
             rest.types.retain(|row, _| !bound.contains_key(row));
@@ -5609,6 +5769,12 @@ impl Loader {
             let outer = full.split('+').next().unwrap_or(&full);
             let sought = if self.registry.find_type_by_name(outer).is_some() { &full } else { outer };
             for (n, offer) in self.framework_offers.iter().enumerate() {
+                // One that named this assembly while it was read, and is not
+                // there itself yet.
+                if self.offers_begun.contains(&n) && offer.types.contains(sought) {
+                    late.insert(row, n);
+                    break;
+                }
                 if !offer.open() || !offer.types.contains(sought) {
                     continue;
                 }
@@ -5632,7 +5798,7 @@ impl Loader {
             self.load_offer_now(n)?;
         }
         // Loading one may have loaded another a reference was to wait for.
-        late.retain(|_, n| self.framework_offers[*n].open());
+        late.retain(|_, n| self.framework_offers[*n].open() || self.offers_begun.contains(n));
         Ok(late)
     }
 
@@ -5715,6 +5881,28 @@ impl Loader {
             }
         }
         self.explicit_implementation_of_stub(type_id, declared)
+    }
+
+    /// The body one of a type's interfaces has for a member of an interface it
+    /// extends, `string IA.Name() => "B"` in an `IB : IA`, with that interface as
+    /// the type implements it. The most derived one counts.
+    pub fn inherited_implementation(&mut self, type_id: TypeId, declared: MethodId) -> Option<(MethodId, TypeId)> {
+        let open = self.open_method(declared);
+        if !self.assemblies.iter().any(|a| a.overridden_defaults.contains(&open)) {
+            return None;
+        }
+        let mut found: Option<(MethodId, TypeId)> = None;
+        for interface in self.reflect_interfaces(type_id) {
+            let Some(body) = self.explicit_implementation(interface, declared) else { continue };
+            let nearer = match found {
+                Some((_, before)) => self.reflect_interfaces(interface).contains(&before),
+                None => true,
+            };
+            if nearer {
+                found = Some((body, interface));
+            }
+        }
+        found
     }
 
     /// The explicit implementation of `declared` for the interface
@@ -7343,6 +7531,7 @@ fn emit_assembly(id: AssemblyId) -> LoadedAssembly {
         unresolved_method_shapes: HashMap::new(),
         unresolved_method_specs: HashMap::new(),
         method_impls: HashMap::new(),
+        overridden_defaults: alloc::collections::BTreeSet::new(),
         method_impl_args: HashMap::new(),
         attributes: HashMap::new(),
         type_specs: RowMap::new(),

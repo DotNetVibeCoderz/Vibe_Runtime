@@ -28,9 +28,9 @@ static class System_SByte
     public static sbyte Log2(sbyte v) => v < 0 ? throw Wrong.Negative() : (sbyte)BitOperations.Log2((uint)(byte)v);
     public static sbyte RotateLeft(sbyte v, int by) { int n = by & (8 - 1); return n == 0 ? v : unchecked((sbyte)((byte)v << n | (byte)v >> (8 - n))); }
     public static sbyte RotateRight(sbyte v, int by) { int n = by & (8 - 1); return n == 0 ? v : unchecked((sbyte)((byte)v >> n | (byte)v << (8 - n))); }
-    public static sbyte CreateChecked<TOther>(TOther value) => unchecked((sbyte)Into.Signed(value, sbyte.MinValue, sbyte.MaxValue, 0));
-    public static sbyte CreateSaturating<TOther>(TOther value) => unchecked((sbyte)Into.Signed(value, sbyte.MinValue, sbyte.MaxValue, 1));
-    public static sbyte CreateTruncating<TOther>(TOther value) => unchecked((sbyte)Into.Signed(value, sbyte.MinValue, sbyte.MaxValue, 2));
+    public static sbyte CreateChecked<TOther>(TOther value) where TOther : INumberBase<TOther> => unchecked((sbyte)Into.Signed<sbyte, TOther>(value, sbyte.MinValue, sbyte.MaxValue, 0));
+    public static sbyte CreateSaturating<TOther>(TOther value) where TOther : INumberBase<TOther> => unchecked((sbyte)Into.Signed<sbyte, TOther>(value, sbyte.MinValue, sbyte.MaxValue, 1));
+    public static sbyte CreateTruncating<TOther>(TOther value) where TOther : INumberBase<TOther> => unchecked((sbyte)Into.Signed<sbyte, TOther>(value, sbyte.MinValue, sbyte.MaxValue, 2));
     public static TypeCode GetTypeCode(sbyte v) => TypeCode.SByte;
     public static int CompareTo(sbyte v, object value) => value == null ? 1 : value is sbyte o ? v - o : throw Wrong.Type("SByte");
 }
@@ -51,9 +51,9 @@ static class System_Byte
     public static byte Log2(byte v) => (byte)BitOperations.Log2((uint)v);
     public static byte RotateLeft(byte v, int by) { int n = by & (8 - 1); return n == 0 ? v : unchecked((byte)((byte)v << n | (byte)v >> (8 - n))); }
     public static byte RotateRight(byte v, int by) { int n = by & (8 - 1); return n == 0 ? v : unchecked((byte)((byte)v >> n | (byte)v << (8 - n))); }
-    public static byte CreateChecked<TOther>(TOther value) => unchecked((byte)Into.Unsigned(value, byte.MaxValue, 0));
-    public static byte CreateSaturating<TOther>(TOther value) => unchecked((byte)Into.Unsigned(value, byte.MaxValue, 1));
-    public static byte CreateTruncating<TOther>(TOther value) => unchecked((byte)Into.Unsigned(value, byte.MaxValue, 2));
+    public static byte CreateChecked<TOther>(TOther value) where TOther : INumberBase<TOther> => unchecked((byte)Into.Unsigned<byte, TOther>(value, byte.MaxValue, 0));
+    public static byte CreateSaturating<TOther>(TOther value) where TOther : INumberBase<TOther> => unchecked((byte)Into.Unsigned<byte, TOther>(value, byte.MaxValue, 1));
+    public static byte CreateTruncating<TOther>(TOther value) where TOther : INumberBase<TOther> => unchecked((byte)Into.Unsigned<byte, TOther>(value, byte.MaxValue, 2));
     public static TypeCode GetTypeCode(byte v) => TypeCode.Byte;
     public static int CompareTo(byte v, object value) => value == null ? 1 : value is byte o ? v - o : throw Wrong.Type("Byte");
 }
@@ -80,9 +80,9 @@ static class System_Int16
     public static short Log2(short v) => v < 0 ? throw Wrong.Negative() : (short)BitOperations.Log2((uint)(ushort)v);
     public static short RotateLeft(short v, int by) { int n = by & (16 - 1); return n == 0 ? v : unchecked((short)((ushort)v << n | (ushort)v >> (16 - n))); }
     public static short RotateRight(short v, int by) { int n = by & (16 - 1); return n == 0 ? v : unchecked((short)((ushort)v >> n | (ushort)v << (16 - n))); }
-    public static short CreateChecked<TOther>(TOther value) => unchecked((short)Into.Signed(value, short.MinValue, short.MaxValue, 0));
-    public static short CreateSaturating<TOther>(TOther value) => unchecked((short)Into.Signed(value, short.MinValue, short.MaxValue, 1));
-    public static short CreateTruncating<TOther>(TOther value) => unchecked((short)Into.Signed(value, short.MinValue, short.MaxValue, 2));
+    public static short CreateChecked<TOther>(TOther value) where TOther : INumberBase<TOther> => unchecked((short)Into.Signed<short, TOther>(value, short.MinValue, short.MaxValue, 0));
+    public static short CreateSaturating<TOther>(TOther value) where TOther : INumberBase<TOther> => unchecked((short)Into.Signed<short, TOther>(value, short.MinValue, short.MaxValue, 1));
+    public static short CreateTruncating<TOther>(TOther value) where TOther : INumberBase<TOther> => unchecked((short)Into.Signed<short, TOther>(value, short.MinValue, short.MaxValue, 2));
     public static TypeCode GetTypeCode(short v) => TypeCode.Int16;
     public static int CompareTo(short v, object value) => value == null ? 1 : value is short o ? v - o : throw Wrong.Type("Int16");
 }
@@ -103,9 +103,9 @@ static class System_UInt16
     public static ushort Log2(ushort v) => (ushort)BitOperations.Log2((uint)v);
     public static ushort RotateLeft(ushort v, int by) { int n = by & (16 - 1); return n == 0 ? v : unchecked((ushort)((ushort)v << n | (ushort)v >> (16 - n))); }
     public static ushort RotateRight(ushort v, int by) { int n = by & (16 - 1); return n == 0 ? v : unchecked((ushort)((ushort)v >> n | (ushort)v << (16 - n))); }
-    public static ushort CreateChecked<TOther>(TOther value) => unchecked((ushort)Into.Unsigned(value, ushort.MaxValue, 0));
-    public static ushort CreateSaturating<TOther>(TOther value) => unchecked((ushort)Into.Unsigned(value, ushort.MaxValue, 1));
-    public static ushort CreateTruncating<TOther>(TOther value) => unchecked((ushort)Into.Unsigned(value, ushort.MaxValue, 2));
+    public static ushort CreateChecked<TOther>(TOther value) where TOther : INumberBase<TOther> => unchecked((ushort)Into.Unsigned<ushort, TOther>(value, ushort.MaxValue, 0));
+    public static ushort CreateSaturating<TOther>(TOther value) where TOther : INumberBase<TOther> => unchecked((ushort)Into.Unsigned<ushort, TOther>(value, ushort.MaxValue, 1));
+    public static ushort CreateTruncating<TOther>(TOther value) where TOther : INumberBase<TOther> => unchecked((ushort)Into.Unsigned<ushort, TOther>(value, ushort.MaxValue, 2));
     public static TypeCode GetTypeCode(ushort v) => TypeCode.UInt16;
     public static int CompareTo(ushort v, object value) => value == null ? 1 : value is ushort o ? v - o : throw Wrong.Type("UInt16");
 }
@@ -132,9 +132,9 @@ static class System_Int32
     public static int Log2(int v) => v < 0 ? throw Wrong.Negative() : (int)BitOperations.Log2((uint)(uint)v);
     public static int RotateLeft(int v, int by) { int n = by & (32 - 1); return n == 0 ? v : unchecked((int)((uint)v << n | (uint)v >> (32 - n))); }
     public static int RotateRight(int v, int by) { int n = by & (32 - 1); return n == 0 ? v : unchecked((int)((uint)v >> n | (uint)v << (32 - n))); }
-    public static int CreateChecked<TOther>(TOther value) => unchecked((int)Into.Signed(value, int.MinValue, int.MaxValue, 0));
-    public static int CreateSaturating<TOther>(TOther value) => unchecked((int)Into.Signed(value, int.MinValue, int.MaxValue, 1));
-    public static int CreateTruncating<TOther>(TOther value) => unchecked((int)Into.Signed(value, int.MinValue, int.MaxValue, 2));
+    public static int CreateChecked<TOther>(TOther value) where TOther : INumberBase<TOther> => unchecked((int)Into.Signed<int, TOther>(value, int.MinValue, int.MaxValue, 0));
+    public static int CreateSaturating<TOther>(TOther value) where TOther : INumberBase<TOther> => unchecked((int)Into.Signed<int, TOther>(value, int.MinValue, int.MaxValue, 1));
+    public static int CreateTruncating<TOther>(TOther value) where TOther : INumberBase<TOther> => unchecked((int)Into.Signed<int, TOther>(value, int.MinValue, int.MaxValue, 2));
     public static TypeCode GetTypeCode(int v) => TypeCode.Int32;
     public static int CompareTo(int v, object value) => value == null ? 1 : value is int o ? v < o ? -1 : v > o ? 1 : 0 : throw Wrong.Type("Int32");
     public static long BigMul(int left, int right) => (long)left * right;
@@ -156,9 +156,9 @@ static class System_UInt32
     public static uint Log2(uint v) => (uint)BitOperations.Log2((uint)v);
     public static uint RotateLeft(uint v, int by) { int n = by & (32 - 1); return n == 0 ? v : unchecked((uint)((uint)v << n | (uint)v >> (32 - n))); }
     public static uint RotateRight(uint v, int by) { int n = by & (32 - 1); return n == 0 ? v : unchecked((uint)((uint)v >> n | (uint)v << (32 - n))); }
-    public static uint CreateChecked<TOther>(TOther value) => unchecked((uint)Into.Unsigned(value, uint.MaxValue, 0));
-    public static uint CreateSaturating<TOther>(TOther value) => unchecked((uint)Into.Unsigned(value, uint.MaxValue, 1));
-    public static uint CreateTruncating<TOther>(TOther value) => unchecked((uint)Into.Unsigned(value, uint.MaxValue, 2));
+    public static uint CreateChecked<TOther>(TOther value) where TOther : INumberBase<TOther> => unchecked((uint)Into.Unsigned<uint, TOther>(value, uint.MaxValue, 0));
+    public static uint CreateSaturating<TOther>(TOther value) where TOther : INumberBase<TOther> => unchecked((uint)Into.Unsigned<uint, TOther>(value, uint.MaxValue, 1));
+    public static uint CreateTruncating<TOther>(TOther value) where TOther : INumberBase<TOther> => unchecked((uint)Into.Unsigned<uint, TOther>(value, uint.MaxValue, 2));
     public static TypeCode GetTypeCode(uint v) => TypeCode.UInt32;
     public static int CompareTo(uint v, object value) => value == null ? 1 : value is uint o ? v < o ? -1 : v > o ? 1 : 0 : throw Wrong.Type("UInt32");
     public static ulong BigMul(uint left, uint right) => (ulong)left * right;
@@ -186,9 +186,9 @@ static class System_Int64
     public static long Log2(long v) => v < 0 ? throw Wrong.Negative() : (long)BitOperations.Log2((ulong)(ulong)v);
     public static long RotateLeft(long v, int by) { int n = by & (64 - 1); return n == 0 ? v : unchecked((long)((ulong)v << n | (ulong)v >> (64 - n))); }
     public static long RotateRight(long v, int by) { int n = by & (64 - 1); return n == 0 ? v : unchecked((long)((ulong)v >> n | (ulong)v << (64 - n))); }
-    public static long CreateChecked<TOther>(TOther value) => unchecked((long)Into.Signed(value, long.MinValue, long.MaxValue, 0));
-    public static long CreateSaturating<TOther>(TOther value) => unchecked((long)Into.Signed(value, long.MinValue, long.MaxValue, 1));
-    public static long CreateTruncating<TOther>(TOther value) => unchecked((long)Into.Signed(value, long.MinValue, long.MaxValue, 2));
+    public static long CreateChecked<TOther>(TOther value) where TOther : INumberBase<TOther> => unchecked((long)Into.Signed<long, TOther>(value, long.MinValue, long.MaxValue, 0));
+    public static long CreateSaturating<TOther>(TOther value) where TOther : INumberBase<TOther> => unchecked((long)Into.Signed<long, TOther>(value, long.MinValue, long.MaxValue, 1));
+    public static long CreateTruncating<TOther>(TOther value) where TOther : INumberBase<TOther> => unchecked((long)Into.Signed<long, TOther>(value, long.MinValue, long.MaxValue, 2));
     public static TypeCode GetTypeCode(long v) => TypeCode.Int64;
     public static int CompareTo(long v, object value) => value == null ? 1 : value is long o ? v < o ? -1 : v > o ? 1 : 0 : throw Wrong.Type("Int64");
 }
@@ -209,9 +209,9 @@ static class System_UInt64
     public static ulong Log2(ulong v) => (ulong)BitOperations.Log2((ulong)v);
     public static ulong RotateLeft(ulong v, int by) { int n = by & (64 - 1); return n == 0 ? v : unchecked((ulong)((ulong)v << n | (ulong)v >> (64 - n))); }
     public static ulong RotateRight(ulong v, int by) { int n = by & (64 - 1); return n == 0 ? v : unchecked((ulong)((ulong)v >> n | (ulong)v << (64 - n))); }
-    public static ulong CreateChecked<TOther>(TOther value) => unchecked((ulong)Into.Unsigned(value, ulong.MaxValue, 0));
-    public static ulong CreateSaturating<TOther>(TOther value) => unchecked((ulong)Into.Unsigned(value, ulong.MaxValue, 1));
-    public static ulong CreateTruncating<TOther>(TOther value) => unchecked((ulong)Into.Unsigned(value, ulong.MaxValue, 2));
+    public static ulong CreateChecked<TOther>(TOther value) where TOther : INumberBase<TOther> => unchecked((ulong)Into.Unsigned<ulong, TOther>(value, ulong.MaxValue, 0));
+    public static ulong CreateSaturating<TOther>(TOther value) where TOther : INumberBase<TOther> => unchecked((ulong)Into.Unsigned<ulong, TOther>(value, ulong.MaxValue, 1));
+    public static ulong CreateTruncating<TOther>(TOther value) where TOther : INumberBase<TOther> => unchecked((ulong)Into.Unsigned<ulong, TOther>(value, ulong.MaxValue, 2));
     public static TypeCode GetTypeCode(ulong v) => TypeCode.UInt64;
     public static int CompareTo(ulong v, object value) => value == null ? 1 : value is ulong o ? v < o ? -1 : v > o ? 1 : 0 : throw Wrong.Type("UInt64");
 }
@@ -238,9 +238,9 @@ static class System_IntPtr
     public static nint Log2(nint v) => v < 0 ? throw Wrong.Negative() : (nint)BitOperations.Log2((ulong)(nuint)v);
     public static nint RotateLeft(nint v, int by) { int n = by & ((IntPtr.Size * 8) - 1); return n == 0 ? v : unchecked((nint)((nuint)v << n | (nuint)v >> ((IntPtr.Size * 8) - n))); }
     public static nint RotateRight(nint v, int by) { int n = by & ((IntPtr.Size * 8) - 1); return n == 0 ? v : unchecked((nint)((nuint)v >> n | (nuint)v << ((IntPtr.Size * 8) - n))); }
-    public static nint CreateChecked<TOther>(TOther value) => unchecked((nint)Into.Signed(value, nint.MinValue, nint.MaxValue, 0));
-    public static nint CreateSaturating<TOther>(TOther value) => unchecked((nint)Into.Signed(value, nint.MinValue, nint.MaxValue, 1));
-    public static nint CreateTruncating<TOther>(TOther value) => unchecked((nint)Into.Signed(value, nint.MinValue, nint.MaxValue, 2));
+    public static nint CreateChecked<TOther>(TOther value) where TOther : INumberBase<TOther> => unchecked((nint)Into.Signed<nint, TOther>(value, nint.MinValue, nint.MaxValue, 0));
+    public static nint CreateSaturating<TOther>(TOther value) where TOther : INumberBase<TOther> => unchecked((nint)Into.Signed<nint, TOther>(value, nint.MinValue, nint.MaxValue, 1));
+    public static nint CreateTruncating<TOther>(TOther value) where TOther : INumberBase<TOther> => unchecked((nint)Into.Signed<nint, TOther>(value, nint.MinValue, nint.MaxValue, 2));
     public static TypeCode GetTypeCode(nint v) => TypeCode.Object;
     public static int CompareTo(nint v, object value) => value == null ? 1 : value is nint o ? v < o ? -1 : v > o ? 1 : 0 : throw Wrong.Type("IntPtr");
     public static bool Equals(nint v, object value) => value is nint o && v == o;
@@ -281,9 +281,9 @@ static class System_UIntPtr
     public static nuint Log2(nuint v) => (nuint)BitOperations.Log2((ulong)v);
     public static nuint RotateLeft(nuint v, int by) { int n = by & ((IntPtr.Size * 8) - 1); return n == 0 ? v : unchecked((nuint)((nuint)v << n | (nuint)v >> ((IntPtr.Size * 8) - n))); }
     public static nuint RotateRight(nuint v, int by) { int n = by & ((IntPtr.Size * 8) - 1); return n == 0 ? v : unchecked((nuint)((nuint)v >> n | (nuint)v << ((IntPtr.Size * 8) - n))); }
-    public static nuint CreateChecked<TOther>(TOther value) => unchecked((nuint)Into.Unsigned(value, nuint.MaxValue, 0));
-    public static nuint CreateSaturating<TOther>(TOther value) => unchecked((nuint)Into.Unsigned(value, nuint.MaxValue, 1));
-    public static nuint CreateTruncating<TOther>(TOther value) => unchecked((nuint)Into.Unsigned(value, nuint.MaxValue, 2));
+    public static nuint CreateChecked<TOther>(TOther value) where TOther : INumberBase<TOther> => unchecked((nuint)Into.Unsigned<nuint, TOther>(value, nuint.MaxValue, 0));
+    public static nuint CreateSaturating<TOther>(TOther value) where TOther : INumberBase<TOther> => unchecked((nuint)Into.Unsigned<nuint, TOther>(value, nuint.MaxValue, 1));
+    public static nuint CreateTruncating<TOther>(TOther value) where TOther : INumberBase<TOther> => unchecked((nuint)Into.Unsigned<nuint, TOther>(value, nuint.MaxValue, 2));
     public static TypeCode GetTypeCode(nuint v) => TypeCode.Object;
     public static int CompareTo(nuint v, object value) => value == null ? 1 : value is nuint o ? v < o ? -1 : v > o ? 1 : 0 : throw Wrong.Type("UIntPtr");
     public static bool Equals(nuint v, object value) => value is nuint o && v == o;
@@ -401,9 +401,9 @@ static class System_Double
     public static double SinPi(double x) => (double)Reals.SinPi(x);
     public static double TanPi(double x) => (double)(Reals.SinPi(x) / Reals.CosPi(x));
     public static (double SinPi, double CosPi) SinCosPi(double x) => ((double)Reals.SinPi(x), (double)Reals.CosPi(x));
-    public static double CreateChecked<TOther>(TOther value) => (double)Into.Real(value);
-    public static double CreateSaturating<TOther>(TOther value) => (double)Into.Real(value);
-    public static double CreateTruncating<TOther>(TOther value) => (double)Into.Real(value);
+    public static double CreateChecked<TOther>(TOther value) where TOther : INumberBase<TOther> => (double)Into.Real<double, TOther>(value, 0);
+    public static double CreateSaturating<TOther>(TOther value) where TOther : INumberBase<TOther> => (double)Into.Real<double, TOther>(value, 1);
+    public static double CreateTruncating<TOther>(TOther value) where TOther : INumberBase<TOther> => (double)Into.Real<double, TOther>(value, 2);
     public static TInteger ConvertToInteger<TInteger>(double value) where TInteger : IBinaryInteger<TInteger> => TInteger.CreateSaturating(value);
     public static TInteger ConvertToIntegerNative<TInteger>(double value) where TInteger : IBinaryInteger<TInteger> => TInteger.CreateSaturating(value);
 }
@@ -501,9 +501,9 @@ static class System_Single
     public static float SinPi(float x) => (float)Reals.SinPi(x);
     public static float TanPi(float x) => (float)(Reals.SinPi(x) / Reals.CosPi(x));
     public static (float SinPi, float CosPi) SinCosPi(float x) => ((float)Reals.SinPi(x), (float)Reals.CosPi(x));
-    public static float CreateChecked<TOther>(TOther value) => (float)Into.Real(value);
-    public static float CreateSaturating<TOther>(TOther value) => (float)Into.Real(value);
-    public static float CreateTruncating<TOther>(TOther value) => (float)Into.Real(value);
+    public static float CreateChecked<TOther>(TOther value) where TOther : INumberBase<TOther> => (float)Into.Real<float, TOther>(value, 0);
+    public static float CreateSaturating<TOther>(TOther value) where TOther : INumberBase<TOther> => (float)Into.Real<float, TOther>(value, 1);
+    public static float CreateTruncating<TOther>(TOther value) where TOther : INumberBase<TOther> => (float)Into.Real<float, TOther>(value, 2);
     public static TInteger ConvertToInteger<TInteger>(float value) where TInteger : IBinaryInteger<TInteger> => TInteger.CreateSaturating(value);
     public static TInteger ConvertToIntegerNative<TInteger>(float value) where TInteger : IBinaryInteger<TInteger> => TInteger.CreateSaturating(value);
 }

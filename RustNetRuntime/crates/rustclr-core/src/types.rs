@@ -430,6 +430,9 @@ pub struct TypeRegistry {
     declared_events: HashMap<TypeId, Vec<u32>>,
     /// `full_name` to id, for the current load set.
     by_name: HashMap<String, TypeId>,
+    /// The types whose name another assembly's type had first. Two assemblies
+    /// may each define a public type of one name; a reference says which.
+    namesakes: HashMap<String, Vec<TypeId>>,
     /// `(assembly, metadata token)` to id, the authoritative key.
     by_token: HashMap<(AssemblyId, u32), TypeId>,
     method_by_token: HashMap<(AssemblyId, u32), MethodId>,
@@ -560,7 +563,7 @@ impl TypeRegistry {
         let full = ty.full_name();
         let key = (ty.assembly, ty.token.raw());
         self.types.push(Arc::new(ty));
-        self.by_name.entry(full).or_insert(id);
+        self.add_type_alias(full, id);
         self.by_token.insert(key, id);
         id
     }
@@ -651,7 +654,16 @@ impl TypeRegistry {
     /// `TypeRef` to it binds by `Namespace.Outer+Nested`. The loader adds that
     /// spelling here so the reference resolves.
     pub fn add_type_alias(&mut self, full_name: String, id: TypeId) {
-        self.by_name.entry(full_name).or_insert(id);
+        let first = *self.by_name.entry(full_name.clone()).or_insert(id);
+        // Within one assembly it is a nested type, known by its bare name.
+        if first != id && full_name.contains(['.', '+']) && self.types[first.index()].assembly != self.types[id.index()].assembly {
+            self.namesakes.entry(full_name).or_default().push(id);
+        }
+    }
+
+    /// The types called `full_name` besides [`Self::find_type_by_name`]'s.
+    pub fn namesakes(&self, full_name: &str) -> &[TypeId] {
+        self.namesakes.get(full_name).map_or(&[], Vec::as_slice)
     }
 
     /// `Outer+Nested`, for a nested type. Its own name is the bare `Nested`;
@@ -834,6 +846,14 @@ impl TypeRegistry {
         }
         let tdef = t.generic_definition.filter(|d| valid(*d)).map(|d| self.ty(d)).unwrap_or(t);
         let (ns, iface) = (tdef.namespace.as_str(), tdef.name.as_str());
+        if ns == "System.Numerics" || iface.ends_with("Parsable`1") {
+            let a = self.ty(actual);
+            return has_number_interface(&a.namespace, &a.name, iface) && {
+                // `INumber<int>` and no `INumber<long>`.
+                let args = &t.generic_args;
+                args.is_empty() || args[0] == actual || !valid(args[0]) || self.ty(args[0]).name == "Object"
+            };
+        }
         // The core interfaces of primitives, strings and enums. A boxed int
         // cast to `IComparable` (a sort over `object` keys) was refused.
         if ns == "System" {
@@ -842,7 +862,7 @@ impl TypeRegistry {
             if matches!(iface, "ISpanFormattable" | "IUtf8SpanFormattable" | "IFormattable")
                 && matches!(
                     (a.namespace.as_str(), a.name.as_str()),
-                    ("System", "DateOnly" | "TimeOnly" | "Version") | ("System.Numerics", "BigInteger") | ("System.Net", "IPAddress")
+                    ("System", "DateOnly" | "TimeOnly" | "Version") | ("System.Numerics", "BigInteger") | ("System.Net", "IPAddress") | ("System.Text", "Rune")
                 )
             {
                 return true;
@@ -1039,5 +1059,65 @@ impl TypeRegistry {
     /// Resolves a virtual call: finds the most-derived override of `slot`.
     pub fn resolve_virtual(&self, object_type: TypeId, slot: u32) -> Option<MethodId> {
         self.ty(object_type).vtable.get(slot as usize).copied()
+    }
+}
+
+/// The interfaces of generic math and of parsing, by name.
+pub const NUMBER_INTERFACES: &[&str] = &[
+    "System.Numerics.INumber`1", "System.Numerics.INumberBase`1", "System.Numerics.IBinaryInteger`1", "System.Numerics.IBinaryNumber`1",
+    "System.Numerics.IFloatingPoint`1", "System.Numerics.IFloatingPointConstants`1", "System.Numerics.IFloatingPointIeee754`1",
+    "System.Numerics.IBinaryFloatingPointIeee754`1", "System.Numerics.ISignedNumber`1", "System.Numerics.IUnsignedNumber`1",
+    "System.Numerics.IMinMaxValue`1", "System.Numerics.IAdditiveIdentity`2", "System.Numerics.IMultiplicativeIdentity`2",
+    "System.Numerics.IAdditionOperators`3", "System.Numerics.ISubtractionOperators`3", "System.Numerics.IMultiplyOperators`3",
+    "System.Numerics.IDivisionOperators`3", "System.Numerics.IModulusOperators`3", "System.Numerics.IBitwiseOperators`3",
+    "System.Numerics.IShiftOperators`3", "System.Numerics.IEqualityOperators`3", "System.Numerics.IComparisonOperators`3",
+    "System.Numerics.IIncrementOperators`1", "System.Numerics.IDecrementOperators`1", "System.Numerics.IUnaryNegationOperators`2",
+    "System.Numerics.IUnaryPlusOperators`2", "System.Numerics.IExponentialFunctions`1", "System.Numerics.IHyperbolicFunctions`1",
+    "System.Numerics.ILogarithmicFunctions`1", "System.Numerics.IPowerFunctions`1", "System.Numerics.IRootFunctions`1",
+    "System.Numerics.ITrigonometricFunctions`1", "System.IParsable`1", "System.ISpanParsable`1", "System.IUtf8SpanParsable`1",
+];
+
+/// Whether a framework type implements one of [`NUMBER_INTERFACES`] on .NET.
+/// The types here are natives or C# that does not say so.
+pub fn has_number_interface(namespace: &str, name: &str, interface: &str) -> bool {
+    #[derive(PartialEq)]
+    enum Number {
+        Signed,
+        Unsigned,
+        Float,
+        Decimal,
+        Complex,
+        /// Only parsed.
+        Not,
+    }
+    use Number::*;
+    let number = match (namespace, name) {
+        ("System", "SByte" | "Int16" | "Int32" | "Int64" | "IntPtr" | "Int128") | ("System.Numerics", "BigInteger") => Signed,
+        ("System", "Byte" | "Char" | "UInt16" | "UInt32" | "UInt64" | "UIntPtr" | "UInt128") => Unsigned,
+        ("System", "Single" | "Double" | "Half") => Float,
+        ("System", "Decimal") => Decimal,
+        ("System.Numerics", "Complex") => Complex,
+        ("System", "Boolean" | "String" | "Guid" | "DateTime" | "DateTimeOffset" | "TimeSpan" | "DateOnly" | "TimeOnly" | "Version")
+        | ("System.Text", "Rune")
+        | ("System.Net", "IPAddress" | "IPNetwork") => Not,
+        _ => return false,
+    };
+    let short = interface.split('`').next().unwrap_or(interface);
+    match short {
+        "IParsable" | "ISpanParsable" => !matches!(name, "Rune" | "Version"),
+        "IUtf8SpanParsable" => number != Not || matches!(name, "Guid" | "Rune" | "Version" | "IPAddress" | "IPNetwork"),
+        _ if number == Not => false,
+        "IAdditionOperators" | "IAdditiveIdentity" | "IDecrementOperators" | "IDivisionOperators" | "IEqualityOperators" | "IIncrementOperators"
+        | "IMultiplicativeIdentity" | "IMultiplyOperators" | "INumberBase" | "ISubtractionOperators" | "IUnaryNegationOperators" | "IUnaryPlusOperators" => true,
+        "IComparisonOperators" | "IModulusOperators" | "INumber" => number != Complex,
+        "IMinMaxValue" => number != Complex && name != "BigInteger",
+        "IBinaryInteger" | "IShiftOperators" => matches!(number, Signed | Unsigned),
+        "IBinaryNumber" | "IBitwiseOperators" => matches!(number, Signed | Unsigned | Float),
+        "IFloatingPoint" | "IFloatingPointConstants" => matches!(number, Float | Decimal),
+        "ISignedNumber" => number != Unsigned,
+        "IUnsignedNumber" => number == Unsigned,
+        "IBinaryFloatingPointIeee754" | "IExponentialFunctions" | "IFloatingPointIeee754" | "IHyperbolicFunctions" | "ILogarithmicFunctions"
+        | "IPowerFunctions" | "IRootFunctions" | "ITrigonometricFunctions" => number == Float,
+        _ => false,
     }
 }

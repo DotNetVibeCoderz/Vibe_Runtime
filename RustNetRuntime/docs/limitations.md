@@ -1955,16 +1955,36 @@ program reaches through a type parameter, so landing them meant landing
 explicit, by name and shape, or the interface's own `static virtual` body.
 
 The framework's generic-math interfaces (`INumber<T>`, `INumberBase<T>`,
-`IBinaryInteger<T>` and the operator interfaces) are not defined in RustBCL.
-A call through one, with `T` a primitive, goes to
-`crates/rustclr-bcl/src/generic_math.rs`: the operators (checked ones
-included), `Zero`/`One`/`MinValue`/`MaxValue` and the other constants,
-`Abs`, `Sign`, `Max`, `Min`, `Clamp`, the `Is*` predicates, `Log2`, the bit
-counts, `DivRem`, and `CreateChecked`/`CreateSaturating`/`CreateTruncating`.
-With `T` a program's own type, it goes to that type's static method of the
-same name and arity. A member not listed (`Parse`, `TryParse`, `Pow`,
-`Sqrt` through the interface, ...) still fails as "could not resolve token",
-and `decimal`, `Half`, `Int128` and `BigInteger` are not covered.
+`IBinaryInteger<T>`, `IParsable<T>`, the operator interfaces, ...) are .NET's own,
+from its library pack, default bodies included. Every built-in number answers all
+of their members: the primitives, `decimal`, `Half`, `Int128`, `UInt128`,
+`BigInteger` and `Complex`, and a program's own type mixes with them
+(`int.CreateChecked(money)`). Who answers, in this order: a native
+(`crates/rustclr-bcl/src/generic_math.rs`) when every type named is a primitive;
+the type's own method; the C# written for the type in `RustBCL.Further`; the C#
+written for numbers in general, `RustBCL.Further.AnyNumber`; the interface's own
+body. A build without the pack has no such interfaces, and a call through one is
+matched by name and number of parameters.
+
+Some 21,500 calls -- every member, for 19 types, with edge values -- were compared
+with .NET 10. What differs is what .NET leaves to the processor:
+
+- `ReciprocalEstimate` and `ReciprocalSqrtEstimate` are exact here.
+- `ConvertToIntegerNative(NaN)` is 0, as on ARM; x86 gives the lowest number.
+- `float.Cbrt` and `float.Asinh` round the `double` result, which is a unit in
+  the last place away from .NET's for a few arguments.
+
+`Parse` and `TryParse` of every number follow .NET's reader step by step: what each
+`NumberStyles` lets through, the culture's symbols, `FormatException` against
+`OverflowException`, and the text of both.
+
+A generic method called with a primitive (`Sum<int>`) is compiled as if it had been
+written for that primitive: arithmetic, comparisons, shifts, `T.Zero` and `T.One`,
+`IsZero`, `IsNegative` and the `Create...` conversions between primitives are the
+machine's own instructions. Three things still go through the interface, a few
+hundred nanoseconds a call: the same members in a method of a generic *class*
+(`Matrix<T>`), the named ones such as `T.Max` and `T.Abs`, and every member of
+`decimal`, `Half`, `Int128` and `BigInteger`.
 
 ### Off on a board
 
@@ -1973,7 +1993,8 @@ is on by default and off on every firmware: together they are about 45 KB of
 code, and only the full binding tier installs them, which no board's RAM
 holds — the largest, the Meadow F7, has 512 KB of SRAM against the 730,000
 bytes the full tier needs. On a board a runtime-async method fails naming `AsyncHelpers.Await`,
-and a call through `INumber<T>` fails as "could not resolve token".
+and a call through `INumber<T>`, which has no pack to come from there, fails as
+"could not resolve token".
 
 ### Not in
 

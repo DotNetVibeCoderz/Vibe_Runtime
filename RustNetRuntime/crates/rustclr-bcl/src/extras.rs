@@ -116,16 +116,23 @@ pub(crate) fn param_type_name(interp: &Interpreter, index: usize) -> Option<Stri
     let method = interp.current_native_method()?;
     let info = interp.loader.registry.method(method);
     let sig = info.signature.params.get(index)?.unwrap_modifiers().clone();
-    let assembly = interp.current_assembly()?;
+    let assembly = named_by(interp, method)?;
     let ty = interp.loader.resolve_type_sig(interp.loader.assembly(assembly), &sig)?;
     Some(interp.loader.registry.ty(ty).full_name())
+}
+
+/// The assembly whose tokens the signature of a native has: the caller's, or
+/// the interface's it was found for.
+fn named_by(interp: &Interpreter, method: rustclr_core::MethodId) -> Option<rustclr_core::AssemblyId> {
+    let of = interp.loader.registry.method(method).assembly;
+    if interp.loader.assembly_opt(of).is_some() { Some(of) } else { interp.current_assembly() }
 }
 
 pub(crate) fn return_type_name(interp: &Interpreter) -> Option<String> {
     let method = interp.current_native_method()?;
     let info = interp.loader.registry.method(method);
     let sig = info.signature.return_type.unwrap_modifiers().clone();
-    let assembly = interp.current_assembly()?;
+    let assembly = named_by(interp, method)?;
     let ty = interp.loader.resolve_type_sig(interp.loader.assembly(assembly), &sig)?;
     Some(interp.loader.registry.ty(ty).full_name())
 }
@@ -378,7 +385,14 @@ pub fn format_value(interp: &mut Interpreter, value: &Value, type_hint: Option<T
             let n = if hint == "System.UInt32" { *n as u32 as i64 } else { *n as i64 };
             format::format_i64(n, spec, bits).unwrap_or_else(|| n.to_string())
         }
-        Value::I64(n) if *n < 0 && hint == "System.UInt64" && !spec.starts_with(['x', 'X', 'b', 'B']) => (*n as u64).to_string(),
+        Value::I64(n) | Value::NativeInt(n) if *n < 0 && matches!(hint.as_str(), "System.UInt64" | "System.UIntPtr") && !spec.starts_with(['x', 'X', 'b', 'B']) => {
+            let plain = (*n as u64).to_string();
+            match (spec.chars().next(), spec.get(1..).and_then(|w| w.parse::<usize>().ok())) {
+                (None | Some('G' | 'g'), None) => plain,
+                (Some('D' | 'd'), width) => format!("{plain:0>width$}", width = width.unwrap_or(0)),
+                _ => crate::decimal::Dec::from_u64(*n as u64).format(spec),
+            }
+        }
         Value::I64(n) | Value::NativeInt(n) => format::format_i64(*n, spec, Some(64)).unwrap_or_else(|| n.to_string()),
         _ => display(interp, value),
     }
@@ -449,16 +463,8 @@ fn register_numbers(interp: &mut Interpreter) {
         let _ = (type_name, with_format);
     }
 
-    // Parse and TryParse, for every shape: (s), (s, provider), (s, styles,
-    // provider), and the out-parameter forms.
     for ty in ["SByte", "Byte", "Int16", "UInt16", "UInt32", "UInt64"] {
         let full: &'static str = k(format!("System.{ty}"));
-        for member in ["Parse(string)", "Parse/2", "Parse/3"] {
-            interp.register_native(k(format!("{full}::{member}")), crate::numerics::parse_ranged);
-        }
-        for member in ["TryParse/2", "TryParse/3", "TryParse/4"] {
-            interp.register_native(k(format!("{full}::{member}")), crate::numerics::try_parse_ranged);
-        }
         for member in ["ToString/1", "ToString/2"] {
             interp.register_native(k(format!("{full}::{member}")), |i, a| {
                 let ty = crate::numerics::declaring_name(i);
@@ -473,27 +479,8 @@ fn register_numbers(interp: &mut Interpreter) {
             });
         }
     }
-    for ty in ["Int32", "Int64"] {
-        let full: &'static str = k(format!("System.{ty}"));
-        let wide = ty == "Int64";
-        for member in ["Parse/2", "Parse/3"] {
-            interp.register_native(k(format!("{full}::{member}")), if wide { |i, a| crate::numerics::parse_styled_native(i, a, true) } else { |i, a| crate::numerics::parse_styled_native(i, a, false) });
-        }
-        for member in ["TryParse/2", "TryParse/3", "TryParse/4"] {
-            interp.register_native(k(format!("{full}::{member}")), if wide { |i, a| crate::numerics::try_parse_styled_native(i, a, true) } else { |i, a| crate::numerics::try_parse_styled_native(i, a, false) });
-        }
-    }
     for ty in ["Double", "Single"] {
         let full: &'static str = k(format!("System.{ty}"));
-        for member in ["Parse/2", "Parse/3"] {
-            interp.register_native(k(format!("{full}::{member}")), parse_double);
-        }
-        if ty == "Single" {
-            interp.register_native("System.Single::Parse(string)", parse_double);
-        }
-        for member in ["TryParse/2", "TryParse/3", "TryParse/4"] {
-            interp.register_native(k(format!("{full}::{member}")), try_parse_double);
-        }
         interp.register_native(k(format!("{full}::IsNaN/1")), |i, a| Ok(Some(Value::I32(arg_f64(i, a, 0)?.is_nan() as i32))));
         interp.register_native(k(format!("{full}::IsInfinity/1")), |i, a| {
             Ok(Some(Value::I32(arg_f64(i, a, 0)?.is_infinite() as i32)))
@@ -590,7 +577,9 @@ fn register_numbers(interp: &mut Interpreter) {
     });
     interp.register_native("System.Math::Truncate(double)", |i, a| Ok(Some(Value::F(crate::fmath::trunc(arg_f64(i, a, 0)?)))));
     interp.register_native("System.Math::Log(double,double)", |i, a| {
-        Ok(Some(Value::F(crate::fmath::ln(arg_f64(i, a, 0)?) / crate::fmath::ln(arg_f64(i, a, 1)?))))
+        let (x, base) = (arg_f64(i, a, 0)?, arg_f64(i, a, 1)?);
+        let none = base == 1.0 || (x != 1.0 && (base == 0.0 || base == f64::INFINITY));
+        Ok(Some(Value::F(if none && !x.is_nan() { f64::NAN } else { crate::fmath::ln(x) / crate::fmath::ln(base) })))
     });
     interp.register_native("System.Math::Sign(long)", |i, a| Ok(Some(Value::I32(arg_i64(i, a, 0)?.signum() as i32))));
     interp.register_native("System.Math::Max(long,long)", |i, a| Ok(Some(Value::I64(arg_i64(i, a, 0)?.max(arg_i64(i, a, 1)?)))));
@@ -705,20 +694,6 @@ pub(crate) fn parse_text(i: &mut Interpreter, a: &[Value], n: usize, or_empty: b
         }
     }
     if or_empty { arg_string_or_empty(i, a, n) } else { arg_string(i, a, n) }
-}
-
-fn parse_double(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
-    let s = parse_text(i, a, 0, false)?;
-    let _culture = crate::culture::scope(i, a);
-    format::parse_number(&crate::culture::typed(&s, crate::decimal::groups(a))).map(|v| Some(Value::F(v))).ok_or_else(|| bad_format(&s))
-}
-
-fn try_parse_double(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
-    let s = parse_text(i, a, 0, true)?;
-    let _culture = crate::culture::scope(i, a);
-    let parsed = format::parse_number(&crate::culture::typed(&s, crate::decimal::groups(a)));
-    store_out(i, a, a.len() - 1, Value::F(parsed.unwrap_or(0.0)))?;
-    Ok(Some(Value::I32(parsed.is_some() as i32)))
 }
 
 // ── DateTime ─────────────────────────────────────────────────────────────────
@@ -3687,11 +3662,17 @@ fn singleton(i: &mut Interpreter, type_name: &str) -> ExecResult<Option<Value>> 
     Ok(Some(Value::Obj(i.alloc_object(ty))))
 }
 
-/// A small xorshift seeded from the clock, for `Guid.NewGuid`.
-fn random_u64(i: &mut Interpreter) -> u64 {
+/// Random bits for `Guid.NewGuid`: the host's, as on .NET. Two threads that ask
+/// at once must not get the same ones.
+///
+/// A board with no generator gets a small xorshift seeded from its clock.
+pub(crate) fn random_u64(i: &mut Interpreter) -> u64 {
+    let mut bits = [0u8; 8];
+    if i.host.random_bytes(&mut bits) {
+        return u64::from_le_bytes(bits);
+    }
     static mut STATE: u64 = 0;
-    // One interpreter thread drives this in practice; a data race here could
-    // only produce a different random number.
+    // Such a board has one thread.
     unsafe {
         if STATE == 0 {
             STATE = (i.host.monotonic_nanos() ^ (i.host.wall_clock_millis() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)) | 1;

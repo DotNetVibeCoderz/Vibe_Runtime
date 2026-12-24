@@ -160,7 +160,7 @@ fn register_math(interp: &mut Interpreter) {
     for key in ["System.MathF::Sign(float)", "System.Math::Sign(float)"] {
         interp.register_native(key, |i, a| {
             let x = arg_f64(i, a, 0)?;
-            Ok(Some(Value::I32(if x > 0.0 { 1 } else if x < 0.0 { -1 } else { 0 })))
+            sign_of(x)
         });
     }
     interp.register_native("System.Math::Clamp(float,float,float)", |i, a| {
@@ -219,13 +219,7 @@ fn register_math(interp: &mut Interpreter) {
     });
     interp.register_native("System.Math::Sign(double)", |i, a| {
         let x = arg_f64(i, a, 0)?;
-        Ok(Some(Value::I32(if x > 0.0 {
-            1
-        } else if x < 0.0 {
-            -1
-        } else {
-            0
-        })))
+        sign_of(x)
     });
     interp.register_native("System.Math::Round(double)", |i, a| {
         // .NET rounds half to even by default; Rust's `round` rounds half away
@@ -239,11 +233,14 @@ fn register_math(interp: &mut Interpreter) {
     });
 }
 
+fn sign_of(x: f64) -> rustclr_core::ExecResult<Option<Value>> {
+    if x.is_nan() {
+        return Err(rustclr_core::ExecutionError::exception(rustclr_core::ClrExceptionKind::Arithmetic, "Function does not accept floating point Not-a-Number values."));
+    }
+    Ok(Some(Value::I32(if x > 0.0 { 1 } else if x < 0.0 { -1 } else { 0 })))
+}
+
 fn register_convert(interp: &mut Interpreter) {
-    interp.register_native("System.Convert::ToInt32(string)", |i, a| {
-        let s = arg_string_or_empty(i, a, 0)?;
-        parse_i32(&s).map(|v| Some(Value::I32(v)))
-    });
     interp.register_native("System.Convert::ToInt32(double)", |i, a| {
         Ok(Some(Value::I32(round_half_even(arg_f64(i, a, 0)?, 0) as i32)))
     });
@@ -259,17 +256,9 @@ fn register_convert(interp: &mut Interpreter) {
             Value::F(x) => Ok(Some(Value::I32(round_half_even(x, 0) as i32))),
             other => {
                 let text = display(i, &other);
-                parse_i32(&text).map(|v| Some(Value::I32(v)))
+                crate::parsing::converted(i, "System.Int32", &text)
             }
         }
-    });
-    interp.register_native("System.Convert::ToInt64(string)", |i, a| {
-        let s = arg_string_or_empty(i, a, 0)?;
-        s.trim().parse::<i64>().map(|v| Some(Value::I64(v))).map_err(|_| bad_format(&s))
-    });
-    interp.register_native("System.Convert::ToDouble(string)", |i, a| {
-        let s = arg_string_or_empty(i, a, 0)?;
-        crate::format::parse_number(&crate::culture::typed(&s, true)).map(|v| Some(Value::F(v))).ok_or_else(|| bad_format(&s))
     });
     interp.register_native("System.Convert::ToBoolean(string)", |i, a| {
         let s = arg_string_or_empty(i, a, 0)?;
@@ -330,38 +319,7 @@ fn register_primitives(interp: &mut Interpreter) {
     });
 
     // -- Parse / TryParse -------------------------------------------------
-    interp.register_native("System.Int32::Parse(string)", |i, a| {
-        let s = arg_string_or_empty(i, a, 0)?;
-        parse_i32(&s).map(|v| Some(Value::I32(v)))
-    });
-    interp.register_native("System.Int64::Parse(string)", |i, a| {
-        let s = arg_string_or_empty(i, a, 0)?;
-        s.trim().parse::<i64>().map(|v| Some(Value::I64(v))).map_err(|_| bad_format(&s))
-    });
-    interp.register_native("System.Double::Parse(string)", |i, a| {
-        let s = arg_string_or_empty(i, a, 0)?;
-        crate::format::parse_number(&crate::culture::typed(&s, true)).map(|v| Some(Value::F(v))).ok_or_else(|| bad_format(&s))
-    });
-
-    // `TryParse` writes through an `out` parameter, which arrives as a `&`.
-    interp.register_native("System.Int32::TryParse(string,int&)", |i, a| {
-        let s = arg_string_or_empty(i, a, 0)?;
-        let parsed = crate::culture::typed(&s, false).trim().parse::<i32>().ok();
-        write_out_param(i, a, 1, Value::I32(parsed.unwrap_or(0)))?;
-        Ok(Some(Value::I32(parsed.is_some() as i32)))
-    });
-    interp.register_native("System.Int64::TryParse(string,long&)", |i, a| {
-        let s = arg_string_or_empty(i, a, 0)?;
-        let parsed = crate::culture::typed(&s, false).trim().parse::<i64>().ok();
-        write_out_param(i, a, 1, Value::I64(parsed.unwrap_or(0)))?;
-        Ok(Some(Value::I32(parsed.is_some() as i32)))
-    });
-    interp.register_native("System.Double::TryParse(string,double&)", |i, a| {
-        let s = arg_string_or_empty(i, a, 0)?;
-        let parsed = crate::format::parse_number(&crate::culture::typed(&s, true));
-        write_out_param(i, a, 1, Value::F(parsed.unwrap_or(0.0)))?;
-        Ok(Some(Value::I32(parsed.is_some() as i32)))
-    });
+    crate::parsing::register(interp);
 
     // -- Equals / GetHashCode / CompareTo ---------------------------------
     interp.register_native("System.Int32::Equals(object)", equals_boxed::<0>);
@@ -424,14 +382,8 @@ fn numeric_equal(a: &Value, b: &Value) -> bool {
     }
 }
 
-/// `NumberStyles.AllowHexSpecifier` and `NumberStyles.AllowThousands`.
-const HEX: i32 = 0x200;
-const THOUSANDS: i32 = 0x40;
-/// `NumberStyles.Integer`, what the overloads without styles use.
-const INTEGER: i32 = 7;
-
 /// A string argument, or a span of characters standing for one.
-fn text_arg(i: &mut Interpreter, a: &[Value], n: usize) -> rustclr_core::ExecResult<String> {
+pub(crate) fn text_arg(i: &mut Interpreter, a: &[Value], n: usize) -> rustclr_core::ExecResult<String> {
     let v = arg(i, a, n)?;
     if let Some(h) = v.as_handle().filter(|h| !h.is_null()) {
         if let Some(s) = i.heap.with::<rustclr_core::ClrString, _>(h, |s| s.to_rust_string()) {
@@ -445,53 +397,6 @@ fn text_arg(i: &mut Interpreter, a: &[Value], n: usize) -> rustclr_core::ExecRes
     Ok(String::new())
 }
 
-/// The styles argument when argument `n` is one (an enum arrives as an int), else `Integer`.
-fn styles_arg(i: &mut Interpreter, a: &[Value], n: usize) -> i32 {
-    match a.get(n).map(|_| arg(i, a, n)) {
-        Some(Ok(Value::I32(s))) => s,
-        _ => INTEGER,
-    }
-}
-
-/// Parses with the subset of `NumberStyles` an app meets: hex digits (which
-/// wrap like .NET's, so `FFFFFFFF` is -1), thousands separators, white space and a sign.
-fn parse_styled(text: &str, styles: i32, wide: bool, lenient: bool) -> Option<i64> {
-    let local = if styles & HEX != 0 { String::from(text) } else { crate::culture::typed(text, lenient || styles & THOUSANDS != 0) };
-    let t = local.trim();
-    if styles & HEX != 0 {
-        if t.is_empty() || t.len() > if wide { 16 } else { 8 } {
-            return None;
-        }
-        let v = u64::from_str_radix(t, 16).ok()?;
-        return Some(if wide { v as i64 } else { v as u32 as i32 as i64 });
-    }
-    let plain = if lenient || styles & THOUSANDS != 0 { t.replace(',', "") } else { String::from(t) };
-    if wide { plain.parse::<i64>().ok() } else { plain.parse::<i32>().ok().map(i64::from) }
-}
-
-fn number(v: i64, wide: bool) -> Value {
-    if wide { Value::I64(v) } else { Value::I32(v as i32) }
-}
-
-/// `Parse` in every shape; it has always let thousands separators through.
-pub(crate) fn parse_styled_native(i: &mut Interpreter, a: &[Value], wide: bool) -> rustclr_core::ExecResult<Option<Value>> {
-    let text = text_arg(i, a, 0)?;
-    let styles = styles_arg(i, a, 1);
-    let _culture = crate::culture::scope(i, a);
-    parse_styled(&text, styles, wide, true).map(|v| Some(number(v, wide))).ok_or_else(|| bad_format(&text))
-}
-
-/// `TryParse` in every shape; the out parameter is always the last argument.
-pub(crate) fn try_parse_styled_native(i: &mut Interpreter, a: &[Value], wide: bool) -> rustclr_core::ExecResult<Option<Value>> {
-    let text = text_arg(i, a, 0)?;
-    let out = a.len() - 1;
-    let styles = if a.len() == 4 { styles_arg(i, a, 1) } else { INTEGER };
-    let _culture = crate::culture::scope(i, a);
-    let parsed = parse_styled(&text, styles, wide, false);
-    write_out_param(i, a, out, number(parsed.unwrap_or(0), wide))?;
-    Ok(Some(Value::I32(parsed.is_some() as i32)))
-}
-
 /// The type the running native belongs to, where one function serves several.
 pub(crate) fn declaring_name(i: &Interpreter) -> String {
     i.current_native_method()
@@ -500,67 +405,6 @@ pub(crate) fn declaring_name(i: &Interpreter) -> String {
             i.loader.registry.ty(declaring).full_name()
         })
         .unwrap_or_default()
-}
-
-/// The small and the unsigned integers, which have a range of their own:
-/// `byte.Parse("300")` overflows. A `ulong` travels as the bits of an `i64`.
-fn parse_in_range(i: &mut Interpreter, text: &str, styles: i32) -> Result<Value, bool> {
-    let (low, high, digits): (i128, i128, usize) = match declaring_name(i).as_str() {
-        "System.SByte" => (i8::MIN as i128, i8::MAX as i128, 2),
-        "System.Byte" => (0, u8::MAX as i128, 2),
-        "System.Int16" => (i16::MIN as i128, i16::MAX as i128, 4),
-        "System.UInt16" => (0, u16::MAX as i128, 4),
-        "System.UInt32" => (0, u32::MAX as i128, 8),
-        _ => (0, u64::MAX as i128, 16),
-    };
-    let local = if styles & HEX != 0 { String::from(text) } else { crate::culture::typed(text, styles & THOUSANDS != 0) };
-    let t = local.trim();
-    let value = if styles & HEX != 0 {
-        if t.is_empty() || t.len() > digits {
-            return Err(!t.is_empty());
-        }
-        let raw = u64::from_str_radix(t, 16).map_err(|_| false)? as i128;
-        // A signed type takes the bits: `FF` is an sbyte of -1.
-        if raw > high { raw - (1i128 << (digits * 4)) } else { raw }
-    } else {
-        let plain = if styles & THOUSANDS != 0 { t.replace(',', "") } else { String::from(t) };
-        let digits_only = plain.trim_start_matches(['+', '-']);
-        let shaped = !digits_only.is_empty() && digits_only.bytes().all(|b| b.is_ascii_digit());
-        plain.parse::<i128>().map_err(|_| shaped)?
-    };
-    if value < low || value > high {
-        return Err(true);
-    }
-    Ok(if digits == 16 { Value::I64(value as u64 as i64) } else { Value::I32(value as i64 as i32) })
-}
-
-pub(crate) fn parse_ranged(i: &mut Interpreter, a: &[Value]) -> rustclr_core::ExecResult<Option<Value>> {
-    let text = text_arg(i, a, 0)?;
-    let styles = styles_arg(i, a, 1);
-    let _culture = crate::culture::scope(i, a);
-    match parse_in_range(i, &text, styles) {
-        Ok(v) => Ok(Some(v)),
-        Err(true) => Err(rustclr_core::ExecutionError::exception(
-            rustclr_core::ClrExceptionKind::Overflow,
-            "Value was either too large or too small for the type.",
-        )),
-        Err(false) => Err(bad_format(&text)),
-    }
-}
-
-pub(crate) fn try_parse_ranged(i: &mut Interpreter, a: &[Value]) -> rustclr_core::ExecResult<Option<Value>> {
-    let text = text_arg(i, a, 0)?;
-    let styles = if a.len() == 4 { styles_arg(i, a, 1) } else { INTEGER };
-    let _culture = crate::culture::scope(i, a);
-    let wide = declaring_name(i) == "System.UInt64";
-    let parsed = parse_in_range(i, &text, styles).ok();
-    let ok = parsed.is_some();
-    write_out_param(i, a, a.len() - 1, parsed.unwrap_or(number(0, wide)))?;
-    Ok(Some(Value::I32(ok as i32)))
-}
-
-fn parse_i32(s: &str) -> rustclr_core::ExecResult<i32> {
-    s.trim().parse::<i32>().map_err(|_| bad_format(s))
 }
 
 /// Banker's rounding, which is what `Math.Round` uses by default.

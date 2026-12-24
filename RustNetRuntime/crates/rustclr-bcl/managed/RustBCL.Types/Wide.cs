@@ -4,7 +4,7 @@ using System.Globalization;
 namespace System
 {
     /// <summary>A signed integer of 128 bits, in two halves.</summary>
-    public readonly struct Int128 : IComparable, IComparable<Int128>, IEquatable<Int128>, IFormattable, ISpanFormattable
+    public readonly struct Int128 : IComparable, IComparable<Int128>, IEquatable<Int128>, IFormattable, ISpanFormattable, IUtf8SpanFormattable
     {
         readonly ulong low, high;
         public Int128(ulong upper, ulong lower) { low = lower; high = upper; }
@@ -73,6 +73,14 @@ namespace System
         public static Int128 operator ++(Int128 value) => value + One;
         public static Int128 operator --(Int128 value) => value - One;
         public static Int128 operator checked ++(Int128 value) => checked(value + One);
+        public static Int128 operator checked /(Int128 left, Int128 right) => left / right;
+        public static explicit operator checked Int128(float value) => checked((Int128)(double)value);
+        public static Int128 BigMul(Int128 left, Int128 right, out Int128 lower)
+        {
+            UInt128 upper = UInt128.BigMul((UInt128)left, (UInt128)right, out UInt128 low);
+            lower = (Int128)low;
+            return (Int128)upper - (left >> 127 & right) - (right >> 127 & left);
+        }
         public static Int128 operator checked --(Int128 value) => checked(value - One);
         public static bool operator ==(Int128 left, Int128 right) => left.low == right.low && left.high == right.high;
         public static bool operator !=(Int128 left, Int128 right) => left.low != right.low || left.high != right.high;
@@ -141,7 +149,7 @@ namespace System
         public static bool IsNegative(Int128 value) => (long)value.high < 0;
         public static bool IsPositive(Int128 value) => (long)value.high >= 0;
         public static int Sign(Int128 value) => IsNegative(value) ? -1 : value == default ? 0 : 1;
-        public static Int128 CopySign(Int128 value, Int128 sign) => IsNegative(value) == IsNegative(sign) ? value : value == MinValue ? throw Wide.Over() : -value;
+        public static Int128 CopySign(Int128 value, Int128 sign) => IsNegative(value) == IsNegative(sign) ? value : value == MinValue ? throw new OverflowException("Negating the minimum value of a twos complement number is invalid.") : -value;
         public static Int128 MaxMagnitude(Int128 x, Int128 y) => Size(x) > Size(y) || Size(x) == Size(y) && !IsNegative(x) ? x : y;
         public static Int128 MinMagnitude(Int128 x, Int128 y) => Size(x) < Size(y) || Size(x) == Size(y) && IsNegative(x) ? x : y;
 
@@ -222,7 +230,7 @@ namespace System
     }
 
     /// <summary>An unsigned integer of 128 bits, in two halves.</summary>
-    public readonly struct UInt128 : IComparable, IComparable<UInt128>, IEquatable<UInt128>, IFormattable, ISpanFormattable
+    public readonly struct UInt128 : IComparable, IComparable<UInt128>, IEquatable<UInt128>, IFormattable, ISpanFormattable, IUtf8SpanFormattable
     {
         readonly ulong low, high;
         public UInt128(ulong upper, ulong lower) { low = lower; high = upper; }
@@ -323,6 +331,16 @@ namespace System
         public static UInt128 operator ++(UInt128 value) => value + One;
         public static UInt128 operator --(UInt128 value) => value - One;
         public static UInt128 operator checked ++(UInt128 value) => checked(value + One);
+        public static UInt128 operator checked /(UInt128 left, UInt128 right) => left / right;
+        public static explicit operator checked UInt128(float value) => checked((UInt128)(double)value);
+        public static UInt128 BigMul(UInt128 left, UInt128 right, out UInt128 lower)
+        {
+            ulong top = Math.BigMul(left.low, right.low, out ulong low), a = Math.BigMul(left.high, right.low, out ulong a0), b = Math.BigMul(left.low, right.high, out ulong b0);
+            ulong high = Math.BigMul(left.high, right.high, out ulong high0);
+            UInt128 middle = new UInt128(0, top) + new UInt128(0, a0) + new UInt128(0, b0);
+            lower = new UInt128(middle.low, low);
+            return new UInt128(high, high0) + new UInt128(0, a) + new UInt128(0, b) + new UInt128(0, middle.high);
+        }
         public static UInt128 operator checked --(UInt128 value) => checked(value - One);
         public static bool operator ==(UInt128 left, UInt128 right) => left.low == right.low && left.high == right.high;
         public static bool operator !=(UInt128 left, UInt128 right) => left.low != right.low || left.high != right.high;

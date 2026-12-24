@@ -1562,6 +1562,7 @@ static partial class Program
         JitUnsignedChecks();
         JitObjectChecks();
         JitInstanceChecks();
+        JitNumberChecks();
         JitShapeChecks();
         JitWholeChecks();
         TraceChecks();

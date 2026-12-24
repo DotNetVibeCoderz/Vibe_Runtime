@@ -102,7 +102,10 @@ else
 fi
 
 # ── Content ──────────────────────────────────────────────────────────────────
-cp "$ROOT/README.md" "$ROOT/README.id.md" "$ROOT/LICENSE" "$STAGE/"
+cp "$ROOT/README.md" "$ROOT/README.id.md" "$ROOT/LICENSE" "$ROOT/THIRD-PARTY-NOTICES.md" "$STAGE/"
+# What the notices refer to: the licences of the .NET library inside rustnet.
+mkdir -p "$STAGE/licenses"
+cp "$ROOT/crates/rustclr-bcl/managed/library/"*.dotnet.txt "$STAGE/licenses/"
 cp -r "$ROOT/docs/." "$STAGE/docs/"
 cp -r "$ROOT/samples/." "$STAGE/samples/"
 cp "$HERE/install.sh" "$STAGE/" 2>/dev/null || true

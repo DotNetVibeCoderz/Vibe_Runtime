@@ -75,6 +75,8 @@ Source: "{#StageDir}\samples\*"; DestDir: "{app}\samples"; Flags: ignoreversion 
 Source: "{#StageDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\README.id.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\THIRD-PARTY-NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion
 Source: "{#StageDir}\VERSION"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\icon\rustnet.ico"; DestDir: "{app}"; Flags: ignoreversion
 

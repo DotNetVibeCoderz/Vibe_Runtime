@@ -48,7 +48,7 @@
 
 #[allow(unused_imports)]
 use crate::prelude::*;
-use crate::sigs::{Types, OPAQUE};
+use crate::sigs::{Bound, Types, OPAQUE};
 use crate::trace::{Place, NOWHERE};
 use rustclr_core::opcode::{decode_all, Instruction, Op, Operand};
 use rustclr_core::{AssemblyId, CctorState, Loader, MethodId, MethodKind, TypeId, TypeKind};
@@ -333,8 +333,12 @@ fn candidate(
         return None;
     }
     let mut instructions = decode_all(&body.il).ok()?;
+    if let Some(lowered) = crate::numbers::lower(loader, method, &instructions, &Default::default()) {
+        instructions = lowered.instructions;
+    }
+    let bound = Bound { owner: &[], method: &info.generic_args };
     let args = types.args(loader, info);
-    let mut locals: Vec<TypeSig> = body.locals.iter().map(|l| types.resolve(loader, info.assembly, l)).collect();
+    let mut locals: Vec<TypeSig> = body.locals.iter().map(|l| types.resolve_in(loader, info.assembly, l, bound)).collect();
     if args.iter().chain(&locals).any(|a| *a == OPAQUE) || types.ret(loader, info) == OPAQUE {
         return None;
     }

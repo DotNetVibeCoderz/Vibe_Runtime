@@ -20,7 +20,7 @@ use crate::host::{Callout, Host};
 use crate::inline::Origin;
 use crate::kinds::{self, arg_index, local_index, Body, Kinds, Stop, Variables, K};
 use crate::plan::{self, Context, Shared};
-use crate::sigs::{Types, OPAQUE};
+use crate::sigs::{Bound, Types, OPAQUE};
 use crate::translate::{self, Backend, Plan};
 use crate::verify::{analyse_from, MethodAnalysis};
 use crate::{CompileError, CompiledCode, Compiler, Tier};
@@ -151,6 +151,9 @@ enum Again {
     Apart(MethodId),
     /// Compiled code cannot call the method, so neither can the method itself.
     Alone,
+    /// The generic arithmetic called here works on what only the interpreter
+    /// understands; anywhere, for all that is known, when it is not said where.
+    Called(Option<u32>),
     Never(CompileError),
 }
 
@@ -190,8 +193,9 @@ impl<A: Arch> Jit<A> {
         entry: Option<u32>,
     ) -> Result<CompiledCode, CompileError> {
         let mut alone = false;
+        let mut kept = crate::numbers::Kept::default();
         loop {
-            match self.attempt(loader, method, entry, alone) {
+            match self.attempt(loader, method, entry, alone, &kept) {
                 Ok(code) => {
                     self.methods_compiled += 1;
                     self.bytes_emitted += code.bytes.len();
@@ -199,6 +203,10 @@ impl<A: Arch> Jit<A> {
                 }
                 Err(Again::Never(e)) => return Err(e),
                 Err(Again::Alone) => alone = true,
+                Err(Again::Called(Some(at))) => {
+                    kept.calls.insert(at);
+                }
+                Err(Again::Called(None)) => kept.all = true,
                 Err(Again::Apart(callee)) => {
                     self.apart.insert(callee);
                 }
@@ -212,6 +220,7 @@ impl<A: Arch> Jit<A> {
         method: MethodId,
         entry: Option<u32>,
         alone: bool,
+        kept: &crate::numbers::Kept,
     ) -> Result<CompiledCode, Again> {
         let info = loader.registry.method(method);
         let MethodKind::Il(body) = &info.kind else {
@@ -222,14 +231,20 @@ impl<A: Arch> Jit<A> {
         }
         let assembly = loader.assembly(info.assembly);
         let mut instructions = decode_all(&body.il).map_err(|e| format!("undecodable IL: {e}"))?;
+        let mut numbers = BTreeMap::new();
+        if let Some(lowered) = crate::numbers::lower(loader, method, &instructions, kept) {
+            instructions = lowered.instructions;
+            numbers = lowered.calls;
+        }
 
         // SAFETY: compiled code is not running a helper, or this would not be
         // running, and nobody else keeps a reference.
         let tables = unsafe { &mut *self.tables.get() };
+        let own = Bound { owner: &[], method: &info.generic_args };
         let args = tables.types.args(loader, info);
         let ret = tables.types.ret(loader, info);
         let mut locals: Vec<TypeSig> =
-            body.locals.iter().map(|sig| tables.types.resolve(loader, info.assembly, sig)).collect();
+            body.locals.iter().map(|sig| tables.types.resolve_in(loader, info.assembly, sig, own)).collect();
         let own_locals = locals.len();
         let mut inits: Vec<TypeId> = Vec::new();
         let mut origins: Option<Vec<Origin>> = None;
@@ -343,6 +358,13 @@ impl<A: Arch> Jit<A> {
             });
             match found {
                 Ok(kinds) => {
+                    let called = |at: &u32| match origin(*at) {
+                        Origin::Own(at) => numbers.get(&at).copied(),
+                        Origin::Spliced(_) => None,
+                    };
+                    if let Some(at) = kinds.given.keys().find_map(called) {
+                        return Err(Again::Called(Some(at)));
+                    }
                     let hosted = filtered
                         || entry.is_some()
                         || ret == OPAQUE
@@ -389,6 +411,7 @@ impl<A: Arch> Jit<A> {
                 Err(Stop::Settle(at, depth, k)) => {
                     variables.settled.insert((at, depth), k);
                 }
+                Err(Stop::Decline(_)) if !numbers.is_empty() => return Err(Again::Called(None)),
                 Err(Stop::Decline(why)) => return Err(why.into()),
             }
         };

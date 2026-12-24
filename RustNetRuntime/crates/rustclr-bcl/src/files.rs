@@ -270,14 +270,15 @@ pub fn register(interp: &mut Interpreter) {
             None => String::new(),
         };
         i.host.dir_create(&folder);
-        let mut n = i.host.monotonic_nanos() as u32 & 0xFFFF;
+        // By chance, as .NET does it: a name from the clock was the same for
+        // two programs that asked at the same moment.
         loop {
-            let path = format!("{folder}tmp{n:X}.tmp");
+            let name: String = crate::extras::random_u64(i).to_le_bytes()[..6].iter().map(|b| b"abcdefghijklmnopqrstuvwxyz012345"[*b as usize & 31] as char).collect();
+            let path = format!("{folder}tmp{name}.tmp");
             if i.host.path_kind(&path) == PathKind::Missing {
                 write(i, &path, &[], false)?;
                 return Ok(Some(string_value(i, &path)));
             }
-            n += 1;
         }
     });
 

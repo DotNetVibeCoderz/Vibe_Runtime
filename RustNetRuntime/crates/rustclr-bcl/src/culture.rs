@@ -99,6 +99,16 @@ impl Numbers {
         &self.0[6]
     }
 
+    /// The separator of groups, and the symbol and the separators of money.
+    pub(crate) fn typed_symbols(&self) -> [&str; 4] {
+        [&self.0[1], &self.0[7], &self.0[8], &self.0[9]]
+    }
+
+    /// The names of what is no number: NaN and the infinities.
+    pub(crate) fn no_numbers(&self) -> [&str; 3] {
+        [&self.0[21], &self.0[22], &self.0[23]]
+    }
+
     pub fn percent(&self) -> &str {
         &self.0[14]
     }
@@ -548,7 +558,7 @@ pub fn plain(text: String) -> String {
         Some(n) => n.plain(&text),
         // The invariant culture's own name for it, where a program asks for
         // that culture; without one `∞` is what .NET prints on most machines.
-        None if text.ends_with('∞') && !unused() && shared::with_state(|s| s.scoped.is_some()) => text.replace('∞', "Infinity"),
+        None if text.ends_with('∞') && !unused() && (shared::with_state(|s| s.scoped.is_some()) || shared::with_current(|c| !c.0.is_empty())) => text.replace('∞', "Infinity"),
         None => text,
     }
 }

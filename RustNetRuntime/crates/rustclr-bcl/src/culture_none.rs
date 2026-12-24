@@ -45,6 +45,12 @@ impl Numbers {
     pub fn styled(&self, _: &str, _: Style) -> String {
         match *self {}
     }
+    pub(crate) fn typed_symbols(&self) -> [&str; 4] {
+        match *self {}
+    }
+    pub(crate) fn no_numbers(&self) -> [&str; 3] {
+        match *self {}
+    }
 }
 
 impl Dates {

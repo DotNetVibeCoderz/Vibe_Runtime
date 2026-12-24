@@ -4,7 +4,7 @@ using System.Globalization;
 namespace System
 {
     /// <summary>Sixteen bits of floating point; every operation goes through float.</summary>
-    public readonly struct Half : IComparable, IComparable<Half>, IEquatable<Half>, IFormattable, ISpanFormattable
+    public readonly struct Half : IComparable, IComparable<Half>, IEquatable<Half>, IFormattable, ISpanFormattable, IUtf8SpanFormattable
     {
         readonly ushort bits;
         internal Half(ushort bits) { this.bits = bits; }
@@ -189,6 +189,15 @@ namespace System
         public static int Sign(Half value) => MathF.Sign((float)value);
         public static (Half Sin, Half Cos) SinCos(Half x) => (Sin(x), Cos(x));
         public static (Half SinPi, Half CosPi) SinCosPi(Half x) => (SinPi(x), CosPi(x));
+        public static explicit operator Int128(Half value) => (Int128)(double)value;
+        public static explicit operator checked Int128(Half value) => checked((Int128)(double)value);
+        public static explicit operator UInt128(Half value) => (UInt128)(double)value;
+        public static explicit operator checked UInt128(Half value) => checked((UInt128)(double)value);
+        public static TInteger ConvertToInteger<TInteger>(Half value) where TInteger : System.Numerics.IBinaryInteger<TInteger> => TInteger.CreateSaturating((float)value);
+        public static TInteger ConvertToIntegerNative<TInteger>(Half value) where TInteger : System.Numerics.IBinaryInteger<TInteger> => TInteger.CreateSaturating((float)value);
+        public static Half ClampNative(Half value, Half min, Half max) => min > max ? throw new ArgumentException("'" + min + "' cannot be greater than " + max + ".") : MinNative(MaxNative(value, min), max);
+        public static Half MaxNative(Half x, Half y) => x > y ? x : y;
+        public static Half MinNative(Half x, Half y) => x < y ? x : y;
         public static Half Clamp(Half value, Half min, Half max) => (Half)Math.Clamp((float)value, (float)min, (float)max);
         public static Half Round(Half x) => (Half)MathF.Round((float)x);
         public static Half Round(Half x, int digits) => (Half)MathF.Round((float)x, digits);
@@ -196,9 +205,9 @@ namespace System
         public static Half Round(Half x, int digits, MidpointRounding mode) => (Half)MathF.Round((float)x, digits, mode);
         public static Half BitIncrement(Half x) => !IsFinite(x) ? x.bits == 0xFC00 ? MinValue : x : x.bits == 0x8000 ? Epsilon : Of(x.bits + (IsNegative(x) ? -1 : 1));
         public static Half BitDecrement(Half x) => !IsFinite(x) ? x.bits == 0x7C00 ? MaxValue : x : x.bits == 0 ? Of(0x8001) : Of(x.bits + (IsNegative(x) ? 1 : -1));
-        public static Half CreateChecked<T>(T value) where T : System.Numerics.INumberBase<T> => (Half)double.CreateChecked(value);
-        public static Half CreateSaturating<T>(T value) where T : System.Numerics.INumberBase<T> => (Half)double.CreateSaturating(value);
-        public static Half CreateTruncating<T>(T value) where T : System.Numerics.INumberBase<T> => (Half)double.CreateTruncating(value);
+        public static Half CreateChecked<T>(T value) where T : System.Numerics.INumberBase<T> => (Half)RustBCL.Further.Cast.Made(typeof(Half), value, 0);
+        public static Half CreateSaturating<T>(T value) where T : System.Numerics.INumberBase<T> => (Half)RustBCL.Further.Cast.Made(typeof(Half), value, 1);
+        public static Half CreateTruncating<T>(T value) where T : System.Numerics.INumberBase<T> => (Half)RustBCL.Further.Cast.Made(typeof(Half), value, 2);
 
         public int CompareTo(object value) => value == null ? 1 : value is Half o ? CompareTo(o) : throw new ArgumentException("Object must be of type Half.");
         public int CompareTo(Half other) => ((float)this).CompareTo((float)other);

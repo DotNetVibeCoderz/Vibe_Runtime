@@ -883,9 +883,36 @@ namespace System.Threading
 
         public static bool WaitAll(WaitHandle[] waitHandles, int millisecondsTimeout)
         {
-            foreach (WaitHandle h in waitHandles)
-                if (!h.WaitOne(millisecondsTimeout)) return false;
+            long end = Environment.TickCount64 + millisecondsTimeout;
+            for (int i = 0; i < waitHandles.Length; i++)
+            {
+                int left = millisecondsTimeout < 0 ? -1 : (int)Math.Max(0, end - Environment.TickCount64);
+                if (waitHandles[i].WaitOne(left)) continue;
+                // All or none: what was taken goes back.
+                while (--i >= 0) waitHandles[i].Return();
+                return false;
+            }
             return true;
+        }
+
+        // Gives back what one successful wait took.
+        internal virtual void Return() => Signal();
+        internal virtual void Signal() { }
+
+        public static bool WaitAll(WaitHandle[] waitHandles) => WaitAll(waitHandles, -1);
+        public static bool WaitAll(WaitHandle[] waitHandles, TimeSpan timeout) => WaitAll(waitHandles, (int)timeout.TotalMilliseconds);
+        public static bool WaitAll(WaitHandle[] waitHandles, int millisecondsTimeout, bool exitContext) => WaitAll(waitHandles, millisecondsTimeout);
+        public static bool WaitAll(WaitHandle[] waitHandles, TimeSpan timeout, bool exitContext) => WaitAll(waitHandles, timeout);
+        public static int WaitAny(WaitHandle[] waitHandles, TimeSpan timeout) => WaitAny(waitHandles, (int)timeout.TotalMilliseconds);
+        public static int WaitAny(WaitHandle[] waitHandles, int millisecondsTimeout, bool exitContext) => WaitAny(waitHandles, millisecondsTimeout);
+        public static int WaitAny(WaitHandle[] waitHandles, TimeSpan timeout, bool exitContext) => WaitAny(waitHandles, timeout);
+        public virtual bool WaitOne(TimeSpan timeout, bool exitContext) => WaitOne(timeout);
+        public static bool SignalAndWait(WaitHandle toSignal, WaitHandle toWaitOn) => SignalAndWait(toSignal, toWaitOn, -1, false);
+        public static bool SignalAndWait(WaitHandle toSignal, WaitHandle toWaitOn, TimeSpan timeout, bool exitContext) => SignalAndWait(toSignal, toWaitOn, (int)timeout.TotalMilliseconds, exitContext);
+        public static bool SignalAndWait(WaitHandle toSignal, WaitHandle toWaitOn, int millisecondsTimeout, bool exitContext)
+        {
+            toSignal.Signal();
+            return toWaitOn.WaitOne(millisecondsTimeout);
         }
     }
 
@@ -899,6 +926,9 @@ namespace System.Threading
 
         public EventWaitHandle(bool initialState, EventResetMode mode) { _set = initialState; _auto = mode == EventResetMode.AutoReset; }
         public EventWaitHandle(bool initialState, EventResetMode mode, string name) : this(initialState, mode) { }
+
+        internal override void Signal() => Set();
+        internal override void Return() { if (_auto) Set(); }
 
         public bool Set()
         {
@@ -974,6 +1004,8 @@ namespace System.Threading
             if (initiallyOwned && createdNew) WaitOne(-1);
         }
 
+        internal override void Signal() => ReleaseMutex();
+
         Mutex(State state) { _state = state; }
 
         public static bool TryOpenExisting(string name, out Mutex result)
@@ -1046,6 +1078,8 @@ namespace System.Threading
         }
 
         Semaphore(State state) { _state = state; }
+
+        internal override void Signal() => Release();
 
         public static bool TryOpenExisting(string name, out Semaphore result)
         {

@@ -79,7 +79,8 @@ fi
 
 cp -r "$HERE/docs" "$SHARE/" 2>/dev/null || true
 cp -r "$HERE/samples" "$SHARE/" 2>/dev/null || true
-cp "$HERE/README.md" "$HERE/README.id.md" "$HERE/LICENSE" "$SHARE/" 2>/dev/null || true
+cp "$HERE/README.md" "$HERE/README.id.md" "$HERE/LICENSE" "$HERE/THIRD-PARTY-NOTICES.md" "$SHARE/" 2>/dev/null || true
+cp -r "$HERE/licenses" "$SHARE/" 2>/dev/null || true
 echo "  docs         $SHARE/docs"
 echo "  samples      $SHARE/samples"
 

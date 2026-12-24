@@ -27,10 +27,10 @@ const NAMES: [(i32, &[&str]); 7] = [
     (UTF8, &["utf-8", "utf8"]),
     (ASCII, &["us-ascii", "ascii"]),
     (UTF16, &["utf-16", "utf-16le", "unicode"]),
-    (UTF16_BE, &["utf-16be", "unicodefffe"]),
+    (UTF16_BE, &["utf-16BE", "unicodefffe"]),
     (LATIN1, &["iso-8859-1", "latin1"]),
     (UTF32, &["utf-32", "utf-32le"]),
-    (UTF32_BE, &["utf-32be"]),
+    (UTF32_BE, &["utf-32BE"]),
 ];
 
 /// An encoding object's fields: the code page, how it was made, and what it
@@ -249,10 +249,21 @@ fn bytes_at(i: &mut Interpreter, a: &[Value], n: usize) -> ExecResult<Vec<u8>> {
     run(i, a, n, "bytes", bytes, |_| None, |v| v as u8)
 }
 
-/// Whether the encoding is a class of the program's own.
-fn own_class(i: &Interpreter, a: &[Value]) -> bool {
-    let h = a.first().and_then(|v| v.as_handle()).unwrap_or_default();
-    i.type_of(h).is_some_and(|t| i.loader.registry.ty(t).assembly.index() != 0)
+/// Whether a class of the program's own does the conversion: it overrides both
+/// `count` and `convert`. One that only builds on `UTF8Encoding` does not, and
+/// asking it would lead back here.
+fn own_class(i: &Interpreter, a: &[Value], count: &str, convert: &str) -> bool {
+    let registry = &i.loader.registry;
+    let mut at = i.type_of(a.first().and_then(|v| v.as_handle()).unwrap_or_default());
+    let (mut counts, mut converts) = (false, false);
+    while let Some(ty) = at.filter(|t| t.is_valid()).map(|t| registry.ty(t)).filter(|t| t.assembly.index() != 0) {
+        for m in ty.methods.iter().map(|m| registry.method(*m)) {
+            counts |= m.name == count && m.signature.params.len() == 3;
+            converts |= m.name == convert && m.signature.params.len() == 5;
+        }
+        at = ty.base;
+    }
+    counts && converts
 }
 
 fn char_array(i: &mut Interpreter, units: &[u16]) -> Value {
@@ -276,7 +287,7 @@ fn encoded(i: &mut Interpreter, a: &[Value]) -> ExecResult<Vec<u8>> {
     let page = code_page(i, a);
     let this = a[0].as_handle().unwrap_or_default();
     let fallback = get(i, this, ENCODER);
-    let by = if own_class(i, a) {
+    let by = if own_class(i, a, "GetByteCount", "GetBytes") {
         a[0].clone()
     } else if fallback.as_handle().is_some_and(|h| !h.is_null()) && unfit(page, &units, 0).is_some() {
         fallback
@@ -294,7 +305,7 @@ fn decoded(i: &mut Interpreter, a: &[Value]) -> ExecResult<Vec<u16>> {
     let page = code_page(i, a);
     let this = a[0].as_handle().unwrap_or_default();
     let fallback = get(i, this, DECODER);
-    let by = if own_class(i, a) {
+    let by = if own_class(i, a, "GetCharCount", "GetChars") {
         a[0].clone()
     } else if fallback.as_handle().is_some_and(|h| !h.is_null()) && invalid(page, &bytes, 0).is_some() {
         fallback
@@ -443,7 +454,7 @@ pub(crate) fn register(interp: &mut Interpreter) {
     interp.register_native(key("GetEncoding(string)"), |i, a| {
         let name = arg_string(i, a, 0)?;
         let wanted = name.trim().to_ascii_lowercase();
-        match NAMES.iter().find(|(_, names)| names.contains(&wanted.as_str())) {
+        match NAMES.iter().find(|(_, names)| names.iter().any(|n| n.eq_ignore_ascii_case(&wanted))) {
             Some((page, _)) => instance(i, *page),
             None => Err(ExecutionError::exception(
                 ClrExceptionKind::Argument,
@@ -485,7 +496,7 @@ pub(crate) fn register(interp: &mut Interpreter) {
     interp.register_native(key("GetPreamble()"), |i, a| {
         let this = arg_handle(i, a, 0)?;
         let mark: &[u8] = match code_page(i, a) {
-            _ if how(i, this) & NO_MARK != 0 || own_class(i, a) => &[],
+            _ if how(i, this) & NO_MARK != 0 || own_class(i, a, "GetByteCount", "GetBytes") => &[],
             UTF8 => &[0xEF, 0xBB, 0xBF],
             UTF16 => &[0xFF, 0xFE],
             UTF16_BE => &[0xFE, 0xFF],
@@ -511,6 +522,20 @@ pub(crate) fn register(interp: &mut Interpreter) {
     });
     #[cfg(managed_types)]
     register_fallbacks(interp);
+    // A program's own encoding: `: base(codePage)`, 0 when it names none.
+    for ctor in ["System.Text.Encoding::.ctor()", "System.Text.Encoding::.ctor/1", "System.Text.Encoding::.ctor/3"] {
+        interp.register_native(ctor, |i, a| {
+            let h = arg_handle(i, a, 0)?;
+            let page = if a.len() > 1 { arg_i32(i, a, 1)? } else { 0 };
+            set(i, h, PAGE, Value::I32(page));
+            if a.len() > 3 {
+                let (encoder, decoder) = (arg(i, a, 2)?, arg(i, a, 3)?);
+                set(i, h, ENCODER, encoder);
+                set(i, h, DECODER, decoder);
+            }
+            Ok(None)
+        });
+    }
     // (mark, throw): `new UTF8Encoding()` writes no mark, the others do.
     interp.register_native("System.Text.UTF8Encoding::.ctor()", |i, a| constructed(i, a, UTF8, false, false));
     interp.register_native("System.Text.UTF8Encoding::.ctor/1", |i, a| {
