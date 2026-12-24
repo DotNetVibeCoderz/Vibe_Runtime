@@ -18,11 +18,25 @@ const FIXTURE: &str = concat!(
 
 #[test]
 fn system_drawing_and_skiasharp_checks_pass() {
+    checks_pass(CaptureHost::new());
+}
+
+/// The same with a GPU: surfaces with a `GRContext` are drawn by it, and
+/// compared with what the engine draws.
+#[test]
+fn checks_pass_with_a_gpu() {
+    let mut host = CaptureHost::new();
+    host.gpu = Some(Box::new(rustclr_core::gpu::Soft::new()));
+    host.args = vec!["gpu".to_string()];
+    checks_pass(host);
+}
+
+fn checks_pass(host: CaptureHost) {
     if !std::path::Path::new(FIXTURE).exists() {
         eprintln!("skipping: Graphics2D fixture not built (dotnet build -c Release tests/fixtures/Graphics2D)");
         return;
     }
-    let mut interp = Interpreter::with_host(Box::new(CaptureHost::new()));
+    let mut interp = Interpreter::with_host(Box::new(host));
     rustclr_bcl::install(&mut interp);
     let assembly = interp.loader.load_from_file(FIXTURE).expect("fixture loads");
     // Neither package's own DLL may have been loaded.

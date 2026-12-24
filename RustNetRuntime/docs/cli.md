@@ -326,6 +326,16 @@ handler runs (first chance), on `run` and `debug` alike.
 RUSTCLR_TRACE_THROW=1 rustnet run app.dll -- --selftest 2>&1 | grep -A20 "^\[throw\]"
 ```
 
+### A program with a `GRContext`
+
+`rustnet` has no GPU to offer, so `GRContext.CreateGl()` returns null and SkiaSharp
+draws in memory. `RUSTCLR_GPU=software` offers one that the CPU plays, which shows
+whether a program's GPU path works -- not how fast it would be:
+
+```bash
+RUSTCLR_GPU=software rustnet run app.dll
+```
+
 ### Breakpoints
 
 A breakpoint is either `File.cs:line` or `Method:offset`; which one it is falls

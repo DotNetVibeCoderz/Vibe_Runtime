@@ -19,6 +19,19 @@ PrimeSieve     IDENTICAL   (written by Jack from a prompt)
 SensorGateway  IDENTICAL   (edited by Jack from a prompt)
 ```
 
+## 2026-12-24 — SkiaSharp on a GPU
+
+- **`SKSurface.Create(GRContext, ...)` draws with a GPU** where the host offers one
+  (`Host::gpu`, `rustclr_core::gpu`): rectangles, lines, large round shapes and linear
+  gradients as triangles, everything else as tiles the engine draws once. What the GPU
+  cannot do goes on in memory, and a device that gives up in the middle of a frame costs
+  nothing but time. `RUSTCLR_GPU=software` plays the device on the CPU.
+- **A picture between two pixels goes to the nearer ones**, as in Skia, unless the paint
+  asks for smooth edges; it was softened at the edges, and a column too many was drawn left
+  of and above the target. Found by comparing the two ways of drawing, then with
+  libSkiaSharp.
+- `Graphics2D` 131 checks, also run with a GPU in `cargo test`.
+
 ## 2026-12-24 — Memory: arrays from literals, shared tables, a pool that shrinks
 
 - **The conformance program's peak fell from 613 MB to about 340 MB** with two CPUs (on

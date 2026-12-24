@@ -76,6 +76,20 @@ namespace SkiaSharp
         /// <summary>FontUnits with a stand-in when there is no font at all.</summary>
         internal static int[] Units(int font) => FontUnits(font) ?? NoUnits;
 
+        // Surfaces on a GPU (rustclr-bcl/src/gpu.rs); false = not one for it.
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern string GpuName();
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern int GpuOpen(int w, int h);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern void GpuClose(int id);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern bool GpuClear(int id, int argb);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern bool GpuDraw(int id, float[] path, bool evenOdd, float[] xf, float[] paint, int[] colors, int[] image, float[] stroke, float blur, int[] clip, byte[] mask);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern bool GpuText(int id, int font, string text, float size, float[] place, float[] xf, float[] paint, int[] colors, int[] clip, byte[] mask);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern bool GpuPicture(int id, int[] src, int sw, int sh, float[] rects, float[] xf, float opacity, int quality, int[] clip, byte[] mask);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern bool GpuLayer(int id, int[] px, float opacity, int[] clip);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern bool GpuRead(int id, int[] px);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern bool GpuFlush(int id);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern bool GpuPresent(int id, int window, int x, int y);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern int GpuCount(int what);
+
         /// <summary>0xAARRGGBB -> premultiplied word (managed; for single pixels).</summary>
         internal static int Premul(uint argb)
         {

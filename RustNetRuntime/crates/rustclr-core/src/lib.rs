@@ -90,6 +90,7 @@ use crate::prelude::*;
 
 pub mod debug;
 pub mod error;
+pub mod gpu;
 pub mod host;
 pub mod interp;
 pub mod loader;

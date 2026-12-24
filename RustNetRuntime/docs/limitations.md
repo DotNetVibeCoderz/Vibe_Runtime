@@ -1091,7 +1091,7 @@ pipeline, ported to Rust) for paths, strokes, gradients, blending, masks and
 clipping, `ttf-parser` for fonts, zune-png/zune-jpeg plus our own BMP/GIF
 codec. It builds with and without `std` (the `drawing` feature, on by default).
 
-Checked: the `Graphics2D` fixture (99 checks) prints the same on .NET and on
+Checked: the `Graphics2D` fixture (131 checks) prints the same on .NET and on
 RustCLR, and its pictures were compared with GDI+ and real SkiaSharp: text
 metrics match SkiaSharp to the 1/64 pixel (`MeasureText` 32.90625, spacing
 18.398438), GDI+ line height within a pixel.
@@ -1108,8 +1108,34 @@ metrics match SkiaSharp to the 1/64 pixel (`MeasureText` 32.90625, spacing
 | `SKRuntimeEffect` | SkSL shaders, colour filters and blenders run in an interpreter (`rustclr-canvas::sksl`): functions, control flow, vectors/matrices/swizzles, the common built-ins, `uniform shader` children with `.eval`. No arrays, structs, colour-filter/blender children or `sk_FragCoord`-dependent tricks beyond the coordinate; slow (per pixel, interpreted) |
 | Regions | `SKRegion` is a path combined with the path operations; its rect/span/clip iterators come from the non-anti-aliased coverage, banded like Skia's |
 | `SKDocument` | PDF keeps what is drawn (`RustBCL.Skia/Pdf.cs`): paths, strokes and dashes, clips, linear/radial/conical gradients, pictures at their own resolution (each stored once), layers, every blend mode except `Plus` (drawn as `SrcOver`, as Skia does), links, and text in embedded fonts cut down to the glyphs used, with their characters so it can be selected and searched. Mask and image filters, sweep gradients, noise and SkSL shaders become pictures of the area they cover, at twice the raster dpi; SkSL and arithmetic blenders are drawn as `SrcOver`. Fonts with CID-keyed CFF outlines are drawn as outlines. No PDF/A. `SKPicture` is still recorded as pixels. XPS holds one PNG per page (an OPC package of stored ZIP entries; page sizes in points become 1/96-inch units; Windows' XPS reader opens it) |
-| Not there | `GRContext` (no GPU: the factories return null), `SKCodec` frame-by-frame access, `SKTypeface` from a stream of a collection; multi-frame `Image.SaveAdd`; metafiles (`Metafile` loads nothing) |
+| `GRContext` | only where the host has a GPU (next section); else the factories return null, as on a computer without OpenGL. No surfaces over an OpenGL framebuffer or texture |
+| Not there | `SKCodec` frame-by-frame access, `SKTypeface` from a stream of a collection; multi-frame `Image.SaveAdd`; metafiles (`Metafile` loads nothing) |
 | Speed | the engine is native, but every call is an interpreted call: draw with few large primitives, not per-pixel loops in C# |
+
+### SkiaSharp on a GPU
+
+`SKSurface.Create(GRContext, ...)` draws with the device `Host::gpu` gives
+(`rustclr_core::gpu::Gpu`): an opaque colour buffer, textures up to 512 pixels a
+side, and triangles blended over the buffer. That is less than OpenGL -- there
+are no shader programs -- so a drawing becomes one of two things
+(`rustclr-bcl/src/gpu.rs`):
+
+- **triangles**: rectangles, straight lines, large circles and rounded
+  rectangles, in one colour or a linear gradient of opaque colours;
+- **a tile**, drawn by the engine once and kept as a texture: text, small
+  shapes, strokes, pictures, other gradients, blurs. The same drawing anywhere
+  else on whole pixels uses the tile again; text is not even laid out again.
+
+| | |
+| --- | --- |
+| Where it is used | from an opaque `Clear` of the whole surface on. Before one, and after something the GPU does not do, the canvas draws in memory until the next: blend modes other than `SrcOver`, runtime blenders, a surface that is itself transparent. Layers and image filters are drawn in memory and laid over the picture |
+| Reading | `Snapshot`, `PeekPixels`, `ReadPixels` bring the picture back; `Snapshot` leaves the surface on the GPU |
+| Not the same pixels | tiles are the engine's own pixels. Edges of triangles have exact coverage where the engine has 1/16 steps, and linear gradients differ by a step of 255; text sits on 1/64 pixel |
+| When it pays | windows of text and rectangles. A shape of another size in every frame is drawn on the CPU as before and sent to the GPU on top of that |
+| A device that gives up | the frame is drawn again on the CPU from what the surface was told since its last clear; the surface then stays there |
+
+`RUSTCLR_GPU=software` gives `rustnet` a device that is really the CPU, slower
+than the engine: to test what a program does with a `GRContext`.
 
 ### `HarfBuzzSharp`, and Avalonia on top
 

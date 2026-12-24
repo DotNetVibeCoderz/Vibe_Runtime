@@ -85,7 +85,7 @@ fn i32s(i: &mut Interpreter, a: &[Value], at: usize) -> ExecResult<Option<Vec<i3
     }))
 }
 
-fn bytes_opt(i: &mut Interpreter, a: &[Value], at: usize) -> ExecResult<Option<Vec<u8>>> {
+pub(crate) fn bytes_opt(i: &mut Interpreter, a: &[Value], at: usize) -> ExecResult<Option<Vec<u8>>> {
     let h = arg_handle(i, a, at)?;
     if h.is_null() {
         return Ok(None);
@@ -354,17 +354,19 @@ fn text_path(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
     let id = arg_i32(i, a, 0)?;
     let s = arg_string_or_empty(i, a, 1)?;
     let size = f32(i, a, 2)?;
-    let pl = place(&f32s(i, a, 3)?);
-    let wrap = if pl.w > 0.0 && !pl.baseline { (pl.w - 2.0 * pl.pad).max(1.0) } else { 0.0 };
-    let cmds = if id < 0 {
-        Vec::new()
-    } else {
-        with_fonts(|f| {
-            let lay = text::layout(&f.store, id as usize, &s, size, wrap);
-            text::layout_path(&mut f.store, id as usize, &lay, &pl).0.map(|p| rustclr_canvas::geom::to_commands(&p)).unwrap_or_default()
-        })
-    };
+    let at = f32s(i, a, 3)?;
+    let cmds = if id < 0 { Vec::new() } else { outline(id, &s, size, &at) };
     Ok(Some(float_array(i, &cmds)))
+}
+
+/// The outline of text at a [`Placement`], as path commands.
+pub(crate) fn outline(font: i32, s: &str, size: f32, at: &[f32]) -> Vec<f32> {
+    let pl = place(at);
+    let wrap = if pl.w > 0.0 && !pl.baseline { (pl.w - 2.0 * pl.pad).max(1.0) } else { 0.0 };
+    with_fonts(|f| {
+        let lay = text::layout(&f.store, font as usize, s, size, wrap);
+        text::layout_path(&mut f.store, font as usize, &lay, &pl).0.map(|p| rustclr_canvas::geom::to_commands(&p)).unwrap_or_default()
+    })
 }
 
 // CharacterRanges(int font, string text, float size, float[] place, int[] ranges) -> float[]

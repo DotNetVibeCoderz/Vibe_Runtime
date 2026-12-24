@@ -422,6 +422,12 @@ pub fn clear(px: &mut [i32], w: i32, h: i32, argb: u32) {
     px[..n].fill(v);
 }
 
+/// Added to the quality of [`draw_image`]: whether edges that fall between
+/// pixels are softened. Without either they are when the transform turns or
+/// scales the picture.
+pub const SMOOTH_EDGES: i32 = 16;
+pub const HARD_EDGES: i32 = 32;
+
 /// Draws `src` (premultiplied, sw x sh) from the source rectangle
 /// `s = [x, y, w, h]` into the destination rectangle `d` in user space.
 #[allow(clippy::too_many_arguments)]
@@ -446,21 +452,44 @@ pub fn draw_image(
     let Some(size) = IntSize::from_wh(sw as u32, sh as u32) else { return false };
     let Some(img) = Pixmap::from_vec(bytes(&src[..(sw * sh) as usize]).to_vec(), size) else { return false };
     let m = mask_of(mask, w, h);
-    let t = transform(xf);
+    let mut t = transform(xf);
+    let mut d = d;
+    if t.sx == 1.0 && t.sy == 1.0 && t.kx == 0.0 && t.ky == 0.0 {
+        // only moved: the same as drawing it there
+        d = [d[0] + t.tx, d[1] + t.ty, d[2], d[3]];
+        t = Transform::identity();
+    }
     let Some(mut pm) = target(px, w, h) else { return false };
     let (scx, scy) = (d[2] / s[2], d[3] / s[3]);
     // Image space -> user space.
     let local = Transform::from_row(scx, 0.0, 0.0, scy, d[0] - s[0] * scx, d[1] - s[1] * scy);
     let identity_copy = t.is_identity() && scx == 1.0 && scy == 1.0 && local.tx == libm::truncf(local.tx) && local.ty == libm::truncf(local.ty);
-    if identity_copy && s == [0.0, 0.0, sw as f32, sh as f32] && m.is_none() {
+    // (draw_pixmap too paints a column too many left of or above the target)
+    if identity_copy && local.tx >= 0.0 && local.ty >= 0.0 && s == [0.0, 0.0, sw as f32, sh as f32] && m.is_none() {
         let paint = PixmapPaint { opacity: opacity.clamp(0.0, 1.0), blend_mode: blend(blend_mode as f32), quality: FilterQuality::Nearest };
         pm.draw_pixmap(local.tx as i32, local.ty as i32, img.as_ref(), &paint, Transform::identity(), None);
         return true;
     }
-    let q = if scx == 1.0 && scy == 1.0 && t.is_translate() { FilterQuality::Nearest } else { quality(quality_level as f32) };
+    let q = if scx == 1.0 && scy == 1.0 && t.is_identity() { FilterQuality::Nearest } else { quality((quality_level & 15) as f32) };
+    let smooth = match quality_level & (SMOOTH_EDGES | HARD_EDGES) {
+        SMOOTH_EDGES => true,
+        HARD_EDGES => false,
+        _ => !t.is_identity(),
+    };
+    if !smooth && t.is_identity() {
+        let at = |v: f32| libm::floorf(v + 0.5);
+        // cut to the target here: tiny-skia rounds negative sides wrongly and
+        // paints a column too many
+        let (l, r) = (at(d[0]).max(0.0), at(d[0] + d[2]).min(w as f32));
+        let (top, bottom) = (at(d[1]).max(0.0), at(d[1] + d[3]).min(h as f32));
+        d = [l, top, r - l, bottom - top];
+        if d[2] <= 0.0 || d[3] <= 0.0 {
+            return true;
+        }
+    }
     let paint = SkPaint {
         shader: Pattern::new(img.as_ref(), SpreadMode::Pad, q, opacity.clamp(0.0, 1.0), local),
-        anti_alias: !t.is_translate(),
+        anti_alias: smooth,
         blend_mode: blend(blend_mode as f32),
         ..SkPaint::default()
     };

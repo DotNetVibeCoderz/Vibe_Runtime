@@ -173,6 +173,8 @@ pub mod sockets;
 mod cryptography;
 #[cfg(feature = "drawing")]
 mod drawing;
+#[cfg(feature = "drawing")]
+mod gpu;
 pub mod storage;
 pub mod console;
 pub mod interpolation;
@@ -280,6 +282,8 @@ pub fn install(interp: &mut Interpreter) {
     // System.Drawing and SkiaSharp over rustclr-canvas.
     #[cfg(feature = "drawing")]
     drawing::register(interp);
+    #[cfg(feature = "drawing")]
+    gpu::register(interp);
     #[cfg(feature = "std")]
     net::register(interp);
     // On a board there are no sockets, but there may well be a radio, and

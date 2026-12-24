@@ -266,11 +266,16 @@ namespace SkiaSharp
             }
         }
 
+        float[] known; // of the font `knownId`, for size 1
+        int knownId;
+
         public SKFontMetrics Metrics { get { GetFontMetrics(out SKFontMetrics m); return m; } }
 
         public float GetFontMetrics(out SKFontMetrics metrics)
         {
-            float[] m = CanvasPal.FontMetrics(Id);
+            int id = Id;
+            if (known == null || knownId != id) { known = CanvasPal.FontMetrics(id); knownId = id; }
+            float[] m = known;
             float s = Size;
             metrics = new SKFontMetrics
             {

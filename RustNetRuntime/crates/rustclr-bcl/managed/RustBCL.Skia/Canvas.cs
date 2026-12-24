@@ -479,16 +479,66 @@ namespace SkiaSharp
         public static SKSurface Create(SKImageInfo info, IntPtr pixels, int rowBytes, SKSurfaceReleaseDelegate releaseProc, object context, SKSurfaceProperties props) => Create(info, pixels, rowBytes, props);
         public static SKSurface Create(SKPixmap pixmap) => pixmap == null ? null : Over(pixmap.Bitmap);
         public static SKSurface Create(SKPixmap pixmap, SKSurfaceProperties props) => Create(pixmap);
-        // GPU surfaces: there is no GPU context, so none.
-        public static SKSurface Create(GRRecordingContext context, bool budgeted, SKImageInfo info) => context == null ? null : Create(info);
-        public static SKSurface Create(GRRecordingContext context, bool budgeted, SKImageInfo info, SKSurfaceProperties props) => context == null ? null : Create(info);
-        public static SKSurface Create(GRRecordingContext context, bool budgeted, SKImageInfo info, int sampleCount, GRSurfaceOrigin origin, SKSurfaceProperties props, bool shouldCreateWithMips) => null;
+
+        // A surface of a GRContext: drawn by the GPU as far as it can, see
+        // "on the GPU" in SKCanvas. There is no OpenGL framebuffer or texture
+        // to wrap, so surfaces over those are not made.
+        static SKSurface Aboard(GRRecordingContext context, SKImageInfo info)
+        {
+            SKSurface s = context == null ? null : Create(info);
+            if (s == null) return null;
+            s.Context = context;
+            s.canvas.Board(CanvasPal.GpuOpen(info.Width, info.Height));
+            return s;
+        }
+        public static SKSurface Create(GRContext context, bool budgeted, SKImageInfo info) => Aboard(context, info);
+        public static SKSurface Create(GRContext context, bool budgeted, SKImageInfo info, int sampleCount) => Aboard(context, info);
+        public static SKSurface Create(GRContext context, bool budgeted, SKImageInfo info, int sampleCount, GRSurfaceOrigin origin) => Aboard(context, info);
+        public static SKSurface Create(GRContext context, bool budgeted, SKImageInfo info, SKSurfaceProperties props) => Aboard(context, info);
+        public static SKSurface Create(GRContext context, bool budgeted, SKImageInfo info, int sampleCount, SKSurfaceProperties props) => Aboard(context, info);
+        public static SKSurface Create(GRContext context, bool budgeted, SKImageInfo info, int sampleCount, GRSurfaceOrigin origin, SKSurfaceProperties props, bool shouldCreateWithMips) => Aboard(context, info);
+        public static SKSurface Create(GRContext context, GRBackendRenderTarget renderTarget, SKColorType colorType) => null;
+        public static SKSurface Create(GRContext context, GRBackendRenderTarget renderTarget, GRSurfaceOrigin origin, SKColorType colorType) => null;
+        public static SKSurface Create(GRContext context, GRBackendRenderTarget renderTarget, GRSurfaceOrigin origin, SKColorType colorType, SKColorSpace colorspace) => null;
+        public static SKSurface Create(GRContext context, GRBackendRenderTarget renderTarget, SKColorType colorType, SKSurfaceProperties props) => null;
+        public static SKSurface Create(GRContext context, GRBackendRenderTarget renderTarget, GRSurfaceOrigin origin, SKColorType colorType, SKSurfaceProperties props) => null;
+        public static SKSurface Create(GRContext context, GRBackendRenderTarget renderTarget, GRSurfaceOrigin origin, SKColorType colorType, SKColorSpace colorspace, SKSurfaceProperties props) => null;
+        public static SKSurface Create(GRContext context, GRBackendTexture texture, SKColorType colorType) => null;
+        public static SKSurface Create(GRContext context, GRBackendTexture texture, GRSurfaceOrigin origin, SKColorType colorType) => null;
+        public static SKSurface Create(GRContext context, GRBackendTexture texture, GRSurfaceOrigin origin, int sampleCount, SKColorType colorType) => null;
+        public static SKSurface Create(GRContext context, GRBackendTexture texture, GRSurfaceOrigin origin, int sampleCount, SKColorType colorType, SKColorSpace colorspace) => null;
+        public static SKSurface Create(GRContext context, GRBackendTexture texture, SKColorType colorType, SKSurfaceProperties props) => null;
+        public static SKSurface Create(GRContext context, GRBackendTexture texture, GRSurfaceOrigin origin, SKColorType colorType, SKSurfaceProperties props) => null;
+        public static SKSurface Create(GRContext context, GRBackendTexture texture, GRSurfaceOrigin origin, int sampleCount, SKColorType colorType, SKSurfaceProperties props) => null;
+        public static SKSurface Create(GRContext context, GRBackendTexture texture, GRSurfaceOrigin origin, int sampleCount, SKColorType colorType, SKColorSpace colorspace, SKSurfaceProperties props) => null;
+        public static SKSurface Create(GRRecordingContext context, bool budgeted, SKImageInfo info) => Aboard(context, info);
+        public static SKSurface Create(GRRecordingContext context, bool budgeted, SKImageInfo info, int sampleCount) => Aboard(context, info);
+        public static SKSurface Create(GRRecordingContext context, bool budgeted, SKImageInfo info, int sampleCount, GRSurfaceOrigin origin) => Aboard(context, info);
+        public static SKSurface Create(GRRecordingContext context, bool budgeted, SKImageInfo info, SKSurfaceProperties props) => Aboard(context, info);
+        public static SKSurface Create(GRRecordingContext context, bool budgeted, SKImageInfo info, int sampleCount, SKSurfaceProperties props) => Aboard(context, info);
+        public static SKSurface Create(GRRecordingContext context, bool budgeted, SKImageInfo info, int sampleCount, GRSurfaceOrigin origin, SKSurfaceProperties props, bool shouldCreateWithMips) => Aboard(context, info);
+        public static SKSurface Create(GRRecordingContext context, GRBackendRenderTarget renderTarget, SKColorType colorType) => null;
         public static SKSurface Create(GRRecordingContext context, GRBackendRenderTarget renderTarget, GRSurfaceOrigin origin, SKColorType colorType) => null;
         public static SKSurface Create(GRRecordingContext context, GRBackendRenderTarget renderTarget, GRSurfaceOrigin origin, SKColorType colorType, SKColorSpace colorspace) => null;
+        public static SKSurface Create(GRRecordingContext context, GRBackendRenderTarget renderTarget, SKColorType colorType, SKSurfaceProperties props) => null;
         public static SKSurface Create(GRRecordingContext context, GRBackendRenderTarget renderTarget, GRSurfaceOrigin origin, SKColorType colorType, SKSurfaceProperties props) => null;
         public static SKSurface Create(GRRecordingContext context, GRBackendRenderTarget renderTarget, GRSurfaceOrigin origin, SKColorType colorType, SKColorSpace colorspace, SKSurfaceProperties props) => null;
+        public static SKSurface Create(GRRecordingContext context, GRBackendTexture texture, SKColorType colorType) => null;
         public static SKSurface Create(GRRecordingContext context, GRBackendTexture texture, GRSurfaceOrigin origin, SKColorType colorType) => null;
+        public static SKSurface Create(GRRecordingContext context, GRBackendTexture texture, GRSurfaceOrigin origin, int sampleCount, SKColorType colorType) => null;
+        public static SKSurface Create(GRRecordingContext context, GRBackendTexture texture, GRSurfaceOrigin origin, int sampleCount, SKColorType colorType, SKColorSpace colorspace) => null;
+        public static SKSurface Create(GRRecordingContext context, GRBackendTexture texture, SKColorType colorType, SKSurfaceProperties props) => null;
+        public static SKSurface Create(GRRecordingContext context, GRBackendTexture texture, GRSurfaceOrigin origin, SKColorType colorType, SKSurfaceProperties props) => null;
+        public static SKSurface Create(GRRecordingContext context, GRBackendTexture texture, GRSurfaceOrigin origin, int sampleCount, SKColorType colorType, SKSurfaceProperties props) => null;
         public static SKSurface Create(GRRecordingContext context, GRBackendTexture texture, GRSurfaceOrigin origin, int sampleCount, SKColorType colorType, SKColorSpace colorspace, SKSurfaceProperties props) => null;
+
+        public GRRecordingContext Context { get; private set; }
+
+        /// <summary>Shows the surface in window <paramref name="window"/> of
+        /// Buitenzorg OS straight from the GPU; false when it is not there
+        /// (then draw its pixels). Called by Buitenzorg.App.</summary>
+        internal bool Present(int window, int x, int y) => canvas.Present(window, x, y);
+
 
         // Surfaces drawing over caller memory. Skia writes such memory as it
         // draws; here the bitmap is copied out when the memory's owner says it
@@ -511,16 +561,18 @@ namespace SkiaSharp
         protected override void Dispose(bool disposing)
         {
             if (disposing) CopyOut();
+            canvas.Ashore();
             if (target != IntPtr.Zero) lock (overPointers) overPointers.Remove(this);
             target = IntPtr.Zero;
             base.Dispose(disposing);
         }
         public bool ReadPixels(SKImageInfo dstInfo, IntPtr dstPixels, int dstRowBytes, int srcX, int srcY) => Snapshot().ReadPixels(dstInfo, dstPixels, dstRowBytes, srcX, srcY);
-        public SKPixmap PeekPixels() => new SKPixmap(bitmap);
+        public SKPixmap PeekPixels() => new SKPixmap(Bitmap);
 
         public SKCanvas Canvas => canvas;
         public SKSurfaceProperties SurfaceProperties { get; } = new SKSurfaceProperties(SKPixelGeometry.Unknown);
-        internal SKBitmap Bitmap => bitmap;
+        /// <summary>The pixels, brought back from the GPU to stay.</summary>
+        internal SKBitmap Bitmap { get { canvas.Land(); return bitmap; } }
 
         public static SKSurface Create(SKImageInfo info)
         {
@@ -535,15 +587,19 @@ namespace SkiaSharp
         /// <summary>A surface over an existing bitmap's pixels (RustBCL addition, also how SKCanvas(SKBitmap) works).</summary>
         internal static SKSurface Over(SKBitmap b) => new SKSurface(b);
 
-        public SKImage Snapshot() => SKImage.FromBitmap(bitmap);
+        public SKImage Snapshot()
+        {
+            int[] now = canvas.Copy();
+            return now == null ? SKImage.FromBitmap(bitmap) : SKImage.FromPixels(now, bitmap.Width, bitmap.Height);
+        }
         public SKImage Snapshot(SKRectI bounds) => Snapshot().Subset(bounds);
         public void Draw(SKCanvas canvas, float x, float y, SKPaint paint)
         {
             if (canvas == null) throw new ArgumentNullException(nameof(canvas));
-            canvas.DrawBitmap(bitmap, x, y, paint);
+            canvas.DrawBitmap(Bitmap, x, y, paint);
         }
-        public void Flush() => CopyOut();
-        public void Flush(bool submit, bool synchronous = false) => CopyOut();
+        public void Flush() { canvas.Flush(); CopyOut(); }
+        public void Flush(bool submit, bool synchronous = false) => Flush();
     }
 
     public delegate void SKSurfaceReleaseDelegate(IntPtr address, object context);
@@ -564,6 +620,7 @@ namespace SkiaSharp
         {
             internal SKMatrix Matrix;
             internal byte[] Mask;
+            internal SKRectI? Square;
             internal SKRect ClipBounds;
             internal int[] Layer;          // SaveLayer: the layer this state started
             internal int[] LayerParent;
@@ -586,6 +643,80 @@ namespace SkiaSharp
             px = bitmap.Px;
             clipBounds = SKRect.Create(bitmap.Width, bitmap.Height);
         }
+
+        // ---- on the GPU ------------------------------------------------------
+        //
+        // A surface of a GRContext has a target there (`gpu`) besides its
+        // bitmap. An opaque Clear of all of it makes the target the one that
+        // counts (`aloft`), and drawing goes there. Whatever the GPU does not
+        // do, and whoever wants the pixels, first brings the picture back
+        // (`Land`), and drawing goes on in the bitmap until the next Clear.
+        // Layers are drawn in memory and laid over it when they are done.
+
+        int gpu;
+        bool aloft;
+        // The clip while it is a rectangle of whole pixels; `mask` is then made
+        // only when something in memory needs it.
+        SKRectI? square;
+
+        internal void Board(int id) => gpu = id;
+        internal void Ashore() { if (gpu != 0) CanvasPal.GpuClose(gpu); gpu = 0; aloft = false; }
+
+        /// <summary>Drawing now goes to the GPU.</summary>
+        bool Up => aloft && px == target.Px;
+
+        internal void Land()
+        {
+            if (!aloft) return;
+            aloft = false;
+            CanvasPal.GpuRead(gpu, target.Px);
+        }
+
+        /// <summary>The picture as it is, which stays on the GPU; null when
+        /// it is not there.</summary>
+        internal int[] Copy()
+        {
+            if (!aloft) return null;
+            int[] now = new int[W * H];
+            return CanvasPal.GpuRead(gpu, now) ? now : null;
+        }
+
+        internal bool Present(int window, int x, int y) => aloft && CanvasPal.GpuPresent(gpu, window, x, y);
+
+        byte[] Mask()
+        {
+            if (mask == null && square is SKRectI r) mask = CanvasPal.Mask(W, H, null, new float[] { 7, r.Left, r.Top, r.Width, r.Height }, false, null, false, 1);
+            return mask;
+        }
+
+        int[] Area()
+        {
+            SKRectI r = square ?? (mask == null ? SKRectI.Create(W, H) : SKRectI.Ceiling(SKRect.Inflate(clipBounds, 1, 1)));
+            return new int[] { r.Left, r.Top, r.Right, r.Bottom };
+        }
+        byte[] OddMask => square == null ? mask : null;
+
+        /// <summary>Whether this paint is one the GPU can lay over the picture
+        /// from the shape alone; a plain blur among them.</summary>
+        static bool Simple(SKPaint p, SKPaintStyle style, out bool blurred)
+        {
+            blurred = p.MaskFilter != null && p.MaskFilter.Sigma > 0;
+            return p.Mode == 3 && p.Blender?.Effect == null && p.ImageFilter == null && (p.ColorFilter == null || p.ColorFilter.IsMatrix)
+                && (!blurred || p.MaskFilter.Style == SKBlurStyle.Normal && style != SKPaintStyle.StrokeAndFill);
+        }
+
+        /// <summary>Starts the picture anew on the GPU, if this covers all of it.</summary>
+        bool Cover(uint argb)
+        {
+            if (gpu == 0 || px != target.Px || OddMask != null) return false;
+            if (square is SKRectI r && (r.Left > 0 || r.Top > 0 || r.Right < W || r.Bottom < H)) return false;
+            aloft = CanvasPal.GpuClear(gpu, unchecked((int)argb));
+            return aloft;
+        }
+
+        /// <summary>One opaque colour everywhere inside the clip.</summary>
+        bool Flood(uint argb) => gpu != 0 && argb >> 24 == 255 && (Cover(argb) || Up &&
+            CanvasPal.GpuDraw(gpu, new float[] { 7, 0, 0, W, H }, false, null, new float[] { 0, 0, 3, 0, 1, 1 }, new int[] { unchecked((int)argb) }, null, null, 0, Area(), OddMask));
 
         int W => target != null ? target.Width : (int)Math.Ceiling(pdf.Width);
         int H => target != null ? target.Height : (int)Math.Ceiling(pdf.Height);
@@ -743,12 +874,13 @@ namespace SkiaSharp
         public bool QuickReject(SKRect rect) => !matrix.MapRect(rect).IntersectsWith(clipBounds);
         public bool QuickReject(SKPath path) => path == null || QuickReject(path.Bounds);
         public void Discard() { }
-        public void Flush() { }
+        public void Flush() { if (aloft) CanvasPal.GpuFlush(gpu); }
+        public GRRecordingContext Context => Owner?.Context;
 
         public int Save()
         {
             Following()?.Save();
-            saved.Push(new State { Matrix = matrix, Mask = mask, ClipBounds = clipBounds, PdfClip = pdfClip });
+            saved.Push(new State { Matrix = matrix, Mask = mask, Square = square, ClipBounds = clipBounds, PdfClip = pdfClip });
             return saved.Count;
         }
 
@@ -758,7 +890,7 @@ namespace SkiaSharp
         {
             if (pdf != null) return PdfSaveLayer(paint);
             int[] layer = new int[W * H];
-            saved.Push(new State { Matrix = matrix, Mask = mask, ClipBounds = clipBounds, Layer = layer, LayerParent = px, LayerPaint = paint });
+            saved.Push(new State { Matrix = matrix, Mask = mask, Square = square, ClipBounds = clipBounds, Layer = layer, LayerParent = px, LayerPaint = paint });
             px = layer;
             return saved.Count;
         }
@@ -767,20 +899,39 @@ namespace SkiaSharp
         {
             if (saved.Count == 0) return;
             State s = saved.Pop();
+            float within = Scale();
             if (pdf != null) { PdfRestore(s); return; }
+            matrix = s.Matrix; mask = s.Mask; square = s.Square; clipBounds = s.ClipBounds;
             if (s.Layer != null)
             {
                 // Composite the layer onto its parent with the layer paint's alpha, blend and filters.
+                float scale = within;
                 int[] layer = px;
                 px = s.LayerParent;
                 SKPaint p = s.LayerPaint;
-                if (p?.ImageFilter != null) p.ImageFilter.Apply(layer, W, H, Scale(), device);
+                if (p?.ImageFilter != null) p.ImageFilter.Apply(layer, W, H, scale, device);
                 p?.ColorFilter?.ApplyTo(layer, layer.Length);
                 float opacity = p == null ? 1f : p.Color.Alpha / 255f;
-                int blend = p?.Mode ?? 3;
-                CanvasPal.DrawImage(px, W, H, layer, W, H, new float[] { 0, 0, W, H, 0, 0, W, H }, null, opacity, 0, blend, s.Mask);
+                Lay(layer, opacity, p?.Mode ?? 3);
             }
-            matrix = s.Matrix; mask = s.Mask; clipBounds = s.ClipBounds;
+        }
+
+        /// <summary>A canvas-size picture over this one, inside the clip.</summary>
+        void Lay(int[] layer, float opacity, int blend)
+        {
+            float[] all = { 0, 0, W, H, 0, 0, W, H };
+            if (Up && blend == 3)
+            {
+                if (OddMask != null)
+                {
+                    int[] clipped = new int[W * H];
+                    CanvasPal.DrawImage(clipped, W, H, layer, W, H, all, null, opacity, 0, 3, mask);
+                    layer = clipped; opacity = 1;
+                }
+                if (CanvasPal.GpuLayer(gpu, layer, opacity, Area())) return;
+            }
+            if (Up) Land();
+            CanvasPal.DrawImage(px, W, H, layer, W, H, all, null, opacity, 0, blend, Mask());
         }
 
         public void RestoreToCount(int count)
@@ -812,12 +963,39 @@ namespace SkiaSharp
             if (pdf != null) { PdfClipTo(path, evenOdd, op, aa); return; }
             float[] xf = matrix.ToXf();
             int combine = op == SKClipOperation.Difference ? 4 : 1;
-            mask = CanvasPal.Mask(W, H, mask, path, evenOdd, xf, aa, combine);
+            if (gpu != 0 && op == SKClipOperation.Intersect && OddMask == null && path.Length == 5 && path[0] == 7 && Squared(path, aa) is SKRectI whole)
+            {
+                square = square is SKRectI was ? SKRectI.Intersect(was, whole) : SKRectI.Intersect(SKRectI.Create(W, H), whole);
+                mask = null;
+            }
+            else
+            {
+                mask = CanvasPal.Mask(W, H, Mask(), path, evenOdd, xf, aa, combine);
+                square = null;
+            }
             if (op == SKClipOperation.Intersect)
             {
                 float[] b = CanvasPal.PathBounds(CanvasPal.PathTransform(path, xf));
                 clipBounds = SKRect.Intersect(clipBounds, SKRect.Create(b[0], b[1], b[2], b[3]));
             }
+        }
+
+        /// <summary>The pixels a rectangle clips to; null when it is turned, or
+        /// smooth and not on whole pixels.</summary>
+        SKRectI? Squared(float[] rect, bool aa)
+        {
+            if (matrix.SkewX != 0 || matrix.SkewY != 0 || matrix.Persp0 != 0 || matrix.Persp1 != 0) return null;
+            SKRect d = matrix.MapRect(SKRect.Create(rect[1], rect[2], rect[3], rect[4]));
+            if (!(Math.Abs(d.Left) < 1e6f && Math.Abs(d.Top) < 1e6f && Math.Abs(d.Right) < 1e6f && Math.Abs(d.Bottom) < 1e6f)) return null;
+            float[] side = { d.Left, d.Top, d.Right, d.Bottom };
+            int[] at = new int[4];
+            for (int i = 0; i < 4; i++)
+            {
+                // a pixel is in when its centre is
+                at[i] = (int)Math.Ceiling(side[i] - 0.5f);
+                if (aa && Math.Abs(side[i] - at[i]) > 1f / 256) return null;
+            }
+            return new SKRectI(at[0], at[1], Math.Max(at[0], at[2]), Math.Max(at[1], at[3]));
         }
 
         public void ClipRect(SKRect rect, SKClipOperation operation = SKClipOperation.Intersect, bool antialias = false) =>
@@ -871,9 +1049,11 @@ namespace SkiaSharp
             bool runtimeBlend = paint.Blender?.Effect != null;
             bool filterLayer = paint.ColorFilter != null && !paint.ColorFilter.IsMatrix;
             bool layered = paint.MaskFilter != null && paint.MaskFilter.Sigma > 0 || paint.ImageFilter != null || runtimeBlend || filterLayer;
+            bool blurred = false;
+            bool up = Up && Simple(paint, style, out blurred);
+            if (Up && !up && !layered) Land();
             int[] dst = px;
-            byte[] m = mask;
-            if (layered) { dst = new int[W * H]; m = null; }
+            byte[] m = null;
             SKPaint use = paint;
             if (paint.Shader != null && paint.Shader.NeedsPixels)
             {
@@ -889,9 +1069,19 @@ namespace SkiaSharp
             }
             use.Build(out float[] pf, out int[] colors, out int[] image);
             if (layered) pf[2] = 3; // the blend mode is for the layer as a whole
-            if (style == SKPaintStyle.Fill || style == SKPaintStyle.StrokeAndFill)
+            bool filled = style == SKPaintStyle.Stroke, lined = style == SKPaintStyle.Fill;
+            if (up)
+            {
+                float blur = blurred ? paint.MaskFilter.Sigma * (paint.MaskFilter.RespectCtm ? Scale() : device) : 0;
+                if (!filled) filled = CanvasPal.GpuDraw(gpu, path, evenOdd, xf, pf, colors, image, null, blur, Area(), OddMask);
+                if (filled && !lined) lined = CanvasPal.GpuDraw(gpu, path, false, xf, pf, colors, image, strokeRec, blur, Area(), OddMask);
+                if (filled && lined) return;
+                if (!layered) Land();
+            }
+            if (layered) dst = new int[W * H]; else m = Mask();
+            if (!filled)
                 CanvasPal.Fill(dst, W, H, path, evenOdd, xf, pf, colors, image, m);
-            if (style == SKPaintStyle.Stroke || style == SKPaintStyle.StrokeAndFill)
+            if (!lined)
                 CanvasPal.Stroke(dst, W, H, path, xf, pf, colors, image, strokeRec, m);
             if (layered) Composite(dst, paint);
         }
@@ -966,7 +1156,8 @@ namespace SkiaSharp
             paint.ImageFilter?.Apply(layer, W, H, Scale(), device);
             if (paint.Blender?.Effect != null)
             {
-                if (mask != null)
+                if (Up) Land();
+                if (Mask() != null)
                 {
                     // the clip applies to the source before the blender sees it
                     int[] clipped = new int[W * H];
@@ -977,8 +1168,7 @@ namespace SkiaSharp
                 if (err != null) throw new InvalidOperationException("SkSL blender: " + err);
                 return;
             }
-            int blend = paint.Mode;
-            CanvasPal.DrawImage(px, W, H, layer, W, H, new float[] { 0, 0, W, H, 0, 0, W, H }, null, 1, 0, blend, mask);
+            Lay(layer, 1, paint.Mode);
         }
 
         public void Clear() => Clear(SKColors.Transparent);
@@ -988,26 +1178,31 @@ namespace SkiaSharp
             if (pdf != null) { DrawColorFill(color, SKBlendMode.Src); return; }
             uint c = (uint)color;
             if (target.Opaque && px == target.Px) c |= 0xFF000000;
-            if (mask == null) { CanvasPal.Clear(px, W, H, unchecked((int)c)); return; }
+            if (Flood(c)) return;
+            if (Up) Land();
+            if (Mask() == null) { CanvasPal.Clear(px, W, H, unchecked((int)c)); return; }
             CanvasPal.ClearMasked(px, W, H, unchecked((int)c), mask);
         }
 
         public void DrawColor(SKColor color, SKBlendMode mode = SKBlendMode.Src)
         {
-            if (mode == SKBlendMode.Src && mask != null) { CanvasPal.ClearMasked(px, W, H, unchecked((int)(uint)color), mask); return; }
+            if ((mode == SKBlendMode.Src || mode == SKBlendMode.SrcOver) && Flood((uint)color)) return;
+            if (Up) Land();
+            if (mode == SKBlendMode.Src && Mask() != null) { CanvasPal.ClearMasked(px, W, H, unchecked((int)(uint)color), mask); return; }
             DrawColorFill(color, mode);
         }
         void DrawColorFill(SKColor color, SKBlendMode mode)
         {
             if (pixels != null) { Following().DrawColor(color, mode); return; }
             if (pdf != null) { pdf.Color(pdfClip, color, (int)mode); return; }
-            CanvasPal.Fill(px, W, H, new float[] { 7, 0, 0, W, H }, false, null, new float[] { 0, 0, (int)mode, 0, 1, 1 }, new int[] { unchecked((int)(uint)color) }, null, mask);
+            CanvasPal.Fill(px, W, H, new float[] { 7, 0, 0, W, H }, false, null, new float[] { 0, 0, (int)mode, 0, 1, 1 }, new int[] { unchecked((int)(uint)color) }, null, Mask());
         }
         public void DrawColor(SKColorF color, SKBlendMode mode = SKBlendMode.Src) => DrawColor((SKColor)color, mode);
 
         public void DrawPaint(SKPaint paint)
         {
             if (!matrix.TryInvert(out SKMatrix inv)) return;
+            if (gpu != 0 && paint != null && paint.Shader == null && paint.ColorFilter == null && Simple(paint, SKPaintStyle.Fill, out bool blurred) && !blurred && Flood((uint)paint.Color)) return;
             SKRect r = inv.MapRect(SKRect.Create(W, H));
             Shape(new float[] { 7, r.Left, r.Top, r.Width, r.Height }, false, paint, true);
         }
@@ -1105,9 +1300,16 @@ namespace SkiaSharp
             }
             if (quality < 0) quality = paint == null || paint.FilterQuality == SKFilterQuality.None ? 0 : paint.FilterQuality == SKFilterQuality.High ? 2 : 1;
             if (pdf != null) { pdf.Picture(this, src, sw, sh, s, d, paint, quality); return; }
+            quality |= paint != null && paint.IsAntialias ? 16 : 32; // edges between pixels
             bool layered = paint != null && (paint.MaskFilter != null && paint.MaskFilter.Sigma > 0 || paint.ImageFilter != null);
             float[] rects = { s.Left, s.Top, s.Width, s.Height, d.Left, d.Top, d.Width, d.Height };
-            if (!layered) { CanvasPal.DrawImage(px, W, H, src, sw, sh, rects, xf, opacity, quality, blend, mask); return; }
+            if (!layered)
+            {
+                if (Up && blend == 3 && paint?.Blender?.Effect == null && CanvasPal.GpuPicture(gpu, src, sw, sh, rects, xf, opacity, quality, Area(), OddMask)) return;
+                if (Up) Land();
+                CanvasPal.DrawImage(px, W, H, src, sw, sh, rects, xf, opacity, quality, blend, Mask());
+                return;
+            }
             int[] layer = new int[W * H];
             CanvasPal.DrawImage(layer, W, H, src, sw, sh, rects, xf, opacity, quality, 3, null);
             Composite(layer, paint);
@@ -1179,6 +1381,13 @@ namespace SkiaSharp
             bool page = pdf != null && pixels == null;
             if (page && PdfText(text, x, y, align, font, paint, false)) return;
             float[] place = { x, y, 0, 0, (int)align, 0, 1, 0, 0, 0 };
+            if (Up && paint.Style == SKPaintStyle.Fill && paint.Shader == null && paint.PathEffect == null && font.SkewX == 0 && font.ScaleX == 1
+                && Simple(paint, SKPaintStyle.Fill, out bool blurred) && !blurred)
+            {
+                paint.Build(out float[] pf, out int[] colors, out _);
+                if (font.Edging != SKFontEdging.Alias) pf[1] = 1;
+                if (CanvasPal.GpuText(gpu, font.Id, text, font.Size, place, matrix.ToXf(), pf, colors, Area(), OddMask)) return;
+            }
             float[] path = CanvasPal.TextPath(font.Id, text, font.Size, place);
             if (path.Length == 0) return;
             if (font.SkewX != 0 || font.ScaleX != 1)

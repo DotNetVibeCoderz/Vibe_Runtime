@@ -238,6 +238,14 @@ pub trait Host: Send {
         }
     }
 
+    /// The GPU SkiaSharp surfaces may draw with (`GRContext.CreateGl`), or
+    /// `None`: then `CreateGl` returns null, as it does on a computer without
+    /// OpenGL, and programs draw on the CPU. Identifiers it gives out are valid
+    /// on every thread.
+    fn gpu(&mut self) -> Option<&mut dyn crate::gpu::Gpu> {
+        None
+    }
+
     /// One `System.Net.Sockets` operation ([`crate::sockets`]). `std` hosts
     /// get real `std::net` sockets; without `std` every operation answers
     /// `OperationNotSupported`, which surfaces as a `SocketException`.
@@ -294,6 +302,7 @@ pub struct SystemHost {
     args: Vec<String>,
     start: std::time::Instant,
     pub exit_code: Option<i32>,
+    gpu: crate::gpu::Reference,
 }
 
 #[cfg(feature = "std")]
@@ -303,6 +312,7 @@ impl SystemHost {
             args: Vec::new(),
             start: std::time::Instant::now(),
             exit_code: None,
+            gpu: crate::gpu::Reference,
         }
     }
 
@@ -320,6 +330,11 @@ impl Default for SystemHost {
 
 #[cfg(feature = "std")]
 impl Host for SystemHost {
+    /// The reference device, when `RUSTCLR_GPU=software` asks for it: what a
+    /// program does with a `GRContext` can then be tried without a GPU.
+    fn gpu(&mut self) -> Option<&mut dyn crate::gpu::Gpu> {
+        crate::gpu::Reference::asked().then_some(&mut self.gpu)
+    }
 
     fn write_out(&mut self, text: &str) {
         let mut out = std::io::stdout().lock();
@@ -375,6 +390,8 @@ pub struct CaptureHost {
     pub args: Vec<String>,
     pub exit_code: Option<i32>,
     clock: u64,
+    /// The GPU programs get, none by default.
+    pub gpu: Option<Box<dyn crate::gpu::Gpu + Send>>,
 }
 
 impl CaptureHost {
@@ -405,6 +422,10 @@ impl CaptureHost {
 }
 
 impl Host for CaptureHost {
+    fn gpu(&mut self) -> Option<&mut dyn crate::gpu::Gpu> {
+        self.gpu.as_mut().map(|g| &mut **g as &mut dyn crate::gpu::Gpu)
+    }
+
     fn write_out(&mut self, text: &str) {
         self.out.push_str(text);
     }

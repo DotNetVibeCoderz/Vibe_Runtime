@@ -23,7 +23,8 @@
 //! from the centre), as in GDI+ and Skia, not the parametric angle.
 
 use alloc::vec::Vec;
-use tiny_skia::{Path, PathBuilder, PathSegment, Point};
+pub use tiny_skia::Path;
+use tiny_skia::{PathBuilder, PathSegment, Point};
 
 const KAPPA: f32 = 0.552_284_8;
 

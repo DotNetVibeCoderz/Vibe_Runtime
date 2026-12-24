@@ -562,7 +562,12 @@ namespace SkiaSharp
         public bool Erase(SKColor color) { Bitmap.Erase(color); return true; }
     }
 
-    // -- GPU: present so a toolkit links; no GPU context is ever made -------------
+    // -- GPU ----------------------------------------------------------------------
+    //
+    // `GRContext.CreateGl` gives a context where the host has a GPU for us
+    // (rustclr_core::host::Host::gpu: Buitenzorg OS with a 3D driver), and null
+    // everywhere else, which is what SkiaSharp does without OpenGL. There is no
+    // OpenGL behind it: `GRGlInterface` only stands for "there is a GPU".
 
     public delegate IntPtr GRGlGetProcedureAddressDelegate(string name);
     public delegate IntPtr GRVkGetProcedureAddressDelegate(string name, IntPtr instance, IntPtr device);
@@ -570,12 +575,15 @@ namespace SkiaSharp
 
     public sealed class GRGlInterface : SKObject
     {
-        public static GRGlInterface Create() => null;
-        public static GRGlInterface Create(GRGlGetProcedureAddressDelegate get) => null;
-        public static GRGlInterface CreateOpenGl(GRGlGetProcedureAddressDelegate get) => null;
-        public static GRGlInterface CreateGles(GRGlGetProcedureAddressDelegate get) => null;
+        GRGlInterface() { }
+        public static GRGlInterface Create() => CanvasPal.GpuName() == null ? null : new GRGlInterface();
+        public static GRGlInterface Create(GRGlGetProcedureAddressDelegate get) => Create();
+        public static GRGlInterface CreateOpenGl(GRGlGetProcedureAddressDelegate get) => Create();
+        public static GRGlInterface CreateGles(GRGlGetProcedureAddressDelegate get) => Create();
         public static GRGlInterface CreateAngle() => null;
-        public bool Validate() => false;
+        public static GRGlInterface CreateAngle(GRGlGetProcedureAddressDelegate get) => null;
+        public static GRGlInterface CreateWebGl(GRGlGetProcedureAddressDelegate get) => null;
+        public bool Validate() => true;
     }
 
     public sealed class GRContextOptions
@@ -590,28 +598,40 @@ namespace SkiaSharp
 
     public class GRRecordingContext : SKObject
     {
+        internal GRRecordingContext() { }
         public GRBackend Backend => GRBackend.OpenGL;
-        public int GetMaxSurfaceSampleCount(SKColorType colorType) => 0;
-        public bool IsAbandoned => true;
+        public int GetMaxSurfaceSampleCount(SKColorType colorType) => 1;
+        public virtual bool IsAbandoned => false;
+        public int MaxTextureSize => CanvasPal.GpuCount(6);
+        public int MaxRenderTargetSize => CanvasPal.GpuCount(6);
     }
 
     public sealed class GRContext : GRRecordingContext
     {
-        public new int GetMaxSurfaceSampleCount(SKColorType colorType) => 0;
-        public static GRContext CreateGl() => null;
-        public static GRContext CreateGl(GRGlInterface backendContext) => null;
-        public static GRContext CreateGl(GRGlInterface backendContext, GRContextOptions options) => null;
-        public static GRContext CreateGl(GRContextOptions options) => null;
+        GRContext() { }
+        bool abandoned;
+        public override bool IsAbandoned => abandoned;
+        public new int GetMaxSurfaceSampleCount(SKColorType colorType) => 1;
+        public static GRContext CreateGl() => CanvasPal.GpuName() == null ? null : new GRContext();
+        public static GRContext CreateGl(GRGlInterface backendContext) => CreateGl();
+        public static GRContext CreateGl(GRGlInterface backendContext, GRContextOptions options) => CreateGl();
+        public static GRContext CreateGl(GRContextOptions options) => CreateGl();
         public static GRContext CreateVulkan(GRVkBackendContext backendContext) => null;
         public static GRContext CreateVulkan(GRVkBackendContext backendContext, GRContextOptions options) => null;
-        public void AbandonContext(bool releaseResources = false) { }
+        public void AbandonContext(bool releaseResources = false) => abandoned = true;
         public void Flush() { }
         public void Flush(bool submit, bool synchronous = false) { }
         public void Submit(bool synchronous = false) { }
         public void ResetContext(GRBackendState state = GRBackendState.All) { }
         public void ResetContext(uint state) { }
-        public void SetResourceCacheLimit(long maxResourceBytes) { }
-        public long GetResourceCacheLimit() => 0;
+        // What the surfaces keep is bounded in gpu.rs, not here.
+        long limit = 4 * 1024 * 1024;
+        public void SetResourceCacheLimit(long maxResourceBytes) => limit = maxResourceBytes;
+        public long GetResourceCacheLimit() => limit;
+        public void GetResourceCacheUsage(out int maxResources, out long maxResourceBytes) { maxResources = CanvasPal.GpuCount(7); maxResourceBytes = CanvasPal.GpuCount(8); }
+        public new GRBackend Backend => GRBackend.OpenGL;
+        public void PurgeUnlockedResources(bool scratchResourcesOnly) { }
+        public void PurgeUnlockedResources(long bytesToPurge, bool preferScratchResources) { }
         public void PurgeResources() { }
         public void PurgeUnusedResources(long milliseconds) { }
     }
