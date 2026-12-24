@@ -1127,6 +1127,10 @@ fn register_dictionary(interp: &mut Interpreter) {
             let dict = field_handle(i, this, 0);
             Ok(Some(Value::I32(table::count(i, dict) as i32)))
         });
+        // the views change with their dictionary only
+        for member in ["System.Collections.Generic.ICollection`1.Add(!0)", "System.Collections.Generic.ICollection`1.Remove(!0)", "System.Collections.Generic.ICollection`1.Clear()"] {
+            interp.register_native(key(view, member), |_, _| Err(read_only()));
+        }
     }
     interp.register_native(key("Dictionary`2+KeyCollection", "GetEnumerator()"), |i, a| view_enumerator(i, a, "Dictionary`2+KeyCollection+Enumerator"));
     interp.register_native(key("Dictionary`2+ValueCollection", "GetEnumerator()"), |i, a| view_enumerator(i, a, "Dictionary`2+ValueCollection+Enumerator"));

@@ -336,7 +336,7 @@ pub struct Loader {
     thread_values: core::cell::RefCell<HashMap<u32, Value>>,
     /// Internal-call stubs synthesised for interface dispatch onto native
     /// types, keyed by the receiver type and the native binding name.
-    interned_calls: HashMap<(TypeId, String, bool), MethodId>,
+    interned_calls: HashMap<(TypeId, String, bool, bool), MethodId>,
     /// One runtime type per closed construction, keyed by definition and
     /// arguments, so `Box<int>` named twice is one type. Keyed by definition,
     /// then searched by argument list, so a lookup needs no `Vec` built just
@@ -6024,11 +6024,13 @@ impl Loader {
 
     /// What tells one of these from another. A key that only counts the
     /// parameters (`ContinueWith/2`) names several overloads, and a native
-    /// may ask which it was called as.
-    fn interned_key(type_id: TypeId, qualified_name: &str, signature: &MethodSig, from: AssemblyId) -> (TypeId, String, bool) {
+    /// may ask which it was called as. Whether it returns something is part of
+    /// it too: `HashSet<T>::Add` answers `ICollection<T>.Add`, which gives
+    /// nothing, and `ISet<T>.Add`, which says whether the item was new.
+    fn interned_key(type_id: TypeId, qualified_name: &str, signature: &MethodSig, from: AssemblyId) -> (TypeId, String, bool, bool) {
         let counted = qualified_name.rsplit_once('/').is_some_and(|(_, n)| n.parse::<u32>().is_ok_and(|n| n > 0));
         let name = if counted { format!("{qualified_name} {} {:?}", from.0, signature.params) } else { qualified_name.to_string() };
-        (type_id, name, signature.has_this)
+        (type_id, name, signature.has_this, matches!(signature.return_type.unwrap_modifiers(), TypeSig::Void))
     }
 
     fn intern_internal_call_now(

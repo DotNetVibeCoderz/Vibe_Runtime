@@ -210,6 +210,17 @@ internal static partial class Program
         var set = new HashSet<int> { 1, 2, 3 };
         set.SymmetricExceptWith(new[] { 3, 4 });
         CheckStr("set relations", $"{Joined(set)} {set.IsProperSubsetOf(new[] { 1, 2, 4, 5 })} {set.IsProperSupersetOf(new[] { 1, 2, 4 })} {set.IsSubsetOf(new[] { 1, 2, 4 })} {set.Overlaps(new[] { 9 })}", "1,2,4 True False True False");
+        // one member, two shapes: ICollection<T>.Add gives nothing, ISet<T>.Add an answer
+        ICollection<char> asCollection = new HashSet<char>();
+        asCollection.Add('a');
+        ISet<char> asSet = (ISet<char>)asCollection;
+        CheckStr("a set as a collection and as a set", $"{asSet.Add('a')} {asSet.Add('b')} {asCollection.Count}", "False True 2");
+        ISet<long> first = new HashSet<long>();
+        bool added = first.Add(1);
+        ((ICollection<long>)first).Add(1);
+        ((ICollection<long>)first).Add(2);
+        CheckStr("a set as a set and as a collection", $"{added} {first.Count}", "True 2");
+        CheckStr("a dictionary's keys are read-only", $"{Tried(() => { ((ICollection<string>)names.Keys).Add("y"); return 0; })} {Tried(() => { ((ICollection<int>)names.Values).Clear(); return 0; })} {names.Count}", "NotSupportedException NotSupportedException 1");
         int[] a = { 1, 2, 2, 3, 4 }, b = { 2, 4, 4, 5 };
         CheckStr("set operators", $"{Joined(a.Union(b))} {Joined(a.Intersect(b))} {Joined(a.Except(b))} {Joined(new[] { 1, 1, 2 }.Except(new[] { 2 }))}", "1,2,3,4,5 2,4 1,3 1");
         string[] words = { "One", "two", "ONE", "three", "Two" };
