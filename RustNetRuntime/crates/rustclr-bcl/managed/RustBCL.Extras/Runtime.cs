@@ -27,7 +27,7 @@ namespace System.Reflection
     public delegate bool TypeFilter(Type m, object filterCriteria);
     public delegate bool MemberFilter(MemberInfo m, object filterCriteria);
 
-    public class TargetParameterCountException : ApplicationException
+    public sealed class TargetParameterCountException : ApplicationException
     {
         public TargetParameterCountException() { }
         public TargetParameterCountException(string message) : base(message) { }

@@ -40,6 +40,11 @@ namespace System.Net.Security
         public static bool operator !=(SslApplicationProtocol left, SslApplicationProtocol right) => !left.Equals(right);
     }
 
+    public delegate X509Certificate LocalCertificateSelectionCallback(object sender, string targetHost, X509CertificateCollection localCertificates, X509Certificate remoteCertificate, string[] acceptableIssuers);
+    public delegate bool RemoteCertificateValidationCallback(object sender, X509Certificate certificate, X509Chain chain, SslPolicyErrors sslPolicyErrors);
+    public delegate X509Certificate ServerCertificateSelectionCallback(object sender, string hostName);
+    public delegate ValueTask<SslServerAuthenticationOptions> ServerOptionsSelectionCallback(SslStream stream, SslClientHelloInfo clientHelloInfo, object state, CancellationToken cancellationToken);
+
     public readonly struct SslClientHelloInfo
     {
         public SslClientHelloInfo(string serverName, SslProtocols sslProtocols) { ServerName = serverName; SslProtocols = sslProtocols; }
@@ -65,6 +70,7 @@ namespace System.Net.Security
 
     public class SslStreamCertificateContext
     {
+        internal SslCertificateTrust Trust;
         SslStreamCertificateContext(X509Certificate2 target, List<X509Certificate2> between) { TargetCertificate = target; IntermediateCertificates = new(between); }
         public X509Certificate2 TargetCertificate { get; }
         public ReadOnlyCollection<X509Certificate2> IntermediateCertificates { get; }
@@ -83,7 +89,7 @@ namespace System.Net.Security
                 if (next == null || next.Subject == next.Issuer || between.Contains(next)) break;
                 between.Add(at = next);
             }
-            return new(target, between);
+            return new(target, between) { Trust = trust };
         }
     }
 
@@ -197,45 +203,48 @@ namespace System.Net.Security
         public bool VerifyIntegrityCheck(ReadOnlySpan<byte> message, ReadOnlySpan<byte> signature) => throw No();
     }
 
-    public class SslStream : AuthenticatedStream
+    /// <summary>Kerberos and NTLM take the system's accounts; there are none
+    /// here, so it only says that it cannot.</summary>
+    public class NegotiateStream : AuthenticatedStream
     {
-        readonly RemoteCertificateValidationCallback _validate;
-        readonly LocalCertificateSelectionCallback _select;
-        bool _authenticated = false, _server = false;
+        const string First = "This operation is only allowed using a successfully authenticated context.";
+        bool _failed;
+        public NegotiateStream(Stream innerStream) : this(innerStream, false) { }
+        public NegotiateStream(Stream innerStream, bool leaveInnerStreamOpen) : base(innerStream, leaveInnerStreamOpen) { }
 
-        public SslStream(Stream innerStream) : this(innerStream, false, null, null) { }
-        public SslStream(Stream innerStream, bool leaveInnerStreamOpen) : this(innerStream, leaveInnerStreamOpen, null, null) { }
-        public SslStream(Stream innerStream, bool leaveInnerStreamOpen, RemoteCertificateValidationCallback userCertificateValidationCallback) : this(innerStream, leaveInnerStreamOpen, userCertificateValidationCallback, null) { }
-        public SslStream(Stream innerStream, bool leaveInnerStreamOpen, RemoteCertificateValidationCallback userCertificateValidationCallback, LocalCertificateSelectionCallback userCertificateSelectionCallback) : base(innerStream, leaveInnerStreamOpen) { (_validate, _select) = (userCertificateValidationCallback, userCertificateSelectionCallback); }
-        public SslStream(Stream innerStream, bool leaveInnerStreamOpen, RemoteCertificateValidationCallback userCertificateValidationCallback, LocalCertificateSelectionCallback userCertificateSelectionCallback, EncryptionPolicy encryptionPolicy) : this(innerStream, leaveInnerStreamOpen, userCertificateValidationCallback, userCertificateSelectionCallback) { }
+        Exception No()
+        {
+            if (_failed) return new InvalidOperationException("Authentication has already failed.");
+            _failed = true;
+            return new AuthenticationException("Authentication failed, see inner exception.", new PlatformNotSupportedException("Negotiate authentication (Kerberos, NTLM) is not supported on this platform."));
+        }
 
-        static Exception NotYet() => new PlatformNotSupportedException("TLS is not supported here.");
-        void Check() { if (!_authenticated) throw new InvalidOperationException("This operation is only allowed using a successfully authenticated context."); }
+        public virtual void AuthenticateAsClient() => throw No();
+        public virtual void AuthenticateAsClient(NetworkCredential credential, string targetName) => throw No();
+        public virtual void AuthenticateAsClient(NetworkCredential credential, ChannelBinding binding, string targetName) => throw No();
+        public virtual void AuthenticateAsClient(NetworkCredential credential, string targetName, ProtectionLevel requiredProtectionLevel, TokenImpersonationLevel allowedImpersonationLevel) => throw No();
+        public virtual void AuthenticateAsClient(NetworkCredential credential, ChannelBinding binding, string targetName, ProtectionLevel requiredProtectionLevel, TokenImpersonationLevel allowedImpersonationLevel) => throw No();
+        public virtual Task AuthenticateAsClientAsync() => Task.FromException(No());
+        public virtual Task AuthenticateAsClientAsync(NetworkCredential credential, string targetName) => Task.FromException(No());
+        public virtual Task AuthenticateAsClientAsync(NetworkCredential credential, ChannelBinding binding, string targetName) => Task.FromException(No());
+        public virtual Task AuthenticateAsClientAsync(NetworkCredential credential, string targetName, ProtectionLevel requiredProtectionLevel, TokenImpersonationLevel allowedImpersonationLevel) => Task.FromException(No());
+        public virtual Task AuthenticateAsClientAsync(NetworkCredential credential, ChannelBinding binding, string targetName, ProtectionLevel requiredProtectionLevel, TokenImpersonationLevel allowedImpersonationLevel) => Task.FromException(No());
+        public virtual void AuthenticateAsServer() => throw No();
+        public virtual void AuthenticateAsServer(NetworkCredential credential, ProtectionLevel requiredProtectionLevel, TokenImpersonationLevel requiredImpersonationLevel) => throw No();
+        public virtual Task AuthenticateAsServerAsync() => Task.FromException(No());
+        public virtual Task AuthenticateAsServerAsync(NetworkCredential credential, ProtectionLevel requiredProtectionLevel, TokenImpersonationLevel requiredImpersonationLevel) => Task.FromException(No());
 
-        public TransportContext TransportContext => null;
-        public override bool IsAuthenticated => _authenticated;
+        public override bool IsAuthenticated => false;
         public override bool IsMutuallyAuthenticated => false;
-        public override bool IsEncrypted => _authenticated;
-        public override bool IsSigned => _authenticated;
-        public override bool IsServer => _server;
-        public virtual SslProtocols SslProtocol => SslProtocols.None;
-        public virtual bool CheckCertRevocationStatus => false;
-        public virtual X509Certificate LocalCertificate => null;
-        public virtual X509Certificate RemoteCertificate => null;
-        public SslApplicationProtocol NegotiatedApplicationProtocol => default;
-        [CLSCompliant(false)]
-        public virtual TlsCipherSuite NegotiatedCipherSuite { get { Check(); return 0; } }
-        public virtual CipherAlgorithmType CipherAlgorithm => CipherAlgorithmType.None;
-        public virtual int CipherStrength => 0;
-        public virtual HashAlgorithmType HashAlgorithm => HashAlgorithmType.None;
-        public virtual int HashStrength => 0;
-        public virtual ExchangeAlgorithmType KeyExchangeAlgorithm => ExchangeAlgorithmType.None;
-        public virtual int KeyExchangeStrength => 0;
-        public string TargetHostName => "";
+        public override bool IsEncrypted => false;
+        public override bool IsSigned => false;
+        public override bool IsServer => false;
+        public virtual TokenImpersonationLevel ImpersonationLevel => throw new InvalidOperationException(First);
+        public virtual IIdentity RemoteIdentity => throw new InvalidOperationException(First);
         public override bool CanSeek => false;
-        public override bool CanRead => _authenticated && InnerStream.CanRead;
+        public override bool CanRead => false;
+        public override bool CanWrite => false;
         public override bool CanTimeout => InnerStream.CanTimeout;
-        public override bool CanWrite => _authenticated && InnerStream.CanWrite;
         public override int ReadTimeout { get => InnerStream.ReadTimeout; set => InnerStream.ReadTimeout = value; }
         public override int WriteTimeout { get => InnerStream.WriteTimeout; set => InnerStream.WriteTimeout = value; }
         public override long Length => InnerStream.Length;
@@ -243,36 +252,7 @@ namespace System.Net.Security
         public override void SetLength(long value) => InnerStream.SetLength(value);
         public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException("This stream does not support seek operations.");
         public override void Flush() => InnerStream.Flush();
-        public override Task FlushAsync(CancellationToken cancellationToken) => InnerStream.FlushAsync(cancellationToken);
-
-        public virtual void AuthenticateAsClient(string targetHost) => AuthenticateAsClient(new SslClientAuthenticationOptions { TargetHost = targetHost });
-        public virtual void AuthenticateAsClient(string targetHost, X509CertificateCollection clientCertificates, bool checkCertificateRevocation) => AuthenticateAsClient(targetHost, clientCertificates, SslProtocols.None, checkCertificateRevocation);
-        public virtual void AuthenticateAsClient(string targetHost, X509CertificateCollection clientCertificates, SslProtocols enabledSslProtocols, bool checkCertificateRevocation) => AuthenticateAsClient(ClientOptions(targetHost, clientCertificates, enabledSslProtocols, checkCertificateRevocation));
-        public void AuthenticateAsClient(SslClientAuthenticationOptions sslClientAuthenticationOptions) => AuthenticateAsClientAsync(sslClientAuthenticationOptions).GetAwaiter().GetResult();
-        public virtual Task AuthenticateAsClientAsync(string targetHost) => AuthenticateAsClientAsync(new SslClientAuthenticationOptions { TargetHost = targetHost });
-        public virtual Task AuthenticateAsClientAsync(string targetHost, X509CertificateCollection clientCertificates, bool checkCertificateRevocation) => AuthenticateAsClientAsync(targetHost, clientCertificates, SslProtocols.None, checkCertificateRevocation);
-        public virtual Task AuthenticateAsClientAsync(string targetHost, X509CertificateCollection clientCertificates, SslProtocols enabledSslProtocols, bool checkCertificateRevocation) => AuthenticateAsClientAsync(ClientOptions(targetHost, clientCertificates, enabledSslProtocols, checkCertificateRevocation));
-        public Task AuthenticateAsClientAsync(SslClientAuthenticationOptions sslClientAuthenticationOptions, CancellationToken cancellationToken = default) => Task.FromException(NotYet());
-
-        static SslClientAuthenticationOptions ClientOptions(string host, X509CertificateCollection own, SslProtocols protocols, bool revoked) =>
-            new() { TargetHost = host, ClientCertificates = own, EnabledSslProtocols = protocols, CertificateRevocationCheckMode = revoked ? X509RevocationMode.Online : X509RevocationMode.NoCheck };
-        static SslServerAuthenticationOptions ServerOptions(X509Certificate own, bool ask, SslProtocols protocols, bool revoked) =>
-            new() { ServerCertificate = own, ClientCertificateRequired = ask, EnabledSslProtocols = protocols, CertificateRevocationCheckMode = revoked ? X509RevocationMode.Online : X509RevocationMode.NoCheck };
-
-        public virtual void AuthenticateAsServer(X509Certificate serverCertificate) => AuthenticateAsServer(serverCertificate, false, SslProtocols.None, false);
-        public virtual void AuthenticateAsServer(X509Certificate serverCertificate, bool clientCertificateRequired, bool checkCertificateRevocation) => AuthenticateAsServer(serverCertificate, clientCertificateRequired, SslProtocols.None, checkCertificateRevocation);
-        public virtual void AuthenticateAsServer(X509Certificate serverCertificate, bool clientCertificateRequired, SslProtocols enabledSslProtocols, bool checkCertificateRevocation) => AuthenticateAsServer(ServerOptions(serverCertificate, clientCertificateRequired, enabledSslProtocols, checkCertificateRevocation));
-        public void AuthenticateAsServer(SslServerAuthenticationOptions sslServerAuthenticationOptions) => AuthenticateAsServerAsync(sslServerAuthenticationOptions).GetAwaiter().GetResult();
-        public virtual Task AuthenticateAsServerAsync(X509Certificate serverCertificate) => AuthenticateAsServerAsync(serverCertificate, false, SslProtocols.None, false);
-        public virtual Task AuthenticateAsServerAsync(X509Certificate serverCertificate, bool clientCertificateRequired, bool checkCertificateRevocation) => AuthenticateAsServerAsync(serverCertificate, clientCertificateRequired, SslProtocols.None, checkCertificateRevocation);
-        public virtual Task AuthenticateAsServerAsync(X509Certificate serverCertificate, bool clientCertificateRequired, SslProtocols enabledSslProtocols, bool checkCertificateRevocation) => AuthenticateAsServerAsync(ServerOptions(serverCertificate, clientCertificateRequired, enabledSslProtocols, checkCertificateRevocation));
-        public Task AuthenticateAsServerAsync(SslServerAuthenticationOptions sslServerAuthenticationOptions, CancellationToken cancellationToken = default) => Task.FromException(NotYet());
-        public Task AuthenticateAsServerAsync(ServerOptionsSelectionCallback optionsCallback, object state, CancellationToken cancellationToken = default) => Task.FromException(NotYet());
-        public virtual Task NegotiateClientCertificateAsync(CancellationToken cancellationToken = default) => Task.FromException(NotYet());
-        public virtual Task ShutdownAsync() { Check(); return Task.CompletedTask; }
-
-        public override int Read(byte[] buffer, int offset, int count) { Check(); return 0; }
-        public void Write(byte[] buffer) => Write(buffer, 0, buffer.Length);
-        public override void Write(byte[] buffer, int offset, int count) { Check(); }
+        public override int Read(byte[] buffer, int offset, int count) => throw new InvalidOperationException(First);
+        public override void Write(byte[] buffer, int offset, int count) => throw new InvalidOperationException(First);
     }
 }

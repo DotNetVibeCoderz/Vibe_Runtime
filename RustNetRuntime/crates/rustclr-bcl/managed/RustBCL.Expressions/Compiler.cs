@@ -9,6 +9,7 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Reflection;
 using System.Reflection.Emit;
+using System.Runtime.CompilerServices;
 
 namespace System.Linq.Expressions
 {
@@ -21,7 +22,7 @@ namespace System.Linq.Expressions
             scan.Visit(lambda);
             var made = new Compiler(scan, lambda);
             made.Body();
-            return made._method.CreateDelegate(lambda.Type, new Closure { Constants = made._constants.ToArray(), Outer = new object[0][] });
+            return made._method.CreateDelegate(lambda.Type, new Closure { Constants = made._constants.ToArray(), Outer = new object[0] });
         }
 
         /// <summary>Nodes of a library's own, as the ones they reduce to.</summary>
@@ -29,6 +30,48 @@ namespace System.Linq.Expressions
         {
             protected internal override Expression VisitExtension(Expression node) => Visit(node.ReduceExtensions());
             protected internal override Expression VisitDynamic(DynamicExpression node) => Visit(node.Reduce());
+        }
+
+        /// <summary>The variables a quoted lambda uses and does not declare.</summary>
+        sealed class Free : ExpressionVisitor
+        {
+            readonly HashSet<ParameterExpression> _own = new HashSet<ParameterExpression>();
+            readonly List<ParameterExpression> _found = new List<ParameterExpression>();
+
+            internal static List<ParameterExpression> Of(Expression e)
+            {
+                var free = new Free();
+                free.Visit(e);
+                free._found.RemoveAll(free._own.Contains);
+                return free._found;
+            }
+
+            Expression Lambda(LambdaExpression node)
+            {
+                foreach (ParameterExpression p in node.Parameters) _own.Add(p);
+                Visit(node.Body);
+                return node;
+            }
+            protected internal override Expression VisitLambda<T>(Expression<T> node) => Lambda(node);
+            internal override Expression VisitAnyLambda(LambdaExpression node) => Lambda(node);
+            protected internal override Expression VisitBlock(BlockExpression node)
+            {
+                foreach (ParameterExpression v in node.Variables) _own.Add(v);
+                foreach (Expression e in node.Expressions) Visit(e);
+                return node;
+            }
+            protected override CatchBlock VisitCatchBlock(CatchBlock node)
+            {
+                if (node.Variable != null) _own.Add(node.Variable);
+                Visit(node.Filter);
+                Visit(node.Body);
+                return node;
+            }
+            protected internal override Expression VisitParameter(ParameterExpression node)
+            {
+                if (!_found.Contains(node)) _found.Add(node);
+                return node;
+            }
         }
 
         /// <summary>Which variables are shared between lambdas, and which nodes jump.</summary>
@@ -65,7 +108,13 @@ namespace System.Linq.Expressions
             }
             protected internal override Expression VisitLambda<T>(Expression<T> node) => Lambda(node);
             internal override Expression VisitAnyLambda(LambdaExpression node) => Lambda(node);
-            protected internal override Expression VisitUnary(UnaryExpression node) => node.NodeType == ExpressionType.Quote ? node : base.VisitUnary(node);
+            protected internal override Expression VisitUnary(UnaryExpression node)
+            {
+                if (node.NodeType != ExpressionType.Quote) return base.VisitUnary(node);
+                // The tree is a value, and the variables around it are part of it.
+                foreach (ParameterExpression p in Free.Of(node.Operand)) if (_home.ContainsKey(p)) Shared.Add(p);
+                return node;
+            }
             protected internal override Expression VisitBlock(BlockExpression node)
             {
                 foreach (ParameterExpression v in node.Variables) _home[v] = _lambda;
@@ -122,7 +171,7 @@ namespace System.Linq.Expressions
 
         void Body()
         {
-            // The outer variables' arrays are fetched where they are first
+            // The outer variables' boxes are fetched where they are first
             // used; which those are is known once the body is written.
             for (int i = 0; i < _lambda.Parameters.Count; i++)
             {
@@ -142,19 +191,16 @@ namespace System.Linq.Expressions
         void Declare(ParameterExpression v, Action value)
         {
             bool shared = _scan.Shared.Contains(v);
-            if (!_locals.TryGetValue(v, out LocalBuilder local)) _locals[v] = local = _il.DeclareLocal(shared ? typeof(object[]) : v.Type);
-            if (!shared) { value(); _il.Emit(OpCodes.Stloc, local); return; }
-            _il.Emit(OpCodes.Ldc_I4_1);
-            _il.Emit(OpCodes.Newarr, typeof(object));
-            _il.Emit(OpCodes.Stloc, local);
-            _il.Emit(OpCodes.Ldloc, local);
-            _il.Emit(OpCodes.Ldc_I4_0);
+            if (!_locals.TryGetValue(v, out LocalBuilder local)) _locals[v] = local = _il.DeclareLocal(shared ? Cell(v) : v.Type);
             value();
-            Box(v.Type);
-            _il.Emit(OpCodes.Stelem_Ref);
+            if (shared) _il.Emit(OpCodes.Newobj, Cell(v).GetConstructor(new[] { v.Type }));
+            _il.Emit(OpCodes.Stloc, local);
         }
 
-        /// <summary>The array a shared variable lives in.</summary>
+        static Type Cell(ParameterExpression v) => typeof(StrongBox<>).MakeGenericType(v.Type);
+        static FieldInfo Held(ParameterExpression v) => Cell(v).GetField("Value");
+
+        /// <summary>The box a shared variable lives in.</summary>
         void Shared(ParameterExpression v)
         {
             if (_locals.TryGetValue(v, out LocalBuilder local)) { _il.Emit(OpCodes.Ldloc, local); return; }
@@ -164,6 +210,7 @@ namespace System.Linq.Expressions
             _il.Emit(OpCodes.Ldfld, typeof(Closure).GetField("Outer"));
             _il.Emit(OpCodes.Ldc_I4, at);
             _il.Emit(OpCodes.Ldelem_Ref);
+            _il.Emit(OpCodes.Castclass, Cell(v));
         }
 
         bool IsShared(ParameterExpression v) => _scan.Shared.Contains(v);
@@ -171,7 +218,7 @@ namespace System.Linq.Expressions
         void Load(ParameterExpression v)
         {
             if (_byRef.TryGetValue(v, out int argument)) { _il.Emit(OpCodes.Ldarg, (short)argument); _il.Emit(OpCodes.Ldobj, v.Type); }
-            else if (IsShared(v)) { Shared(v); _il.Emit(OpCodes.Ldc_I4_0); _il.Emit(OpCodes.Ldelem_Ref); Unbox(v.Type); }
+            else if (IsShared(v)) { Shared(v); _il.Emit(OpCodes.Ldfld, Held(v)); }
             else if (_locals.TryGetValue(v, out LocalBuilder local)) _il.Emit(OpCodes.Ldloc, local);
             else throw new InvalidOperationException("variable '" + v.Name + "' of type '" + v.Type + "' referenced from scope '" + _lambda.Name + "', but it is not defined");
         }
@@ -180,7 +227,7 @@ namespace System.Linq.Expressions
         void Store(ParameterExpression v, Action value)
         {
             if (_byRef.TryGetValue(v, out int argument)) { _il.Emit(OpCodes.Ldarg, (short)argument); value(); _il.Emit(OpCodes.Stobj, v.Type); }
-            else if (IsShared(v)) { Shared(v); _il.Emit(OpCodes.Ldc_I4_0); value(); Box(v.Type); _il.Emit(OpCodes.Stelem_Ref); }
+            else if (IsShared(v)) { Shared(v); value(); _il.Emit(OpCodes.Stfld, Held(v)); }
             else if (_locals.TryGetValue(v, out LocalBuilder local)) { value(); _il.Emit(OpCodes.Stloc, local); }
             else throw new InvalidOperationException("variable '" + v.Name + "' of type '" + v.Type + "' referenced from scope '" + _lambda.Name + "', but it is not defined");
         }
@@ -325,17 +372,34 @@ namespace System.Linq.Expressions
             Object(inner._method, typeof(object));
             Object(inner._constants.ToArray(), typeof(object[]));
             TypeOf(l.Type);
-            _il.Emit(OpCodes.Ldc_I4, inner._outer.Count);
-            _il.Emit(OpCodes.Newarr, typeof(object[]));
-            for (int i = 0; i < inner._outer.Count; i++)
+            Boxes(inner._outer);
+            _il.Emit(OpCodes.Call, typeof(Closure).GetMethod("Nested"));
+            Unbox(l.Type);
+        }
+
+        void Boxes(List<ParameterExpression> of)
+        {
+            _il.Emit(OpCodes.Ldc_I4, of.Count);
+            _il.Emit(OpCodes.Newarr, typeof(object));
+            for (int i = 0; i < of.Count; i++)
             {
                 _il.Emit(OpCodes.Dup);
                 _il.Emit(OpCodes.Ldc_I4, i);
-                Shared(inner._outer[i]);
+                Shared(of[i]);
                 _il.Emit(OpCodes.Stelem_Ref);
             }
-            _il.Emit(OpCodes.Call, typeof(Closure).GetMethod("Nested"));
-            Unbox(l.Type);
+        }
+
+        void Quoted(UnaryExpression u)
+        {
+            List<ParameterExpression> free = Free.Of(u.Operand);
+            free.RemoveAll(p => !IsShared(p));
+            Object(u.Operand, free.Count == 0 ? u.Type : typeof(Expression));
+            if (free.Count == 0) return;
+            Object(free.ToArray(), typeof(ParameterExpression[]));
+            Boxes(free);
+            _il.Emit(OpCodes.Call, Ops.Named("Quoted"));
+            Unbox(u.Type);
         }
 
         void Invoke(InvocationExpression i)
@@ -367,7 +431,8 @@ namespace System.Linq.Expressions
             switch (e)
             {
                 case ParameterExpression p when _byRef.TryGetValue(p, out int argument): _il.Emit(OpCodes.Ldarg, (short)argument); return;
-                case ParameterExpression p when !IsShared(p) && _locals.TryGetValue(p, out LocalBuilder local): _il.Emit(OpCodes.Ldloca, local); return;
+                case ParameterExpression p when IsShared(p): Shared(p); _il.Emit(OpCodes.Ldflda, Held(p)); return;
+                case ParameterExpression p when _locals.TryGetValue(p, out LocalBuilder local): _il.Emit(OpCodes.Ldloca, local); return;
                 case MemberExpression { Member: FieldInfo f } m when f.IsStatic && !f.IsLiteral: _il.Emit(OpCodes.Ldsflda, f); return;
                 case MemberExpression { Member: FieldInfo f } m when !f.IsStatic: Owner(m.Expression); _il.Emit(OpCodes.Ldflda, f); return;
                 case BinaryExpression { NodeType: ExpressionType.ArrayIndex } b: Emit(b.Left); Emit(b.Right); _il.Emit(OpCodes.Ldelema, b.Type); return;
@@ -434,12 +499,12 @@ namespace System.Linq.Expressions
             if (!want.IsByRef) { Emit(e); return; }
             // `ref` to something that is no plain variable: its copy goes in
             // and is put back after the call.
-            bool plain = e is ParameterExpression p && !IsShared(p) || e is MemberExpression { Member: FieldInfo } || e is BinaryExpression { NodeType: ExpressionType.ArrayIndex };
+            bool plain = e is ParameterExpression or MemberExpression { Member: FieldInfo } || e is BinaryExpression { NodeType: ExpressionType.ArrayIndex };
             if (plain) { Address(e); return; }
             Emit(e);
             ParameterExpression copy = Kept(e.Type);
             _il.Emit(OpCodes.Ldloca, _locals[copy]);
-            if (e is ParameterExpression or IndexExpression or MemberExpression) (after ??= new List<Action>()).Add(() => Assign(e, copy, false));
+            if (e is IndexExpression or MemberExpression) (after ??= new List<Action>()).Add(() => Assign(e, copy, false));
         }
 
         void New(NewExpression n)
@@ -804,7 +869,7 @@ namespace System.Linq.Expressions
             Type t = u.Operand?.Type;
             switch (u.NodeType)
             {
-                case ExpressionType.Quote: Object(u.Operand, u.Type); return;
+                case ExpressionType.Quote: Quoted(u); return;
                 case ExpressionType.ArrayLength: Emit(u.Operand); _il.Emit(OpCodes.Ldlen); _il.Emit(OpCodes.Conv_I4); return;
                 case ExpressionType.Throw:
                     if (u.Operand == null) _il.Emit(OpCodes.Rethrow); else { Emit(u.Operand); _il.Emit(OpCodes.Throw); }

@@ -215,3 +215,24 @@ namespace System.Threading
         public static bool operator !=(AsyncFlowControl a, AsyncFlowControl b) => !a.Equals(b);
     }
 }
+
+namespace System.Threading.Tasks
+{
+    /// <summary>What the runtime posts to a program's own TaskScheduler, as a task
+    /// for it to keep and run when it likes. The runtime makes it.</summary>
+    sealed class QueuedByScheduler : SynchronizationContext
+    {
+#pragma warning disable CS0649 // set by the runtime
+        readonly object _scheduler;
+        readonly Action<Task> _queue;
+#pragma warning restore CS0649
+        public override void Post(SendOrPostCallback d, object state)
+        {
+            var task = new Task(() => d(state));
+            try { _queue(task); }
+            catch (Exception e) { throw new TaskSchedulerException(e); }
+        }
+        public override SynchronizationContext CreateCopy() => this;
+        public object Scheduler => _scheduler;
+    }
+}

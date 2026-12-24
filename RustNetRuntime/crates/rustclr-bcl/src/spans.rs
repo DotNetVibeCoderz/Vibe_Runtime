@@ -106,6 +106,9 @@ pub fn register(interp: &mut Interpreter) {
         // window serves.
         interp.register_native(key(name, "op_Implicit/1"), |i, a| {
             let value = arg(i, a, 0)?;
+            if let Value::Struct(_) = value {
+                return window_over(i, &[value]);
+            }
             let Some(handle) = value.as_handle().filter(|h| !h.is_null()) else {
                 return Ok(Some(value));
             };
@@ -126,11 +129,7 @@ pub fn register(interp: &mut Interpreter) {
                 Source::Array(array) => Value::Ref(ByRef::ArrayElement { array, index: start as u32 }),
                 Source::Raw { buffer, .. } => Value::Ptr(RawPtr { buffer, offset: start as i64 }),
                 Source::Place { first, of } => Value::Ref(nth(i, &first, of, start)?),
-                Source::Text(units) => {
-                    let text = String::from_utf16_lossy(&units[start as usize..(start + length) as usize]);
-                    let chars = crate::support::char_array(i, &text);
-                    Value::Ref(ByRef::ArrayElement { array: chars, index: 0 })
-                }
+                Source::Text(units) => Value::Ref(ByRef::ArrayElement { array: settle(i, a, units)?, index: start as u32 }),
             }))
         });
         // The same stretch of the same memory, not the same items.
@@ -166,12 +165,9 @@ pub fn register(interp: &mut Interpreter) {
                     offset: (start + index * width) as i64,
                 }))),
                 Source::Place { first, of } => nth(i, &first, of, start + index).map(|r| Some(Value::Ref(r))),
-                // A span over a string is read-only and has no element to
-                // point at, so the character comes back by value. Only a
-                // writer would notice, and a `ReadOnlySpan` has none.
                 Source::Text(units) => {
-                    let unit = units.get((start + index) as usize).copied().unwrap_or(0);
-                    Ok(Some(Value::I32(unit as i32)))
+                    let array = settle(i, a, units)?;
+                    Ok(Some(Value::Ref(ByRef::ArrayElement { array, index: (start + index) as u32 })))
                 }
             }
         });
@@ -1008,6 +1004,9 @@ pub(crate) fn window_of(
 fn same_stretch(i: &mut Interpreter, a: &[Value]) -> ExecResult<bool> {
     let (x, from_x, n) = window_of(i, a, 0)?;
     let (y, from_y, m) = window_of(i, a, 1)?;
+    if n == m && matches!(x, Source::Text(_)) != matches!(y, Source::Text(_)) {
+        return Ok(char_units(i, a, 0)? == char_units(i, a, 1)?);
+    }
     Ok(n == m
         && match (x, y) {
             _ if n == 0 => true,
@@ -1117,6 +1116,19 @@ pub(crate) fn cast_window(interp: &mut Interpreter, args: &[Value], from: Option
         return Ok(Some(Value::Obj(new_window(interp, buffer, at / size, bytes / size)?)));
     }
     Ok(Some(Value::Obj(new_raw_window(interp, buffer, at, bytes / size, size, to)?)))
+}
+
+/// A string standing for a span has no elements to refer to. The first time one
+/// is asked for, the span the caller holds becomes a window over a copy of the
+/// characters; the array is returned.
+fn settle(interp: &mut Interpreter, args: &[Value], units: Vec<u16>) -> ExecResult<Handle> {
+    let length = units.len() as i32;
+    let array = crate::support::char_array_of(interp, units);
+    if let Some(Value::Ref(_)) = args.first() {
+        let window = new_window(interp, array, 0, length)?;
+        write_this(interp, args, window)?;
+    }
+    Ok(array)
 }
 
 /// Writes a constructed span through `this`, which is a managed pointer.

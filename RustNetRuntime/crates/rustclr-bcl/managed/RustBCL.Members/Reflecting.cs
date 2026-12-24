@@ -257,6 +257,9 @@ static class System_Reflection_TypeInfo
     public static IEnumerable<EventInfo> get_DeclaredEvents(TypeInfo type) => type.GetEvents(All);
     public static IEnumerable<MemberInfo> get_DeclaredMembers(TypeInfo type) => type.GetMembers(All);
     public static EventInfo GetDeclaredEvent(TypeInfo type, string name) => type.GetEvent(name, All);
+    public static FieldInfo GetDeclaredField(TypeInfo type, string name) => type.GetField(name, All);
+    public static MethodInfo GetDeclaredMethod(TypeInfo type, string name) => type.GetMethod(name, All);
+    public static PropertyInfo GetDeclaredProperty(TypeInfo type, string name) => type.GetProperty(name, All);
 
     public static IEnumerable<TypeInfo> get_DeclaredNestedTypes(TypeInfo type)
     {

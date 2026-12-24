@@ -251,7 +251,12 @@ impl Planner<'_, '_> {
                 };
                 let written = self.loader.field_signature(self.assembly, token);
                 let (assembly, sig) = written.unwrap_or((owner.assembly, &info.signature));
-                let sig = self.shared.types.resolve_in(self.loader, assembly, sig, bound);
+                // Code made at run time names `Item2` of a tuple, not of which
+                // one, and the runtime's own tuple says `object`.
+                let sig = match assembly == owner.assembly && self.loader.is_open_tuple(info.declaring_type) {
+                    true => OPAQUE,
+                    false => self.shared.types.resolve_in(self.loader, assembly, sig, bound),
+                };
                 ((ins.op == Op::Ldfld) as usize, Some(sig))
             }
             Op::Newarr | Op::UnboxAny | Op::Castclass | Op::Isinst | Op::Ldobj | Op::Ldelem => {

@@ -3,18 +3,6 @@
 // loaded after everything its own types are shaped by, so those references may
 // not go round in a circle (`Loader::circular_shapes`, checked by a test).
 
-namespace System
-{
-    /// <summary>The base of System.Drawing's handle types, wait handles and
-    /// streams (there is no remoting; this is just the type).</summary>
-    public abstract class MarshalByRefObject
-    {
-        protected MarshalByRefObject() { }
-        public object GetLifetimeService() => throw new PlatformNotSupportedException("Remoting is not supported.");
-        public virtual object InitializeLifetimeService() => throw new PlatformNotSupportedException("Remoting is not supported.");
-    }
-}
-
 namespace System.Threading
 {
     public interface ITimer : IDisposable, IAsyncDisposable

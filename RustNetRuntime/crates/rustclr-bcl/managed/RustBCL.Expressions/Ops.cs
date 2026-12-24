@@ -11,11 +11,11 @@ namespace System.Linq.Expressions
     {
         /// <summary>What the code cannot spell as an instruction.</summary>
         public object[] Constants;
-        /// <summary>Variables of the lambdas around this one, each in an array of one.</summary>
-        public object[][] Outer;
+        /// <summary>Variables of the lambdas around this one, each in a <c>StrongBox</c>.</summary>
+        public object[] Outer;
 
         /// <summary>A lambda inside another, as the delegate it stands for.</summary>
-        public static Delegate Nested(object method, object[] constants, Type type, object[][] outer) =>
+        public static Delegate Nested(object method, object[] constants, Type type, object[] outer) =>
             ((DynamicMethod)method).CreateDelegate(type, new Closure { Constants = constants, Outer = outer });
     }
 
@@ -28,6 +28,21 @@ namespace System.Linq.Expressions
             if (to.IsEnum) return Enum.ToObject(to, Change(value, Enum.GetUnderlyingType(to)));
             if (value is decimal m && to != typeof(float) && to != typeof(double)) value = decimal.Truncate(m);
             return System.Convert.ChangeType(value, to, CultureInfo.InvariantCulture);
+        }
+
+        /// <summary>A quoted lambda, with the variables around it as the fields they live in.</summary>
+        public static object Quoted(Expression tree, ParameterExpression[] variables, object[] boxes) => new Bound(variables, boxes).Visit(tree);
+
+        sealed class Bound : ExpressionVisitor
+        {
+            readonly ParameterExpression[] _variables;
+            readonly object[] _boxes;
+            internal Bound(ParameterExpression[] variables, object[] boxes) { _variables = variables; _boxes = boxes; }
+            protected internal override Expression VisitParameter(ParameterExpression node)
+            {
+                int at = Array.IndexOf(_variables, node);
+                return at < 0 ? node : Expression.Field(Expression.Constant(_boxes[at]), "Value");
+            }
         }
 
         public static object Valued(object boxed) => boxed ?? throw new InvalidOperationException("Nullable object must have a value.");

@@ -172,6 +172,12 @@ pub mod security;
 pub mod sockets;
 #[cfg(feature = "crypto")]
 mod cryptography;
+#[cfg(feature = "managed")]
+mod publickey;
+#[cfg(feature = "tls")]
+mod tls;
+#[cfg(feature = "tls")]
+mod pbe;
 #[cfg(feature = "drawing")]
 mod drawing;
 #[cfg(feature = "drawing")]
@@ -287,6 +293,10 @@ pub fn install(interp: &mut Interpreter) {
     // System.Security.Cryptography over rustclr-crypto (pure Rust, no_std).
     #[cfg(feature = "crypto")]
     cryptography::register(interp);
+    #[cfg(feature = "managed")]
+    publickey::register(interp);
+    #[cfg(feature = "tls")]
+    tls::register(interp);
     // System.Drawing and SkiaSharp over rustclr-canvas.
     #[cfg(feature = "drawing")]
     drawing::register(interp);

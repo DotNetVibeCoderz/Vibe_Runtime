@@ -248,14 +248,16 @@ namespace System.Runtime.CompilerServices
     {
     }
 
-    // What a program may ask of the runtime it is on. RustCLR interprets and
-    // compiles ahead of a call; it never emits code at run time.
+    // What a program may ask of the runtime it is on. Reflection.Emit makes
+    // methods and types that run, as IL: interpreted first, and compiled later
+    // if the runtime has a compiler, which is what "supported" and not
+    // "compiled" says on .NET's own interpreter.
     public static class RuntimeFeature
     {
         public const string PortablePdb = nameof(PortablePdb);
         public const string DefaultImplementationsOfInterfaces = nameof(DefaultImplementationsOfInterfaces);
 
-        public static bool IsDynamicCodeSupported => false;
+        public static bool IsDynamicCodeSupported => true;
         public static bool IsDynamicCodeCompiled => false;
 
         // .NET 11. False on a board, whose build has no threads.

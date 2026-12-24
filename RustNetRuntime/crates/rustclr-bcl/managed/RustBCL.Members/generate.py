@@ -38,9 +38,9 @@ def integer(t, name, u, bits):
     a(f"{t} Log2({t} v) => " + ("v < 0 ? throw Wrong.Negative() : " if s else "") + f"({t})BitOperations.Log2({bit});")
     a(f"{t} RotateLeft({t} v, int by) {{ int n = by & ({size} - 1); return n == 0 ? v : unchecked(({t})(({u})v << n | ({u})v >> ({size} - n))); }}")
     a(f"{t} RotateRight({t} v, int by) {{ int n = by & ({size} - 1); return n == 0 ? v : unchecked(({t})(({u})v >> n | ({u})v << ({size} - n))); }}")
-    into = f"unchecked(({t})Into." + (f"Signed(value, {t}.MinValue, {t}.MaxValue, " if s else f"Unsigned(value, {t}.MaxValue, ")
+    into = f"unchecked(({t})Into." + (f"Signed<{t}, TOther>(value, {t}.MinValue, {t}.MaxValue, " if s else f"Unsigned<{t}, TOther>(value, {t}.MaxValue, ")
     for n, how in enumerate(["Checked", "Saturating", "Truncating"]):
-        a(f"{t} Create{how}<TOther>(TOther value) => {into}{n}));")
+        a(f"{t} Create{how}<TOther>(TOther value) where TOther : INumberBase<TOther> => {into}{n}));")
     a(f"TypeCode GetTypeCode({t} v) => TypeCode.{name if not name.endswith('Ptr') else 'Object'};")
     a(f"int CompareTo({t} v, object value) => value == null ? 1 : value is {t} o ? {f'v - o' if small else 'v < o ? -1 : v > o ? 1 : 0'} : throw Wrong.Type(\"{name}\");")
     if name in ("Int32", "UInt32"):
@@ -138,8 +138,8 @@ def real(t, name, m):
     a(f"{t} SinPi({t} x) => ({t})Reals.SinPi(x);")
     a(f"{t} TanPi({t} x) => ({t})(Reals.SinPi(x) / Reals.CosPi(x));")
     a(f"({t} SinPi, {t} CosPi) SinCosPi({t} x) => (({t})Reals.SinPi(x), ({t})Reals.CosPi(x));")
-    for how in ("Checked", "Saturating", "Truncating"):
-        a(f"{t} Create{how}<TOther>(TOther value) => ({t})Into.Real(value);")
+    for n, how in enumerate(["Checked", "Saturating", "Truncating"]):
+        a(f"{t} Create{how}<TOther>(TOther value) where TOther : INumberBase<TOther> => ({t})Into.Real<{t}, TOther>(value, {n});")
     a(f"TInteger ConvertToInteger<TInteger>({t} value) where TInteger : IBinaryInteger<TInteger> => TInteger.CreateSaturating(value);")
     a(f"TInteger ConvertToIntegerNative<TInteger>({t} value) where TInteger : IBinaryInteger<TInteger> => TInteger.CreateSaturating(value);")
     out.append("}")
@@ -223,7 +223,18 @@ def convert():
 
 
 def tuple_(n):
+    # The eighth of a long one is the tuple of the rest.
     ts = [f"T{i}" for i in range(1, n + 1)]
+    if n == 8:
+        whole = tuple_(9).replace("System_ValueTuple_9", "System_ValueTuple_8").replace(", T9", "").replace("T8", "TRest")
+        whole = whole.replace(" && EqualityComparer<T9>.Default.Equals(tuple.Item9, other.Item9)", "").replace("Item8", "Rest")
+        whole = whole.replace('tuple.Rest + ", " + tuple.Item9 + ")"', '(tuple.Rest is System.Runtime.CompilerServices.ITuple ? tuple.Rest.ToString().Substring(1) : tuple.Rest + ")")')
+        whole = whole.replace("        c = Comparer<TRest>.Default.Compare(tuple.Rest, other.Rest);\n        if (c != 0) return c;\n        return Comparer<T9>.Default.Compare(tuple.Item9, other.Item9);", "        return Comparer<TRest>.Default.Compare(tuple.Rest, other.Rest);")
+        lines = whole.split("\n")
+        for k, line in enumerate(lines):
+            if line.startswith("    public static "):
+                lines[k] = line.replace(") => ", ") where TRest : struct => ", 1) if ") => " in line else line + " where TRest : struct"
+        return "\n".join(lines)
     g, t = "<" + ", ".join(ts) + ">", f"ValueTuple<{', '.join(ts)}>"
     out = [f"static class System_ValueTuple_{n}", "{"]
     a = lambda line: out.append("    public static " + line)
@@ -249,4 +260,4 @@ def write(name, using, parts):
 write("Numbers.cs", "using System;\nusing System.Globalization;\nusing System.Numerics;\n",
       [integer(*i) for i in INTS] + [real("double", "Double", "Math"), real("float", "Single", "MathF"), math()])
 write("Conversions.cs", "using System;\n", [convert()])
-write("Tuples.cs", "using System;\nusing System.Collections.Generic;\n", [tuple_(n) for n in range(1, 8)])
+write("Tuples.cs", "using System;\nusing System.Collections.Generic;\n", [tuple_(n) for n in range(1, 9)])

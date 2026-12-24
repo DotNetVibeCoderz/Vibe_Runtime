@@ -11,7 +11,7 @@
 
 use crate::collections::{find_equals, find_get_hash_code, invalid_operation, value_hash, values_equal};
 use rustclr_core::metadata::TypeSig;
-use rustclr_core::types::{MethodId, MethodKind};
+use rustclr_core::types::{MethodId, MethodKind, TypeId};
 use rustclr_core::{ByRef, ClrBox, ClrObject, ClrString, ExecResult, Interpreter, Value};
 use rustclr_gc::Handle;
 
@@ -216,23 +216,56 @@ pub(crate) enum Keying {
     Managed { comparer: Handle, equals: MethodId, hash: MethodId },
 }
 
+/// The method of a comparer that compares `item`s: a class with
+/// `GetHashCode(T)` for `IEqualityComparer<T>` often has `GetHashCode(object)`
+/// for `IEqualityComparer` as well, and the two are given different values.
+pub(crate) fn comparer_method(interp: &mut Interpreter, t: TypeId, name: &str, count: usize, item: &dyn Fn(&mut Interpreter) -> Option<TypeId>) -> Option<MethodId> {
+    let registry = &interp.loader.registry;
+    let fits = |m: &MethodId| {
+        let info = registry.method(*m);
+        let named = info.name == name || info.name.rsplit_once('.').is_some_and(|(_, n)| n == name);
+        named && !info.is_static() && info.signature.params.len() == count && matches!(info.kind, MethodKind::Il(_))
+    };
+    let found: Vec<(TypeId, MethodId)> = registry.base_chain(t).into_iter().flat_map(|t| registry.ty(t).methods.iter().map(move |m| (t, *m))).filter(|(_, m)| fits(m)).collect();
+    if found.len() < 2 {
+        return found.first().map(|(_, m)| *m);
+    }
+    let item = item(interp);
+    let taken: Vec<Option<TypeId>> = found
+        .iter()
+        .map(|(t, m)| {
+            let info = interp.loader.registry.method(*m);
+            let (from, sig) = (info.assembly, info.signature.params[0].clone());
+            let class = interp.loader.registry.ty(*t).generic_args.clone();
+            interp.loader.reflect_type_sig_with(from, &sig, &class, &[])
+        })
+        .collect();
+    let object = interp.loader.core().object;
+    let exactly = item.and_then(|item| taken.iter().position(|t| *t == Some(item)));
+    let as_base = match item {
+        Some(item) => (0..found.len()).find(|n| taken[*n].is_some_and(|t| t != object && interp.loader.reflect_assignable(t, item))),
+        None => taken.iter().position(|t| *t != Some(object)),
+    };
+    exactly.or(as_base).or_else(|| taken.iter().position(|t| *t == Some(object))).or(Some(0)).map(|n| found[n].1)
+}
+
 impl Keying {
     /// Reads an `IEqualityComparer<T>` argument; null is the default one.
     pub(crate) fn of(interp: &mut Interpreter, comparer: &Value) -> ExecResult<Keying> {
+        Keying::of_items(interp, comparer, |_| None)
+    }
+
+    /// The same where the `T` is known: one class may be a comparer of several.
+    pub(crate) fn of_items(interp: &mut Interpreter, comparer: &Value, item: impl Fn(&mut Interpreter) -> Option<TypeId>) -> ExecResult<Keying> {
         let Some(h) = comparer.as_handle().filter(|h| !h.is_null()) else { return Ok(Keying::Natural) };
         if let Some(ignore) = crate::extras::string_comparer_ignores_case(interp, comparer) {
             return Ok(Keying::Text(ignore));
         }
         let Some(t) = interp.type_of(h) else { return Ok(Keying::Natural) };
+        let equals = comparer_method(interp, t, "Equals", 2, &item);
+        let hash = comparer_method(interp, t, "GetHashCode", 1, &item);
         let registry = &interp.loader.registry;
-        let find = |name: &str, count: usize| {
-            registry.base_chain(t).into_iter().flat_map(|t| registry.ty(t).methods.iter().copied()).find(|m| {
-                let info = registry.method(*m);
-                let named = info.name == name || info.name.rsplit_once('.').is_some_and(|(_, n)| n == name);
-                named && !info.is_static() && info.signature.params.len() == count && matches!(info.kind, MethodKind::Il(_))
-            })
-        };
-        match (find("Equals", 2), find("GetHashCode", 1)) {
+        match (equals, hash) {
             (Some(equals), Some(hash)) => Ok(Keying::Managed { comparer: h, equals, hash }),
             _ if registry.base_chain(t).into_iter().any(|t| registry.ty(t).name == "EqualityComparer`1") => Ok(Keying::Natural),
             _ => Err(invalid_operation("The comparer has no Equals(T, T) and GetHashCode(T).")),

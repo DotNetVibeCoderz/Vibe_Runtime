@@ -741,17 +741,7 @@ pub(crate) fn comparison_from(
     // By name and arity rather than by signature: the parameter types are the
     // erased `!0`, so matching a signature would mean matching against nothing
     // useful.
-    let method = interp
-        .loader
-        .registry
-        .base_chain(ty)
-        .into_iter()
-        .flat_map(|t| interp.loader.registry.ty(t).methods.clone())
-        .find(|m| {
-            let info = interp.loader.registry.method(*m);
-            info.name == "Compare" && info.signature.params.len() == 2
-        })
-        ;
+    let method = crate::equality::comparer_method(interp, ty, "Compare", 2, &|_| None);
     let Some(method) = method else {
         // `Comparer<T>.Default` is a framework object with no IL `Compare`:
         // the natural ordering is what it means.
@@ -1125,11 +1115,11 @@ fn register_dictionary(interp: &mut Interpreter) {
 
     interp.register_native(key("Dictionary`2", "get_Keys()"), |i, a| {
         let this = receiver(i, a)?;
-        Ok(Some(told_by(new_view(i, "Dictionary`2+KeyCollection", this), i, this)))
+        Ok(Some(kept_view(i, "Dictionary`2+KeyCollection", this, KEY_VIEW)))
     });
     interp.register_native(key("Dictionary`2", "get_Values()"), |i, a| {
         let this = receiver(i, a)?;
-        Ok(Some(told_by(new_view(i, "Dictionary`2+ValueCollection", this), i, this)))
+        Ok(Some(kept_view(i, "Dictionary`2+ValueCollection", this, VALUE_VIEW)))
     });
 
     for view in ["Dictionary`2+KeyCollection", "Dictionary`2+ValueCollection"] {
@@ -1643,6 +1633,21 @@ fn new_view(interp: &mut Interpreter, type_name: &str, source: Handle) -> Value 
     Value::Obj(handle)
 }
 
+/// Slots of a `Dictionary` with the views it has handed out.
+const KEY_VIEW: usize = 8;
+const VALUE_VIEW: usize = 9;
+
+/// `Keys` and `Values`: the same object every time.
+fn kept_view(interp: &mut Interpreter, type_name: &str, source: Handle, slot: usize) -> Value {
+    let kept = field(interp, source, slot);
+    if kept.as_handle().is_some_and(|h| !h.is_null()) {
+        return kept;
+    }
+    let view = told_by(new_view(interp, type_name, source), interp, source);
+    set_field(interp, source, slot, view.clone());
+    view
+}
+
 fn register_enumerators(interp: &mut Interpreter) {
     interp.register_native(key("List`1+Enumerator", "MoveNext()"), |i, a| step(i, a, |i, array| element_count(i, array) as i32, |i, array, n| Some((n, element_at(i, array, n)?))));
     interp.register_native(key("Queue`1+Enumerator", "MoveNext()"), |i, a| {
@@ -1925,15 +1930,9 @@ pub(crate) fn hash_dispatch(interp: &mut Interpreter, x: &Value) -> ExecResult<i
 
 /// Finds a user-declared `GetHashCode()`, if any.
 pub(crate) fn find_get_hash_code(interp: &Interpreter, type_id: TypeId) -> Option<MethodId> {
-    for t in interp.loader.registry.base_chain(type_id) {
-        for m in &interp.loader.registry.ty(t).methods {
-            let info = interp.loader.registry.method(*m);
-            if info.name == "GetHashCode" && info.signature.params.is_empty() && matches!(info.kind, MethodKind::Il(_)) {
-                return Some(*m);
-            }
-        }
-    }
-    None
+    interp.loader.registry.overriding(type_id, |info| {
+        info.name == "GetHashCode" && info.signature.params.is_empty() && matches!(info.kind, MethodKind::Il(_))
+    })
 }
 
 /// Finds a user-declared `Equals`: the override of `Equals(object)`, or the
@@ -1941,7 +1940,6 @@ pub(crate) fn find_get_hash_code(interp: &Interpreter, type_id: TypeId) -> Optio
 pub(crate) fn find_equals(interp: &Interpreter, type_id: TypeId) -> Option<MethodId> {
     use rustclr_core::metadata::TypeSig;
     let mut typed = None;
-    let mut object = None;
     let open = interp.loader.registry.ty(type_id).generic_definition;
     for t in interp.loader.registry.base_chain(type_id) {
         for m in &interp.loader.registry.ty(t).methods {
@@ -1950,7 +1948,9 @@ pub(crate) fn find_equals(interp: &Interpreter, type_id: TypeId) -> Option<Metho
             // interface in its name.
             let explicit = info.name.starts_with("System.IEquatable<") && info.name.ends_with(">.Equals");
             let is_equals = (info.name == "Equals" || explicit) && info.signature.params.len() == 1;
-            if !is_equals || info.is_static() || !matches!(info.kind, MethodKind::Il(_)) {
+            // One that implements the interface is virtual, if sealed; any
+            // other `Equals(T)` is the program's own affair.
+            if !is_equals || info.is_static() || !info.is_virtual() || !matches!(info.kind, MethodKind::Il(_)) {
                 continue;
             }
             match info.signature.params[0].unwrap_modifiers() {
@@ -1972,35 +1972,23 @@ pub(crate) fn find_equals(interp: &Interpreter, type_id: TypeId) -> Option<Metho
                     }
                     typed = typed.or(Some(*m))
                 }
-                TypeSig::Object => {
-                    object = object.or(Some(*m));
-                }
                 // `Equals(string)` on another type is an ordinary method.
-
                 _ => {}
             }
         }
     }
-    object.or(typed)
+    find_object_equals(interp, type_id).or(typed)
 }
 
 /// The type's own (or inherited) IL `Equals(object)`, if it overrides it.
 pub(crate) fn find_object_equals(interp: &Interpreter, type_id: TypeId) -> Option<MethodId> {
     use rustclr_core::metadata::TypeSig;
-    for t in interp.loader.registry.base_chain(type_id) {
-        for m in &interp.loader.registry.ty(t).methods {
-            let info = interp.loader.registry.method(*m);
-            if info.name == "Equals"
-                && info.signature.params.len() == 1
-                && !info.is_static()
-                && matches!(info.kind, MethodKind::Il(_))
-                && matches!(info.signature.params[0].unwrap_modifiers(), TypeSig::Object)
-            {
-                return Some(*m);
-            }
-        }
-    }
-    None
+    interp.loader.registry.overriding(type_id, |info| {
+        info.name == "Equals"
+            && info.signature.params.len() == 1
+            && matches!(info.kind, MethodKind::Il(_))
+            && matches!(info.signature.params[0].unwrap_modifiers(), TypeSig::Object)
+    })
 }
 
 /// `IComparable.CompareTo(object)` with a framework value as the receiver:
@@ -2107,6 +2095,11 @@ pub(crate) fn compare_values(interp: &mut Interpreter, x: &Value, y: &Value) -> 
             let this = crate::equality::this_for(interp, x);
             let other = crate::equality::argument_for(interp, method, y);
             return Ok(interp.invoke(method, vec![this, other])?.and_then(|v| v.as_i32()).unwrap_or(0));
+        }
+    }
+    if let (Value::Obj(a), Value::Obj(b)) = (x, y) {
+        if a == b {
+            return Ok(0);
         }
     }
     Err(ExecutionError::exception(ClrExceptionKind::Argument, "At least one object must implement IComparable."))

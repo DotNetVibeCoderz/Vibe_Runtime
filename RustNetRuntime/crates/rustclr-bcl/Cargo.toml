@@ -9,7 +9,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [features]
-default = ["std", "managed", "cultures", "net11", "drawing", "sockets", "crypto", "library"]
+default = ["std", "managed", "cultures", "net11", "drawing", "sockets", "crypto", "tls", "library"]
 # What .NET 11 added (runtime async, `FullJoin`, `Random.NextInteger<T>`,
 # `DivisionRounding`, ordinal casing, the `Rune` overloads) and generic math on
 # primitives through `INumber<T>`. About 80 KB of code, so off for a board: the
@@ -39,6 +39,12 @@ sockets = []
 # AES-GCM, PBKDF2, ECDSA P-256. About 65 KB of code; off where the program
 # does not hash or encrypt and every byte of the download counts (a browser).
 crypto = []
+# TLS for `SslStream` (and so HTTPS for `HttpClient`), and the public-key
+# algorithms beyond P-256 (RSA with a private key, P-384): rustls without `std`
+# over RustCrypto, and Mozilla's root certificates. About 1.3 MB of code and
+# data. Randomness is getrandom 0.2's: a host without an operating system
+# registers its own (`getrandom::register_custom_getrandom!`).
+tls = ["crypto", "threads", "dep:rustls", "dep:rustls-rustcrypto", "dep:webpki-root-certs", "dep:rsa", "dep:p256", "dep:p384", "dep:sha1", "dep:sha2", "dep:des", "dep:rc2"]
 # Real managed threads (`Thread`, `Task.Run`, `Parallel`, `Monitor`). Implied by
 # `std`; without it the embedder installs `rustclr_thread::Hooks`.
 threads = ["rustclr-core/threads", "rustclr-gc/threads", "dep:rustclr-thread"]
@@ -75,6 +81,20 @@ rustclr-net = { path = "../rustclr-net", version = "0.1.0", optional = true }
 # so without this a chip would have a `Math` class that cannot take a square
 # root. A default (`std`) build does not pull it in.
 libm = { version = "0.2", optional = true }
+
+# TLS (feature `tls`). All of it no_std.
+rustls = { version = "0.23", default-features = false, features = ["tls12"], optional = true }
+rustls-rustcrypto = { version = "0.0.2-alpha", default-features = false, features = ["alloc", "tls12"], optional = true }
+webpki-root-certs = { version = "1", default-features = false, optional = true }
+# The same crates rustls-rustcrypto links, used directly (`publickey.rs`).
+rsa = { version = "0.9", default-features = false, optional = true }
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "ecdh"], optional = true }
+p384 = { version = "0.13", default-features = false, features = ["ecdsa", "ecdh"], optional = true }
+sha1 = { version = "0.10", default-features = false, optional = true }
+sha2 = { version = "0.10", default-features = false, optional = true }
+# What old `.pfx` files are encrypted with (`pbe.rs`).
+des = { version = "0.8", default-features = false, optional = true }
+rc2 = { version = "0.8", default-features = false, optional = true }
 
 [dev-dependencies]
 # The simulated board the device fixture runs against.

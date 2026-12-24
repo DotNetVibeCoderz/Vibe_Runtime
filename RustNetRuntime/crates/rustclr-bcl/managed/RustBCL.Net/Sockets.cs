@@ -134,17 +134,14 @@ namespace System.Net.Sockets
     }
 
     /// <summary>A socket operation failed; <see cref="SocketErrorCode"/> says how.</summary>
-    public class SocketException : Exception
+    public class SocketException : System.ComponentModel.Win32Exception
     {
-        private readonly int _code;
-
         public SocketException() : this((int)SocketError.SocketError) { }
         public SocketException(int errorCode) : this(errorCode, Describe(errorCode)) { }
-        public SocketException(int errorCode, string message) : base(message) { _code = errorCode; }
+        public SocketException(int errorCode, string message) : base(errorCode, message) { }
 
-        public int ErrorCode => _code;
-        public int NativeErrorCode => _code;
-        public SocketError SocketErrorCode => (SocketError)_code;
+        public override int ErrorCode => NativeErrorCode;
+        public SocketError SocketErrorCode => (SocketError)NativeErrorCode;
 
         internal static string Describe(int code)
         {
@@ -468,6 +465,55 @@ namespace System.Net.Sockets
         }
 
         public bool Poll(TimeSpan timeout, SelectMode mode) => Poll((int)(timeout.Ticks / 10), mode);
+
+        /// <summary>Leaves in each list the sockets that are ready, and waits
+        /// until there is one.</summary>
+        public static void Select(System.Collections.IList checkRead, System.Collections.IList checkWrite, System.Collections.IList checkError, int microSeconds)
+        {
+            int reads = checkRead?.Count ?? 0, writes = checkWrite?.Count ?? 0, errors = checkError?.Count ?? 0;
+            if (reads + writes + errors == 0) throw new ArgumentNullException(null, "At least one of the Socket lists must be non-empty.");
+            const int Most = 65536;
+            if (reads > Most) throw new ArgumentOutOfRangeException(nameof(checkRead), "The specified argument was out of the range of valid values.");
+            if (writes > Most) throw new ArgumentOutOfRangeException(nameof(checkWrite), "The specified argument was out of the range of valid values.");
+            if (errors > Most) throw new ArgumentOutOfRangeException(nameof(checkError), "The specified argument was out of the range of valid values.");
+            long until = microSeconds < 0 ? long.MaxValue : Environment.TickCount64 + (microSeconds + 999) / 1000;
+            while (true)
+            {
+                long left = until - Environment.TickCount64;
+                // One socket is waited for where it is; more take turns.
+                int turn = reads + writes == 1 ? left > int.MaxValue / 1000 ? -1 : (int)Math.Max(left, 0) * 1000 : 0;
+                bool[] read = Ready(checkRead, SelectMode.SelectRead, turn, out bool any), write = Ready(checkWrite, SelectMode.SelectWrite, turn, out bool also);
+                if (any || also || left <= 0)
+                {
+                    Keep(checkRead, read);
+                    Keep(checkWrite, write);
+                    Keep(checkError, new bool[errors]);
+                    return;
+                }
+                if (turn == 0) Thread.Sleep(1);
+            }
+        }
+
+        public static void Select(System.Collections.IList checkRead, System.Collections.IList checkWrite, System.Collections.IList checkError, TimeSpan timeout)
+            => Select(checkRead, checkWrite, checkError, timeout == Timeout.InfiniteTimeSpan ? -1 : checked((int)(timeout.Ticks / 10)));
+
+        static bool[] Ready(System.Collections.IList sockets, SelectMode mode, int microSeconds, out bool any)
+        {
+            any = false;
+            if (sockets == null) return null;
+            var ready = new bool[sockets.Count];
+            for (int i = 0; i < ready.Length; i++)
+            {
+                if (sockets[i] is not Socket s) throw new ArgumentException("The list must contain only Socket objects.", nameof(sockets));
+                any |= ready[i] = s.Poll(microSeconds, mode);
+            }
+            return ready;
+        }
+
+        static void Keep(System.Collections.IList sockets, bool[] ready)
+        {
+            if (sockets != null) for (int i = ready.Length; --i >= 0;) if (!ready[i]) sockets.RemoveAt(i);
+        }
 
         public void SetSocketOption(SocketOptionLevel optionLevel, SocketOptionName optionName, bool optionValue)
         {

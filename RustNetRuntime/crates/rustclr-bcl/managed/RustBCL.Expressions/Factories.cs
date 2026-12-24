@@ -150,6 +150,16 @@ namespace System.Linq.Expressions
                 ?? throw new InvalidOperationException("No method '" + name + "' on type '" + type + "' is compatible with the supplied arguments.");
         }
 
+        // A lambda given where an expression tree is wanted is the tree.
+        static bool Quotes(Type want, Expression given) => typeof(LambdaExpression).IsAssignableFrom(want) && !Assignable(want, given.Type) && want.IsInstanceOfType(given);
+
+        static ReadOnlyCollection<Expression> Quoted(ReadOnlyCollection<Expression> given, int at)
+        {
+            var all = new List<Expression>(given);
+            all[at] = Quote(all[at]);
+            return new ReadOnlyCollection<Expression>(all);
+        }
+
         static ReadOnlyCollection<Expression> Fitted(ParameterInfo[] parameters, IEnumerable<Expression> arguments, string complaint, MethodBase of = null)
         {
             ReadOnlyCollection<Expression> given = Frozen(arguments);
@@ -158,7 +168,8 @@ namespace System.Linq.Expressions
             {
                 Type want = parameters[i].ParameterType;
                 if (want.IsByRef) want = want.GetElementType();
-                if (!Assignable(want, given[i].Type) && !want.IsGenericParameter && !(typeof(LambdaExpression).IsAssignableFrom(want)))
+                if (Quotes(want, given[i])) given = Quoted(given, i);
+                else if (!Assignable(want, given[i].Type) && !want.IsGenericParameter)
                     throw new ArgumentException("Expression of type '" + given[i].Type + "' cannot be used for " + (of is ConstructorInfo ? "constructor " : "") + "parameter of type '" + want + "'" + (of is MethodInfo ? " of method '" + of + "'" : ""), "arg" + i);
             }
             return given;
@@ -168,8 +179,12 @@ namespace System.Linq.Expressions
         public static InvocationExpression Invoke(Expression expression, IEnumerable<Expression> arguments)
         {
             Type t = Need(expression, nameof(expression)).Type;
-            Type result = expression is LambdaExpression l ? l.ReturnType : ReturnOf(t, null);
-            return new InvocationExpression(expression, Frozen(arguments), result);
+            // `Invoke` of a tree held in a variable compiles and calls it.
+            Type called = typeof(LambdaExpression).IsAssignableFrom(t) ? t.GetGenericArguments()[0] : t;
+            if (!typeof(Delegate).IsAssignableFrom(called)) throw new ArgumentException("Expression of type '" + t + "' cannot be invoked", nameof(expression));
+            Type result = expression is LambdaExpression l ? l.ReturnType : ReturnOf(called, null);
+            ParameterInfo[] parameters = called.GetMethod("Invoke").GetParameters();
+            return new InvocationExpression(expression, Fitted(parameters, arguments, "Incorrect number of arguments supplied for lambda invocation"), result);
         }
 
         public static NewExpression New(ConstructorInfo constructor) => New(constructor, (IEnumerable<Expression>)null);
@@ -187,7 +202,16 @@ namespace System.Linq.Expressions
         }
 
         public static NewArrayExpression NewArrayInit(Type type, params Expression[] initializers) => NewArrayInit(type, (IEnumerable<Expression>)initializers);
-        public static NewArrayExpression NewArrayInit(Type type, IEnumerable<Expression> initializers) => new NewArrayExpression(ExpressionType.NewArrayInit, Need(type, nameof(type)).MakeArrayType(), Frozen(initializers));
+        public static NewArrayExpression NewArrayInit(Type type, IEnumerable<Expression> initializers)
+        {
+            ReadOnlyCollection<Expression> items = Frozen(initializers);
+            for (int i = 0; i < items.Count; i++)
+            {
+                if (Quotes(Need(type, nameof(type)), items[i])) items = Quoted(items, i);
+                else if (!Assignable(type, items[i].Type)) throw new InvalidOperationException("An expression of type '" + items[i].Type + "' cannot be used to initialize an array of type '" + type + "'");
+            }
+            return new NewArrayExpression(ExpressionType.NewArrayInit, Need(type, nameof(type)).MakeArrayType(), items);
+        }
         public static NewArrayExpression NewArrayBounds(Type type, params Expression[] bounds) => NewArrayBounds(type, (IEnumerable<Expression>)bounds);
         public static NewArrayExpression NewArrayBounds(Type type, IEnumerable<Expression> bounds)
         {
@@ -195,8 +219,8 @@ namespace System.Linq.Expressions
             return new NewArrayExpression(ExpressionType.NewArrayBounds, b.Count == 1 ? type.MakeArrayType() : type.MakeArrayType(b.Count), b);
         }
 
-        public static ElementInit ElementInit(MethodInfo addMethod, params Expression[] arguments) => new ElementInit(addMethod, Frozen(arguments));
-        public static ElementInit ElementInit(MethodInfo addMethod, IEnumerable<Expression> arguments) => new ElementInit(addMethod, Frozen(arguments));
+        public static ElementInit ElementInit(MethodInfo addMethod, params Expression[] arguments) => ElementInit(addMethod, (IEnumerable<Expression>)arguments);
+        public static ElementInit ElementInit(MethodInfo addMethod, IEnumerable<Expression> arguments) => new ElementInit(addMethod, Fitted(addMethod.GetParameters(), arguments, "Incorrect number of arguments supplied for call to method '" + addMethod + "'", addMethod));
         public static ListInitExpression ListInit(NewExpression newExpression, params ElementInit[] initializers) => new ListInitExpression(newExpression, Frozen(initializers));
         public static ListInitExpression ListInit(NewExpression newExpression, IEnumerable<ElementInit> initializers) => new ListInitExpression(newExpression, Frozen(initializers));
         public static ListInitExpression ListInit(NewExpression newExpression, params Expression[] initializers) => ListInit(newExpression, (IEnumerable<Expression>)initializers);
@@ -491,7 +515,16 @@ namespace System.Linq.Expressions
         public static BinaryExpression Assign(Expression left, Expression right)
         {
             if (!Assignable(Need(left, nameof(left)).Type, Need(right, nameof(right)).Type)) throw new ArgumentException("Expression of type '" + right.Type + "' cannot be used for assignment to type '" + left.Type + "'");
-            return new BinaryExpression(ExpressionType.Assign, left, right, left.Type, null);
+            bool writable = left switch
+            {
+                MemberExpression { Member: FieldInfo f } => !f.IsInitOnly && !f.IsLiteral,
+                MemberExpression { Member: PropertyInfo p } => p.CanWrite,
+                IndexExpression i => i.Indexer == null || i.Indexer.CanWrite,
+                ParameterExpression => true,
+                _ => false,
+            };
+            if (!writable) throw new ArgumentException("Expression must be writeable", nameof(left));
+            return new AssignBinaryExpression(left, right);
         }
         public static BinaryExpression Coalesce(Expression left, Expression right) => Coalesce(left, right, null);
         public static BinaryExpression Coalesce(Expression left, Expression right, LambdaExpression conversion)

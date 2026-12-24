@@ -183,7 +183,7 @@ sealed class Cold
         else Known.SetStatus(task, 0);
     }
 
-    public static void Start(Task task, bool here)
+    public static void Start(Task task, bool here, TaskScheduler scheduler = null)
     {
         string name = here ? "RunSynchronously" : "Start";
         if (task.IsCompleted) throw new InvalidOperationException(name + " may not be called on a task that has completed.");
@@ -193,6 +193,7 @@ sealed class Cold
         if (run == null) throw new InvalidOperationException(name + " may not be called on a task that was already started.");
         Known.SetStatus(task, 2);
         if (here) run(cold.State);
+        else if (scheduler != null && scheduler != TaskScheduler.Default) Task.Factory.StartNew(() => run(cold.State), CancellationToken.None, TaskCreationOptions.None, scheduler);
         else Task.Run(() => run(cold.State));
     }
 }
@@ -235,8 +236,8 @@ static class System_Threading_Tasks_Task
     {
         if (!task.IsCompleted) throw new InvalidOperationException("A task may only be disposed if it is in a completion state (RanToCompletion, Faulted or Canceled).");
     }
-    public static void Start(Task task) => Cold.Start(task, false);
-    public static void Start(Task task, TaskScheduler scheduler) => Cold.Start(task, false);
+    public static void Start(Task task) => Cold.Start(task, false, TaskScheduler.Current);
+    public static void Start(Task task, TaskScheduler scheduler) => Cold.Start(task, false, scheduler ?? throw new ArgumentNullException("scheduler"));
     public static void RunSynchronously(Task task) => Cold.Start(task, true);
     public static void RunSynchronously(Task task, TaskScheduler scheduler) => Cold.Start(task, true);
 
@@ -408,15 +409,6 @@ static class System_Threading_Tasks_ValueTask
 
 static class System_Threading_Tasks_TaskFactory
 {
-    public static void New(TaskFactory factory, CancellationToken cancellationToken) { }
-    public static void New(TaskFactory factory, TaskScheduler scheduler) { }
-    public static void New(TaskFactory factory, TaskCreationOptions creationOptions, TaskContinuationOptions continuationOptions) { }
-    public static void New(TaskFactory factory, CancellationToken cancellationToken, TaskCreationOptions creationOptions, TaskContinuationOptions continuationOptions, TaskScheduler scheduler) { }
-    public static CancellationToken get_CancellationToken(TaskFactory factory) => default;
-    public static TaskScheduler get_Scheduler(TaskFactory factory) => null;
-    public static TaskCreationOptions get_CreationOptions(TaskFactory factory) => default;
-    public static TaskContinuationOptions get_ContinuationOptions(TaskFactory factory) => default;
-
     internal static Task<T> From<T>(Func<AsyncCallback, IAsyncResult> begin, Func<IAsyncResult, T> end, object state)
     {
         var source = new TaskCompletionSource<T>(state);

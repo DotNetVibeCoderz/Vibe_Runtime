@@ -1103,6 +1103,28 @@ impl TypeRegistry {
         })
     }
 
+    /// What an object of `ty` has for a virtual method that `System.Object`, or
+    /// another class without IL, declares: the most derived method that `fits`
+    /// and overrides it. A program's `new string ToString()` does not, and
+    /// neither does anything that overrides a `new virtual` one.
+    pub fn overriding(&self, ty: TypeId, fits: impl Fn(&MethodInfo) -> bool) -> Option<MethodId> {
+        let mut found = None;
+        for id in self.base_chain(ty) {
+            for m in &self.ty(id).methods {
+                let info = self.method(*m);
+                if !info.is_virtual() || info.is_static() || !fits(info) {
+                    continue;
+                }
+                if info.flags & rustclr_metadata::method_attributes::NEW_SLOT != 0 {
+                    found = None;
+                } else if found.is_none() {
+                    found = Some(*m);
+                }
+            }
+        }
+        found
+    }
+
     /// Finds an instance field slot by name, searching base types.
     pub fn find_instance_field(&self, ty: TypeId, name: &str) -> Option<FieldId> {
         for id in self.base_chain(ty) {

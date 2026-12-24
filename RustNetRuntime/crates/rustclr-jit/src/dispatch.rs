@@ -161,11 +161,7 @@ fn implementation(loader: &Loader, receiver: TypeId, declared: MethodId) -> Opti
     }
     let found = loader
         .explicit_implementation(receiver, declared)
-        .or_else(|| loader.find_method_on_type(receiver, &info.name, &info.signature))
-        .or_else(|| {
-            let from = loader.assembly_opt(info.assembly)?;
-            loader.find_method_on_type_from(receiver, &info.name, &info.signature, from)
-        })?;
+        .or_else(|| loader.implementation_by_name(receiver, declared))?;
     // Matched by name, that can be the base's method where the receiver
     // overrides it.
     let hit = loader.registry.method(found);

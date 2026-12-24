@@ -357,6 +357,8 @@ pub struct Loader {
     /// `System.Configuration.ConfigurationManager`. See
     /// [`Self::load_references_beside`].
     package_assemblies: alloc::collections::BTreeSet<String>,
+    /// The program's own name, which its `.deps.json` lists like a package's.
+    program_name: Option<String>,
     /// Whether the program came with a `.deps.json`.
     has_deps_json: bool,
     /// Assembly names the runtime supplies itself in place of a package
@@ -970,6 +972,7 @@ impl Loader {
             assemblies: Vec::new(),
             by_name: HashMap::new(),
             package_assemblies: alloc::collections::BTreeSet::new(),
+            program_name: None,
             has_deps_json: false,
             supplied_assemblies: alloc::collections::BTreeSet::new(),
             search_paths: Vec::new(),
@@ -1605,7 +1608,8 @@ impl Loader {
         // Tuples. `(3, 9)` compiles to `ValueTuple`2`, whose elements are read
         // with `ldfld Item1` / `ldfld Item2` — so these need real field slots.
         for arity in 1..=8usize {
-            let names: Vec<String> = (1..=arity).map(|i| format!("Item{i}")).collect();
+            // The eighth is the tuple of the ones after it.
+            let names: Vec<String> = (1..=arity).map(|i| if i == 8 { "Rest".into() } else { format!("Item{i}") }).collect();
             let borrowed: Vec<&str> = names.iter().map(String::as_str).collect();
             self.add_native_type_with_fields(
                 "System",
@@ -1725,7 +1729,7 @@ impl Loader {
             ("Queue`1", 1, &["_items", "_head", "_version"]),
             ("Stack`1", 1, &["_items", "_head", "_version"]),
             ("HashSet`1", 1, &["_buckets", "_next", "_items", "_comparer", "_free", "_holes", "_version"]),
-            ("Dictionary`2", 2, &["_buckets", "_next", "_keys", "_comparer", "_free", "_holes", "_version", "_values"]),
+            ("Dictionary`2", 2, &["_buckets", "_next", "_keys", "_comparer", "_free", "_holes", "_version", "_values", "_keyView", "_valueView"]),
         ] {
             let id = self.add_native_type_with_fields_of_kind(
                 GENERIC,
@@ -2175,14 +2179,23 @@ impl Loader {
             synth(),
         );
 
-        self.add_native_type(TASKS, "TaskFactory", TypeKind::Class, Some(object), synth());
+        self.add_native_type_with_fields_of_kind(
+            TASKS,
+            "TaskFactory",
+            TypeKind::Class,
+            Some(object),
+            synth(),
+            &["scheduler", "token", "creation", "continuation"],
+            self.bcl,
+        );
         // `catch (OperationCanceledException)` must also catch a task's
         // cancellation, as on .NET.
+        let system_exception = self.registry.find_type_by_name("System.SystemException").unwrap_or(self.core.exception);
         let canceled = self.add_native_type_with_fields_of_kind(
             "System",
             "OperationCanceledException",
             TypeKind::Class,
-            Some(self.core.exception),
+            Some(system_exception),
             synth(),
             &["_cancellationToken"],
             self.bcl,
@@ -2273,7 +2286,6 @@ impl Loader {
         let multicast = self.core.multicast_delegate;
 
         self.add_native_type("System.Linq", "Enumerable", TypeKind::Class, Some(object), synth());
-        self.add_native_type("System.Linq", "Queryable", TypeKind::Class, Some(object), synth());
 
         // A lambda compiles to `newobj Func`n::.ctor(object, native int)`, so
         // the delegate type has to resolve before the lambda can be built.
@@ -2434,7 +2446,8 @@ impl Loader {
                     field_type: TypeId::INVALID,
                     is_static: false,
                     is_literal: false,
-                    flags: 0x6,
+                    // `Item1` is public; `_items` is how it is done here.
+                    flags: if field_name.starts_with(|c: char| c.is_ascii_uppercase()) { 0x6 } else { 0x1 },
                     slot: slot as u32,
                     offset: None,
                     constant: None,
@@ -2594,6 +2607,7 @@ impl Loader {
         if let Some(text) = files.read(&format!("{directory}/{stem}.deps.json")) {
             self.package_assemblies.extend(package_assemblies_in(&String::from_utf8_lossy(&text)));
             self.has_deps_json = true;
+            self.program_name.get_or_insert_with(|| image.assembly_name());
         }
         for offer in &mut self.framework_offers {
             if offer.library.as_ref().is_some_and(|name| self.package_assemblies.contains(name) && files.is_file(&format!("{directory}/{name}.dll"))) {
@@ -3977,44 +3991,7 @@ impl Loader {
                 let sig = m.signature.clone();
                 let defined_in = m.assembly;
 
-                // An override and the method it overrides are often written in
-                // different assemblies -- a component's
-                // `BuildRenderTree(RenderTreeBuilder)` against its base class --
-                // and a type token means something only in the tables that wrote
-                // it. Comparing the raw tokens gave the override a new slot, so
-                // the base's empty method ran instead.
-                // Strict first: a type parameter matches only a type
-                // parameter. `TypedBindingEntry<T>` overrides both
-                // `ConvertAndValidate(TSource)` and
-                // `ConvertAndValidate(BindingValue<TSource>)`; with `!0` as a
-                // wildcard both overrides took the first slot, and binding
-                // values reached the method for plain ones (Avalonia).
-                let strict = if is_newslot {
-                    None
-                } else {
-                    vtable.iter().position(|slot| {
-                        let s = self.registry.method(*slot);
-                        s.name == name && s.assembly == defined_in && signatures_match_strict(&s.signature, &sig)
-                    })
-                };
-                let existing = if is_newslot {
-                    None
-                } else if strict.is_some() {
-                    strict
-                } else {
-                    vtable.iter().position(|slot| {
-                        let s = self.registry.method(*slot);
-                        if s.name != name {
-                            return false;
-                        }
-                        match (self.assembly_opt(s.assembly), self.assembly_opt(defined_in)) {
-                            (Some(a), Some(b)) if a.id != b.id => {
-                                self.signatures_match_across(&s.signature, a, &sig, b)
-                            }
-                            _ => signatures_match(&s.signature, &sig),
-                        }
-                    })
-                };
+                let existing = if is_newslot { None } else { self.overridden_slot(type_id, &vtable, &name, &sig, defined_in) };
 
                 let slot = match existing {
                     Some(index) => {
@@ -4069,25 +4046,111 @@ impl Loader {
         }
     }
 
-    /// Finds a method declared on `ty` or inherited, matching name and shape.
-    pub fn find_method_on_type(
-        &self,
-        ty: TypeId,
-        name: &str,
-        sig: &MethodSig,
-    ) -> Option<MethodId> {
-        for id in self.registry.base_chain(ty) {
-            for m in &self.registry.ty(id).methods {
-                let info = self.registry.method(*m);
-                if info.name == name && signatures_match(&info.signature, sig) {
-                    return Some(*m);
+    /// The slot an override in `class` takes, of the ones it inherited: the
+    /// most derived with this name and signature.
+    ///
+    /// An override and the method it overrides are often written in different
+    /// assemblies -- a component's `BuildRenderTree(RenderTreeBuilder)` against
+    /// its base class -- and a type token means something only in the tables
+    /// that wrote it. Comparing the raw tokens gave the override a new slot, so
+    /// the base's empty method ran instead.
+    fn overridden_slot(&mut self, class: TypeId, vtable: &[MethodId], name: &str, sig: &MethodSig, defined_in: AssemblyId) -> Option<usize> {
+        let candidates: Vec<usize> = (0..vtable.len())
+            .rev()
+            .filter(|n| {
+                let s = self.registry.method(vtable[*n]);
+                s.name == name
+                    && s.signature.params.len() == sig.params.len()
+                    && s.signature.has_this == sig.has_this
+                    && s.signature.generic_param_count == sig.generic_param_count
+            })
+            .collect();
+        if candidates.iter().any(|n| vtable[*n] != vtable[candidates[0]]) {
+            // Several of the name: with what each class's parameters are here,
+            // all types have to be the same, the returned one too. A generator
+            // of EF Core's has `int Next(EntityEntry)`, which overrides
+            // `T Next(EntityEntry)` of its `ValueGenerator<int>` and not the
+            // `object Next(EntityEntry)` that one hides.
+            let own: Vec<TypeId> = (0..self.registry.ty(class).generic_param_count).map(|n| self.type_parameter_of(class, n)).collect();
+            let mine: Vec<TypeId> = (0..sig.generic_param_count).map(|n| self.method_parameter_of(MethodId::INVALID, n)).collect();
+            let types = |loader: &mut Self, from: AssemblyId, sig: &MethodSig, of: &[TypeId]| -> Option<Vec<TypeId>> {
+                sig.params.iter().chain([&sig.return_type]).map(|p| loader.reflect_type_sig_with(from, p, of, &mine)).collect()
+            };
+            if let Some(wanted) = types(self, defined_in, sig, &own) {
+                // The bases, as `class` derives from them.
+                let mut bases: Vec<(TypeId, Vec<TypeId>)> = Vec::new();
+                let (mut at, mut of) = (class, own);
+                while let Some(base) = self.exact_base_of(at, &of) {
+                    let info = self.registry.ty(base);
+                    of = info.generic_args.clone();
+                    at = info.generic_definition.unwrap_or(base);
+                    bases.push((at, of.clone()));
+                }
+                for n in &candidates {
+                    let s = self.registry.method(vtable[*n]);
+                    let (from, theirs, owner) = (s.assembly, s.signature.clone(), s.declaring_type);
+                    let owner = self.registry.ty(owner).generic_definition.unwrap_or(owner);
+                    let of = bases.iter().find(|(b, _)| *b == owner).map(|(_, args)| args.clone()).unwrap_or_default();
+                    if types(self, from, &theirs, &of).as_ref() == Some(&wanted) {
+                        return Some(*n);
+                    }
                 }
             }
         }
-        None
+        // Strict first: a type parameter matches only a type parameter.
+        // `TypedBindingEntry<T>` overrides both `ConvertAndValidate(TSource)`
+        // and `ConvertAndValidate(BindingValue<TSource>)`; with `!0` as a
+        // wildcard both overrides took one slot, and binding values reached
+        // the method for plain ones (Avalonia).
+        let strict = candidates.iter().find(|n| {
+            let s = self.registry.method(vtable[**n]);
+            s.assembly == defined_in && signatures_match_strict(&s.signature, sig)
+        });
+        strict.or_else(|| {
+            candidates.iter().find(|n| {
+                let s = self.registry.method(vtable[**n]);
+                match (self.assembly_opt(s.assembly), self.assembly_opt(defined_in)) {
+                    (Some(a), Some(b)) if a.id != b.id => self.signatures_match_across(&s.signature, a, sig, b),
+                    _ => signatures_match(&s.signature, sig),
+                }
+            })
+        })
+        .copied()
     }
 
-    /// The same search, for a signature written in another assembly's tables.
+    /// The method an object of `ty` has for `declared`, of an interface or a
+    /// class without a vtable, going by its name and shape: only one that
+    /// [`may_implement`] it and [answers with](Self::may_return) the same.
+    pub fn implementation_by_name(&self, ty: TypeId, declared: MethodId) -> Option<MethodId> {
+        let want = self.registry.method(declared);
+        // `ModuleBuilder` is no `Module` here: its `GetType(string)` stands for
+        // the one it overrides on .NET by name alone.
+        let of = self.registry.ty(want.declaring_type);
+        let derived = of.kind == TypeKind::Interface || self.registry.base_chain(ty).any(|t| self.registry.same_type(t, want.declaring_type) || self.registry.ty(t).generic_definition == Some(want.declaring_type));
+        let class = derived && of.kind != TypeKind::Interface;
+        // What a class declares, a method in a slot of its own only hides.
+        let hides = |m: MethodId| {
+            let found = self.registry.method(m);
+            class && self.registry.base_chain(found.declaring_type).any(|id| {
+                self.registry.ty(id).methods.iter().any(|o| {
+                    let info = self.registry.method(*o);
+                    info.flags & method_attributes::NEW_SLOT != 0 && info.is_virtual() && info.name == want.name && (*o == m || signatures_match(&info.signature, &found.signature))
+                })
+            })
+        };
+        if let Some(from) = self.assembly_opt(want.assembly) {
+            return self.find_method_from(ty, &want.name, &want.signature, from, derived).filter(|m| !hides(*m));
+        }
+        self.registry.base_chain(ty).find_map(|id| {
+            self.registry.ty(id).methods.iter().copied().find(|m| {
+                let info = self.registry.method(*m);
+                info.name == want.name && (!derived || may_implement(info)) && signatures_match(&info.signature, &want.signature)
+            })
+        })
+    }
+
+    /// Finds a method declared on `ty` or inherited, matching name and shape,
+    /// for a signature written in another assembly's tables.
     ///
     /// A `ValueType`/`Class` in a signature is a *token*, and a token means
     /// nothing outside the assembly whose tables it indexes. Comparing two
@@ -4108,6 +4171,17 @@ impl Loader {
         sig: &MethodSig,
         from: &LoadedAssembly,
     ) -> Option<MethodId> {
+        self.find_method_from(ty, name, sig, from, false)
+    }
+
+    fn find_method_from(
+        &self,
+        ty: TypeId,
+        name: &str,
+        sig: &MethodSig,
+        from: &LoadedAssembly,
+        implementing: bool,
+    ) -> Option<MethodId> {
         // Exact first, then lenient. A `MemberRef` names a member of a generic
         // type in the definition's own terms — `!1` is "the second type
         // parameter" on both sides — so a parameter matching only the same
@@ -4120,6 +4194,9 @@ impl Loader {
                 for m in &self.registry.ty(id).methods {
                     let info = self.registry.method(*m);
                     if info.name != name {
+                        continue;
+                    }
+                    if implementing && !(may_implement(info) && self.may_return(info, sig, from)) {
                         continue;
                     }
                     // Conversion operators are the one thing C# overloads by
@@ -4303,6 +4380,38 @@ impl Loader {
         match sig {
             TypeSig::ValueType(t) | TypeSig::Class(t) => self.resolve_type_token(from, *t),
             _ => None,
+        }
+    }
+
+    /// Whether a method may return what `sig` says: `false` only when they are
+    /// known to be two types. EF Core's `EntityType` has a `Navigation?
+    /// FindNavigation(string)`, and `IMutableEntityType`'s own, which returns
+    /// an `IMutableNavigation?`, is not implemented by it.
+    fn may_return(&self, info: &MethodInfo, sig: &MethodSig, from: &LoadedAssembly) -> bool {
+        let here = if info.assembly == from.id { Some(from) } else { self.assembly_opt(info.assembly) };
+        here.is_none_or(|here| self.may_be_one_type(&info.signature.return_type, here, &sig.return_type, from))
+    }
+
+    fn may_be_one_type(&self, a: &TypeSig, a_from: &LoadedAssembly, b: &TypeSig, b_from: &LoadedAssembly) -> bool {
+        use TypeSig::*;
+        let same = |x: Token, y: Token| match (self.resolve_type_token(a_from, x), self.resolve_type_token(b_from, y)) {
+            (Some(x), Some(y)) => x == y,
+            _ => self.same_name_while_late(x, a_from, y, b_from).unwrap_or(true),
+        };
+        match (a.unwrap_modifiers(), b.unwrap_modifiers()) {
+            (Var(_) | MVar(_), _) | (_, Var(_) | MVar(_)) => true,
+            (ValueType(x) | Class(x), ValueType(y) | Class(y)) => same(*x, *y),
+            (GenericInst { definition: x, args: xs, .. }, GenericInst { definition: y, args: ys, .. }) => {
+                same(*x, *y) && xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| self.may_be_one_type(x, a_from, y, b_from))
+            }
+            (SzArray(x), SzArray(y)) | (ByRef(x), ByRef(y)) | (Ptr(x), Ptr(y)) => self.may_be_one_type(x, a_from, y, b_from),
+            (Void, y) => matches!(y, Void),
+            (x, Void) => matches!(x, Void),
+            (GenericInst { .. } | SzArray(_), ValueType(_) | Class(_)) | (ValueType(_) | Class(_), GenericInst { .. } | SzArray(_)) => false,
+            (GenericInst { .. }, SzArray(_)) | (SzArray(_), GenericInst { .. }) => false,
+            // A primitive has a short form and, in some hands, a token.
+            (ValueType(_) | Class(_), _) | (_, ValueType(_) | Class(_)) => true,
+            (x, y) => x == y,
         }
     }
 
@@ -4618,8 +4727,26 @@ impl Loader {
 
     /// The generic method `method` is an instantiation of; any other is its own.
     pub fn definition_of(&self, method: MethodId) -> MethodId {
+        let info = self.registry.method(method);
+        if info.generic_args.is_empty() {
+            return method;
+        }
         let of = |(open, made): (&MethodId, &Vec<(Vec<TypeId>, MethodId)>)| made.iter().any(|(_, id)| *id == method).then_some(*open);
-        self.method_instantiations.iter().find_map(of).unwrap_or(method)
+        // One a `MethodSpec` was bound to has the definition's token.
+        let defined = || self.assembly_opt(info.assembly)?.method_by_row.get(&info.token.row()).copied().filter(|_| info.token.table() == Some(TableId::MethodDef));
+        self.native_opens
+            .get(&method)
+            .or_else(|| self.interface_method_opens.get(&method))
+            .copied()
+            .or_else(|| self.method_instantiations.iter().find_map(of))
+            .or_else(defined)
+            .unwrap_or(method)
+    }
+
+    /// The type arguments a generic method was instantiated with, a framework
+    /// generic's own among them.
+    pub fn instantiation_arguments(&self, method: MethodId) -> Vec<TypeId> {
+        self.native_arguments.get(&method).unwrap_or(&self.registry.method(method).generic_args).clone()
     }
 
     fn existing_instantiation(&self, method: MethodId, args: &[TypeId]) -> Option<MethodId> {
@@ -5131,8 +5258,9 @@ impl Loader {
             return *existing;
         }
         if method == MethodId::INVALID {
-            // Stands for the parameter of a method about to be described.
-            let id = self.name_only_type(format!("T{}", n + 1), String::new(), TypeKind::Class, Token::new(TableId::GenericParam, n + 1));
+            // Stands for the parameter of a method about to be described, and is
+            // `Type.MakeGenericMethodParameter(n)`.
+            let id = self.name_only_type(format!("!!{n}"), String::new(), TypeKind::Class, Token::new(TableId::GenericParam, n + 1));
             self.method_parameters.insert((method, n), id);
             self.parameter_owners.insert(id, ParameterOwner::Method(method));
             return id;
@@ -5483,20 +5611,25 @@ impl Loader {
     /// The base with its type arguments, which execution leaves out for a
     /// framework generic: `class Names : List<string>` derives from a `List<>`.
     pub fn exact_base(&mut self, ty: TypeId) -> Option<TypeId> {
+        let args = self.registry.ty(ty).generic_args.clone();
+        self.exact_base_of(ty, &args)
+    }
+
+    /// The same for a type with these arguments, its own parameters say.
+    fn exact_base_of(&mut self, ty: TypeId, args: &[TypeId]) -> Option<TypeId> {
         let info = self.registry.ty(ty);
-        let args = info.generic_args.clone();
         let definition = self.registry.ty(info.generic_definition.unwrap_or(ty));
         let (assembly, row) = (definition.assembly, definition.token.row());
         let spec = self.assembly(assembly).base_specs.get(&row).copied();
         let sig = spec.and_then(|s| self.assembly(assembly).type_specs.get(&s).cloned());
-        if let Some(base) = sig.and_then(|sig| self.reflect_type_sig_in(assembly, &sig, &args)) {
+        if let Some(base) = sig.and_then(|sig| self.reflect_type_sig_in(assembly, &sig, args)) {
             return Some(base);
         }
         // `ReadOnlyCollection<int>`, whose base here is a `List<>` of as much.
         let base = self.registry.ty(ty).base?;
         let of = self.registry.ty(base);
         if !args.is_empty() && self.registry.framework_generic(base) && of.generic_param_count as usize == args.len() {
-            return Some(self.construct_generic(base, &args));
+            return Some(self.construct_generic(base, args));
         }
         Some(base)
     }
@@ -5551,6 +5684,15 @@ impl Loader {
                     ("Grouping`2" | "IGrouping`2", _) => own = alloc::vec![*element],
                     ("Lookup`2" | "ILookup`2", Some(group)) => own = alloc::vec![self.construct_generic(group, &args)],
                     _ => {}
+                }
+            }
+            // `Dictionary<K, V>.KeyCollection` is a collection of `K`.
+            if let ([key, value], true) = (&args[..], name.ends_with("`1")) {
+                let definition = self.registry.ty(self.registry.ty(ty).generic_definition.unwrap_or(ty)).name.as_str();
+                if definition.ends_with("KeyCollection") {
+                    own = alloc::vec![*key];
+                } else if definition.ends_with("ValueCollection") {
+                    own = alloc::vec![*value];
                 }
             }
             let closed = match (name.rsplit_once('`').map(|(_, n)| n), own.as_slice(), pair) {
@@ -6104,11 +6246,13 @@ impl Loader {
     ///
     /// A cast, a test and a `typeof` in a package do not count: no object is
     /// of a type whose assembly was never loaded, and `typeof` has a stand-in
-    /// to compare with ([`LoadedAssembly::missing_type_refs`]).
+    /// to compare with ([`LoadedAssembly::missing_type_refs`]). A
+    /// `typeof(Lazy<int>)` has none, and what a program names is there.
     pub fn bind_before_running(&mut self, method: MethodId) -> ExecResult<()> {
         let info = self.registry.method(method);
         let Some(late) = self.assembly_opt(info.assembly).and_then(|a| a.late.clone()) else { return Ok(()) };
         let MethodKind::Il(body) = &info.kind else { return Ok(()) };
+        let program = self.program_name.is_some() && self.program_name.as_deref() == self.assembly_opt(info.assembly).map(|a| &*a.name);
         let mut offers: Vec<usize> = Vec::new();
         let mut need = |token: Token| {
             let direct = if token.table() == Some(TableId::TypeRef) { late.types.get(&token.row()).copied() } else { None };
@@ -6117,10 +6261,13 @@ impl Loader {
         };
         if let Ok(instructions) = crate::opcode::decode_all(&body.il) {
             for i in &instructions {
-                if matches!(i.op, crate::opcode::Op::Ldtoken | crate::opcode::Op::Isinst | crate::opcode::Op::Castclass) {
-                    continue;
-                }
-                if let Some(token) = i.operand.as_token() {
+                let Some(token) = i.operand.as_token() else { continue };
+                let skip = match i.op {
+                    crate::opcode::Op::Isinst | crate::opcode::Op::Castclass => true,
+                    crate::opcode::Op::Ldtoken => !program && token.table() == Some(TableId::TypeRef),
+                    _ => false,
+                };
+                if !skip {
                     need(token);
                 }
             }
@@ -6213,6 +6360,28 @@ impl Loader {
         Ok(self.registry.find_type_by_name(full))
     }
 
+    /// What stands for a type written in terms of one that is nowhere, or not
+    /// loaded: no object is an `IImmutableList<string>` either then.
+    pub fn missing_type_at(&mut self, assembly: AssemblyId, token: Token) -> Option<TypeId> {
+        let from = self.assembly_opt(assembly)?;
+        let (mut stand_in, vectors) = match token.table()? {
+            TableId::TypeRef => (from.missing_type_refs.get(&token.row()).copied()?, 0),
+            TableId::TypeSpec => {
+                let (mut sig, mut vectors) = (from.type_specs.get(&token.row())?.unwrap_modifiers(), 0);
+                while let TypeSig::SzArray(element) = sig {
+                    (sig, vectors) = (element.unwrap_modifiers(), vectors + 1);
+                }
+                let (TypeSig::GenericInst { definition: named, .. } | TypeSig::Class(named) | TypeSig::ValueType(named)) = sig else { return None };
+                (from.missing_type_refs.get(&named.row()).copied().filter(|_| named.table() == Some(TableId::TypeRef))?, vectors)
+            }
+            _ => return None,
+        };
+        for _ in 0..vectors {
+            stand_in = self.array_type_of(stand_in);
+        }
+        Some(stand_in)
+    }
+
     /// The names of every type this runtime supplies itself. For tools.
     pub fn known_type_names(&self) -> Vec<String> {
         let offered = self.framework_offers.iter().filter(|o| o.library.is_none()).flat_map(|o| o.types.iter().map(ToString::to_string));
@@ -6278,6 +6447,9 @@ impl Loader {
         // `Traverse<Nothing>` is a method of its own, and the row names
         // `Traverse<TContext>`.
         let declared = self.open_method(declared);
+        // The nearest class that says it implements the interface again, with
+        // a method of that name: it counts before what its bases have.
+        let mut again = None;
         for base in self.registry.base_chain(type_id) {
             // `MethodImpl` rows name the open definition; a construction such as
             // `EventCallback<MouseEventArgs>` shares its methods, so the body found
@@ -6287,12 +6459,43 @@ impl Loader {
             for owner in core::iter::once(base).chain(definition) {
                 for assembly in &self.assemblies {
                     if let Some(m) = assembly.method_impls.get(&(owner, declared)) {
-                        return Some(*m);
+                        return again.or(Some(*m));
                     }
                 }
             }
+            again = again.or_else(|| self.implemented_again(base, declared));
         }
         self.explicit_implementation_of_stub(type_id, declared)
+    }
+
+    /// The method by which `class` itself implements `declared`, of an
+    /// interface it names among its own (ECMA-335 II.12.2). EF Core's
+    /// `ConventionAnnotatable` has an `IConventionAnnotatable.IsInModel` that
+    /// throws, and `EntityType` below it names the interface again and has a
+    /// public `IsInModel`. Constructions are told apart in
+    /// [`Self::implementation_for`].
+    fn implemented_again(&self, class: TypeId, declared: MethodId) -> Option<MethodId> {
+        let want = self.registry.method(declared);
+        let interface = self.registry.ty(want.declaring_type);
+        if interface.kind != TypeKind::Interface || interface.generic_param_count > 0 {
+            return None;
+        }
+        let class = self.registry.ty(class);
+        let class = class.generic_definition.map_or(class, |d| self.registry.ty(d));
+        if !class.interfaces.contains(&want.declaring_type) {
+            return None;
+        }
+        let from = self.assembly_opt(want.assembly)?;
+        class.methods.iter().copied().find(|m| {
+            let info = self.registry.method(*m);
+            info.name == want.name
+                && info.is_virtual()
+                && !info.is_static()
+                && self.assembly_opt(info.assembly).is_some_and(|here| {
+                    self.signatures_match_exactly(&info.signature, here, &want.signature, from)
+                        && self.may_return(info, &want.signature, from)
+                })
+        })
     }
 
     /// The body one of a type's interfaces has for a member of an interface it
@@ -6327,7 +6530,16 @@ impl Loader {
     /// of it, and may leave [`Implementation::Several`].
     pub fn implementation_for(&mut self, type_id: TypeId, declared: MethodId, args: &[TypeId]) -> Implementation {
         let stub = matches!(self.registry.method(declared).kind, MethodKind::InternalCall);
+        // What it takes and answers with, as an implementation has it too.
+        let shape = |info: &MethodInfo| {
+            let sig = &info.signature;
+            (info.assembly, sig.params.iter().chain([&sig.return_type]).cloned().collect::<Vec<_>>())
+        };
+        let (from, types) = shape(self.registry.method(declared));
+        let wanted: Option<Vec<TypeId>> = types.iter().map(|p| self.reflect_type_sig_in(from, p, args)).collect();
+        let again = wanted.as_ref().map(|w| self.constructions_implemented_again(type_id, declared, args, w)).unwrap_or_default();
         let mut explicit: Vec<(AssemblyId, Vec<TypeId>, ConstructedImpl)> = Vec::new();
+        let mut rows = false;
         for base in self.registry.base_chain(type_id) {
             let info = self.registry.ty(base);
             for owner in core::iter::once(base).chain(info.generic_definition) {
@@ -6339,10 +6551,18 @@ impl Loader {
                         stub && *of == owner && *decl != declared && self.same_stub(*decl, declared)
                     });
                     for one in here.chain(named_so.map(|(_, all)| all)).flatten() {
+                        rows = true;
                         explicit.push((assembly.id, info.generic_args.clone(), one.clone()));
                     }
                 }
             }
+            for (_, body) in again.iter().filter(|(class, _)| *class == base) {
+                let info = self.registry.method(*body);
+                explicit.push((info.assembly, Vec::new(), ConstructedImpl { args: args.to_vec(), open: None, body: *body }));
+            }
+        }
+        if !rows {
+            explicit.clear();
         }
         let mut fitting: Vec<(Vec<TypeId>, MethodId)> = Vec::new();
         for (assembly, own, one) in &explicit {
@@ -6369,13 +6589,6 @@ impl Loader {
         if named.len() < 2 && explicit.is_empty() {
             return Implementation::Unknown;
         }
-        // What it takes and answers with, as an implementation has it too.
-        let shape = |info: &MethodInfo| {
-            let sig = &info.signature;
-            (info.assembly, sig.params.iter().chain([&sig.return_type]).cloned().collect::<Vec<_>>())
-        };
-        let (from, types) = shape(self.registry.method(declared));
-        let wanted: Option<Vec<TypeId>> = types.iter().map(|p| self.reflect_type_sig_in(from, p, args)).collect();
         let Some(wanted) = wanted else { return Implementation::Unknown };
         for m in named {
             let info = self.registry.method(m);
@@ -6396,6 +6609,37 @@ impl Loader {
             [(_, only)] => Implementation::One(only),
             _ => Implementation::Several,
         }
+    }
+
+    /// [`Self::implemented_again`] for the construction of a generic interface
+    /// with these arguments: each class that names exactly it among its own,
+    /// with its own method of these types.
+    fn constructions_implemented_again(&mut self, type_id: TypeId, declared: MethodId, args: &[TypeId], wanted: &[TypeId]) -> Vec<(TypeId, MethodId)> {
+        let want = self.registry.method(declared);
+        let (name, interface) = (want.name.clone(), want.declaring_type);
+        let interface = self.registry.ty(interface).generic_definition.unwrap_or(interface);
+        let mut candidates = Vec::new();
+        for base in self.registry.base_chain(type_id) {
+            let class = self.registry.ty(base);
+            let named = class.interfaces.iter().any(|i| {
+                let i = self.registry.ty(*i);
+                i.generic_definition == Some(interface) && i.generic_args == args
+            });
+            if !named {
+                continue;
+            }
+            for m in &class.methods {
+                let info = self.registry.method(*m);
+                if info.name == name && info.is_virtual() && !info.is_static() && info.signature.params.len() + 1 == wanted.len() {
+                    let types: Vec<TypeSig> = info.signature.params.iter().chain([&info.signature.return_type]).cloned().collect();
+                    candidates.push((base, *m, info.assembly, types, class.generic_args.clone()));
+                }
+            }
+        }
+        candidates.retain(|(_, _, from, types, own)| {
+            types.iter().zip(wanted).all(|(p, w)| self.reflect_type_sig_in(*from, p, own) == Some(*w))
+        });
+        candidates.into_iter().map(|(class, m, ..)| (class, m)).collect()
     }
 
     /// Whether one of these is the other with less said about its arguments:
@@ -6436,6 +6680,7 @@ impl Loader {
     /// are called what `declared` is and take as many arguments.
     pub fn namesakes(&self, type_id: TypeId, declared: MethodId) -> Vec<MethodId> {
         let info = self.registry.method(declared);
+        let from = self.assembly_opt(info.assembly);
         let mut found: Vec<MethodId> = Vec::new();
         for t in self.registry.base_chain(type_id) {
             for owner in core::iter::once(t).chain(self.registry.ty(t).generic_definition) {
@@ -6444,6 +6689,8 @@ impl Loader {
                     if other.name == info.name
                         && other.signature.params.len() == info.signature.params.len()
                         && !other.is_static()
+                        && may_implement(other)
+                        && from.is_none_or(|from| self.may_return(other, &info.signature, from))
                         && !found.contains(m)
                     {
                         found.push(*m);
@@ -6956,6 +7203,16 @@ impl Default for Loader {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Whether a virtual call can arrive at this method. One with a body has to be
+/// virtual itself (ECMA-335 II.12.2): EF Core's `DiagnosticsLogger` has a
+/// protected `ShouldLog` that calls `IDiagnosticsLogger.ShouldLog`, whose body
+/// is the interface's own, and a program's `new string ToString()` is not what
+/// `object.ToString()` runs.
+fn may_implement(info: &MethodInfo) -> bool {
+    // `static T INumberBase<T>.Zero` is no virtual method.
+    info.is_virtual() || info.is_static() || !matches!(info.kind, MethodKind::Il(_))
 }
 
 /// Structural signature comparison for override and overload matching.
@@ -7579,11 +7836,10 @@ impl Loader {
         });
         let own = |t: Option<TypeId>| t.unwrap_or(type_id);
         // Signature types get TypeRef rows of their own, after the generator's.
-        let mut next_row = spec.tokens.len() as u32 + 1;
-        let mut sig = |loader: &Loader, asm: &mut LoadedAssembly, t: TypeId| -> TypeSig {
+        let next_row = core::cell::Cell::new(spec.tokens.len() as u32 + 1);
+        let sig = |loader: &Loader, asm: &mut LoadedAssembly, t: TypeId| -> TypeSig {
             loader.sig_for_type(t, &mut |t| {
-                let row = next_row;
-                next_row += 1;
+                let row = next_row.replace(next_row.get() + 1);
                 asm.type_ref_by_row.insert(row, t);
                 Token::new(TableId::TypeRef, row)
             })
@@ -7624,11 +7880,15 @@ impl Loader {
         let first_method = self.registry.method_count() as u32;
         let method_id = |n: u32| MethodId(first_method + n);
         let mut string_offsets: HashMap<u32, u32> = HashMap::new();
+        let mut spelled: Vec<u32> = Vec::new();
         for (k, token) in spec.tokens.iter().enumerate() {
             let row = k as u32 + 1;
             match token {
                 DynamicToken::Type(t) => {
                     asm.type_ref_by_row.insert(row, *t);
+                    if self.spell_construction(&mut asm, &next_row, row, *t) {
+                        spelled.push(row);
+                    }
                 }
                 DynamicToken::OwnType => {
                     asm.type_ref_by_row.insert(row, type_id);
@@ -7637,7 +7897,7 @@ impl Loader {
                     asm.method_by_row.insert(row, *m);
                 }
                 DynamicToken::MethodOf(m, of) => {
-                    self.name_method_of(&mut asm, row, *m, *of);
+                    self.name_method_of(&mut asm, &next_row, row, *m, *of);
                 }
                 DynamicToken::OwnMethod(n) => {
                     asm.method_by_row.insert(row, method_id(*n));
@@ -7671,6 +7931,7 @@ impl Loader {
             let locals: Vec<TypeSig> = m.locals.iter().map(|t| sig(self, &mut asm, own(*t))).collect();
             let mut il = m.il.clone();
             patch_ldstr(&mut il, &string_offsets);
+            patch_types(&mut il, &spelled);
             let abstract_ = m.flags & 0x0400 != 0;
             infos.push(MethodInfo {
                 id: MethodId(0),
@@ -7736,18 +7997,7 @@ impl Loader {
                 continue;
             }
             let (name, sig, newslot) = (m.name.clone(), m.signature.clone(), m.flags & method_attributes::NEW_SLOT != 0);
-            let existing = if newslot {
-                None
-            } else {
-                vtable.iter().position(|slot| {
-                    let s = self.registry.method(*slot);
-                    s.name == name
-                        && match (self.assembly_opt(s.assembly), self.assembly_opt(asm_id)) {
-                            (Some(a), Some(b)) if a.id != b.id => self.signatures_match_across(&s.signature, a, &sig, b),
-                            _ => signatures_match(&s.signature, &sig),
-                        }
-                })
-            };
+            let existing = if newslot { None } else { self.overridden_slot(type_id, &vtable, &name, &sig, asm_id) };
             let slot = match existing {
                 Some(index) => {
                     let before = vtable[index];
@@ -7774,11 +8024,47 @@ impl Loader {
         MethodId(self.grow(Growth::Dynamic(Arc::new(spec))).index() as u32)
     }
 
+    /// Writes a construction of a framework generic as the TypeSpec a compiler
+    /// makes of it: a type token alone says `ValueTuple<,>` or the construction,
+    /// and running code needs both. Rows for the names in it follow all others.
+    fn spell_construction(&self, asm: &mut LoadedAssembly, next_row: &core::cell::Cell<u32>, row: u32, t: TypeId) -> bool {
+        if self.execution_type(t) == t || self.registry.ty(t).generic_definition.is_none() {
+            return false;
+        }
+        let sig = self.spelled(asm, next_row, t);
+        asm.type_specs.insert(row, sig);
+        true
+    }
+
+    fn spelled(&self, asm: &mut LoadedAssembly, next_row: &core::cell::Cell<u32>, t: TypeId) -> TypeSig {
+        fn named(asm: &mut LoadedAssembly, next_row: &core::cell::Cell<u32>, t: TypeId) -> Token {
+            let row = next_row.replace(next_row.get() + 1);
+            asm.type_ref_by_row.insert(row, t);
+            Token::new(TableId::TypeRef, row)
+        }
+        let ty = self.registry.ty(t);
+        match (ty.generic_definition, ty.element_type) {
+            (Some(open), _) if self.is_framework_type(open) => {
+                let definition = named(asm, next_row, open);
+                let args = ty.generic_args.iter().map(|a| self.spelled(asm, next_row, *a)).collect();
+                TypeSig::GenericInst { definition, is_value_type: ty.is_value_type(), args }
+            }
+            (_, Some(element)) if ty.kind == TypeKind::SzArray => TypeSig::SzArray(alloc::boxed::Box::new(self.spelled(asm, next_row, element))),
+            _ => self.sig_for_type(t, &mut |t| named(asm, next_row, t)),
+        }
+    }
+
     /// The row a dynamic method calls a construction's member through.
-    fn name_method_of(&self, asm: &mut LoadedAssembly, row: u32, method: MethodId, of: TypeId) {
+    fn name_method_of(&self, asm: &mut LoadedAssembly, next_row: &core::cell::Cell<u32>, row: u32, method: MethodId, of: TypeId) {
         asm.method_by_row.insert(row, method);
         asm.member_ref_by_row.insert(row, method);
-        asm.member_ref_owner.insert(row, of);
+        if self.spell_construction(asm, next_row, row, of) {
+            if self.registry.method(method).name == ".ctor" {
+                asm.made_class.insert(row, Token::new(TableId::TypeSpec, row));
+            }
+        } else {
+            asm.member_ref_owner.insert(row, of);
+        }
         asm.member_ref_type_args.insert(row, self.registry.ty(of).generic_args.clone());
     }
 
@@ -7787,19 +8073,25 @@ impl Loader {
         let me = spec.declared.unwrap_or(MethodId(self.registry.method_count() as u32));
         let mut asm = emit_assembly(id);
         // Tokens: rows 1..=n as numbered by the generator. A string's row is
-        // its offset in the #US heap, so ldstr operands are patched below.
+        // its offset in the #US heap, so ldstr operands are patched below. Types
+        // named in signatures get TypeRef rows of their own, after these.
+        let next_row = core::cell::Cell::new(spec.tokens.len() as u32 + 1);
         let mut string_offsets: HashMap<u32, u32> = HashMap::new();
+        let mut spelled: Vec<u32> = Vec::new();
         for (k, token) in spec.tokens.iter().enumerate() {
             let row = k as u32 + 1;
             match token {
                 DynamicToken::Type(t) => {
                     asm.type_ref_by_row.insert(row, *t);
+                    if self.spell_construction(&mut asm, &next_row, row, *t) {
+                        spelled.push(row);
+                    }
                 }
                 DynamicToken::Method(m) => {
                     asm.method_by_row.insert(row, *m);
                 }
                 DynamicToken::MethodOf(m, of) => {
-                    self.name_method_of(&mut asm, row, *m, *of);
+                    self.name_method_of(&mut asm, &next_row, row, *m, *of);
                 }
                 DynamicToken::Itself => {
                     asm.method_by_row.insert(row, me);
@@ -7817,12 +8109,10 @@ impl Loader {
         }
         let mut il = spec.il.clone();
         patch_ldstr(&mut il, &string_offsets);
-        // Signature types get TypeRef rows of their own, after the generator's.
-        let mut next_row = spec.tokens.len() as u32 + 1;
-        let mut sig = |loader: &Loader, asm: &mut LoadedAssembly, t: TypeId| -> TypeSig {
+        patch_types(&mut il, &spelled);
+        let sig = |loader: &Loader, asm: &mut LoadedAssembly, t: TypeId| -> TypeSig {
             loader.sig_for_type(t, &mut |t| {
-                let row = next_row;
-                next_row += 1;
+                let row = next_row.replace(next_row.get() + 1);
                 asm.type_ref_by_row.insert(row, t);
                 Token::new(TableId::TypeRef, row)
             })
@@ -7922,6 +8212,11 @@ impl Loader {
     /// type; `None` if nothing has described it.
     pub fn framework_members(&self, type_id: TypeId) -> Option<&[MethodId]> {
         self.framework_members.get(&type_id).map(|m| &**m)
+    }
+
+    /// Whether [`Self::describe_framework_type`] made this method.
+    pub fn is_described(&self, method: MethodId) -> bool {
+        self.framework_tokens == Some(self.registry.method(method).assembly)
     }
 
     fn describe_framework_type_now(&mut self, type_id: TypeId, members: &[FrameworkMember]) {
@@ -8161,6 +8456,21 @@ fn patch_ldstr(il: &mut [u8], string_offsets: &HashMap<u32, u32>) {
             let raw = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
             if let Some(off) = string_offsets.get(&(raw & 0x00FF_FFFF)) {
                 il[at..at + 4].copy_from_slice(&(0x7000_0000 | off).to_le_bytes());
+            }
+        }
+    }
+}
+
+/// Type tokens whose row is a TypeSpec, not a TypeRef.
+fn patch_types(il: &mut [u8], spelled: &[u32]) {
+    if spelled.is_empty() {
+        return;
+    }
+    if let Ok(instructions) = crate::opcode::decode_all(il) {
+        for ins in instructions {
+            let Some(token) = ins.operand.as_token() else { continue };
+            if token.table() == Some(TableId::TypeRef) && spelled.contains(&token.row()) {
+                il[ins.offset as usize + ins.length as usize - 1] = 0x1B;
             }
         }
     }

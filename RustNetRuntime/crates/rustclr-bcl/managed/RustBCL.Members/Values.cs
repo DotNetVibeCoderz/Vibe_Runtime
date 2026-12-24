@@ -352,6 +352,13 @@ static class System_Guid
     }
 
     public static Guid New(ReadOnlySpan<byte> b) => b.Length == 16 ? new Guid(b.ToArray()) : throw new ArgumentException("Byte array for Guid must be exactly 16 bytes long.", "b");
+    public static Guid New(ReadOnlySpan<byte> b, bool bigEndian)
+    {
+        if (b.Length != 16) throw new ArgumentException("Byte array for Guid must be exactly 16 bytes long.", "b");
+        byte[] c = b.ToArray();
+        if (bigEndian) (c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]) = (c[3], c[2], c[1], c[0], c[5], c[4], c[7], c[6]);
+        return new Guid(c);
+    }
     public static Guid get_AllBitsSet() => new Guid(-1, -1, -1, 255, 255, 255, 255, 255, 255, 255, 255);
     public static int get_Variant(Guid guid) => guid.ToByteArray()[8] >> 4;
     public static int get_Version(Guid guid) => guid.ToByteArray()[7] >> 4;
@@ -396,6 +403,13 @@ static class System_Guid
         byte[] b = guid.ToByteArray();
         if (bigEndian) (b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]) = (b[3], b[2], b[1], b[0], b[5], b[4], b[7], b[6]);
         return b;
+    }
+
+    public static bool TryWriteBytes(Guid guid, Span<byte> destination, bool bigEndian, out int bytesWritten)
+    {
+        bool fits = ToByteArray(guid, bigEndian).AsSpan().TryCopyTo(destination);
+        bytesWritten = fits ? 16 : 0;
+        return fits;
     }
 
     public static bool op_LessThan(Guid left, Guid right) => left.CompareTo(right) < 0;

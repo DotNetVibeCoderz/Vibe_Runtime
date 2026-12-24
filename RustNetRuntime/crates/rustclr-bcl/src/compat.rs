@@ -277,6 +277,36 @@ fn register_tasks(interp: &mut Interpreter) {
         None => Ok(Some(Value::Null)),
     });
     interp.register_native(format!("{FACTORY}::.ctor()"), |_i, _a| Ok(None));
+    // `[scheduler, token, creation options, continuation options]`, for tasks
+    // that are started without their own.
+    for count in [1, 2, 4] {
+        interp.register_native(format!("{FACTORY}::.ctor/{count}"), |i, a| {
+            let factory = arg_handle(i, a, 0)?;
+            let of = i.current_native_method().map(|m| i.loader.registry.method(m)).map(|m| (m.assembly, m.signature.params.clone()));
+            let (assembly, params) = of.ok_or_else(ExecutionError::null_reference)?;
+            for (n, param) in params.iter().enumerate() {
+                let slot = match i.loader.reflect_type_sig(assembly, param).map(|t| i.loader.registry.ty(t).name.clone()).as_deref() {
+                    Some("TaskScheduler") => 0,
+                    Some("CancellationToken") => 1,
+                    Some("TaskCreationOptions") => 2,
+                    Some("TaskContinuationOptions") => 3,
+                    _ => continue,
+                };
+                let value = arg(i, a, n + 1)?;
+                set_field(i, factory, slot, value);
+            }
+            Ok(None)
+        });
+    }
+    for (slot, name) in ["get_Scheduler()", "get_CancellationToken()", "get_CreationOptions()", "get_ContinuationOptions()"].into_iter().enumerate() {
+        let read: rustclr_core::NativeFn = match slot {
+            0 => |i, a| { let h = arg_handle(i, a, 0)?; Ok(Some(field(i, h, 0))) },
+            1 => |i, a| { let h = arg_handle(i, a, 0)?; Ok(Some(field(i, h, 1))) },
+            2 => |i, a| { let h = arg_handle(i, a, 0)?; Ok(Some(Value::I32(field(i, h, 2).as_i32().unwrap_or(0)))) },
+            _ => |i, a| { let h = arg_handle(i, a, 0)?; Ok(Some(Value::I32(field(i, h, 3).as_i32().unwrap_or(0)))) },
+        };
+        interp.register_native(format!("{FACTORY}::{name}"), read);
+    }
     for count in 1..=5 {
         interp.register_native(format!("{FACTORY}::StartNew/{count}"), |i, a| {
             let body = arg(i, a, 1)?;
@@ -543,12 +573,13 @@ fn register_members(interp: &mut Interpreter) {
             interp.register_native(format!("System.Reflection.{full}::{name}"), |i, a| forward_static(i, "System.Reflection.CustomAttributeData", "Of", a.to_vec(), false));
         }
     }
-    for name in ["System.Runtime.CompilerServices.RuntimeHelpers::GetUninitializedObject/1"] {
-        interp.register_native(name, |i, a| {
-            let t = described(i, a, 0)?;
-            Ok(Some(Value::Obj(i.alloc_object(t))))
-        });
-    }
+    interp.register_native("System.Runtime.CompilerServices.RuntimeHelpers::GetUninitializedObject/1", |i, a| {
+        if arg(i, a, 0)?.as_handle().is_none_or(|h| h.is_null()) {
+            return Err(crate::linq::argument_null("type"));
+        }
+        let t = described(i, a, 0)?;
+        crate::reflection::uninitialized(i, t).map(Some)
+    });
     interp.register_native("System.Runtime.CompilerServices.RuntimeHelpers::TryEnsureSufficientExecutionStack()", |_i, _a| Ok(Some(Value::I32(1))));
     // Attribute.GetCustomAttribute(element, type[, inherit]) and its like.
     /// `inherit`, the last argument where there is one.

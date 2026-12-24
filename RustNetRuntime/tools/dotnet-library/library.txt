@@ -11,6 +11,7 @@ assembly System.Diagnostics.TraceSource System.Diagnostics.TextWriterTraceListen
 assembly System.Net.Primitives System.Net.WebHeaderCollection System.Net.WebProxy
 assembly System.Diagnostics.DiagnosticSource System.Security.Claims
 assembly System.Net.WebSockets System.Net.WebSockets.Client System.Net.Http System.Net.Http.Json System.Net.ServerSentEvents
+assembly System.Transactions.Local System.Formats.Asn1
 
 never System.Numerics.I* System.Runtime.Intrinsics.* System.Numerics.Vector System.Numerics.Vector`1 System.Numerics.BitOperations
 never Internal.* Interop* System.RuntimeType* System.Runtime.InteropServices.* System.Runtime.Loader.*

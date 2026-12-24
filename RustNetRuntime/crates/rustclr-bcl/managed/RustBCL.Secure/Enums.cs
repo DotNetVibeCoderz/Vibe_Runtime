@@ -26,13 +26,9 @@ namespace System.Security.Cryptography
     [System.Flags]
     public enum CspProviderFlags { NoFlags = 0, UseMachineKeyStore = 1, UseDefaultKeyContainer = 2, UseNonExportableKey = 4, UseExistingKey = 8, UseArchivableKey = 16, UseUserProtectedKey = 32, NoPrompt = 64, CreateEphemeralKey = 128 }
     public enum ECDiffieHellmanKeyDerivationFunction { Hash = 0, Hmac = 1, Tls = 2 }
-    public enum ECKeyXmlFormat { Rfc4050 = 0 }
     public enum FromBase64TransformMode { IgnoreWhiteSpaces = 0, DoNotIgnoreWhiteSpaces = 1 }
     public enum KeyNumber { Exchange = 1, Signature = 2 }
     public enum OidGroup { All = 0, HashAlgorithm = 1, EncryptionAlgorithm = 2, PublicKeyAlgorithm = 3, SignatureAlgorithm = 4, Attribute = 5, ExtensionOrAttribute = 6, EnhancedKeyUsage = 7, Policy = 8, Template = 9, KeyDerivationFunction = 10 }
-    public enum PbeEncryptionAlgorithm { Unknown = 0, Aes128Cbc = 1, Aes192Cbc = 2, Aes256Cbc = 3, TripleDes3KeyPkcs12 = 4 }
-    public enum RSAEncryptionPaddingMode { Pkcs1 = 0, Oaep = 1 }
-    public enum RSASignaturePaddingMode { Pkcs1 = 0, Pss = 1 }
 }
 
 namespace System.Security.Cryptography.X509Certificates

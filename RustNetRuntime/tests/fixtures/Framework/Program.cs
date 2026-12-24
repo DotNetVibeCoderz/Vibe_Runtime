@@ -21,4 +21,6 @@ TemplateChecks.Run();
 TaskEdgeChecks.Run();
 TextFormatChecks.Run();
 XmlChecks.Run();
+SecureChecks.Run();
+QueryChecks.Run();
 return Printed.Finish();

@@ -1,0 +1,290 @@
+System.Action s
+System.Action`1 s
+System.Action`10 s
+System.Action`11 s
+System.Action`12 s
+System.Action`13 s
+System.Action`14 s
+System.Action`15 s
+System.Action`16 s
+System.Action`2 s
+System.Action`3 s
+System.Action`4 s
+System.Action`5 s
+System.Action`6 s
+System.Action`7 s
+System.Action`8 s
+System.Action`9 s
+System.Activator as
+System.AggregateException 
+System.AppContext as
+System.ApplicationException 
+System.ArgumentException 
+System.ArgumentNullException 
+System.ArgumentOutOfRangeException 
+System.ArithmeticException 
+System.Array a
+System.AsyncCallback s
+System.Attribute a
+System.BitConverter as
+System.Boolean sv
+System.Buffer as
+System.Byte sv
+System.Char sv
+System.CharEnumerator s
+System.Collections.DictionaryEntry sv
+System.Collections.Generic.CollectionExtensions as
+System.Collections.Generic.Comparer`1 a
+System.Collections.Generic.Dictionary`2 
+System.Collections.Generic.Dictionary`2+Enumerator sv
+System.Collections.Generic.Dictionary`2+KeyCollection s
+System.Collections.Generic.Dictionary`2+KeyCollection+Enumerator sv
+System.Collections.Generic.Dictionary`2+ValueCollection s
+System.Collections.Generic.Dictionary`2+ValueCollection+Enumerator sv
+System.Collections.Generic.EqualityComparer`1 a
+System.Collections.Generic.HashSet`1 
+System.Collections.Generic.HashSet`1+Enumerator sv
+System.Collections.Generic.ICollection`1 a
+System.Collections.Generic.IComparer`1 a
+System.Collections.Generic.IDictionary`2 a
+System.Collections.Generic.IEnumerable`1 a
+System.Collections.Generic.IEnumerator`1 a
+System.Collections.Generic.IEqualityComparer`1 a
+System.Collections.Generic.IList`1 a
+System.Collections.Generic.IReadOnlyCollection`1 a
+System.Collections.Generic.IReadOnlyDictionary`2 a
+System.Collections.Generic.IReadOnlyList`1 a
+System.Collections.Generic.IReadOnlySet`1 a
+System.Collections.Generic.ISet`1 a
+System.Collections.Generic.KeyNotFoundException 
+System.Collections.Generic.KeyValuePair as
+System.Collections.Generic.KeyValuePair`2 sv
+System.Collections.Generic.LinkedList`1 
+System.Collections.Generic.List`1 
+System.Collections.Generic.List`1+Enumerator sv
+System.Collections.Generic.Queue`1 
+System.Collections.Generic.Queue`1+Enumerator sv
+System.Collections.Generic.Stack`1 
+System.Collections.Generic.Stack`1+Enumerator sv
+System.Collections.ICollection a
+System.Collections.IDictionary a
+System.Collections.IEnumerable a
+System.Collections.IEnumerator a
+System.Collections.IList a
+System.Collections.ObjectModel.ReadOnlyCollection`1 
+System.Comparison`1 s
+System.Console as
+System.Convert as
+System.Converter`2 s
+System.DateTime sv
+System.DateTimeOffset sv
+System.Decimal sv
+System.Delegate a
+System.Diagnostics.Stopwatch 
+System.DivideByZeroException 
+System.DllNotFoundException 
+System.Double sv
+System.EntryPointNotFoundException 
+System.Enum a
+System.Environment as
+System.EventArgs 
+System.EventHandler s
+System.EventHandler`1 s
+System.Exception 
+System.FormatException 
+System.Func`1 s
+System.Func`10 s
+System.Func`11 s
+System.Func`12 s
+System.Func`13 s
+System.Func`14 s
+System.Func`15 s
+System.Func`16 s
+System.Func`17 s
+System.Func`2 s
+System.Func`3 s
+System.Func`4 s
+System.Func`5 s
+System.Func`6 s
+System.Func`7 s
+System.Func`8 s
+System.Func`9 s
+System.GC as
+System.Globalization.CultureInfo 
+System.Globalization.DateTimeFormatInfo s
+System.Globalization.NumberFormatInfo s
+System.Globalization.TextInfo s
+System.Guid sv
+System.HashCode sv
+System.IAsyncDisposable a
+System.ICloneable a
+System.IComparable a
+System.IComparable`1 a
+System.IConvertible a
+System.IDisposable a
+System.IEquatable`1 a
+System.IFormattable a
+System.IO.Directory as
+System.IO.DirectoryNotFoundException 
+System.IO.File as
+System.IO.FileNotFoundException 
+System.IO.IOException 
+System.IO.Path as
+System.Index sv
+System.IndexOutOfRangeException s
+System.Int16 sv
+System.Int32 sv
+System.Int64 sv
+System.IntPtr sv
+System.InvalidCastException 
+System.InvalidOperationException 
+System.Lazy`1 
+System.Linq.Enumerable as
+System.Linq.IGrouping`2 a
+System.Linq.ILookup`2 a
+System.Linq.IOrderedEnumerable`1 a
+System.Linq.Lookup`2 
+System.Math as
+System.MathF as
+System.MemberAccessException 
+System.MemoryExtensions as
+System.Memory`1 sv
+System.MissingFieldException 
+System.MissingMemberException 
+System.MissingMethodException 
+System.MulticastDelegate a
+System.Net.WebUtility as
+System.NotImplementedException 
+System.NotSupportedException 
+System.NullReferenceException 
+System.Nullable as
+System.Nullable`1 sv
+System.Object 
+System.ObjectDisposedException 
+System.OperatingSystem s
+System.OperationCanceledException 
+System.OutOfMemoryException 
+System.OverflowException 
+System.Predicate`1 s
+System.Random 
+System.Range sv
+System.ReadOnlyMemory`1 sv
+System.ReadOnlySpan`1 sv
+System.Reflection.Assembly a
+System.Reflection.AssemblyCompanyAttribute s
+System.Reflection.AssemblyConfigurationAttribute s
+System.Reflection.AssemblyCopyrightAttribute s
+System.Reflection.AssemblyDescriptionAttribute s
+System.Reflection.AssemblyFileVersionAttribute s
+System.Reflection.AssemblyInformationalVersionAttribute s
+System.Reflection.AssemblyMetadataAttribute s
+System.Reflection.AssemblyName s
+System.Reflection.AssemblyProductAttribute s
+System.Reflection.AssemblyTitleAttribute s
+System.Reflection.AssemblyTrademarkAttribute s
+System.Reflection.ConstructorInfo a
+System.Reflection.EventInfo a
+System.Reflection.FieldInfo a
+System.Reflection.IntrospectionExtensions as
+System.Reflection.MemberInfo a
+System.Reflection.MethodBase a
+System.Reflection.MethodInfo a
+System.Reflection.Module a
+System.Reflection.ParameterInfo 
+System.Reflection.PropertyInfo a
+System.Reflection.TargetException 
+System.Reflection.TargetInvocationException s
+System.Reflection.TypeInfo a
+System.Runtime.CompilerServices.AsyncHelpers as
+System.Runtime.CompilerServices.AsyncIteratorMethodBuilder sv
+System.Runtime.CompilerServices.AsyncTaskMethodBuilder sv
+System.Runtime.CompilerServices.AsyncTaskMethodBuilder`1 sv
+System.Runtime.CompilerServices.AsyncValueTaskMethodBuilder sv
+System.Runtime.CompilerServices.AsyncValueTaskMethodBuilder`1 sv
+System.Runtime.CompilerServices.AsyncVoidMethodBuilder sv
+System.Runtime.CompilerServices.ConfiguredTaskAwaitable sv
+System.Runtime.CompilerServices.ConfiguredTaskAwaitable+ConfiguredTaskAwaiter sv
+System.Runtime.CompilerServices.ConfiguredTaskAwaitable`1 sv
+System.Runtime.CompilerServices.ConfiguredTaskAwaitable`1+ConfiguredTaskAwaiter sv
+System.Runtime.CompilerServices.ConfiguredValueTaskAwaitable sv
+System.Runtime.CompilerServices.ConfiguredValueTaskAwaitable+ConfiguredValueTaskAwaiter sv
+System.Runtime.CompilerServices.ConfiguredValueTaskAwaitable`1 sv
+System.Runtime.CompilerServices.ConfiguredValueTaskAwaitable`1+ConfiguredValueTaskAwaiter sv
+System.Runtime.CompilerServices.DefaultInterpolatedStringHandler sv
+System.Runtime.CompilerServices.ITuple a
+System.Runtime.CompilerServices.RuntimeHelpers as
+System.Runtime.CompilerServices.TaskAwaiter sv
+System.Runtime.CompilerServices.TaskAwaiter`1 sv
+System.Runtime.CompilerServices.Unsafe as
+System.Runtime.CompilerServices.ValueTaskAwaiter sv
+System.Runtime.CompilerServices.ValueTaskAwaiter`1 sv
+System.Runtime.CompilerServices.YieldAwaitable sv
+System.Runtime.CompilerServices.YieldAwaitable+YieldAwaiter sv
+System.Runtime.InteropServices.CollectionsMarshal as
+System.Runtime.InteropServices.Marshal as
+System.Runtime.InteropServices.MemoryMarshal as
+System.Runtime.Versioning.TargetFrameworkAttribute s
+System.RuntimeTypeHandle sv
+System.SByte sv
+System.Single sv
+System.Span`1 sv
+System.StackOverflowException s
+System.String s
+System.StringComparer a
+System.SystemException 
+System.Text.ASCIIEncoding 
+System.Text.Encoding a
+System.Text.RegularExpressions.Capture 
+System.Text.RegularExpressions.Group 
+System.Text.RegularExpressions.GroupCollection 
+System.Text.RegularExpressions.Match 
+System.Text.RegularExpressions.MatchCollection 
+System.Text.RegularExpressions.Regex 
+System.Text.StringBuilder s
+System.Text.StringBuilder+AppendInterpolatedStringHandler sv
+System.Text.StringBuilder+ChunkEnumerator sv
+System.Text.UTF32Encoding s
+System.Text.UTF8Encoding 
+System.Text.UnicodeEncoding 
+System.Threading.CancellationToken sv
+System.Threading.CancellationTokenRegistration sv
+System.Threading.CancellationTokenSource 
+System.Threading.Interlocked as
+System.Threading.Monitor as
+System.Threading.ParameterizedThreadStart s
+System.Threading.SynchronizationLockException 
+System.Threading.Tasks.Parallel as
+System.Threading.Tasks.Sources.ManualResetValueTaskSourceCore`1 sv
+System.Threading.Tasks.Task 
+System.Threading.Tasks.TaskCanceledException 
+System.Threading.Tasks.TaskCompletionSource 
+System.Threading.Tasks.TaskCompletionSource`1 
+System.Threading.Tasks.TaskFactory 
+System.Threading.Tasks.Task`1 
+System.Threading.Tasks.ValueTask sv
+System.Threading.Tasks.ValueTask`1 sv
+System.Threading.Thread s
+System.Threading.ThreadPool as
+System.Threading.ThreadStart s
+System.Threading.Volatile as
+System.TimeSpan sv
+System.TimeoutException 
+System.Type a
+System.TypeInitializationException s
+System.TypeLoadException 
+System.UInt16 sv
+System.UInt32 sv
+System.UInt64 sv
+System.UIntPtr sv
+System.UnauthorizedAccessException 
+System.Uri 
+System.UriFormatException 
+System.ValueTuple`1 sv
+System.ValueTuple`2 sv
+System.ValueTuple`3 sv
+System.ValueTuple`4 sv
+System.ValueTuple`5 sv
+System.ValueTuple`6 sv
+System.ValueTuple`7 sv
+System.ValueTuple`8 sv
+System.ValueType a

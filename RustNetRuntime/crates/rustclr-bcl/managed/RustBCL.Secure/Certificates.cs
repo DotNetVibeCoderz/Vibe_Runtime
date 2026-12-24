@@ -111,14 +111,18 @@ namespace System.Security.Cryptography.X509Certificates
 
     public sealed class PublicKey
     {
-        readonly AsymmetricAlgorithm _key;
-
+        public PublicKey(AsymmetricAlgorithm key)
+        {
+            ArgumentNullException.ThrowIfNull(key);
+            PublicKey of = From(Der.Read(key.ExportSubjectPublicKeyInfo()));
+            (Oid, EncodedParameters, EncodedKeyValue) = (of.Oid, of.EncodedParameters, of.EncodedKeyValue);
+        }
         public PublicKey(Oid oid, AsnEncodedData parameters, AsnEncodedData keyValue) { Oid = oid; EncodedParameters = parameters; EncodedKeyValue = keyValue; }
 
         public Oid Oid { get; }
         public AsnEncodedData EncodedKeyValue { get; }
         public AsnEncodedData EncodedParameters { get; }
-        public AsymmetricAlgorithm Key => _key ?? (AsymmetricAlgorithm)GetRSAPublicKey() ?? GetECDsaPublicKey() ?? throw new NotSupportedException("The certificate key algorithm is not supported.");
+        public AsymmetricAlgorithm Key => (AsymmetricAlgorithm)GetRSAPublicKey() ?? GetECDsaPublicKey() ?? throw new NotSupportedException("The certificate key algorithm is not supported.");
 
         public byte[] ExportSubjectPublicKeyInfo() =>
             Der.Make(0x30, Der.Make(0x30, Der.MakeOid(Oid.Value), EncodedParameters.RawData), Der.Make(3, new byte[1], EncodedKeyValue.RawData));
@@ -153,6 +157,14 @@ namespace System.Security.Cryptography.X509Certificates
             return rsa;
         }
 
+        public ECDiffieHellman GetECDiffieHellmanPublicKey()
+        {
+            if (Oid.Value != "1.2.840.10045.2.1") return null;
+            var key = ECDiffieHellman.Create();
+            key.ImportSubjectPublicKeyInfo(ExportSubjectPublicKeyInfo(), out _);
+            return key;
+        }
+
         public ECDsa GetECDsaPublicKey()
         {
             if (Oid.Value != "1.2.840.10045.2.1") return null;
@@ -179,6 +191,8 @@ namespace System.Security.Cryptography.X509Certificates
     {
         internal byte[] _raw;
         internal Parsed _parsed;
+        /// <summary>The private key that goes with it, as PKCS #8, where it is known.</summary>
+        internal byte[] _pkcs8;
 
         /// <summary>What the encoding says, read once.</summary>
         internal sealed class Parsed
@@ -218,19 +232,24 @@ namespace System.Security.Cryptography.X509Certificates
         }
 
         public X509Certificate() { }
-        public X509Certificate(byte[] data) { if (data == null || data.Length == 0) throw new ArgumentException("Array may not be empty or null.", nameof(data)); Take(data); }
-        public X509Certificate(byte[] rawData, string password) : this(rawData) { }
-        public X509Certificate(byte[] rawData, string password, X509KeyStorageFlags keyStorageFlags) : this(rawData) { }
+        public X509Certificate(byte[] data) { if (data == null || data.Length == 0) throw new ArgumentException("Array may not be empty or null.", nameof(data)); Take(data, null); }
+        public X509Certificate(byte[] rawData, string password) { if (rawData == null || rawData.Length == 0) throw new ArgumentException("Array may not be empty or null.", nameof(rawData)); Take(rawData, password); }
+        public X509Certificate(byte[] rawData, string password, X509KeyStorageFlags keyStorageFlags) : this(rawData, password) { }
         public X509Certificate(string fileName) : this(File.ReadAllBytes(fileName)) { }
-        public X509Certificate(string fileName, string password) : this(File.ReadAllBytes(fileName)) { }
-        public X509Certificate(string fileName, string password, X509KeyStorageFlags keyStorageFlags) : this(File.ReadAllBytes(fileName)) { }
-        public X509Certificate(X509Certificate cert) { ArgumentNullException.ThrowIfNull(cert); (_raw, _parsed) = (cert._raw, cert._parsed); }
+        public X509Certificate(string fileName, string password) : this(File.ReadAllBytes(fileName), password) { }
+        public X509Certificate(string fileName, string password, X509KeyStorageFlags keyStorageFlags) : this(File.ReadAllBytes(fileName), password) { }
+        public X509Certificate(X509Certificate cert) { ArgumentNullException.ThrowIfNull(cert); (_raw, _parsed, _pkcs8) = (cert._raw, cert._parsed, cert._pkcs8); }
 
-        void Take(byte[] data)
+        void Take(byte[] data, string password)
         {
-            if (Pem.Find(Encoding.Latin1.GetString(data), "CERTIFICATE") is { } inside) data = inside;
+            if (data[0] == '-' || data[0] != 0x30 && Pem.Find(Encoding.Latin1.GetString(data), "CERTIFICATE") != null) data = Pem.Find(Encoding.Latin1.GetString(data), "CERTIFICATE") ?? throw new CryptographicException("Cannot find the requested object.");
+            if (Pfx.Is(data))
+            {
+                X509Certificate2 one = X509CertificateLoader.One(Pfx.Read(data, password));
+                (_raw, _parsed, _pkcs8) = (one._raw, one._parsed, one._pkcs8);
+                return;
+            }
             Der whole = Der.Read(data);
-            if (whole.Parts() is { Count: > 0 } p && p[0].Tag == 2) throw new PlatformNotSupportedException("PKCS#12 files are not supported here: give the certificate and its key as PEM.");
             _raw = data.AsSpan(0, whole.End).ToArray();
             _parsed = new Parsed(_raw);
         }
@@ -242,12 +261,25 @@ namespace System.Security.Cryptography.X509Certificates
         public string Subject => It.Subject.Name;
         public string Issuer => It.Issuer.Name;
         public ReadOnlyMemory<byte> SerialNumberBytes => It.Serial;
-        public virtual void Reset() { (_raw, _parsed) = (null, null); }
+        public virtual void Reset() { (_raw, _parsed, _pkcs8) = (null, null, null); }
         public void Dispose() { Dispose(true); }
         protected virtual void Dispose(bool disposing) { if (disposing) Reset(); }
 
-        public virtual byte[] Export(X509ContentType contentType) => contentType == X509ContentType.Cert ? GetRawCertData() : throw new CryptographicException("Invalid content type.");
-        public virtual byte[] Export(X509ContentType contentType, string password) => Export(contentType);
+        public virtual byte[] Export(X509ContentType contentType) => Export(contentType, (string)null);
+        public virtual byte[] Export(X509ContentType contentType, string password) => contentType switch
+        {
+            X509ContentType.Cert => GetRawCertData(),
+            X509ContentType.Pkcs12 => ExportPkcs12(Pfx.Usual, password),
+            _ => throw new CryptographicException("Invalid content type."),
+        };
+        public byte[] ExportPkcs12(PbeParameters exportParameters, string password)
+        {
+            ArgumentNullException.ThrowIfNull(exportParameters);
+            _ = It;
+            return Pfx.Write(new[] { this }, password, exportParameters);
+        }
+        public byte[] ExportPkcs12(Pkcs12ExportPbeParameters exportParameters, string password) =>
+            ExportPkcs12(exportParameters == Pkcs12ExportPbeParameters.Pbes2Aes256Sha256 ? new PbeParameters(PbeEncryptionAlgorithm.Aes256Cbc, HashAlgorithmName.SHA256, 2000) : Pfx.Usual, password);
         public virtual byte[] GetRawCertData() => (byte[])(_raw ?? throw new CryptographicException("m_safeCertContext is an invalid handle.")).Clone();
         public virtual string GetRawCertDataString() => Der.Hex(GetRawCertData());
         public virtual byte[] GetCertHash() => SHA1.HashData(_raw);
@@ -305,24 +337,34 @@ namespace System.Security.Cryptography.X509Certificates
 
     public class X509Certificate2 : X509Certificate
     {
-        internal AsymmetricAlgorithm _private;
-
         public X509Certificate2() { }
         public X509Certificate2(byte[] rawData) : base(rawData) { }
-        public X509Certificate2(byte[] rawData, string password) : base(rawData) { }
-        public X509Certificate2(byte[] rawData, string password, X509KeyStorageFlags keyStorageFlags) : base(rawData) { }
+        public X509Certificate2(byte[] rawData, string password) : base(rawData, password) { }
+        public X509Certificate2(byte[] rawData, string password, X509KeyStorageFlags keyStorageFlags) : base(rawData, password) { }
         public X509Certificate2(ReadOnlySpan<byte> rawData) : base(rawData.ToArray()) { }
-        public X509Certificate2(ReadOnlySpan<byte> rawData, ReadOnlySpan<char> password, X509KeyStorageFlags keyStorageFlags = X509KeyStorageFlags.DefaultKeySet) : base(rawData.ToArray()) { }
+        public X509Certificate2(ReadOnlySpan<byte> rawData, ReadOnlySpan<char> password, X509KeyStorageFlags keyStorageFlags = X509KeyStorageFlags.DefaultKeySet) : base(rawData.ToArray(), password.ToString()) { }
         public X509Certificate2(string fileName) : base(fileName) { }
-        public X509Certificate2(string fileName, string password) : base(fileName) { }
-        public X509Certificate2(string fileName, string password, X509KeyStorageFlags keyStorageFlags) : base(fileName) { }
-        public X509Certificate2(X509Certificate certificate) : base(certificate) { _private = (certificate as X509Certificate2)?._private; }
+        public X509Certificate2(string fileName, string password) : base(fileName, password) { }
+        public X509Certificate2(string fileName, string password, X509KeyStorageFlags keyStorageFlags) : base(fileName, password) { }
+        public X509Certificate2(X509Certificate certificate) : base(certificate) { FriendlyName = (certificate as X509Certificate2)?.FriendlyName ?? ""; }
+
+        /// <summary>Its private key, opened anew each time: whoever asks disposes of it.</summary>
+        internal AsymmetricAlgorithm OwnKey() => _pkcs8 == null ? null : Pfx.Open(PublicKey.Oid.Value, _pkcs8);
+
+        internal X509Certificate2 With(AsymmetricAlgorithm key)
+        {
+            ArgumentNullException.ThrowIfNull(key, "privateKey");
+            if (HasPrivateKey) throw new InvalidOperationException("The certificate already has an associated private key.");
+            byte[] pkcs8 = key.ExportPkcs8PrivateKey();
+            if (!Pfx.Fits(this, pkcs8)) throw new ArgumentException("The provided key does not match the public key for this certificate.", "privateKey");
+            return new X509Certificate2(this) { _pkcs8 = pkcs8 };
+        }
 
         public bool Archived { get; set; }
         public string FriendlyName { get; set; } = "";
         public X509ExtensionCollection Extensions => It.Extensions;
-        public bool HasPrivateKey => _private != null;
-        public AsymmetricAlgorithm PrivateKey { get => _private; set => _private = value; }
+        public bool HasPrivateKey => _pkcs8 != null;
+        public AsymmetricAlgorithm PrivateKey { get => OwnKey(); set => _pkcs8 = value?.ExportPkcs8PrivateKey(); }
         public X500DistinguishedName IssuerName => It.Issuer;
         public X500DistinguishedName SubjectName => It.Subject;
         public DateTime NotAfter => It.To.ToLocalTime();
@@ -334,7 +376,6 @@ namespace System.Security.Cryptography.X509Certificates
         public Oid SignatureAlgorithm => new Oid(It.SignatureOid);
         public string Thumbprint => GetCertHashString();
         public int Version => It.Version;
-        public override void Reset() { base.Reset(); _private = null; }
         public override string ToString() => base.ToString(true);
         public override string ToString(bool verbose) => base.ToString(verbose);
 
@@ -399,6 +440,38 @@ namespace System.Security.Cryptography.X509Certificates
 
         public static X509Certificate2 CreateFromPem(ReadOnlySpan<char> certPem) =>
             new X509Certificate2(Pem.Find(certPem.ToString(), "CERTIFICATE") ?? throw new CryptographicException("The certificate contents do not contain a PEM with a CERTIFICATE label, or the content is malformed."));
+        const string NoKey = "The key contents do not contain a PEM, the content is malformed, or the key does not match the certificate.";
+        static X509Certificate2 Keyed(ReadOnlySpan<char> certPem, string keyPem, string password)
+        {
+            using X509Certificate2 c = CreateFromPem(certPem);
+            using AsymmetricAlgorithm key = c.PublicKey.Oid.Value switch { "1.2.840.113549.1.1.1" => RSA.Create(), "1.2.840.10045.2.1" => ECDsa.Create(), _ => throw new CryptographicException("The algorithm '" + c.PublicKey.Oid.Value + "' is not supported.") };
+            try { if (password == null) key.ImportFromPem(keyPem); else key.ImportFromEncryptedPem(keyPem, password); }
+            catch (ArgumentException e) { throw new CryptographicException(NoKey, e); }
+            try { return c.With(key); }
+            catch (ArgumentException e) { throw new CryptographicException(NoKey, e); }
+        }
+        public static X509Certificate2 CreateFromPem(ReadOnlySpan<char> certPem, ReadOnlySpan<char> keyPem) => Keyed(certPem, keyPem.ToString(), null);
+        public static X509Certificate2 CreateFromEncryptedPem(ReadOnlySpan<char> certPem, ReadOnlySpan<char> keyPem, ReadOnlySpan<char> password) => Keyed(certPem, keyPem.ToString(), password.ToString());
+        public static X509Certificate2 CreateFromPemFile(string certPemFilePath, string keyPemFilePath = null)
+        {
+            string certificate = File.ReadAllText(certPemFilePath ?? throw new ArgumentNullException(nameof(certPemFilePath)));
+            return Keyed(certificate, keyPemFilePath == null ? certificate : File.ReadAllText(keyPemFilePath), null);
+        }
+        public static X509Certificate2 CreateFromEncryptedPemFile(string certPemFilePath, ReadOnlySpan<char> password, string keyPemFilePath = null)
+        {
+            string certificate = File.ReadAllText(certPemFilePath ?? throw new ArgumentNullException(nameof(certPemFilePath)));
+            return Keyed(certificate, keyPemFilePath == null ? certificate : File.ReadAllText(keyPemFilePath), password.ToString());
+        }
+        public ECDiffieHellman GetECDiffieHellmanPublicKey() => PublicKey.GetECDiffieHellmanPublicKey();
+        public ECDiffieHellman GetECDiffieHellmanPrivateKey()
+        {
+            if (_pkcs8 == null || PublicKey.Oid.Value != "1.2.840.10045.2.1") return null;
+            var key = ECDiffieHellman.Create();
+            key.ImportPkcs8PrivateKey(_pkcs8, out _);
+            return key;
+        }
+        public X509Certificate2 CopyWithPrivateKey(ECDiffieHellman privateKey) => With(privateKey);
+
         public string ExportCertificatePem() => Pem.Write("CERTIFICATE", _raw);
         public bool TryExportCertificatePem(Span<char> destination, out int charsWritten)
         {
@@ -407,27 +480,6 @@ namespace System.Security.Cryptography.X509Certificates
             charsWritten = fits ? pem.Length : 0;
             return fits;
         }
-    }
-
-    public static class RSACertificateExtensions
-    {
-        public static RSA GetRSAPublicKey(this X509Certificate2 certificate) => certificate.PublicKey.GetRSAPublicKey();
-        public static RSA GetRSAPrivateKey(this X509Certificate2 certificate) => certificate._private as RSA;
-        public static X509Certificate2 CopyWithPrivateKey(this X509Certificate2 certificate, RSA privateKey) => new X509Certificate2(certificate) { _private = privateKey };
-    }
-
-    public static class ECDsaCertificateExtensions
-    {
-        public static ECDsa GetECDsaPublicKey(this X509Certificate2 certificate) => certificate.PublicKey.GetECDsaPublicKey();
-        public static ECDsa GetECDsaPrivateKey(this X509Certificate2 certificate) => certificate._private as ECDsa;
-        public static X509Certificate2 CopyWithPrivateKey(this X509Certificate2 certificate, ECDsa privateKey) => new X509Certificate2(certificate) { _private = privateKey };
-    }
-
-    public static class X509CertificateLoader
-    {
-        public static X509Certificate2 LoadCertificate(byte[] data) => new X509Certificate2(data ?? throw new ArgumentNullException(nameof(data)));
-        public static X509Certificate2 LoadCertificate(ReadOnlySpan<byte> data) => new X509Certificate2(data);
-        public static X509Certificate2 LoadCertificateFromFile(string path) => new X509Certificate2(path ?? throw new ArgumentNullException(nameof(path)));
     }
 
     public class X509CertificateCollection : CollectionBase
@@ -475,8 +527,26 @@ namespace System.Security.Cryptography.X509Certificates
         public void RemoveRange(X509Certificate2Collection certificates) { for (int i = 0; i < certificates.Count; i++) Remove(certificates[i]); }
         public new X509Certificate2Enumerator GetEnumerator() => new X509Certificate2Enumerator(this);
         IEnumerator<X509Certificate2> IEnumerable<X509Certificate2>.GetEnumerator() => GetEnumerator();
-        public void Import(byte[] rawData) => Add(new X509Certificate2(rawData));
-        public void Import(string fileName) => Add(new X509Certificate2(fileName));
+        public void Import(byte[] rawData) => Import(rawData, null);
+        public void Import(byte[] rawData, string password, X509KeyStorageFlags keyStorageFlags = X509KeyStorageFlags.DefaultKeySet)
+        {
+            ArgumentNullException.ThrowIfNull(rawData);
+            if (Pfx.Is(rawData)) AddRange(Pfx.Read(rawData, password).ToArray());
+            else Add(new X509Certificate2(rawData));
+        }
+        public void Import(ReadOnlySpan<byte> rawData) => Import(rawData.ToArray(), null);
+        public void Import(ReadOnlySpan<byte> rawData, string password, X509KeyStorageFlags keyStorageFlags = X509KeyStorageFlags.DefaultKeySet) => Import(rawData.ToArray(), password);
+        public void Import(string fileName) => Import(File.ReadAllBytes(fileName), null);
+        public void Import(string fileName, string password, X509KeyStorageFlags keyStorageFlags = X509KeyStorageFlags.DefaultKeySet) => Import(File.ReadAllBytes(fileName), password);
+        public byte[] Export(X509ContentType contentType) => Export(contentType, null);
+        public byte[] Export(X509ContentType contentType, string password)
+        {
+            if (contentType == X509ContentType.Cert) return Count == 0 ? null : this[Count - 1].RawData;
+            if (contentType != X509ContentType.Pkcs12) throw new CryptographicException("Invalid content type.");
+            var all = new List<X509Certificate>();
+            foreach (var c in this) all.Add(c);
+            return Pfx.Write(all, password, Pfx.Usual);
+        }
         public void ImportFromPem(ReadOnlySpan<char> certPem) { foreach (byte[] c in Pem.All(certPem.ToString(), "CERTIFICATE")) Add(new X509Certificate2(c)); }
         public void ImportFromPemFile(string certPemFilePath) => ImportFromPem(File.ReadAllText(certPemFilePath));
 

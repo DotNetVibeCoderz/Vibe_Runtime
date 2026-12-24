@@ -160,9 +160,6 @@ pub(crate) fn register(interp: &mut Interpreter) {
     interp.register_native("System.Reflection.IntrospectionExtensions::GetTypeInfo(System.Type)", |i, a| Ok(Some(arg(i, a, 0)?)));
     interp.register_native("System.Reflection.IntrospectionExtensions::GetTypeInfo/1", |i, a| Ok(Some(arg(i, a, 0)?)));
     interp.register_native("System.Reflection.TypeInfo::AsType()", |i, a| Ok(Some(arg(i, a, 0)?)));
-    interp.register_native("System.Reflection.TypeInfo::GetDeclaredProperty(string)", |i, a| forward(i, "System.Type::GetProperty(string)", a));
-    interp.register_native("System.Reflection.TypeInfo::GetDeclaredMethod(string)", |i, a| forward(i, "System.Type::GetMethod(string)", a));
-    interp.register_native("System.Reflection.TypeInfo::GetDeclaredField(string)", |i, a| forward(i, "System.Type::GetField(string)", a));
     // `Encoding.GetString(byte*, int)`: System.Reflection.Metadata decodes
     // every name in a metadata blob this way.
     for k in ["System.Text.Encoding::GetString(byte*,int)", "System.Text.UTF8Encoding::GetString(byte*,int)"] {
@@ -194,9 +191,9 @@ pub(crate) fn register(interp: &mut Interpreter) {
         });
     }
     for k in ["IsNullRef(!!0&)", "IsNullRef/1"] {
-        interp.register_native(Box::leak(format!("{UNSAFE}{k}").into_boxed_str()), |i, a| {
-            let v = arg(i, a, 0)?;
-            Ok(Some(Value::I32(matches!(v, Value::NativeInt(0) | Value::I32(0) | Value::I64(0) | Value::Null) as i32)))
+        interp.register_native(Box::leak(format!("{UNSAFE}{k}").into_boxed_str()), |_i, a| {
+            // The reference itself: what it leads to may well be a zero.
+            Ok(Some(Value::I32(matches!(a.first(), None | Some(Value::NativeInt(0) | Value::I32(0) | Value::I64(0) | Value::Null)) as i32)))
         });
     }
     interp.register_native(Box::leak(format!("{UNSAFE}NullRef()").into_boxed_str()), |_, _| Ok(Some(Value::NativeInt(0))));

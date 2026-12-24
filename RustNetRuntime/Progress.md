@@ -19,6 +19,31 @@ PrimeSieve     IDENTICAL   (written by Jack from a prompt)
 SensorGateway  IDENTICAL   (edited by Jack from a prompt)
 ```
 
+## 2026-12-25 — TLS, databases, Entity Framework Core
+
+- **`SslStream` works**: TLS 1.2 and 1.3, client and server, over rustls and RustCrypto without
+  `std` (`src/tls.rs`), with trust decided in C# as .NET decides it (RustBCL.Secure). So do
+  HTTPS and HTTP/2 in `HttpClient` and Kestrel. RSA, ECDSA, ECDH, PKCS #8/#12, PEM and
+  `CertificateRequest` came with it.
+- **Database clients from NuGet run unmodified**: Npgsql, MySqlConnector and Dapper against
+  PostgreSQL 18, MariaDB 11.4 and MySQL 8.4; **Entity Framework Core 10** on PostgreSQL prints
+  what it prints on .NET in all 17 parts of a wide test.
+- **`IQueryable`** is .NET's own `Queryable`; a lambda given to one becomes a quoted tree, with
+  the variables it captured shared.
+- **Reflection**: one `MethodInfo` for one method however it is asked for, `GetMethod` by the
+  number and place of type parameters, what is abstract, sealed or a value type of every
+  framework type (`members/shapes.txt`), static abstract members.
+- **A method overrides another only if it is an override**: `new string ToString()` seen through
+  `object`, a protected method named like an interface's, a slot two generic classes further up.
+- **A garbage collection could sweep the struct a constructor was filling**, when the
+  constructor was one of RustBCL's in C# and another thread collected meanwhile
+  (`new Guid(ReadOnlySpan<byte>)`). One request in some twenty under load lost its antiforgery
+  token to it.
+- **A task that ended while nobody watched** no longer leaves the scheduler asleep.
+- Compiled code took `Item2` of a tuple for an object where the code was made at run time.
+- Fixtures: Conformance 2,476 checks, Framework 1,738 (certificates, TLS, what the database
+  clients and Entity Framework found).
+
 ## 2026-12-25 — ASP.NET Core, source generators, native calls
 
 - **ASP.NET Core 10 runs**: Kestrel, minimal APIs, MVC, Razor Pages and Blazor, from the

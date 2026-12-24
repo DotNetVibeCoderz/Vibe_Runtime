@@ -108,8 +108,7 @@ fn register_type(interp: &mut Interpreter) {
     for member in ["GetMethodFromHandle/1", "GetMethodFromHandle/2"] {
         interp.register_native(format!("{REFLECT}.MethodBase::{member}"), |i, a| {
             let token = rustclr_core::metadata::Token(arg_i32(i, a, 0)? as u32);
-            let method = i.current_assembly().and_then(|at| i.loader.resolve_method_token(i.loader.assembly(at), token));
-            let Some(method) = method else { return Err(bad_handle("method")) };
+            let Some(method) = i.method_named(token) else { return Err(bad_handle("method")) };
             let info = i.loader.registry.method(method);
             let kind = if info.name == ".ctor" { "ConstructorInfo" } else { "MethodInfo" };
             // The second argument is the construction it is a member of.
@@ -178,7 +177,10 @@ fn register_type(interp: &mut Interpreter) {
         let own = i.loader.registry.ty(own.generic_definition.unwrap_or(id));
         // A list to the natives, and to nobody else.
         let hidden = own.is_named("System.Collections.ObjectModel", "ReadOnlyCollection`1");
-        match if hidden { Some(i.loader.core().object) } else { i.loader.exact_base(id) } {
+        let object = i.loader.core().object;
+        let base = if hidden { Some(object) } else { i.loader.exact_base(id) };
+        let value = base == Some(object) && shape_of(i, id).is_some_and(|s| s.contains('v'));
+        match if value { i.loader.registry.find_type_by_name("System.ValueType") } else { base } {
             Some(base) => {
                 let handle = i.type_object(base);
                 Ok(Some(Value::Obj(handle)))
@@ -449,7 +451,7 @@ fn register_type(interp: &mut Interpreter) {
     interp.register_native(key(TYPE, "GetMethod(string)"), |i, a| {
         let id = described(i, a, 0)?;
         let name = arg_string_or_empty(i, a, 1)?;
-        let found = crate::members::method_for(i, id, &name, None, PUBLIC_MEMBERS);
+        let found = crate::members::method_for(i, id, &name, None, None, PUBLIC_MEMBERS);
         // A type nothing describes has the stubs some IL has called for.
         let bare = i.loader.registry.ty(id).methods.is_empty();
         match found.or_else(|| method_by_name(i, id, &name).filter(|_| bare)) {
@@ -471,34 +473,8 @@ fn register_type(interp: &mut Interpreter) {
         interp.register_native(key(TYPE, member), |i, a| {
             let declaring = described(i, a, 0)?;
             crate::members::describe(i, declaring);
-            const DECLARED_ONLY: i32 = 2;
-            const INSTANCE: i32 = 4;
-            const STATIC: i32 = 8;
-            const PUBLIC: i32 = 16;
-            const NON_PUBLIC: i32 = 32;
-            let flags = if a.len() > 1 { arg_i32(i, a, 1)? } else { INSTANCE | STATIC | PUBLIC };
-            let registry = &i.loader.registry;
-            let ids: Vec<u32> = registry
-                .properties_of(declaring)
-                .iter()
-                .filter(|p| {
-                    let info = registry.property(**p);
-                    let accessors = [info.getter, info.setter];
-                    let public = accessors.iter().flatten().any(|m| registry.method(*m).flags & 0x7 == 6);
-                    let is_static = info.is_static(registry);
-                    // A construction (`InputBase<string>`) shares its definition's
-                    // properties, which record the definition as their declarer.
-                    let declared_here = info.declaring_type == declaring
-                        || registry.ty(declaring).generic_definition == Some(info.declaring_type);
-                    let visibility = if public { PUBLIC } else { NON_PUBLIC };
-                    let binding = if is_static { STATIC } else { INSTANCE };
-                    flags & visibility != 0
-                        && flags & binding != 0
-                        && (flags & DECLARED_ONLY == 0 || declared_here)
-                        && (public || declared_here)
-                })
-                .map(|p| p.0)
-                .collect();
+            let flags = if a.len() > 1 { arg_i32(i, a, 1)? } else { PUBLIC_MEMBERS };
+            let ids: Vec<u32> = shown_properties(i, declaring, flags).iter().map(|p| p.0).collect();
             Ok(Some(id_array(i, "PropertyInfo", declaring, &ids)))
         });
     }
@@ -514,9 +490,10 @@ fn register_type(interp: &mut Interpreter) {
                 args.extend(if types { vec![Value::Null, a[2].clone()] } else { vec![a[2].clone()] });
                 return crate::gaps::forward_static(i, "System.Reflection.TypeExtras", "GetProperty", args, false);
             }
-            let any_case = a.get(2).and_then(|v| v.as_i32()).is_some_and(|flags| flags & 1 != 0);
+            let flags = a.get(2).and_then(|v| v.as_i32()).unwrap_or(PUBLIC_MEMBERS);
+            let shown = shown_properties(i, declaring, flags);
             let registry = &i.loader.registry;
-            let mut named = registry.properties_of(declaring).into_iter().filter(|p| registry.property(*p).name == name);
+            let mut named = shown.iter().copied().filter(|p| registry.property(*p).name == name);
             let mut found = named.next();
             // `Item`, where there are two indexers; not one that a derived
             // class declares over its base's.
@@ -528,8 +505,8 @@ fn register_type(interp: &mut Interpreter) {
                     return Err(ExecutionError::exception(kind, format!("Ambiguous match found for '{of} {text}'.")));
                 }
             }
-            if found.is_none() && any_case {
-                found = registry.properties_of(declaring).into_iter().find(|p| registry.property(*p).name.eq_ignore_ascii_case(&name));
+            if found.is_none() && flags & 1 != 0 {
+                found = shown.iter().copied().find(|p| registry.property(*p).name.eq_ignore_ascii_case(&name));
             }
             match found {
                 Some(id) => Ok(Some(new_member(i, "PropertyInfo", id.0, declaring))),
@@ -797,6 +774,16 @@ enum TypeTest {
     Sealed,
 }
 
+/// What a type of the runtime's own is on .NET.
+fn shape_of(interp: &Interpreter, id: TypeId) -> Option<&'static str> {
+    let ty = interp.loader.registry.ty(id);
+    let ty = interp.loader.registry.ty(ty.generic_definition.unwrap_or(id));
+    if ty.is_array() || !ty.methods.is_empty() || !interp.loader.is_framework_type(ty.generic_definition.unwrap_or(id)) {
+        return None;
+    }
+    crate::members::shape(&ty.full_name())
+}
+
 fn type_flag(
     interp: &mut Interpreter,
     args: &[Value],
@@ -804,15 +791,17 @@ fn type_flag(
 ) -> ExecResult<Option<Value>> {
     let id = described(interp, args, 0)?;
     let ty = interp.loader.registry.ty(id);
+    let shape = shape_of(interp, id);
+    let value = shape.map_or(ty.kind.is_value_like() || ty.is_struct_held_as_object(), |s| s.contains('v'));
     let answer = match test {
-        TypeTest::ValueType => ty.kind.is_value_like(),
-        TypeTest::Class => matches!(ty.kind, TypeKind::Class | TypeKind::String | TypeKind::SzArray | TypeKind::Array),
+        TypeTest::ValueType => value,
+        TypeTest::Class => !value && !matches!(ty.kind, TypeKind::Interface | TypeKind::Enum),
         TypeTest::Interface => ty.kind == TypeKind::Interface,
         TypeTest::Enum => ty.kind == TypeKind::Enum,
         TypeTest::Array => ty.is_array(),
         TypeTest::Primitive => ty.primitive.is_some(),
-        TypeTest::Abstract => ty.is_abstract,
-        TypeTest::Sealed => ty.is_sealed,
+        TypeTest::Abstract => shape.map_or(ty.is_abstract || ty.kind == TypeKind::Interface, |s| s.contains('a')),
+        TypeTest::Sealed => shape.map_or(ty.is_sealed || ty.is_array(), |s| s.contains('s')),
     };
     Ok(Some(Value::I32(answer as i32)))
 }
@@ -906,8 +895,33 @@ pub(crate) fn declared_methods(interp: &Interpreter, type_id: TypeId, constructo
 /// `BindingFlags.Public | Instance | Static`, what the overloads without flags use.
 pub(crate) const PUBLIC_MEMBERS: i32 = 4 | 8 | 16;
 
-/// The fields `GetFields(flags)` gives: a type's own, then what it inherits,
-/// which leaves out a base's private and static ones.
+/// The properties `GetProperties(flags)` gives: a base's private and static
+/// ones are left out, the latter unless the hierarchy is flattened.
+fn shown_properties(interp: &Interpreter, of: TypeId, flags: i32) -> Vec<PropertyId> {
+    const DECLARED_ONLY: i32 = 2;
+    const INSTANCE: i32 = 4;
+    const STATIC: i32 = 8;
+    const PUBLIC: i32 = 16;
+    const NON_PUBLIC: i32 = 32;
+    const FLATTEN: i32 = 64;
+    let registry = &interp.loader.registry;
+    let mut found = registry.properties_of(of);
+    found.retain(|p| {
+        let info = registry.property(*p);
+        // `private protected` and up: what a derived type sees.
+        let access = [info.getter, info.setter].iter().flatten().map(|m| registry.method(*m).flags & 0x7).max().unwrap_or(1);
+        // A construction (`InputBase<string>`) shares its definition's
+        // properties, which record the definition as their declarer.
+        let declared_here = info.declaring_type == of || registry.ty(of).generic_definition == Some(info.declaring_type);
+        let visibility = if access == 6 { PUBLIC } else { NON_PUBLIC };
+        let binding = if info.is_static(registry) { STATIC } else { INSTANCE };
+        flags & visibility != 0
+            && flags & binding != 0
+            && (declared_here || flags & DECLARED_ONLY == 0 && access > 1 && (binding == INSTANCE || flags & FLATTEN != 0))
+    });
+    found
+}
+
 /// Gives an enum of the framework's own the fields its members are.
 fn describe_enum(interp: &mut Interpreter, id: TypeId) {
     let ty = interp.loader.registry.ty(id);
@@ -917,6 +931,8 @@ fn describe_enum(interp: &mut Interpreter, id: TypeId) {
     }
 }
 
+/// The fields `GetFields(flags)` gives: a type's own, then what it inherits,
+/// which leaves out a base's private and static ones.
 fn fields_of(interp: &Interpreter, type_id: TypeId, flags: i32) -> Vec<FieldId> {
     const DECLARED_ONLY: i32 = 2;
     const FLATTEN: i32 = 64;
@@ -948,6 +964,10 @@ pub(crate) fn new_member(interp: &mut Interpreter, type_name: &str, id: u32, dec
         .find_type_by_name(&format!("{REFLECT}.{type_name}"))
     else {
         return Value::Null;
+    };
+    let id = match type_name {
+        "MethodInfo" | "ConstructorInfo" | "MethodBase" => crate::members::the_one(interp, MethodId(id), declaring).0,
+        _ => id,
     };
     let handle = interp.alloc_object(type_id);
     set_field(interp, handle, 0, Value::I32(id as i32));
@@ -1841,6 +1861,9 @@ fn register_members(interp: &mut Interpreter) {
             return Ok(Some(Value::Obj(i.type_object(declaring))));
         }
         let assembly = i.loader.registry.ty(declaring).assembly;
+        if let Some(element) = tuple_element(i, a, id) {
+            return Ok(Some(Value::Obj(i.type_object(element))));
+        }
         let closed = class_arguments(i, a, declaring);
         let resolved = i.loader.reflect_type_sig_in(assembly, &sig, &closed).unwrap_or_else(|| i.loader.core().object);
         let handle = i.type_object(resolved);
@@ -1879,7 +1902,9 @@ fn register_members(interp: &mut Interpreter) {
             }
         };
         // `GetValue` returns `object`, so a value-typed field comes back boxed.
+        let element = tuple_element(i, a, id);
         let hint = match sig.unwrap_modifiers() {
+            _ if element.is_some() => element,
             _ if literal && i.loader.registry.ty(declaring).kind == TypeKind::Enum => Some(declaring),
             rustclr_core::metadata::TypeSig::Var(n) => receiver_type
                 .and_then(|t| construction_of(i, t, declaring))
@@ -1912,6 +1937,22 @@ fn register_members(interp: &mut Interpreter) {
         set_field(i, target, slot, value);
         Ok(None)
     });
+}
+
+/// What element of a tuple a `FieldInfo` is of. The fields of the runtime's
+/// `ValueTuple` hold anything; the construction says what.
+fn tuple_element(i: &mut Interpreter, a: &[Value], id: FieldId) -> Option<TypeId> {
+    let info = i.loader.registry.field(id);
+    let (declaring, slot) = (info.declaring_type, info.slot as usize);
+    let ty = i.loader.registry.ty(declaring);
+    if !ty.name.starts_with("ValueTuple`") || ty.namespace != "System" {
+        return None;
+    }
+    if let Some(element) = class_arguments(i, a, declaring).get(slot) {
+        return Some(*element);
+    }
+    let n = slot as u32;
+    (n < i.loader.registry.ty(declaring).generic_param_count).then(|| i.loader.type_parameter_of(declaring, n))
 }
 
 /// The field a `FieldInfo` is of. Each construction has its own static ones:
@@ -2538,10 +2579,11 @@ pub(crate) fn construct(interp: &mut Interpreter, type_id: TypeId) -> ExecResult
     };
     let ty = interp.loader.registry.ty(type_id);
     if ty.is_abstract || ty.kind == TypeKind::Interface {
+        let why = if ty.kind == TypeKind::Interface { "Cannot create an instance of an interface." } else { "Cannot create an abstract class." };
         let name = ty.full_name();
         return Err(ExecutionError::exception(
-            ClrExceptionKind::InvalidOperation,
-            format!("Cannot create an instance of {name} because it is abstract."),
+            ClrExceptionKind::MissingMethod,
+            format!("Cannot dynamically create an instance of type '{name}'. Reason: {why}"),
         ));
     }
     if ty.kind.is_value_like() {
@@ -2569,6 +2611,39 @@ pub(crate) fn construct(interp: &mut Interpreter, type_id: TypeId) -> ExecResult
         }
     }
     Ok(Value::Obj(handle))
+}
+
+/// `RuntimeHelpers.GetUninitializedObject`: an object no constructor has seen,
+/// a value type's zeros in a box, of an `int?` those of the `int`.
+pub(crate) fn uninitialized(interp: &mut Interpreter, asked: TypeId) -> ExecResult<Value> {
+    let ty = interp.loader.registry.ty(asked);
+    let refused = |kind: &str, why: &str| Err(ExecutionError::exception(ClrExceptionKind::Managed(kind.into()), why));
+    const NO_MEMBER: &str = "System.MemberAccessException";
+    match ty.kind {
+        _ if ty.is_named("System", "String") => return refused("System.ArgumentException", "Uninitialized Strings cannot be created."),
+        _ if ty.element_type.is_some() || ty.is_named("System", "Void") => return refused("System.ArgumentException", "Type is not supported."),
+        TypeKind::Interface => return refused(NO_MEMBER, "Cannot create an instance of an interface."),
+        _ if ty.is_abstract => return refused(NO_MEMBER, "Cannot create an abstract class."),
+        _ if is_open(interp, asked) => {
+            return refused(NO_MEMBER, "Cannot create a type for which Type.ContainsGenericParameters is true.");
+        }
+        _ => {}
+    }
+    if ty.kind.is_value_like() {
+        let of = if ty.full_name() == "System.Nullable`1" { ty.generic_args.first().copied().unwrap_or(asked) } else { asked };
+        let zero = interp.zero_of(of);
+        return Ok(crate::collections::box_for_object(interp, zero, Some(of)));
+    }
+    let made = match ty.generic_definition {
+        Some(definition) if interp.loader.is_framework_type(definition) => definition,
+        _ => asked,
+    };
+    interp.ensure_cctor(made)?;
+    let object = interp.alloc_object(made);
+    if made != asked {
+        interp.show_as(object, asked);
+    }
+    Ok(Value::Obj(object))
 }
 
 // -- custom attributes --------------------------------------------------------

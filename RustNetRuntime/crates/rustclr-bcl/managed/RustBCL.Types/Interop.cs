@@ -229,19 +229,6 @@ namespace System.Reflection
     public interface IReflectableType { TypeInfo GetTypeInfo(); }
 }
 
-namespace System.Resources
-{
-    public interface IResourceReader : System.Collections.IEnumerable, IDisposable { void Close(); new System.Collections.IDictionaryEnumerator GetEnumerator(); }
-    public interface IResourceWriter : IDisposable
-    {
-        void AddResource(string name, string value);
-        void AddResource(string name, object value);
-        void AddResource(string name, byte[] value);
-        void Close();
-        void Generate();
-    }
-}
-
 namespace System
 {
     public abstract class ContextBoundObject : MarshalByRefObject { protected ContextBoundObject() { } }

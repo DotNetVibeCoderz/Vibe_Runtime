@@ -15,6 +15,30 @@ static TABLE: &str = include_str!("../members/members.txt");
 #[cfg(not(feature = "net11"))]
 static TABLE: &str = "";
 
+/// `Name asv` a line, by name.
+#[cfg(feature = "net11")]
+static SHAPES: &str = include_str!("../members/shapes.txt");
+#[cfg(not(feature = "net11"))]
+static SHAPES: &str = "";
+
+/// Whether .NET's type of this name is abstract, sealed or a struct, as the
+/// letters `a`, `s` and `v`: natives may hold one as another kind.
+pub(crate) fn shape(owner: &str) -> Option<&'static str> {
+    let (mut from, mut to) = (0, SHAPES.len());
+    while from < to {
+        let middle = from + (to - from) / 2;
+        let start = SHAPES[..middle].rfind('\n').map_or(0, |n| n + 1).max(from);
+        let end = SHAPES[start..].find('\n').map_or(SHAPES.len(), |n| start + n + 1);
+        let (name, flags) = SHAPES[start..end].trim_end_matches(['\r', '\n']).split_once(' ')?;
+        match name.cmp(owner) {
+            core::cmp::Ordering::Equal => return Some(flags),
+            core::cmp::Ordering::Less => from = end,
+            core::cmp::Ordering::Greater => to = start,
+        }
+    }
+    None
+}
+
 /// Describes a type and what it derives from.
 pub(crate) fn describe(i: &mut Interpreter, id: TypeId) {
     let chain: Vec<TypeId> = i.loader.registry.base_chain(id).collect();
@@ -40,6 +64,55 @@ fn describe_one(i: &mut Interpreter, t: TypeId) {
         member(i, &owner, line, &args, &mut members);
     }
     i.loader.describe_framework_type(t, members);
+}
+
+/// The method reflection lists for `method` of `of`. Code that calls
+/// `Enumerable.Any<int>` or `string.StartsWith` names it with an entry of its
+/// own, and an entry is what tells two methods apart: a query translator looks
+/// for the `StartsWith` that `GetMethod` found.
+pub(crate) fn the_one(i: &mut Interpreter, method: MethodId, of: TypeId) -> MethodId {
+    let open = i.loader.definition_of(method);
+    let listed = if i.loader.is_described(open) { open } else { listed_as(i, open, of).unwrap_or(open) };
+    let arguments = i.loader.instantiation_arguments(method);
+    if arguments.is_empty() { listed } else { i.loader.instantiate_method(listed, &arguments) }
+}
+
+fn listed_as(i: &mut Interpreter, method: MethodId, of: TypeId) -> Option<MethodId> {
+    let owner = i.loader.registry.method(method).declaring_type;
+    if !i.loader.is_framework_type(owner) || !i.loader.registry.ty(owner).methods.is_empty() {
+        return None;
+    }
+    describe(i, of);
+    let wanted = i.loader.registry.method(method).clone();
+    let alike = |i: &Interpreter, m: &MethodId| {
+        let m = i.loader.registry.method(*m);
+        m.name == wanted.name
+            && m.signature.has_this == wanted.signature.has_this
+            && m.signature.generic_param_count == wanted.signature.generic_param_count
+            && m.signature.params.len() == wanted.signature.params.len()
+    };
+    let chain: Vec<TypeId> = i.loader.registry.base_chain(of).collect();
+    for t in chain {
+        let found: Vec<MethodId> = i.loader.framework_members(t).unwrap_or_default().iter().copied().filter(|m| alike(i, m)).collect();
+        if found.len() < 2 {
+            if found.is_empty() {
+                continue;
+            }
+            return found.first().copied();
+        }
+        let class = i.loader.registry.ty(t).generic_args.clone();
+        let types = parameter_types(i, method, &class);
+        return found.into_iter().find(|m| parameter_types(i, *m, &class) == types);
+    }
+    None
+}
+
+fn parameter_types(i: &mut Interpreter, method: MethodId, class: &[TypeId]) -> Option<Vec<TypeId>> {
+    let info = i.loader.registry.method(method);
+    let (from, sig) = (info.assembly, info.signature.clone());
+    let own: Vec<TypeId> = (0..sig.generic_param_count).map(|n| i.loader.method_parameter_of(MethodId::INVALID, n)).collect();
+    // `op_Implicit` differs in what it makes alone.
+    sig.params.iter().chain([&sig.return_type]).map(|p| i.loader.reflect_type_sig_with(from, p, class, &own)).collect()
 }
 
 /// Where the lines of a type begin.
@@ -305,13 +378,15 @@ fn param_types(i: &mut Interpreter, m: MethodId, closed: &[TypeId]) -> Vec<Optio
     params.iter().map(|p| i.loader.reflect_type_sig_in(assembly, p, closed)).collect()
 }
 
-/// The method of that name for arguments of these types.
-pub(crate) fn method_for(i: &mut Interpreter, id: TypeId, name: &str, types: Option<&[TypeId]>, flags: i32) -> Option<MethodId> {
+/// The method of that name for arguments of these types, and with so many type
+/// parameters if that is asked.
+pub(crate) fn method_for(i: &mut Interpreter, id: TypeId, name: &str, of_parameters: Option<i32>, types: Option<&[TypeId]>, flags: i32) -> Option<MethodId> {
     let ignore_case = flags & 1 != 0;
     let mut named = methods_of(i, id, flags);
     named.retain(|m| {
         let info = i.loader.registry.method(*m);
-        info.name == name || ignore_case && info.name.eq_ignore_ascii_case(name)
+        (info.name == name || ignore_case && info.name.eq_ignore_ascii_case(name))
+            && of_parameters.is_none_or(|n| info.signature.generic_param_count as i64 == n as i64)
     });
     match types {
         Some(types) => best_fit(i, id, &named, types),
@@ -324,6 +399,14 @@ pub(crate) fn method_for(i: &mut Interpreter, id: TypeId, name: &str, types: Opt
 /// neither is closer it is the first, where .NET finds the call ambiguous.
 pub(crate) fn best_fit(i: &mut Interpreter, id: TypeId, candidates: &[MethodId], types: &[TypeId]) -> Option<MethodId> {
     let closed = i.loader.registry.ty(id).generic_args.clone();
+    // `T&` of a generic method is asked for by its place, with
+    // `Type.MakeGenericMethodParameter(0).MakeByRefType()`.
+    for &m in candidates {
+        let info = i.loader.registry.method(m);
+        if info.signature.generic_param_count > 0 && info.signature.params.len() == types.len() && parameter_types(i, m, &closed).is_some_and(|p| p[..types.len()] == *types) {
+            return Some(m);
+        }
+    }
     let mut best: Option<(MethodId, Vec<Option<TypeId>>)> = None;
     for &m in candidates {
         if i.loader.registry.method(m).signature.params.len() != types.len() {

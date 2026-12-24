@@ -1537,9 +1537,54 @@ pub(crate) struct Extras {
     pub posting: Handle,
 }
 
+/// Whether a place is a task scheduler's, not a synchronization context a
+/// program set (`QueuedByScheduler` in RustBCL.Framework).
+pub(crate) fn queues(interp: &Interpreter, place: Handle) -> bool {
+    !place.is_null()
+        && interp.peek_type_of(place).is_some_and(|t| {
+            let ty = interp.loader.registry.ty(t);
+            ty.name == "QueuedByScheduler" && ty.namespace == "System.Threading.Tasks"
+        })
+}
+
+pub(crate) fn register_schedulers(interp: &mut Interpreter) {
+    const SCHEDULER: &str = "System.Threading.Tasks.TaskScheduler";
+    // After `SynchronizationContext`'s own field.
+    const OF: usize = 1;
+    interp.register_native(format!("{SCHEDULER}::Place()"), |i, _a| Ok(Some(Value::Obj(i.flow.posting))));
+    interp.register_native(format!("{SCHEDULER}::Running()"), |i, _a| {
+        let place = i.flow.posting;
+        Ok(Some(if queues(i, place) { field(i, place, OF) } else { Value::Null }))
+    });
+    interp.register_native(format!("{SCHEDULER}::PlaceFor/2"), |i, a| {
+        let (scheduler, queue) = (arg(i, a, 0)?, arg(i, a, 1)?);
+        let Some(t) = i.loader.type_or_offer("System.Threading.Tasks.QueuedByScheduler")? else {
+            return Err(ExecutionError::MissingImplementation("task schedulers need RustBCL.Framework".into()));
+        };
+        i.with_roots(&[scheduler.clone(), queue.clone()], |i| {
+            let place = i.alloc_object(t);
+            set_field(i, place, OF, scheduler.clone());
+            set_field(i, place, OF + 1, queue.clone());
+            Ok(Some(Value::Obj(place)))
+        })
+    });
+}
+
 /// Reads them from the arguments of the running native, from `first` on.
 pub(crate) fn extras(interp: &mut Interpreter, args: &[Value], first: usize) -> ExecResult<Extras> {
     let mut out = Extras { options: 0, state: None, token: Value::Null, posting: Handle::NULL };
+    // Without a scheduler of its own a task goes where the running one is.
+    if queues(interp, interp.flow.posting) {
+        out.posting = interp.flow.posting;
+    }
+    let factory = args.first().and_then(|v| v.as_handle()).filter(|h| !h.is_null() && interp.type_of(*h).is_some_and(|t| interp.loader.registry.ty(t).name == "TaskFactory"));
+    if let Some(factory) = factory {
+        if let Some(scheduler) = field(interp, factory, 0).as_handle().filter(|h| !h.is_null()) {
+            out.posting = field_handle(interp, scheduler, 0);
+        }
+        out.token = field(interp, factory, 1);
+        out.options = field(interp, factory, 2).as_i32().unwrap_or(0);
+    }
     let Some(method) = interp.current_native_method().filter(|_| args.len() > first) else { return Ok(out) };
     let info = interp.loader.registry.method(method);
     let (assembly, params, this) = (info.assembly, info.signature.params.clone(), info.signature.has_this as usize);
@@ -1555,8 +1600,7 @@ pub(crate) fn extras(interp: &mut Interpreter, args: &[Value], first: usize) -> 
             "Object" => out.state = Some(value),
             "TaskScheduler" => {
                 let given = value.as_handle().filter(|h| !h.is_null());
-                let posts = |h: &Handle| interp.type_of(*h).is_some_and(|t| interp.loader.registry.ty(t).name.ends_with("Posting"));
-                if let Some(scheduler) = given.filter(posts) {
+                if let Some(scheduler) = given {
                     out.posting = field_handle(interp, scheduler, 0);
                 }
             }
@@ -2378,7 +2422,8 @@ fn register_value_task(interp: &mut Interpreter) {
         });
         interp.register_native(key(full, "FromResult/1"), |i, a| {
             let task = new_task(i, true);
-            let value = arg(i, a, 1).or_else(|_| arg(i, a, 0))?;
+            // Static: the value is the first argument, not the second.
+            let value = arg(i, a, 0)?;
             complete(i, task, value)?;
             Ok(Some(Value::Obj(task)))
         });

@@ -315,6 +315,7 @@ pub(crate) fn format_managed(interp: &mut Interpreter, value: &Value, spec: &str
             let info = registry.method(*m);
             matches!(info.name.as_str(), "ToString" | "System.IFormattable.ToString")
                 && info.signature.params.len() == 2
+                && info.is_virtual()
                 && matches!(info.kind, rustclr_core::MethodKind::Il(_))
         })
     })?;
@@ -331,18 +332,9 @@ pub(crate) fn find_override(
     type_id: rustclr_core::TypeId,
     name: &str,
 ) -> Option<rustclr_core::MethodId> {
-    for t in interp.loader.registry.base_chain(type_id) {
-        for m in &interp.loader.registry.ty(t).methods {
-            let info = interp.loader.registry.method(*m);
-            if info.name == name
-                && info.signature.params.is_empty()
-                && matches!(info.kind, rustclr_core::MethodKind::Il(_))
-            {
-                return Some(*m);
-            }
-        }
-    }
-    None
+    interp.loader.registry.overriding(type_id, |info| {
+        info.name == name && info.signature.params.is_empty() && matches!(info.kind, rustclr_core::MethodKind::Il(_))
+    })
 }
 
 /// Formats a double the way .NET's default `ToString()` does: shortest

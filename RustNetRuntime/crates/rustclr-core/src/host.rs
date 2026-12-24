@@ -414,6 +414,9 @@ pub struct CaptureHost {
     pub args: Vec<String>,
     pub exit_code: Option<i32>,
     clock: u64,
+    /// The date programs are told, in milliseconds since 1970; a day in
+    /// November 2023 by default, so that output does not change with the date.
+    pub today: Option<i64>,
     /// The GPU programs get, none by default.
     pub gpu: Option<Box<dyn crate::gpu::Gpu + Send>>,
 }
@@ -469,7 +472,7 @@ impl Host for CaptureHost {
     }
 
     fn wall_clock_millis(&mut self) -> i64 {
-        1_700_000_000_000
+        self.today.unwrap_or(1_700_000_000_000)
     }
 
     fn args(&self) -> &[String] {

@@ -906,13 +906,14 @@ impl Interpreter {
                             return Ok(StepOutcome::Continue);
                         }
                     }
-                    let missing = self.loader.assembly(self.frame_ref().assembly).missing_type_refs.get(&token.row()).copied();
-                    let missing = missing.filter(|_| token.table() == Some(TableId::TypeRef));
-                    if let Some(type_id) = missing.or_else(|| self.resolve_type(token).ok()) {
-                        let handle = self.type_object(type_id);
-                        self.push(Value::Obj(handle));
-                        return Ok(StepOutcome::Continue);
-                    }
+                    let assembly = self.frame_ref().assembly;
+                    let type_id = match self.loader.missing_type_at(assembly, token) {
+                        Some(stand_in) => stand_in,
+                        None => self.resolve_type(token)?,
+                    };
+                    let handle = self.type_object(type_id);
+                    self.push(Value::Obj(handle));
+                    return Ok(StepOutcome::Continue);
                 }
                 self.push(Value::I32(token.raw() as i32));
             }
@@ -1099,12 +1100,11 @@ impl Interpreter {
     /// [`Self::resolve_vector_or_type`], for a cast, a test or a `typeof`:
     /// these also take a type that is nowhere, which no object is of.
     fn resolve_tested_type(&mut self, token: Token) -> ExecResult<TypeId> {
-        if token.table() == Some(TableId::TypeRef) {
-            if let Some(t) = self.loader.assembly(self.frame_ref().assembly).missing_type_refs.get(&token.row()) {
-                return Ok(*t);
-            }
+        let assembly = self.frame_ref().assembly;
+        match self.loader.missing_type_at(assembly, token) {
+            Some(t) => Ok(t),
+            None => self.resolve_vector_or_type(token),
         }
-        self.resolve_vector_or_type(token)
     }
 
     /// The element type and rank when `token` names a member of `T[,]`.
@@ -1871,6 +1871,14 @@ impl Interpreter {
         self.loader
             .resolve_method_token(self.loader.assembly(assembly), token)
             .ok_or_else(|| self.unresolved(assembly, token, "method"))
+    }
+
+    /// The method a token of the running code means, for a native: an expression
+    /// tree in a generic method names `Contains<T>` by one.
+    pub fn method_named(&mut self, token: Token) -> Option<MethodId> {
+        let method = self.resolve_method(token).ok();
+        self.open_method_args = None;
+        method
     }
 
     /// The error for a member that is nowhere, with its name where that is kept,
@@ -2726,17 +2734,11 @@ impl Interpreter {
             if let Some(m) = self.loader.explicit_implementation(actual_type, declared) {
                 return Ok(self.most_derived(actual_type, m));
             }
-            if let Some(m) = self.loader.find_method_on_type(actual_type, &name, &sig) {
-                return Ok(self.most_derived(actual_type, m));
-            }
             // The interface may be declared in another assembly than the
             // implementation: `IEmbedder.EmbedAsync(IReadOnlyList<string>)`
-            // names its parameter with that assembly's tokens, so the
-            // structural comparison above cannot see the match.
-            if let Some(place) = self.loader.assembly_opt(from) {
-                if let Some(m) = self.loader.find_method_on_type_from(actual_type, &name, &sig, place) {
-                    return Ok(self.most_derived(actual_type, m));
-                }
+            // names its parameter with that assembly's tokens.
+            if let Some(m) = self.loader.implementation_by_name(actual_type, declared) {
+                return Ok(self.most_derived(actual_type, m));
             }
             // A natively implemented receiver has no managed method to find —
             // `List<T>` carries no IL at all. Bind to its native
@@ -2795,7 +2797,7 @@ impl Interpreter {
             None => {
                 let name = info.name.clone();
                 let sig = info.signature.clone();
-                if let Some(m) = self.loader.find_method_on_type(actual_type, &name, &sig) {
+                if let Some(m) = self.loader.implementation_by_name(actual_type, declared) {
                     return Ok(m);
                 }
                 // A managed subclass of a native framework type overrides it
@@ -2880,7 +2882,8 @@ impl Interpreter {
         let type_id = self
             .frame_construction(token)
             .or_else(|| self.constructed_owner(token))
-            .unwrap_or_else(|| self.loader.registry.method(ctor).declaring_type);
+            // Reflection finds a framework constructor on the construction.
+            .unwrap_or_else(|| self.loader.execution_type(self.loader.registry.method(ctor).declaring_type));
 
         // A tuple's type is all that says its `1` is `true`.
         let type_id = match self.loader.registry.framework_generic(type_id)

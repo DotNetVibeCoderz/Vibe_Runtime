@@ -54,11 +54,7 @@ namespace System.Linq.Expressions
             while (node.NodeType == ExpressionType.Extension) node = node.ReduceAndCheck();
             return node;
         }
-        protected internal virtual Expression Accept(ExpressionVisitor visitor)
-        {
-            if (!CanReduce) throw new ArgumentException("must be reducible node");
-            return visitor.VisitExtension(this);
-        }
+        protected internal virtual Expression Accept(ExpressionVisitor visitor) => visitor.VisitExtension(this);
         protected internal virtual Expression VisitChildren(ExpressionVisitor visitor)
         {
             if (!CanReduce) throw new ArgumentException("must be reducible node");
@@ -83,6 +79,13 @@ namespace System.Linq.Expressions
         protected internal override Expression Accept(ExpressionVisitor visitor) => visitor.VisitBinary(this);
         public BinaryExpression Update(Expression left, LambdaExpression conversion, Expression right) =>
             left == Left && right == Right && conversion == Conversion ? this : new BinaryExpression(NodeType, left, right, Type, Method, conversion);
+    }
+
+    /// <summary>EF Core makes one itself, by its name, to set a readonly field:
+    /// <see cref="Expression.Assign"/> refuses to.</summary>
+    internal sealed class AssignBinaryExpression : BinaryExpression
+    {
+        internal AssignBinaryExpression(Expression left, Expression right) : base(ExpressionType.Assign, left, right, left.Type, null) { }
     }
 
     public sealed class UnaryExpression : Expression

@@ -4,7 +4,7 @@ using System.Collections.Generic;
 
 namespace System.IO
 {
-    public class InvalidDataException : SystemException
+    public sealed class InvalidDataException : SystemException
     {
         public InvalidDataException() : base("Found invalid data while decoding.") { }
         public InvalidDataException(string message) : base(message) { }
@@ -18,7 +18,7 @@ namespace System.IO
         internal static extern long Length(string path);
     }
 
-    public abstract class FileSystemInfo
+    public abstract class FileSystemInfo : MarshalByRefObject
     {
         protected string FullPath;
         protected string OriginalPath;

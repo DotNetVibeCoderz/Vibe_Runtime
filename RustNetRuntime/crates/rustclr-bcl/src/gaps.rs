@@ -75,7 +75,7 @@ fn register_hashcode(interp: &mut Interpreter) {
             let h = if a.len() > 2 && !arg(i, a, 2)?.is_null() {
                 // Add(value, comparer): the comparer's GetHashCode.
                 let comparer = arg(i, a, 2)?;
-                crate::equality::Keying::of(i, &comparer)?.hash(i, &value)?
+                crate::equality::Keying::of_items(i, &comparer, |i| i.method_arguments().first().copied())?.hash(i, &value)?
             } else {
                 crate::equality::hash(i, &value)?
             };
@@ -284,7 +284,7 @@ fn register_delegates(interp: &mut Interpreter) {
             let this = arg(i, a, 0)?;
             let Some((_, targets)) = crate::extras::delegate_targets(i, &this) else { return Ok(Some(Value::Null)) };
             let Some(t) = targets.last() else { return Ok(Some(Value::Null)) };
-            let declaring = i.loader.registry.method(t.method).declaring_type;
+            let declaring = t.construction.unwrap_or(i.loader.registry.method(t.method).declaring_type);
             Ok(Some(crate::reflection::new_member(i, "MethodInfo", t.method.0, declaring)))
         });
         interp.register_native(k(format!("{ty}::DynamicInvoke(object[])")), |i, a| {
@@ -1039,13 +1039,20 @@ fn register_reflection(interp: &mut Interpreter) {
     const TYPE: &str = "System.Type";
     // GetMethod(name, Type[]) / (name, BindingFlags) / (name, flags, binder,
     // types, modifiers) / (name, flags, types): the first method by that name
-    // whose parameter count matches when types are given.
-    for member in ["GetMethod/2", "GetMethod/3", "GetMethod/4", "GetMethod/5", "GetMethod/6"] {
+    // whose parameter count matches when types are given. Each also with an
+    // `int` after the name: how many type parameters the method has.
+    for member in ["GetMethod/2", "GetMethod/3", "GetMethod/4", "GetMethod/5", "GetMethod/6", "GetMethod/7"] {
         interp.register_native(k(format!("{TYPE}::{member}")), |i, a| {
+            let counted = i.current_native_method().is_some_and(|m| {
+                let second = i.loader.registry.method(m).signature.params.get(1).map(|p| p.unwrap_modifiers());
+                matches!(second, Some(rustclr_core::metadata::TypeSig::I4))
+            });
+            let of_parameters = if counted { a.get(2).and_then(|v| v.as_i32()) } else { None };
+            let rest = if counted { 3 } else { 2 };
             let id = crate::reflection::described(i, a, 0)?;
             let name = arg_string_or_empty(i, a, 1)?;
             let mut wanted: Option<Vec<Value>> = None;
-            for v in a.iter().skip(2) {
+            for v in a.iter().skip(rest) {
                 if let Some(h) = v.as_handle().filter(|h| !h.is_null()) {
                     if i.heap.with::<ClrArray, _>(h, |_| ()).is_some() && wanted.is_none() {
                         let values = array_values(i, h);
@@ -1059,8 +1066,8 @@ fn register_reflection(interp: &mut Interpreter) {
             let wanted_types: Option<Vec<rustclr_core::types::TypeId>> = wanted.map(|vs| {
                 vs.iter().filter_map(|e| e.as_handle().and_then(|h| i.type_from_object(h))).collect()
             });
-            let flags = a.iter().skip(2).find_map(|v| v.as_i32()).filter(|f| f & 0x3C != 0).unwrap_or(crate::reflection::PUBLIC_MEMBERS);
-            let mut chosen = crate::members::method_for(i, id, &name, wanted_types.as_deref(), flags);
+            let flags = a.iter().skip(rest).find_map(|v| v.as_i32()).filter(|f| f & 0x3C != 0).unwrap_or(crate::reflection::PUBLIC_MEMBERS);
+            let mut chosen = crate::members::method_for(i, id, &name, of_parameters, wanted_types.as_deref(), flags);
             // A framework type without metadata: an internal-call stub the
             // natives answer, when the parameter types were given. Static
             // unless the flags ask only for instance methods; ILGenerator's
@@ -1077,6 +1084,11 @@ fn register_reflection(interp: &mut Interpreter) {
             }))
         });
     }
+    interp.register_native("System.Type::MakeGenericMethodParameter/1", |i, a| {
+        let place = u32::try_from(arg_i32(i, a, 0)?).map_err(|_| ExecutionError::exception(ClrExceptionKind::Argument, "Generic parameter position must be non-negative. (Parameter 'position')"))?;
+        let t = i.loader.method_parameter_of(rustclr_core::types::MethodId::INVALID, place);
+        Ok(Some(Value::Obj(i.type_object(t))))
+    });
     // The type handle is the type itself; `Equals` on two of them is identity.
     interp.register_native(k(format!("{TYPE}::get_TypeHandle()")), |i, a| Ok(Some(arg(i, a, 0)?)));
     interp.register_native("System.RuntimeTypeHandle::Equals(System.RuntimeTypeHandle)", |i, a| {

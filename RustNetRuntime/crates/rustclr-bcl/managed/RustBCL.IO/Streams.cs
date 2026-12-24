@@ -49,7 +49,7 @@ namespace System.IO
     /// A sequence of bytes. Everything is synchronous underneath: the async
     /// methods run the synchronous one and return a completed task.
     /// </summary>
-    public abstract class Stream : IDisposable, IAsyncDisposable
+    public abstract class Stream : MarshalByRefObject, IDisposable, IAsyncDisposable
     {
         public static readonly Stream Null = new NullStream();
 

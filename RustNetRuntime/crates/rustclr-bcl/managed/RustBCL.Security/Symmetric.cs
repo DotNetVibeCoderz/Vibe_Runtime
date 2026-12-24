@@ -48,7 +48,7 @@ namespace System.Security.Cryptography
         protected KeySizes[] LegalBlockSizesValue = { new KeySizes(128, 128, 0) };
         protected KeySizes[] LegalKeySizesValue = { new KeySizes(128, 256, 64) };
 
-        public virtual int BlockSize { get => BlockSizeValue; set { if (value != 128) throw new CryptographicException("Specified block size is not valid for this algorithm."); } }
+        public virtual int BlockSize { get => BlockSizeValue; set { if (value != BlockSizeValue) throw new CryptographicException("Specified block size is not valid for this algorithm."); } }
         public virtual int FeedbackSize { get => FeedbackSizeValue; set => FeedbackSizeValue = value; }
         public virtual KeySizes[] LegalBlockSizes => LegalBlockSizesValue;
         public virtual KeySizes[] LegalKeySizes => LegalKeySizesValue;
@@ -58,7 +58,7 @@ namespace System.Security.Cryptography
             get => KeySizeValue;
             set
             {
-                if (value != 128 && value != 192 && value != 256) throw new CryptographicException("Specified key is not a valid size for this algorithm.");
+                if (!ValidKeySize(value)) throw new CryptographicException("Specified key is not a valid size for this algorithm.");
                 KeySizeValue = value;
                 KeyValue = null;
             }
@@ -70,7 +70,7 @@ namespace System.Security.Cryptography
             set
             {
                 CryptoPal.Check(value, "value");
-                if (value.Length != 16 && value.Length != 24 && value.Length != 32) throw new CryptographicException("Specified key is not a valid size for this algorithm.");
+                if (!ValidKeySize(value.Length * 8)) throw new CryptographicException("Specified key is not a valid size for this algorithm.");
                 KeyValue = (byte[])value.Clone();
                 KeySizeValue = value.Length * 8;
             }
@@ -82,7 +82,7 @@ namespace System.Security.Cryptography
             set
             {
                 CryptoPal.Check(value, "value");
-                if (value.Length != 16) throw new CryptographicException("Specified initialization vector (IV) does not match the block size for this algorithm.");
+                if (value.Length != BlockSizeValue / 8) throw new CryptographicException("Specified initialization vector (IV) does not match the block size for this algorithm.");
                 IVValue = (byte[])value.Clone();
             }
         }
@@ -100,14 +100,22 @@ namespace System.Security.Cryptography
         public virtual PaddingMode Padding { get => PaddingValue; set => PaddingValue = value; }
 
         public virtual void GenerateKey() { KeyValue = RandomNumberGenerator.GetBytes(KeySizeValue / 8); }
-        public virtual void GenerateIV() { IVValue = RandomNumberGenerator.GetBytes(16); }
+        public virtual void GenerateIV() { IVValue = RandomNumberGenerator.GetBytes(BlockSizeValue / 8); }
 
         public virtual ICryptoTransform CreateEncryptor() => CreateEncryptor(Key, Mode == CipherMode.ECB ? null : IV);
         public virtual ICryptoTransform CreateDecryptor() => CreateDecryptor(Key, Mode == CipherMode.ECB ? null : IV);
         public abstract ICryptoTransform CreateEncryptor(byte[] rgbKey, byte[] rgbIV);
         public abstract ICryptoTransform CreateDecryptor(byte[] rgbKey, byte[] rgbIV);
 
-        public bool ValidKeySize(int bitLength) => bitLength == 128 || bitLength == 192 || bitLength == 256;
+        public bool ValidKeySize(int bitLength)
+        {
+            foreach (var k in LegalKeySizes)
+                for (int n = k.MinSize; n <= k.MaxSize; n += k.SkipSize) { if (n == bitLength) return true; if (k.SkipSize == 0) break; }
+            return false;
+        }
+
+        /// <summary>Whole blocks through this algorithm; the native says null for a key it does not take.</summary>
+        internal virtual byte[] Blocks(byte[] key, byte[] iv, byte[] data, int mode, bool encrypt) => CryptoPal.Aes(key, iv, data, mode, encrypt);
 
         public int GetCiphertextLengthCbc(int plaintextLength, PaddingMode paddingMode = PaddingMode.PKCS7) => Padded(plaintextLength, paddingMode);
         public int GetCiphertextLengthEcb(int plaintextLength, PaddingMode paddingMode) => Padded(plaintextLength, paddingMode);
@@ -122,17 +130,20 @@ namespace System.Security.Cryptography
         public int DecryptEcb(ReadOnlySpan<byte> ciphertext, Span<byte> destination, PaddingMode paddingMode) { var r = DecryptEcb(CryptoPal.Copy(ciphertext), paddingMode); CryptoPal.Put(r, destination); return r.Length; }
         public bool TryDecryptEcb(ReadOnlySpan<byte> ciphertext, Span<byte> destination, PaddingMode paddingMode, out int bytesWritten) { var r = DecryptEcb(CryptoPal.Copy(ciphertext), paddingMode); if (!CryptoPal.TryPut(r.Length, destination, out bytesWritten)) return r.Length == 0; CryptoPal.Put(r, destination); return true; }
 
-        private static int Padded(int n, PaddingMode p) =>
-            p == PaddingMode.None || (p == PaddingMode.Zeros && n % 16 == 0) ? n : (n / 16 + 1) * 16;
+        private int Padded(int n, PaddingMode p)
+        {
+            int block = BlockSizeValue / 8;
+            return p == PaddingMode.None || (p == PaddingMode.Zeros && n % block == 0) ? n : (n / block + 1) * block;
+        }
 
         public byte[] EncryptCbc(byte[] plaintext, byte[] iv, PaddingMode paddingMode = PaddingMode.PKCS7) =>
-            AesCore.Run(Key, iv, plaintext, 1, true, paddingMode);
+            AesCore.Run(this, Key, iv, plaintext, 1, true, paddingMode);
         public byte[] DecryptCbc(byte[] ciphertext, byte[] iv, PaddingMode paddingMode = PaddingMode.PKCS7) =>
-            AesCore.Run(Key, iv, ciphertext, 1, false, paddingMode);
+            AesCore.Run(this, Key, iv, ciphertext, 1, false, paddingMode);
         public byte[] EncryptEcb(byte[] plaintext, PaddingMode paddingMode) =>
-            AesCore.Run(Key, null, plaintext, 2, true, paddingMode);
+            AesCore.Run(this, Key, null, plaintext, 2, true, paddingMode);
         public byte[] DecryptEcb(byte[] ciphertext, PaddingMode paddingMode) =>
-            AesCore.Run(Key, null, ciphertext, 2, false, paddingMode);
+            AesCore.Run(this, Key, null, ciphertext, 2, false, paddingMode);
 
         public byte[] EncryptCbc(ReadOnlySpan<byte> plaintext, ReadOnlySpan<byte> iv, PaddingMode paddingMode = PaddingMode.PKCS7) =>
             EncryptCbc(CryptoPal.Copy(plaintext), CryptoPal.Copy(iv), paddingMode);
@@ -163,22 +174,29 @@ namespace System.Security.Cryptography
 
     internal sealed class AesImpl : Aes
     {
-        public override ICryptoTransform CreateEncryptor(byte[] rgbKey, byte[] rgbIV) => new AesTransform(rgbKey, rgbIV, Mode, Padding, true);
-        public override ICryptoTransform CreateDecryptor(byte[] rgbKey, byte[] rgbIV) => new AesTransform(rgbKey, rgbIV, Mode, Padding, false);
+        public override ICryptoTransform CreateEncryptor(byte[] rgbKey, byte[] rgbIV) => new AesTransform(this, rgbKey, rgbIV, true);
+        public override ICryptoTransform CreateDecryptor(byte[] rgbKey, byte[] rgbIV) => new AesTransform(this, rgbKey, rgbIV, false);
+    }
+
+    internal sealed class TripleDesImpl : TripleDES
+    {
+        internal override byte[] Blocks(byte[] key, byte[] iv, byte[] data, int mode, bool encrypt) => KeyPal.Des3(key, iv ?? new byte[0], data, mode, encrypt);
+        public override ICryptoTransform CreateEncryptor(byte[] rgbKey, byte[] rgbIV) => new AesTransform(this, rgbKey, rgbIV, true);
+        public override ICryptoTransform CreateDecryptor(byte[] rgbKey, byte[] rgbIV) => new AesTransform(this, rgbKey, rgbIV, false);
     }
 
     internal static class AesCore
     {
-        internal static byte[] Pad(byte[] data, PaddingMode p)
+        internal static byte[] Pad(byte[] data, PaddingMode p, int block)
         {
             int n = data.Length;
             if (p == PaddingMode.None)
             {
-                if (n % 16 != 0) throw new CryptographicException("The input data is not a complete block.");
+                if (n % block != 0) throw new CryptographicException("The input data is not a complete block.");
                 return data;
             }
-            if (p == PaddingMode.Zeros && n % 16 == 0) return data;
-            int pad = 16 - n % 16;
+            if (p == PaddingMode.Zeros && n % block == 0) return data;
+            int pad = block - n % block;
             var o = new byte[n + pad];
             Array.Copy(data, o, n);
             if (p == PaddingMode.PKCS7) for (int i = n; i < o.Length; i++) o[i] = (byte)pad;
@@ -192,11 +210,11 @@ namespace System.Security.Cryptography
             return o;
         }
 
-        internal static byte[] Unpad(byte[] data, PaddingMode p)
+        internal static byte[] Unpad(byte[] data, PaddingMode p, int block)
         {
             if (p == PaddingMode.None || p == PaddingMode.Zeros || data.Length == 0) return data;
             int pad = data[data.Length - 1];
-            if (pad < 1 || pad > 16 || pad > data.Length) throw new CryptographicException("Padding is invalid and cannot be removed.");
+            if (pad < 1 || pad > block || pad > data.Length) throw new CryptographicException("Padding is invalid and cannot be removed.");
             if (p == PaddingMode.PKCS7)
                 for (int i = data.Length - pad; i < data.Length; i++)
                     if (data[i] != pad) throw new CryptographicException("Padding is invalid and cannot be removed.");
@@ -208,15 +226,16 @@ namespace System.Security.Cryptography
             return o;
         }
 
-        internal static byte[] Run(byte[] key, byte[] iv, byte[] data, int mode, bool encrypt, PaddingMode padding)
+        internal static byte[] Run(SymmetricAlgorithm of, byte[] key, byte[] iv, byte[] data, int mode, bool encrypt, PaddingMode padding)
         {
             CryptoPal.Check(data, "data");
-            if (mode == 1 && (iv == null || iv.Length != 16)) throw new CryptographicException("Specified initialization vector (IV) does not match the block size for this algorithm.");
-            byte[] input = encrypt ? Pad(data, padding) : data;
-            if (!encrypt && input.Length % 16 != 0) throw new CryptographicException("The input data is not a complete block.");
-            byte[] r = CryptoPal.Aes(key, iv, input, mode, encrypt);
+            int block = of.BlockSize / 8;
+            if (mode == 1 && (iv == null || iv.Length != block)) throw new CryptographicException("Specified initialization vector (IV) does not match the block size for this algorithm.");
+            byte[] input = encrypt ? Pad(data, padding, block) : data;
+            if (!encrypt && input.Length % block != 0) throw new CryptographicException("The input data is not a complete block.");
+            byte[] r = of.Blocks(key, iv, input, mode, encrypt);
             if (r == null) throw new CryptographicException("Specified key is not a valid size for this algorithm.");
-            return encrypt ? r : Unpad(r, padding);
+            return encrypt ? r : Unpad(r, padding, block);
         }
     }
 
@@ -227,6 +246,8 @@ namespace System.Security.Cryptography
     /// </summary>
     internal sealed class AesTransform : ICryptoTransform
     {
+        private readonly SymmetricAlgorithm _of;
+        private readonly int _block;
         private readonly byte[] _key;
         private byte[] _iv;
         private readonly byte[] _iv0;
@@ -235,36 +256,37 @@ namespace System.Security.Cryptography
         private readonly bool _encrypt;
         private readonly MemoryStream _pending = new MemoryStream();
 
-        internal AesTransform(byte[] key, byte[] iv, CipherMode mode, PaddingMode padding, bool encrypt)
+        internal AesTransform(SymmetricAlgorithm of, byte[] key, byte[] iv, bool encrypt)
         {
+            (_of, _block) = (of, of.BlockSize / 8);
             _key = (byte[])CryptoPal.Check(key, "rgbKey").Clone();
-            _mode = mode == CipherMode.ECB ? 2 : 1;
+            _mode = of.Mode == CipherMode.ECB ? 2 : 1;
             if (_mode == 1)
             {
-                if (iv == null || iv.Length != 16) throw new CryptographicException("Specified initialization vector (IV) does not match the block size for this algorithm.");
+                if (iv == null || iv.Length != _block) throw new CryptographicException("Specified initialization vector (IV) does not match the block size for this algorithm.");
                 _iv = (byte[])iv.Clone();
                 _iv0 = (byte[])iv.Clone();
             }
-            _padding = padding;
+            _padding = of.Padding;
             _encrypt = encrypt;
-            if (CryptoPal.Aes(_key, _iv, new byte[0], _mode, true) == null) throw new CryptographicException("Specified key is not a valid size for this algorithm.");
+            if (of.Blocks(_key, _iv, new byte[0], _mode, true) == null) throw new CryptographicException("Specified key is not a valid size for this algorithm.");
         }
 
-        public int InputBlockSize => 16;
-        public int OutputBlockSize => 16;
+        public int InputBlockSize => _block;
+        public int OutputBlockSize => _block;
         public bool CanTransformMultipleBlocks => true;
         public bool CanReuseTransform => true;
 
         private byte[] Blocks(byte[] data)
         {
             if (data.Length == 0) return data;
-            byte[] r = CryptoPal.Aes(_key, _iv, data, _mode, _encrypt);
+            byte[] r = _of.Blocks(_key, _iv, data, _mode, _encrypt);
             if (_mode == 1)
             {
                 // The next IV is the last ciphertext block.
                 byte[] last = _encrypt ? r : data;
-                _iv = new byte[16];
-                Array.Copy(last, last.Length - 16, _iv, 0, 16);
+                _iv = new byte[_block];
+                Array.Copy(last, last.Length - _block, _iv, 0, _block);
             }
             return r;
         }
@@ -273,8 +295,8 @@ namespace System.Security.Cryptography
         {
             _pending.Write(inputBuffer, inputOffset, inputCount);
             byte[] all = _pending.ToArray();
-            int whole = all.Length / 16 * 16;
-            if (!_encrypt && whole == all.Length && whole > 0) whole -= 16;
+            int whole = all.Length / _block * _block;
+            if (!_encrypt && whole == all.Length && whole > 0) whole -= _block;
             if (whole == 0) return 0;
             var chunk = new byte[whole];
             Array.Copy(all, chunk, whole);
@@ -291,11 +313,11 @@ namespace System.Security.Cryptography
             byte[] rest = _pending.ToArray();
             _pending.SetLength(0);
             byte[] r;
-            if (_encrypt) r = Blocks(AesCore.Pad(rest, _padding));
+            if (_encrypt) r = Blocks(AesCore.Pad(rest, _padding, _block));
             else
             {
-                if (rest.Length % 16 != 0) throw new CryptographicException("The input data is not a complete block.");
-                r = AesCore.Unpad(Blocks(rest), _padding);
+                if (rest.Length % _block != 0) throw new CryptographicException("The input data is not a complete block.");
+                r = AesCore.Unpad(Blocks(rest), _padding, _block);
             }
             if (_iv0 != null) _iv = (byte[])_iv0.Clone();
             return r;

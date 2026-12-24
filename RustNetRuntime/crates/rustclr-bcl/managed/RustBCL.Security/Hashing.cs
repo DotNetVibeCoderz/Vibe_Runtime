@@ -90,7 +90,7 @@ namespace System.Security.Cryptography
         public CryptographicException(int hr) : this() { }
     }
 
-    public class AuthenticationTagMismatchException : CryptographicException
+    public sealed class AuthenticationTagMismatchException : CryptographicException
     {
         public AuthenticationTagMismatchException() : base("The computed authentication tag did not match the input authentication tag.") { }
         public AuthenticationTagMismatchException(string message) : base(message) { }

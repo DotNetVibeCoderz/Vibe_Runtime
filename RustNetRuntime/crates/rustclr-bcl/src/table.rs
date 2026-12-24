@@ -84,7 +84,7 @@ pub(crate) fn comparer(i: &Interpreter, this: Handle) -> Value {
 
 pub(crate) fn keying(i: &mut Interpreter, this: Handle) -> ExecResult<Keying> {
     let comparer = field(i, this, COMPARER);
-    Keying::of(i, &comparer)
+    Keying::of_items(i, &comparer, |i| i.told_argument(this, 0))
 }
 
 pub(crate) fn count(i: &Interpreter, this: Handle) -> usize {

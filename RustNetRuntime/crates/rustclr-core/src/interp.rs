@@ -3217,7 +3217,10 @@ impl Interpreter {
                     let previous = self.current_native.replace(method);
                     let timed = self.profiler.is_some() && self.profile_native_start(method);
                     let started = if timed { self.host.monotonic_nanos() } else { 0 };
+                    let mark = self.native_roots.len();
+                    self.native_roots.extend(args.iter().cloned());
                     let result = f(self, args);
+                    self.native_roots.truncate(mark);
                     if timed {
                         self.profile_native_end(method, started);
                     }
@@ -3270,7 +3273,13 @@ impl Interpreter {
                 given[0] = self.load_indirect(r)?;
             }
         }
-        let made = self.invoke(target, given)?;
+        // Where a constructor's answer goes is in none of its arguments, and may
+        // be a cell nothing else holds: a collection meanwhile must find it.
+        let mark = self.native_roots.len();
+        self.native_roots.extend(args.first().filter(|_| constructs).cloned());
+        let made = self.invoke(target, given);
+        self.native_roots.truncate(mark);
+        let made = made?;
         if let (true, Some(value), Some(Value::Ref(r))) = (constructs, &made, args.first()) {
             self.store_through(r.clone(), value.clone())?;
             return Ok(None);

@@ -453,7 +453,7 @@ namespace Checked.P30
                 TaskAwaiter a = Task.Delay(5).GetAwaiter(); var isyarat = new TaskCompletionSource(); a.OnCompleted(() => { Printed.Say("aksi " + Di()); isyarat.SetResult(); }); await isyarat.Task;
                 pompa.Tangkap = e => jatuh = e;
                 async void Kosong() { await Task.Delay(5); throw new FormatException("kosong"); }
-                Kosong(); await Task.Delay(60); Printed.Say("void " + jatuh?.GetType().Name + " " + jatuh?.Message + " " + pompa.Mulai + " " + pompa.Usai);
+                Kosong(); for (int n = 0; n < 250 && (jatuh == null || pompa.Usai == 0); n++) await Task.Delay(20); Printed.Say("void " + jatuh?.GetType().Name + " " + jatuh?.Message + " " + pompa.Mulai + " " + pompa.Usai);
                 SynchronizationContext.SetSynchronizationContext(new SynchronizationContext()); await Task.Delay(5); Printed.Say("biasa " + (SynchronizationContext.Current is null));
             });
             Printed.Say(SynchronizationContext.Current is null);

@@ -158,7 +158,11 @@ fn register_thread(interp: &mut Interpreter) {
         i.flow = rustclr_core::Flow { context, suppressed, ..i.flow };
         Ok(None)
     });
-    interp.register_native("System.Threading.SynchronizationContext::get_Current()", |i, _a| Ok(Some(Value::Obj(i.flow.posting))));
+    interp.register_native("System.Threading.SynchronizationContext::get_Current()", |i, _a| {
+        let place = if crate::tasks::queues(i, i.flow.posting) { rustclr_gc::Handle::NULL } else { i.flow.posting };
+        Ok(Some(Value::Obj(place)))
+    });
+    crate::tasks::register_schedulers(interp);
     interp.register_native("System.Threading.SynchronizationContext::SetSynchronizationContext/1", |i, a| {
         i.flow.posting = arg(i, a, 0)?.as_handle().unwrap_or(rustclr_gc::Handle::NULL);
         Ok(None)

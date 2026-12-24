@@ -79,24 +79,17 @@ pub fn register(interp: &mut Interpreter) {
         Ok(Some(Value::Obj(made)))
     });
 
-    interp.register_native("System.String::Concat(string,string)", |i, a| {
-        let x = arg_string_or_empty(i, a, 0)?;
-        let y = arg_string_or_empty(i, a, 1)?;
-        Ok(Some(string_value(i, &format!("{x}{y}"))))
-    });
-    interp.register_native("System.String::Concat(string,string,string)", |i, a| {
-        let x = arg_string_or_empty(i, a, 0)?;
-        let y = arg_string_or_empty(i, a, 1)?;
-        let z = arg_string_or_empty(i, a, 2)?;
-        Ok(Some(string_value(i, &format!("{x}{y}{z}"))))
-    });
-    interp.register_native("System.String::Concat(string,string,string,string)", |i, a| {
-        let mut out = String::new();
-        for k in 0..4 {
-            out.push_str(&arg_string_or_empty(i, a, k)?);
-        }
-        Ok(Some(string_value(i, &out)))
-    });
+    for key in ["System.String::Concat(string,string)", "System.String::Concat(string,string,string)", "System.String::Concat(string,string,string,string)"] {
+        interp.register_native(key, |i, a| {
+            let mut units = Vec::new();
+            for value in a {
+                if let Some(h) = value.as_handle().filter(|h| !h.is_null()) {
+                    i.heap.with::<rustclr_core::ClrString, _>(h, |s| units.extend_from_slice(&s.units));
+                }
+            }
+            Ok(Some(Value::Obj(i.alloc_clr_string(rustclr_core::ClrString { units }))))
+        });
+    }
     // The object overloads are what `"a" + 1` compiles to.
     interp.register_native("System.String::Concat(object,object)", |i, a| {
         let x = arg(i, a, 0)?;
@@ -1095,11 +1088,15 @@ fn register_span_concat_calls(interp: &mut Interpreter) {
         let key: &'static str =
             Box::leak(format!("System.String::Concat/{arity}").into_boxed_str());
         interp.register_native(key, |i, a| {
-            let mut text = String::new();
-            for value in a {
-                text.push_str(&read_span(i, value.clone()));
+            let mut units = Vec::new();
+            for (n, value) in a.iter().enumerate() {
+                match value {
+                    // A bare integer here is a `char` that never needed a span.
+                    Value::I32(c) => units.push(*c as u16),
+                    _ => units.extend(crate::spans::char_units(i, a, n)?),
+                }
             }
-            Ok(Some(string_value(i, &text)))
+            Ok(Some(Value::Obj(i.alloc_clr_string(rustclr_core::ClrString { units }))))
         });
     }
 }

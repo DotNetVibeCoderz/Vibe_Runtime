@@ -73,7 +73,7 @@ namespace System
         T1 arg1, T2 arg2, T3 arg3, T4 arg4, T5 arg5, T6 arg6, T7 arg7, T8 arg8, T9 arg9, T10 arg10,
         T11 arg11, T12 arg12, T13 arg13, T14 arg14, T15 arg15, T16 arg16);
 
-    public class InvalidProgramException : SystemException
+    public sealed class InvalidProgramException : SystemException
     {
         public InvalidProgramException() : base("Common Language Runtime detected an invalid program.") { }
         public InvalidProgramException(string message) : base(message) { }
@@ -119,7 +119,7 @@ namespace System
         public PlatformNotSupportedException(string message, Exception inner) : base(message, inner) { }
     }
 
-    public sealed class AppDomain
+    public sealed class AppDomain : MarshalByRefObject
     {
         static readonly AppDomain s_current = new AppDomain();
         public static AppDomain CurrentDomain => s_current;
@@ -941,7 +941,7 @@ namespace System.Threading
         public virtual int Wait(IntPtr[] waitHandles, bool waitAll, int millisecondsTimeout) => 0;
     }
 
-    public abstract class WaitHandle : IDisposable
+    public abstract class WaitHandle : MarshalByRefObject, IDisposable
     {
         public const int WaitTimeout = 258;
         public virtual bool WaitOne() => WaitOne(-1);

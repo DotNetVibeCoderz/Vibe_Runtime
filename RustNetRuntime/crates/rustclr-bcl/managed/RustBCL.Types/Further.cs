@@ -765,15 +765,6 @@ namespace RustBCL.Further
             return name.EndsWith('*') ? m.Name.StartsWith(name.Substring(0, name.Length - 1), how) : m.Name.Equals(name, how);
         }
 
-        // The parameters of this method stand for any method's.
-        static void Any<A, B, C, D, E, F, G, H>() { }
-        public static Type MakeGenericMethodParameter(int position)
-        {
-            if (position < 0) throw new ArgumentException("Generic parameter position must be non-negative.", nameof(position));
-            var all = typeof(System_Type).GetMethod(nameof(Any), BindingFlags.NonPublic | BindingFlags.Static).GetGenericArguments();
-            return position < all.Length ? all[position] : throw new PlatformNotSupportedException();
-        }
-
         public static MemberInfo GetMemberWithSameMetadataDefinitionAs(Type type, MemberInfo member)
         {
             ArgumentNullException.ThrowIfNull(member);

@@ -18,7 +18,11 @@ fn every_passage_prints_what_dotnet_prints() {
         eprintln!("skipping: framework fixture not built");
         return;
     }
-    let mut interp = Interpreter::with_host(Box::new(CaptureHost::new()));
+    // The certificates of the TLS passages are only valid from 2026 on.
+    let today = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+    let mut host = CaptureHost::new();
+    host.today = Some(today);
+    let mut interp = Interpreter::with_host(Box::new(host));
     rustclr_bcl::install(&mut interp);
     let assembly = interp.loader.load_from_file(FIXTURE).expect("fixture loads");
     let ended = interp.run_entry_point(assembly).map(|_| ()).map_err(|e| e.to_string());

@@ -7,7 +7,8 @@
 //   .wCapacity()int                                    a property, `w` writable
 //   new(capacity:int)                                  a constructor
 //
-// types.txt lists the types: `cargo run --example native_types`.
+// types.txt lists the types: `cargo run --example native_types`. shapes.txt says
+// what each is: `a` abstract, `s` sealed, `v` a value type.
 
 using System.Globalization;
 using System.Reflection;
@@ -24,15 +25,19 @@ foreach (string file in Directory.GetFiles(runtime, "System*.dll").Append(Path.C
 }
 // What a program has no use for, or RustBCL keeps for itself.
 bool Skipped(string name) => name.StartsWith("System.Text.StringBuilder+") || name.StartsWith("System.Runtime.") && name is not ("System.Runtime.CompilerServices.RuntimeHelpers" or "System.Runtime.CompilerServices.ITuple")
-    || name.StartsWith("System.Reflection.Assembly") && name.EndsWith("Attribute") || name is "System.RuntimeTypeHandle" or "System.MemoryExtensions" or "System.Threading.Volatile";
+    || name.StartsWith("System.Reflection.Assembly") && name.EndsWith("Attribute") || name is "System.RuntimeTypeHandle" or "System.Threading.Volatile";
 string[] more =
 [
     "System.Collections.IEnumerator", "System.Collections.Generic.IEnumerator`1", "System.Collections.Generic.ISet`1", "System.Collections.Generic.IReadOnlySet`1", "System.Collections.Generic.LinkedList`1",
     "System.Collections.Generic.IComparer`1", "System.Collections.Generic.IEqualityComparer`1", "System.IDisposable", "System.IAsyncDisposable", "System.IFormattable", "System.ICloneable", "System.IEquatable`1",
+    "System.Linq.IGrouping`2", "System.Linq.ILookup`2", "System.Linq.IOrderedEnumerable`1",
     "System.Predicate`1", "System.Comparison`1", "System.Converter`2", "System.EventHandler", "System.EventHandler`1", "System.AsyncCallback", "System.Threading.ThreadStart", "System.Threading.ParameterizedThreadStart",
     "System.Action", .. Enumerable.Range(1, 16).Select(n => "System.Action`" + n), .. Enumerable.Range(1, 17).Select(n => "System.Func`" + n),
 ];
 string here = args.Length > 0 ? args[0] : ".";
+string Shape(Type t) => (t.IsAbstract ? "a" : "") + (t.IsSealed ? "s" : "") + (t.IsValueType ? "v" : "");
+var shapes = File.ReadAllLines(Path.Combine(here, "types.txt")).Concat(more).Distinct().Where(known.ContainsKey).Order(StringComparer.Ordinal).Select(n => n + " " + Shape(known[n]) + "\n");
+File.WriteAllText(Path.Combine(here, "shapes.txt"), string.Concat(shapes));
 Type[] types = [.. File.ReadAllLines(Path.Combine(here, "types.txt")).Where(n => !Skipped(n)).Concat(more).Distinct().Where(known.ContainsKey).Select(n => known[n])];
 
 var words = new Dictionary<Type, string>
@@ -42,10 +47,15 @@ var words = new Dictionary<Type, string>
     [typeof(float)] = "float", [typeof(double)] = "double", [typeof(void)] = "void",
 };
 
+// A span is spelled out in its own members and a Memory's. Elsewhere those with
+// one in them are left out: reflection cannot call them.
+Type[] spans = [typeof(Span<>), typeof(ReadOnlySpan<>), typeof(Memory<>), typeof(ReadOnlyMemory<>)];
+bool amongSpans = false;
+
 string Spell(Type t)
 {
     if (t.IsByRef) return Spell(t.GetElementType()!) is string of ? of + "&" : null;
-    if (t.IsPointer || t.IsByRefLike && !t.IsGenericParameter || t.IsFunctionPointer) return null;
+    if (t.IsPointer || t.IsByRefLike && !t.IsGenericParameter && !(amongSpans && t.IsGenericType && spans.Contains(t.GetGenericTypeDefinition())) || t.IsFunctionPointer) return null;
     if (words.TryGetValue(t, out string w)) return w;
     if (t.IsGenericMethodParameter) return "!!" + t.GenericParameterPosition;
     if (t.IsGenericTypeParameter) return "!" + t.GenericParameterPosition;
@@ -73,11 +83,12 @@ const BindingFlags Declared = BindingFlags.Public | BindingFlags.Instance | Bind
 var output = new StringBuilder();
 foreach (Type t in types)
 {
+    amongSpans = spans.Contains(t) || t == typeof(MemoryExtensions);
     output.Append('@').Append(t.FullName).Append('\n');
     foreach (var c in typeof(Delegate).IsAssignableFrom(t) ? [] : t.GetConstructors()) if (Params(c.GetParameters()) is string p) output.Append("new(").Append(p).Append(")\n");
     foreach (var x in t.GetProperties(Declared))
     {
-        if (x.PropertyType.IsByRef || Spell(x.PropertyType) is not string type || x.GetIndexParameters().Length > 0 && Params(x.GetIndexParameters()) is null || x.GetGetMethod() is not MethodInfo get) continue;
+        if (x.PropertyType.IsByRef && !amongSpans || Spell(x.PropertyType) is not string type || x.GetIndexParameters().Length > 0 && Params(x.GetIndexParameters()) is null || x.GetGetMethod() is not MethodInfo get) continue;
         output.Append(get.IsStatic ? "+." : ".").Append(x.GetSetMethod() != null ? "w" : "").Append(x.Name).Append('(').Append(Params(x.GetIndexParameters())).Append(')').Append(type).Append('\n');
     }
     foreach (var m in t.GetMethods(Declared))

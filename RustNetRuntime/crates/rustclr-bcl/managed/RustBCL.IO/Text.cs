@@ -6,7 +6,7 @@ using System.Threading.Tasks;
 namespace System.IO
 {
     /// <summary>Reads characters. Subclasses supply <see cref="Peek"/> and <see cref="Read()"/>.</summary>
-    public abstract class TextReader : IDisposable
+    public abstract class TextReader : MarshalByRefObject, IDisposable
     {
         public static readonly TextReader Null = new StringReader(string.Empty);
 
@@ -162,7 +162,7 @@ namespace System.IO
     }
 
     /// <summary>Writes characters. Subclasses supply <see cref="Write(char)"/>.</summary>
-    public abstract class TextWriter : IDisposable, IAsyncDisposable
+    public abstract class TextWriter : MarshalByRefObject, IDisposable, IAsyncDisposable
     {
         public static readonly TextWriter Null = new NullTextWriter();
 

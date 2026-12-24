@@ -980,8 +980,11 @@ collection and nested initializers all work; `ExpressionChecks.cs` runs 69
 cases with the answers .NET gives. AutoMapper-style mappers, CsvHelper's record
 readers and a container's factories use nothing else.
 
-**What breaks:** `IQueryable` and its providers (Entity Framework translates a
-tree rather than run it), `DebugView`, and `Expression.RuntimeVariables`.
+`IQueryable` is .NET's own `System.Linq.Queryable`, so a provider sees the same
+tree it sees on .NET: `AsQueryable()` over a list runs it, Entity Framework Core
+translates it (see *Databases*).
+
+**What breaks:** `DebugView` and `Expression.RuntimeVariables`.
 
 ---
 
@@ -1042,9 +1045,30 @@ instead and hand it over with `library::offer_from`. And speed: this is IL that
 RustCLR compiles as it goes, so the first XSLT transform takes a noticeable
 moment.
 
-**Not there:** `System.Data` has no providers (`SqlClient` and the like are
-packages on .NET too), and `XmlSerializer` works by reflection and never
-generates code.
+**Not there:** `XmlSerializer` works by reflection and never generates code.
+
+---
+
+## Databases
+
+`System.Data` has the base classes; the client of a database is a package, as on
+.NET. These run unmodified from NuGet and print what they print on .NET, against
+servers on the same machine: **Npgsql 10** (PostgreSQL 18), **MySqlConnector 2.6**
+(MariaDB 11.4, MySQL 8.4), **Dapper 2.1** over both, and **Entity Framework Core
+10** with the Npgsql provider: creating the schema, inserts and updates in
+batches, `Include` in one query and split, joins, groups, inheritance, JSON
+columns, `ExecuteUpdate`, raw SQL, compiled queries, optimistic concurrency and
+transactions. Pools, prepared statements, bulk copies and TLS to the server work.
+
+**Not there:** a login through Windows (`Integrated Security`, Kerberos, NTLM:
+`NegotiateAuthentication` says it is not supported). MariaDB on Windows offers
+its `root` that second login after a wrong password, so the message then is about
+that and not "Access denied". **Not tried:** `Microsoft.Data.SqlClient`, Oracle's
+clients. SQLite's client is a native library.
+
+**What it costs.** The first query compiles a large library as it goes: a program
+with Entity Framework answers after some ten seconds on a PC, where .NET takes
+two.
 
 ---
 
@@ -1055,11 +1079,49 @@ self-contained publish puts them: Kestrel over HTTP/1.1, routing, minimal APIs, 
 views, Razor Pages, Blazor's server rendering, static files, antiforgery and data protection.
 Every page of the four web templates of `dotnet new` comes out as on .NET.
 
-Not there: HTTPS (`SslStream` has its options and checks certificates, but the handshake is
-not written), HTTP/3 (`QuicConnection.IsSupported` is false) and Windows authentication
+HTTPS works, with TLS 1.2 and 1.3, and HTTP/2 over it, for Kestrel as for `HttpClient`.
+
+Not there: HTTP/3 (`QuicConnection.IsSupported` is false) and Windows authentication
 (`NegotiateAuthentication`). Not tried: Blazor's interactive circuits over a WebSocket.
 Kestrel listens after about four seconds on a PC and the first request takes a few more,
 since everything it touches is compiled as it goes.
+
+---
+
+## TLS and certificates
+
+`SslStream`, and with it `HttpClient`, Kestrel and the database clients, speaks
+**TLS 1.2 and 1.3** as client and as server: ALPN, SNI, client certificates, a
+server certificate chosen per name, and the callbacks. The records and the
+handshake are [rustls](https://github.com/rustls/rustls) on RustCrypto's
+algorithms (`crates/rustclr-bcl/src/tls.rs`), so they are the same on every host,
+one without an operating system included. Which certificate is trusted is decided
+in C# the way .NET decides it (`managed/RustBCL.Secure`: `X509Chain`, then the
+program's callback). `X509Certificate2` reads and writes DER, PEM and PKCS #12,
+`CertificateRequest` makes certificates, `RSA`, `ECDsa` and `ECDiffieHellman`
+import and export their keys.
+
+**RustCrypto's provider for rustls is an alpha release and neither it nor this
+runtime has had a security audit.** It is constant-time where RustCrypto is; the
+private key operations of its RSA are known not to be (the Marvin attack,
+RUSTSEC-2023-0071). For a
+server that strangers reach, put a proxy in front that does the TLS.
+
+**Not the same:**
+
+- The trusted roots are Mozilla's, built in (`webpki-root-certs`), not the
+  operating system's. A company's own authority goes into
+  `X509ChainPolicy.CustomTrustStore` or the callback.
+- No revocation: `X509RevocationMode.Online` finds nothing to ask and says so
+  (`RevocationStatusUnknown`), as .NET does without a network.
+- TLS 1.0, 1.1 and SSL 3 are refused; so are renegotiation and
+  `NegotiateClientCertificateAsync`.
+- NIST P-256 and P-384 only. P-521, curves given by their numbers and DSA are not
+  there.
+- A chain that fails names the same statuses, sometimes on another element of it
+  than Windows does.
+
+A build without the `tls` feature has the types and no handshake.
 
 ---
 
@@ -1651,9 +1713,8 @@ packets in, packets out, and the caller moves the bytes.
 over one host hook, `Host::socket(SocketOp) -> SocketReply`. With `std` it is
 `std::net` (a timeout = a non-blocking poll loop; `Available` and `Poll` peek);
 an embedder without `std` maps it onto its own stack (Buitenzorg: its TCP/UDP
-syscalls). Not there: `SslStream` and X.509 (no TLS), `SocketAsyncEventArgs`,
-raw sockets, multicast, `Select` over many sockets. The async methods are
-`Task.Run` over the blocking ones.
+syscalls). `Socket.Select` over many sockets asks each in turn. Not there: raw
+sockets and multicast.
 
 ### Graphics
 
