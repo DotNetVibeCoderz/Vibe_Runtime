@@ -5,12 +5,21 @@ using System.Reflection;
 
 namespace RustBCL.Further
 {
-    /// <summary>Its members may ask a number of any type, a program's own among them, what it is as another.</summary>
-    interface IAsk<TSelf> : INumberBase<TSelf> where TSelf : INumberBase<TSelf>
+    /// <summary>
+    /// What a number of one type says it is as another: `RustBCL.Members.Into.Ask`,
+    /// found by name. Only an interface that extends INumberBase may ask, and one
+    /// here would shape this assembly by the one that has INumberBase, which is
+    /// shaped by enumerations of this one.
+    /// </summary>
+    static class Asked
     {
-        internal static TTo Ask<TTo, TFrom>(TFrom value, int how) where TTo : INumberBase<TTo> where TFrom : INumberBase<TFrom> =>
-            (how == 0 ? TFrom.TryConvertToChecked(value, out TTo r) : how == 1 ? TFrom.TryConvertToSaturating(value, out r) : TFrom.TryConvertToTruncating(value, out r))
-                ? r : throw new NotSupportedException("Specified method is not supported.");
+        public static MethodInfo Method(Type to, Type from) =>
+            Type.GetType("RustBCL.Members.Into").GetMethod("Ask", BindingFlags.Static | BindingFlags.NonPublic).MakeGenericMethod(to, from);
+    }
+
+    static class Asked<TTo, TFrom>
+    {
+        public static readonly Func<TFrom, int, TTo> Ask = Asked.Method(typeof(TTo), typeof(TFrom)).CreateDelegate<Func<TFrom, int, TTo>>();
     }
 
     /// <summary>
@@ -331,13 +340,13 @@ namespace RustBCL.Further
         public static TTo To<TTo, TFrom>(TFrom value, int how) where TTo : INumberBase<TTo> where TFrom : INumberBase<TFrom>
         {
             if (typeof(TTo) == typeof(TFrom)) return (TTo)(object)value;
-            return Known(typeof(TFrom)) && Known(typeof(TTo)) ? (TTo)Any(typeof(TTo), value, how) : IAsk<int>.Ask<TTo, TFrom>(value, how);
+            return Known(typeof(TFrom)) && Known(typeof(TTo)) ? (TTo)Any(typeof(TTo), value, how) : Asked<TTo, TFrom>.Ask(value, how);
         }
 
         /// <summary><see cref="To"/> for the types here, which C# does not know as numbers.</summary>
         public static object Made<TFrom>(Type t, TFrom value, int how) where TFrom : INumberBase<TFrom> =>
             Known(typeof(TFrom)) ? Any(t, value, how)
-            : typeof(IAsk<int>).GetMethod("Ask", BindingFlags.Static | BindingFlags.NonPublic).MakeGenericMethod(t, typeof(TFrom)).Invoke(null, BindingFlags.DoNotWrapExceptions, null, new object[] { value, how }, null);
+            : Asked.Method(t, typeof(TFrom)).Invoke(null, BindingFlags.DoNotWrapExceptions, null, new object[] { value, how }, null);
 
         public static bool Try<TTo, TFrom>(TFrom value, int how, out TTo result) where TTo : INumberBase<TTo> where TFrom : INumberBase<TFrom>
         {

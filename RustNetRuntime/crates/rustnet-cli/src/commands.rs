@@ -112,6 +112,7 @@ pub fn run(
     if let Some(budget) = max_instructions {
         interp.limits.max_instructions = Some(budget);
     }
+    interp.set_stack(crate::MANAGED_STACK_BYTES);
     if jit {
         // Methods the backend declines keep running in the interpreter, so
         // enabling this can only change how fast a program runs, never what it
@@ -125,8 +126,9 @@ pub fn run(
 
     let id = interp.loader.load_from_file(assembly)?;
     // Native declarations can only be wired once the assembly is loaded.
-    let pinvokes = rustclr_interop::install(&mut interp);
+    rustclr_interop::install(&mut interp);
     if trace {
+        let pinvokes = interp.loader.registry.iter_methods().filter(|m| matches!(m.kind, rustclr_core::MethodKind::PInvoke { .. })).count();
         eprintln!(
             "[rustnet] loaded {} ({} types, {} methods, {} P/Invoke declarations)",
             interp.loader.assembly(id).name,
@@ -1158,7 +1160,7 @@ Collections and LINQ");
     println!("  localloc, cpblk, initblk     yes - see stackalloc above");
     println!("  arglist                      no - varargs");
     println!("\nInterop");
-    println!("  P/Invoke                     yes, up to {} arguments", rustclr_interop::MAX_PINVOKE_ARGS);
+    println!("  P/Invoke                     {}", if rustclr_interop::call::AVAILABLE { "yes" } else { "not on this processor" });
     println!("  string marshalling           UTF-8 only");
     println!("  struct marshalling           structs of primitive fields, laid out as .NET");
     println!("                               lays them out (Explicit, Pack, Size)");

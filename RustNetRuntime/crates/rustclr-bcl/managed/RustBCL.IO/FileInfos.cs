@@ -11,6 +11,13 @@ namespace System.IO
         public InvalidDataException(string message, Exception inner) : base(message, inner) { }
     }
 
+    internal static class FilePal
+    {
+        /// <summary>How long a file is, -1 when it is not there.</summary>
+        [Runtime.CompilerServices.MethodImpl(Runtime.CompilerServices.MethodImplOptions.InternalCall)]
+        internal static extern long Length(string path);
+    }
+
     public abstract class FileSystemInfo
     {
         protected string FullPath;
@@ -29,6 +36,11 @@ namespace System.IO
         public DateTime LastAccessTime => LastWriteTime;
         public DateTime LastAccessTimeUtc => LastWriteTimeUtc;
         public FileAttributes Attributes => this is DirectoryInfo ? FileAttributes.Directory : FileAttributes.Normal;
+        // No links here, and no modes.
+        public string LinkTarget => null;
+        public FileSystemInfo ResolveLinkTarget(bool returnFinalTarget) => null;
+        public void CreateAsSymbolicLink(string pathToTarget) => throw new IOException("Symbolic links are not supported here.");
+        public UnixFileMode UnixFileMode { get => (UnixFileMode)(this is DirectoryInfo ? 0x1ED : 0x1A4); set { } }
         public void Refresh() { }
         public override string ToString() => OriginalPath ?? FullPath;
     }
@@ -43,7 +55,7 @@ namespace System.IO
         }
 
         public override bool Exists => File.Exists(FullPath);
-        public long Length => Exists ? File.ReadAllBytes(FullPath).LongLength : throw new FileNotFoundException("Could not find file '" + FullPath + "'.");
+        public long Length => FilePal.Length(FullPath) is >= 0 and var n ? n : throw new FileNotFoundException("Could not find file '" + FullPath + "'.", FullPath);
         public string DirectoryName => Path.GetDirectoryName(FullPath);
         public DirectoryInfo Directory => new DirectoryInfo(DirectoryName);
         public bool IsReadOnly { get => false; set { } }
@@ -127,9 +139,24 @@ namespace System.IO
 
         public IEnumerable<FileInfo> EnumerateFiles() => GetFiles();
         public IEnumerable<FileInfo> EnumerateFiles(string searchPattern) => GetFiles(searchPattern);
-        public IEnumerable<FileInfo> EnumerateFiles(string searchPattern, SearchOption searchOption) => GetFiles(searchPattern);
+        public FileInfo[] GetFiles(string searchPattern, SearchOption searchOption) => Array.ConvertAll(Directory.GetFiles(FullPath, searchPattern, searchOption), f => new FileInfo(f));
+        public FileInfo[] GetFiles(string searchPattern, EnumerationOptions enumerationOptions) => Array.ConvertAll(Directory.GetFiles(FullPath, searchPattern, enumerationOptions), f => new FileInfo(f));
+        public DirectoryInfo[] GetDirectories(string searchPattern, SearchOption searchOption) => Array.ConvertAll(Directory.GetDirectories(FullPath, searchPattern, searchOption), d => new DirectoryInfo(d));
+        public DirectoryInfo[] GetDirectories(string searchPattern, EnumerationOptions enumerationOptions) => Array.ConvertAll(Directory.GetDirectories(FullPath, searchPattern, enumerationOptions), d => new DirectoryInfo(d));
+        static FileSystemInfo[] Either(string[] paths) => Array.ConvertAll(paths, p => Directory.Exists(p) ? (FileSystemInfo)new DirectoryInfo(p) : new FileInfo(p));
+        public FileSystemInfo[] GetFileSystemInfos() => GetFileSystemInfos("*");
+        public FileSystemInfo[] GetFileSystemInfos(string searchPattern) => Either(Directory.GetFileSystemEntries(FullPath, searchPattern));
+        public FileSystemInfo[] GetFileSystemInfos(string searchPattern, SearchOption searchOption) => Either(Directory.GetFileSystemEntries(FullPath, searchPattern, searchOption));
+        public FileSystemInfo[] GetFileSystemInfos(string searchPattern, EnumerationOptions enumerationOptions) => Either(Directory.GetFileSystemEntries(FullPath, searchPattern, enumerationOptions));
+        public IEnumerable<FileSystemInfo> EnumerateFileSystemInfos() => GetFileSystemInfos();
+        public IEnumerable<FileSystemInfo> EnumerateFileSystemInfos(string searchPattern) => GetFileSystemInfos(searchPattern);
+        public IEnumerable<FileSystemInfo> EnumerateFileSystemInfos(string searchPattern, SearchOption searchOption) => GetFileSystemInfos(searchPattern, searchOption);
+        public IEnumerable<FileSystemInfo> EnumerateFileSystemInfos(string searchPattern, EnumerationOptions enumerationOptions) => GetFileSystemInfos(searchPattern, enumerationOptions);
+        public IEnumerable<FileInfo> EnumerateFiles(string searchPattern, EnumerationOptions enumerationOptions) => GetFiles(searchPattern, enumerationOptions);
+        public IEnumerable<DirectoryInfo> EnumerateDirectories(string searchPattern, EnumerationOptions enumerationOptions) => GetDirectories(searchPattern, enumerationOptions);
+        public IEnumerable<FileInfo> EnumerateFiles(string searchPattern, SearchOption searchOption) => GetFiles(searchPattern, searchOption);
         public IEnumerable<DirectoryInfo> EnumerateDirectories() => GetDirectories();
         public IEnumerable<DirectoryInfo> EnumerateDirectories(string searchPattern) => GetDirectories(searchPattern);
-        public IEnumerable<DirectoryInfo> EnumerateDirectories(string searchPattern, SearchOption searchOption) => GetDirectories(searchPattern);
+        public IEnumerable<DirectoryInfo> EnumerateDirectories(string searchPattern, SearchOption searchOption) => GetDirectories(searchPattern, searchOption);
     }
 }

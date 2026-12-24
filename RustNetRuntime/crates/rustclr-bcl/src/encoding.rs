@@ -252,9 +252,9 @@ fn bytes_at(i: &mut Interpreter, a: &[Value], n: usize) -> ExecResult<Vec<u8>> {
 /// Whether a class of the program's own does the conversion: it overrides both
 /// `count` and `convert`. One that only builds on `UTF8Encoding` does not, and
 /// asking it would lead back here.
-fn own_class(i: &Interpreter, a: &[Value], count: &str, convert: &str) -> bool {
-    let registry = &i.loader.registry;
+fn own_class(i: &mut Interpreter, a: &[Value], count: &str, convert: &str) -> bool {
     let mut at = i.type_of(a.first().and_then(|v| v.as_handle()).unwrap_or_default());
+    let registry = &i.loader.registry;
     let (mut counts, mut converts) = (false, false);
     while let Some(ty) = at.filter(|t| t.is_valid()).map(|t| registry.ty(t)).filter(|t| t.assembly.index() != 0) {
         for m in ty.methods.iter().map(|m| registry.method(*m)) {

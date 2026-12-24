@@ -139,6 +139,7 @@ pub(crate) mod fmath {
     }
 }
 
+mod attribute_data;
 mod codes;
 mod parsing;
 pub mod collections;
@@ -197,6 +198,7 @@ pub mod threading;
 mod uri;
 pub mod cancellation;
 pub mod paths;
+pub mod platform;
 pub mod files;
 pub mod support;
 mod builder;
@@ -210,6 +212,8 @@ mod compiler;
 mod memory;
 mod emit;
 mod emit_image;
+#[cfg(feature = "managed")]
+mod brotli;
 #[cfg(feature = "managed")]
 mod compression;
 
@@ -259,8 +263,10 @@ pub fn install(interp: &mut Interpreter) {
     intrinsics::register(interp);
     // Members a UI toolkit (Avalonia) needed; last among the general sets.
     gaps::register(interp);
+    platform::register(interp);
     builder::register(interp);
     compat::register(interp);
+    attribute_data::register(interp);
     events::register(interp);
     stand_ins::register(interp);
     #[cfg(managed_types)]
@@ -271,6 +277,8 @@ pub fn install(interp: &mut Interpreter) {
     emit_image::register(interp);
     #[cfg(feature = "managed")]
     compression::register(interp);
+    #[cfg(feature = "managed")]
+    brotli::register(interp);
     // System.Net.Sockets: natives over Host::socket, so they are bound on
     // every tier that has the feature; a host without a network answers
     // OperationNotSupported.
@@ -350,6 +358,16 @@ pub static TYPES: &[u8] = include_bytes!(env!("RUSTBCL_TYPES_DLL"));
 /// name.
 #[cfg(managed_extras)]
 pub static EXTRAS: &[u8] = include_bytes!(env!("RUSTBCL_EXTRAS_DLL"));
+
+/// `RustBCL.Machine.dll`: folders that are watched, the process, signals and
+/// event counters, in C#. See `managed/RustBCL.Machine`.
+#[cfg(managed_machine)]
+pub static MACHINE: &[u8] = include_bytes!(env!("RUSTBCL_MACHINE_DLL"));
+
+/// `RustBCL.Secure.dll`: certificates and TLS streams, in C#. See
+/// `managed/RustBCL.Secure`.
+#[cfg(managed_secure)]
+pub static SECURE: &[u8] = include_bytes!(env!("RUSTBCL_SECURE_DLL"));
 
 /// `RustBCL.Expressions.dll`: System.Linq.Expressions, compiled to dynamic
 /// methods.
@@ -448,6 +466,14 @@ pub fn offer_managed(interp: &mut Interpreter) {
     #[cfg(managed_extras)]
     if let Err(e) = interp.loader.offer_framework_assembly(EXTRAS) {
         panic!("RustBCL.Extras cannot be offered: {e}");
+    }
+    #[cfg(managed_machine)]
+    if let Err(e) = interp.loader.offer_framework_assembly(MACHINE) {
+        panic!("RustBCL.Machine cannot be offered: {e}");
+    }
+    #[cfg(managed_secure)]
+    if let Err(e) = interp.loader.offer_framework_assembly(SECURE) {
+        panic!("RustBCL.Secure cannot be offered: {e}");
     }
     #[cfg(managed_expressions)]
     if let Err(e) = interp.loader.offer_framework_assembly(EXPRESSIONS) {

@@ -10,6 +10,7 @@ namespace Conformance;
 // enough to be compiled, and every expected value is .NET's.
 // Public, and not nested: a type made by Reflection.Emit implements it.
 public interface IJsScore { int Score(int x); }
+public interface IJsStep { int Step(int x); }
 
 static partial class Program
 {
@@ -169,6 +170,38 @@ static partial class Program
         var il = m.GetILGenerator(); il.Emit(OpCodes.Ldarg_1); il.Emit(OpCodes.Ldc_I4_5); il.Emit(OpCodes.Xor); il.Emit(OpCodes.Ret);
         var late = (IJsScore)Activator.CreateInstance(tb.CreateType());
         return s + " " + kind + " " + JsScores(late, 101) + " " + JsScores(new JsPlus { By = 7 }, 100);
+    }
+
+    sealed class JsOne : IJsStep { public int Step(int x) => x + 1; }
+    // Handed an address of its caller's, so compiled along with it: the
+    // interpreter could not make this call instead.
+    [MethodImpl(Apart)] static void JsAdd(IJsStep a, ref int x, int n) { for (int i = 0; i < n; i++) x = a.Step(x); }
+    [MethodImpl(Apart)] static int JsVia(IJsStep a, int n, Func<IJsStep> other)
+    {
+        int s = 1;
+        for (int i = 0; i < n; i++) { if (i == n / 2 && other != null) a = other(); JsAdd(a, ref s, 2); }
+        return s;
+    }
+
+    static IJsStep JsNewStep(string name, int by)
+    {
+        var mb = AssemblyBuilder.DefineDynamicAssembly(new AssemblyName(name), AssemblyBuilderAccess.Run).DefineDynamicModule(name);
+        var tb = mb.DefineType(name + ".Step", TypeAttributes.Public, typeof(object), new[] { typeof(IJsStep) });
+        var m = tb.DefineMethod("Step", MethodAttributes.Public | MethodAttributes.Virtual | MethodAttributes.Final | MethodAttributes.NewSlot, typeof(int), new[] { typeof(int) });
+        var il = m.GetILGenerator(); il.Emit(OpCodes.Ldarg_1); il.Emit(OpCodes.Ldc_I4, by); il.Emit(OpCodes.Add); il.Emit(OpCodes.Ret);
+        return (IJsStep)Activator.CreateInstance(tb.CreateType());
+    }
+
+    // A callee that goes because a type came, while its caller is there: once
+    // between two calls, and once in the middle of one.
+    static string JsLateCallee()
+    {
+        var one = new JsOne(); int s = 0;
+        for (int i = 0; i < 40; i++) s += JsVia(one, 60, null);
+        var between = JsNewStep("JsBetween", 100);
+        s += JsVia(one, 60, null); int then = JsVia(between, 60, null);
+        for (int i = 0; i < 40; i++) s += JsVia(one, 60, null);
+        return s + " " + then + " " + JsVia(one, 60, () => JsNewStep("JsAmid", 1000)) + " " + JsVia(one, 60, null);
     }
 
     // -- doubles ---------------------------------------------------------------
@@ -595,8 +628,60 @@ static partial class Program
         return s;
     }
 
+    // -- delegates over structs, and structs seen through references ----------
+
+    struct JsMeter : IComparable<JsMeter>
+    {
+        public int Total; public readonly int Step;
+        public JsMeter(int step) { Total = 0; Step = step; }
+        public int Next(int by) { Total += Step * by; return Total; }
+        public readonly bool Even(int x) => (x + Step) % 2 == 0;
+        public readonly Func<int, int> Bind() => Plain;
+        readonly int Plain(int x) => x * Step + Total;
+        public readonly int CompareTo(JsMeter o) => Step.CompareTo(o.Step);
+    }
+
+    static string JsBound(int n)
+    {
+        var m = new JsMeter(3);
+        Func<int, int> next = m.Next; m.Total = 1000;
+        Func<int, int> both = next; both += new JsMeter(5).Next;
+        long s = 0;
+        for (int i = 0; i < n; i++) { s += next(i & 3) + both(1); s ^= m.Bind()(i); }
+        int even = System.Linq.Enumerable.Count(System.Linq.Enumerable.Where(System.Linq.Enumerable.Range(0, 50), m.Even));
+        Func<string> text = 12.ToString; Comparison<int> order = (a, b) => b.CompareTo(a); Func<int, int> against = 7.CompareTo;
+        var row = new JsMeter[20]; for (int i = 0; i < row.Length; i++) row[i] = new JsMeter(i * 2);
+        int found = 0; for (int i = -1; i < 41; i++) found += Array.BinarySearch(row, new JsMeter(i)) * (i + 2);
+        return s + " " + m.Total + " " + ((JsMeter)next.Target).Total + " " + even + " " + text() + against(9) + order(1, 2) + " " + next.DynamicInvoke(1) + " " + found;
+    }
+
+    readonly struct JsSealed<T>
+    {
+        readonly T[] _items;
+        public JsSealed(System.Collections.Immutable.ImmutableArray<T> items) => _items = Unsafe.As<System.Collections.Immutable.ImmutableArray<T>, T[]>(ref items);
+        public System.Collections.Immutable.ImmutableArray<T> Items => Unsafe.As<T[], System.Collections.Immutable.ImmutableArray<T>>(ref Unsafe.AsRef(in _items));
+        public int Count => _items is null ? -1 : _items.Length;
+        public T this[int i] => Items[i];
+    }
+
+    static string JsSeen(int n)
+    {
+        var numbers = new JsSealed<int>(System.Collections.Immutable.ImmutableArray.Create(3, 1, 4, 1, 5));
+        var words = new JsSealed<string>(System.Collections.Immutable.ImmutableArray.Create("a", "bc"));
+        long s = default(JsSealed<string>).Count;
+        for (int i = 0; i < n; i++)
+        {
+            s += numbers[i % 5] + words[i & 1].Length + numbers.Count;
+            foreach (int x in numbers.Items) s += x * i;
+            if (numbers.Items.IsEmpty || words.Items.IsDefault) s = 0;
+        }
+        return s + " " + words.Items.Add("d").Length + " " + string.Concat(words.Items);
+    }
+
     static void JitShapeChecks()
     {
+        JsCheck("delegates over structs", JsBound(300), "552660 1000 2250 25 12-11 2253 -1953");
+        JsCheck("a reference seen as a struct", JsSeen(300), "630689 3 abc");
         JsCheck("struct methods", JsWalk(300), "15517.29629629626");
         double order = 0, grows = 0; var v = new JsVec(1, 2);
         for (int i = 0; i < 40; i++) { order += JsOrder(v); grows += JsGrows(v); }
@@ -606,6 +691,7 @@ static partial class Program
         JsCheck("enums and narrow fields", JsCells(100), "58043429781");
         JsCheck("ref and out", JsRefs(), "5,2,300,761 3375 11 -26129 True j -202 18446744073709551606 720 20 720 20 80 41div 860 39 39");
         JsCheck("virtual and interface calls", JsVirtuals(), "1760 701 189751 -199 null 4 701");
+        JsCheck("a callee made anew under its caller", JsLateCallee(), "9801 12001 60061 121");
         JsCheck("double conversions", JsConvert(new[] { 0, 1, -1, 1.9, -1.9, 255.5, 1e10, -1e10, 1e300, -1e300, double.NaN, double.PositiveInfinity, double.NegativeInfinity, 4294967295.0, 2147483648.0, -2147483649.0, 9.3e18 }), "863717037519357482 1407 16 1608");
         JsCheck("double arithmetic", JsMix(-123456789012345, 4000000000, 200), "26712475.656534776");
         JsCheck("statics", JsStatics(200), "180375.97402677775");

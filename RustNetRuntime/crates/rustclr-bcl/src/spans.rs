@@ -66,8 +66,13 @@ pub fn register(interp: &mut Interpreter) {
         for ctor in [".ctor(!0[])", ".ctor(!0[],int,int)"] {
             interp.register_native(key(name, ctor), |i, a| {
                 let array = arg(i, a, 1)?;
+                // Nothing of a null array is an empty window; anything else of
+                // one is out of range.
                 let Some(handle) = array.as_handle().filter(|h| !h.is_null()) else {
-                    return Err(ExecutionError::null_reference());
+                    if a.len() > 3 {
+                        bounds(arg(i, a, 2)?.as_i32().unwrap_or(0), arg(i, a, 3)?.as_i32().unwrap_or(0), 0)?;
+                    }
+                    return write_this(i, a, Handle::NULL);
                 };
                 let available = array_length(i, handle)?;
                 let (start, length) = if a.len() > 3 {
@@ -266,7 +271,12 @@ pub fn register(interp: &mut Interpreter) {
                 if from.is_none() || from != to {
                     if let Ok(Value::Struct(s)) = i.load_indirect_public(r.clone()) {
                         let ty = i.loader.registry.ty(s.type_id);
-                        if ty.inline_length.is_some() || ty.name.contains("InlineArray") {
+                        // The other way round, `ImmutableArray<T>` seen as
+                        // the `T[]` that is all it holds.
+                        let sole = s.fields.len() == 1
+                            && to.is_some_and(|t| !i.loader.registry.ty(t).kind.is_value_like())
+                            && matches!(s.fields[0], Value::Obj(_) | Value::Null);
+                        if sole || ty.inline_length.is_some() || ty.name.contains("InlineArray") {
                             return Ok(Some(Value::Ref(ByRef::StructField { base: alloc::boxed::Box::new(r.clone()), slot: 0 })));
                         }
                     }
@@ -285,7 +295,7 @@ pub fn register(interp: &mut Interpreter) {
     for member in ["Add(!!0&,int)", "Add/2"] {
         interp.register_native(key("System.Runtime.CompilerServices.Unsafe", member), |i, a| {
             let step = arg(i, a, 1)?.as_i32().unwrap_or(0);
-            let base = args_raw(a, 0).unwrap_or(Value::Null);
+            let base = i.as_pointer_value(args_raw(a, 0).unwrap_or(Value::Null));
             if let Value::Ptr(p) = base {
                 let size = crate::extras::type_arg(i, 0).map_or(1, |t| i.size_of_public(t));
                 return Ok(Some(Value::Ptr(p.offset_by(step as i64 * size as i64))));
@@ -301,7 +311,7 @@ pub fn register(interp: &mut Interpreter) {
     for member in ["CreateReadOnlySpan/2", "CreateSpan/2"] {
         interp.register_native(key("System.Runtime.InteropServices.MemoryMarshal", member), |i, a| {
             let length = arg(i, a, 1)?.as_i32().unwrap_or(0).max(0);
-            let base = args_raw(a, 0).unwrap_or(Value::Null);
+            let base = i.as_pointer_value(args_raw(a, 0).unwrap_or(Value::Null));
             match (&base, crate::extras::type_arg(i, 0)) {
                 (Value::Ref(ByRef::ArrayElement { array, index }), _) if array_length(i, *array)? >= *index as i32 + length => {
                     return Ok(Some(Value::Obj(new_window(i, *array, *index as i32, length)?)));
@@ -316,7 +326,8 @@ pub fn register(interp: &mut Interpreter) {
                 }
                 _ => {}
             }
-            span_over_reference(i, base, length)
+            let of = crate::extras::type_arg(i, 0);
+            span_over_reference(i, base, length, of)
         });
     }
 
@@ -346,30 +357,17 @@ pub fn register(interp: &mut Interpreter) {
         }
     }
 
+    // `MemoryMarshal.AsMemory(readOnly)`, and the memory a `MemoryManager` has
+    // from the span it gives: the window again.
+    interp.register_native(key("System.Runtime.InteropServices.MemoryMarshal", "AsMemory/1"), |i, a| Ok(Some(arg(i, a, 0)?)));
+    interp.register_native(key("System.Buffers.MemoryManager`1", "Window/1"), |i, a| Ok(Some(arg(i, a, 0)?)));
+
     // `array.AsSpan()` / `AsMemory()`, with or without a range. Static, so
     // argument zero is the array rather than a receiver.
     for member in [
         "AsSpan/1", "AsSpan/2", "AsSpan/3", "AsMemory/1", "AsMemory/2", "AsMemory/3",
     ] {
-        interp.register_native(key("System.MemoryExtensions", member), |i, a| {
-            let Some(mut handle) = arg(i, a, 0)?.as_handle().filter(|h| !h.is_null()) else {
-                return Ok(Some(Value::Null));
-            };
-            // `"text".AsSpan()`: a string never changes, so a read-only window
-            // over a copy of its characters reads exactly as one over the string.
-            if let Some(text) = i.heap.with::<ClrString, _>(handle, |s| s.to_rust_string()) {
-                handle = crate::support::char_array(i, &text);
-            }
-            let available = array_length(i, handle)?;
-            let start = if a.len() > 1 { arg(i, a, 1)?.as_i32().unwrap_or(0) } else { 0 };
-            let length = if a.len() > 2 {
-                arg(i, a, 2)?.as_i32().unwrap_or(0)
-            } else {
-                available - start
-            };
-            bounds(start, length, available)?;
-            Ok(Some(Value::Obj(new_window(i, handle, start, length)?)))
-        });
+        interp.register_native(key("System.MemoryExtensions", member), window_over);
     }
 
     // `ReadOnlySpan<char> x = ['a', 'b']` compiles to a blob in the image plus
@@ -581,7 +579,8 @@ pub(crate) fn raw_span(interp: &mut Interpreter, args: &[Value]) -> ExecResult<O
     let Some(pointer) = args.get(1).and_then(|p| interp.as_raw_pointer(p)) else {
         if let Some(Value::Ref(first)) = args.get(1) {
             let of = interp.current_type_arguments().first().copied().unwrap_or(TypeId::INVALID);
-            let window = new_place_window(interp, first.clone(), 0, length, of)?;
+            let first = interp.seen_as(first.clone(), of);
+            let window = new_place_window(interp, first, 0, length, of)?;
             return write_this(interp, args, window);
         }
         if length == 0 {
@@ -733,6 +732,7 @@ fn span_over_reference(
     interp: &mut Interpreter,
     base: Value,
     length: i32,
+    of: Option<TypeId>,
 ) -> ExecResult<Option<Value>> {
     let mut values = Vec::with_capacity(length as usize);
     for n in 0..length {
@@ -743,7 +743,11 @@ fn span_over_reference(
             other => other,
         });
     }
-    let array = interp.alloc_value_array(values.len());
+    // `Span<int> a = [3, 1, 2]`: what `a.ToArray()` gives is an `int[]`.
+    let array = match of.filter(|t| t.is_valid()) {
+        Some(t) => interp.alloc_array(t, values.len()),
+        None => interp.alloc_value_array(values.len()),
+    };
     for (n, v) in values.into_iter().enumerate() {
         interp.heap.with_mut::<ClrArray, _>(array, |a| a.storage.set(n, &v));
     }
@@ -906,6 +910,7 @@ pub(crate) fn char_units(interp: &mut Interpreter, args: &[Value], index: usize)
 /// `count` characters from the `start`th on of what a `char*` points at.
 pub(crate) fn units_at(interp: &mut Interpreter, pointer: &Value, start: i32, count: i32) -> ExecResult<Vec<u16>> {
     let mut units = Vec::with_capacity(count.max(0) as usize);
+    let pointer = &interp.as_pointer_value(pointer.clone());
     for n in start..start + count {
         let v = match pointer {
             Value::Ptr(p) => interp.read_pointer(p.offset_by(2 * n as i64), 2)?,
@@ -1130,6 +1135,66 @@ fn write_this(
         }
         _ => Ok(Some(Value::Obj(window))),
     }
+}
+
+/// `AsSpan` and `AsMemory` of an array, a string or an `ArraySegment`, whole or
+/// from a start, a start and a length, an `Index` or a `Range`.
+fn window_over(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
+    let whole = arg(i, a, 0)?;
+    let (mut handle, base, available, names) = match &whole {
+        Value::Struct(segment) => {
+            let part = |n: usize| segment.fields.get(n).cloned().unwrap_or(Value::Null);
+            (part(0).as_handle().unwrap_or(Handle::NULL), part(1).as_i32().unwrap_or(0), part(2).as_i32().unwrap_or(0), true)
+        }
+        other => (other.as_handle().unwrap_or(Handle::NULL), 0, -1, false),
+    };
+    let mut names = names;
+    let mut available = available;
+    if !handle.is_null() && available < 0 {
+        // `"text".AsSpan()`: a string never changes, so a read-only window
+        // over a copy of its characters reads exactly as one over the string.
+        if let Some(text) = i.heap.with::<ClrString, _>(handle, |s| s.units.clone()) {
+            handle = crate::support::char_array_of(i, text);
+            names = true;
+        }
+        available = array_length(i, handle)?;
+    }
+    let available = available.max(0);
+    let out = |name: &str| {
+        let name = if names { format!(" (Parameter '{name}')") } else { String::new() };
+        ExecutionError::exception(ClrExceptionKind::ArgumentOutOfRange, format!("Specified argument was out of the range of valid values.{name}"))
+    };
+    // An `Index` counts from the end as `~n`.
+    let place = |v: &Value| v.as_i32().map_or(0, |n| if n < 0 { available + n + 1 } else { n });
+    let (start, length) = match a.len() {
+        0 | 1 => (0, available),
+        2 => match arg(i, a, 1)? {
+            Value::Struct(range) => {
+                let (from, to) = (range.fields.first().map_or(0, place), range.fields.get(1).map_or(0, place));
+                if from < 0 || to > available || from > to {
+                    return Err(ExecutionError::exception(ClrExceptionKind::ArgumentOutOfRange, "Specified argument was out of the range of valid values. (Parameter 'length')"));
+                }
+                (from, to - from)
+            }
+            start => {
+                let method = i.current_native_method();
+                let number = method.is_some_and(|m| matches!(i.loader.registry.method(m).signature.params.get(1).map(|p| p.unwrap_modifiers()), Some(rustclr_core::metadata::TypeSig::I4)));
+                let start = if number { start.as_i32().unwrap_or(0) } else { place(&start) };
+                (start, available.wrapping_sub(start))
+            }
+        },
+        _ => (arg(i, a, 1)?.as_i32().unwrap_or(0), arg(i, a, 2)?.as_i32().unwrap_or(0)),
+    };
+    if start < 0 || start > available {
+        return Err(out("start"));
+    }
+    if length < 0 || length > available - start {
+        return Err(out(if matches!(whole, Value::Struct(_)) { "length" } else { "start" }));
+    }
+    if handle.is_null() {
+        return Ok(Some(Value::Null));
+    }
+    Ok(Some(Value::Obj(new_window(i, handle, base + start, length)?)))
 }
 
 fn bounds(start: i32, length: i32, available: i32) -> ExecResult<()> {

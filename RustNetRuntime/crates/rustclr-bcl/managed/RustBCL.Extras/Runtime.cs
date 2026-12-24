@@ -3,37 +3,6 @@ using System.Globalization;
 using System.Linq;
 using System.Text;
 
-namespace System.Threading
-{
-    public readonly struct AsyncLocalValueChangedArgs<T>
-    {
-        internal AsyncLocalValueChangedArgs(T previous, T current, bool changed) { PreviousValue = previous; CurrentValue = current; ThreadContextChanged = changed; }
-        public T PreviousValue { get; }
-        public T CurrentValue { get; }
-        public bool ThreadContextChanged { get; }
-    }
-
-    /// <summary>A value for this thread. It does not go along into a task or a
-    /// thread that is started: see docs/limitations.md.</summary>
-    public sealed class AsyncLocal<T>
-    {
-        readonly ThreadLocal<T> _value = new ThreadLocal<T>();
-        readonly Action<AsyncLocalValueChangedArgs<T>> _changed;
-        public AsyncLocal() { }
-        public AsyncLocal(Action<AsyncLocalValueChangedArgs<T>> valueChangedHandler) { _changed = valueChangedHandler; }
-        public T Value
-        {
-            get => _value.Value;
-            set
-            {
-                T old = _value.Value;
-                _value.Value = value;
-                if (_changed != null && !EqualityComparer<T>.Default.Equals(old, value)) _changed(new AsyncLocalValueChangedArgs<T>(old, value, false));
-            }
-        }
-    }
-}
-
 namespace System.Globalization
 {
     [Flags]
@@ -65,34 +34,131 @@ namespace System.Reflection
         public TargetParameterCountException(string message, Exception inner) : base(message, inner) { }
     }
 
-    /// <summary>What an attribute was written with. Not kept: a member answers
-    /// with an empty list, and the attributes themselves by GetCustomAttributes.</summary>
+    /// <summary>What an attribute was written with, read without making the
+    /// attribute.</summary>
     public class CustomAttributeData
     {
+        ConstructorInfo _constructor;
+        Type _type;
+        IList<CustomAttributeTypedArgument> _arguments = Array.Empty<CustomAttributeTypedArgument>();
+        IList<CustomAttributeNamedArgument> _named = Array.Empty<CustomAttributeNamedArgument>();
+
         protected CustomAttributeData() { }
-        public virtual Type AttributeType => null;
-        public virtual ConstructorInfo Constructor => null;
-        public virtual IList<CustomAttributeTypedArgument> ConstructorArguments => new List<CustomAttributeTypedArgument>();
-        public virtual IList<CustomAttributeNamedArgument> NamedArguments => new List<CustomAttributeNamedArgument>();
-        public static IList<CustomAttributeData> GetCustomAttributes(MemberInfo target) => new List<CustomAttributeData>();
-        public static IList<CustomAttributeData> GetCustomAttributes(Assembly target) => new List<CustomAttributeData>();
-        public static IList<CustomAttributeData> GetCustomAttributes(ParameterInfo target) => new List<CustomAttributeData>();
-        public static IList<CustomAttributeData> None(object target) => new List<CustomAttributeData>();
+        public virtual Type AttributeType => _type;
+        public virtual ConstructorInfo Constructor => _constructor;
+        public virtual IList<CustomAttributeTypedArgument> ConstructorArguments => _arguments;
+        public virtual IList<CustomAttributeNamedArgument> NamedArguments => _named;
+        public static IList<CustomAttributeData> GetCustomAttributes(MemberInfo target) => Of(target);
+        public static IList<CustomAttributeData> GetCustomAttributes(Assembly target) => Of(target);
+        public static IList<CustomAttributeData> GetCustomAttributes(Module target) => Of(target);
+        public static IList<CustomAttributeData> GetCustomAttributes(ParameterInfo target) => Of(target);
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.InternalCall)]
+        static extern object[] Read(object target);
+
+        /// <summary>Five values an attribute: see attribute_data.rs.</summary>
+        public static IList<CustomAttributeData> Of(object target)
+        {
+            ArgumentNullException.ThrowIfNull(target);
+            object[] raw = Read(target);
+            var found = new CustomAttributeData[raw.Length / 5];
+            for (int n = 0; n < found.Length; n++)
+            {
+                var type = (Type)raw[5 * n + 1];
+                object[] types = (object[])raw[5 * n + 2], values = (object[])raw[5 * n + 3], named = (object[])raw[5 * n + 4];
+                var arguments = new CustomAttributeTypedArgument[values.Length];
+                for (int k = 0; k < values.Length; k++) arguments[k] = Argument((Type)types[k], values[k]);
+                var names = new CustomAttributeNamedArgument[named.Length / 4];
+                for (int k = 0; k < names.Length; k++)
+                    names[k] = new CustomAttributeNamedArgument(Member(type, (string)named[4 * k], (bool)named[4 * k + 1]), Argument((Type)named[4 * k + 2], named[4 * k + 3]));
+                // .NET gives them in the order the type declares them.
+                Array.Sort(names, (a, b) => Order(type, a.MemberInfo) - Order(type, b.MemberInfo));
+                found[n] = new CustomAttributeData { _constructor = (ConstructorInfo)raw[5 * n], _type = type, _arguments = Array.AsReadOnly(arguments), _named = Array.AsReadOnly(names) };
+            }
+            return Array.AsReadOnly(found);
+        }
+
+        static int Order(Type type, MemberInfo member)
+        {
+            const BindingFlags All = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+            return member is FieldInfo f ? Array.IndexOf(type.GetFields(All), f) : 1000 + Array.IndexOf(type.GetProperties(All), (PropertyInfo)member);
+        }
+
+        static MemberInfo Member(Type type, string name, bool field)
+        {
+            for (Type t = type; t != null; t = t.BaseType)
+            {
+                const BindingFlags Own = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly;
+                MemberInfo m = field ? t.GetField(name, Own) : t.GetProperty(name, Own);
+                if (m != null) return m;
+            }
+            return null;
+        }
+
+        static CustomAttributeTypedArgument Argument(Type type, object value)
+        {
+            if (!type.IsArray || value is not object[] parts) return new CustomAttributeTypedArgument(type, value);
+            var elements = new CustomAttributeTypedArgument[parts.Length / 2];
+            for (int n = 0; n < elements.Length; n++) elements[n] = Argument((Type)parts[2 * n], parts[2 * n + 1]);
+            return new CustomAttributeTypedArgument(type, Array.AsReadOnly(elements));
+        }
+
+        public override string ToString()
+        {
+            var parts = new List<string>();
+            foreach (var a in ConstructorArguments) parts.Add(a.ToString());
+            foreach (var a in NamedArguments) parts.Add(a.ToString());
+            return "[" + AttributeType.FullName + "(" + string.Join(", ", parts) + ")]";
+        }
     }
 
-    public readonly struct CustomAttributeTypedArgument
+    public readonly struct CustomAttributeTypedArgument : IEquatable<CustomAttributeTypedArgument>
     {
-        public CustomAttributeTypedArgument(Type argumentType, object value) { ArgumentType = argumentType; Value = value; }
+        public CustomAttributeTypedArgument(Type argumentType, object value) { ArgumentType = argumentType ?? throw new ArgumentNullException(nameof(argumentType)); Value = value; }
+        public CustomAttributeTypedArgument(object value) { Value = value ?? throw new ArgumentNullException(nameof(value)); ArgumentType = value.GetType(); }
         public Type ArgumentType { get; }
         public object Value { get; }
+        public bool Equals(CustomAttributeTypedArgument other) => ArgumentType == other.ArgumentType && object.Equals(Value, other.Value);
+        public override bool Equals(object obj) => obj is CustomAttributeTypedArgument other && Equals(other);
+        public override int GetHashCode() => (Value?.GetHashCode() ?? 0) ^ (ArgumentType?.GetHashCode() ?? 0);
+        public static bool operator ==(CustomAttributeTypedArgument left, CustomAttributeTypedArgument right) => left.Equals(right);
+        public static bool operator !=(CustomAttributeTypedArgument left, CustomAttributeTypedArgument right) => !left.Equals(right);
+        public override string ToString() => Text(false);
+
+        internal string Text(bool typed)
+        {
+            if (ArgumentType == null) return "";
+            if (ArgumentType.IsEnum) return typed ? Value.ToString() : "(" + ArgumentType.FullName + ")" + Value;
+            if (Value == null) return typed ? "null" : "(" + ArgumentType.Name + ")null";
+            if (ArgumentType == typeof(string)) return "\"" + Value + "\"";
+            if (ArgumentType == typeof(char)) return "'" + Value + "'";
+            if (Value is Type t) return "typeof(" + t.FullName + ")";
+            if (Value is IList<CustomAttributeTypedArgument> list)
+            {
+                Type element = ArgumentType.GetElementType();
+                var parts = new string[list.Count];
+                for (int n = 0; n < parts.Length; n++) parts[n] = list[n].Text(element != typeof(object));
+                return "new " + (element.IsEnum ? element.FullName : element.Name) + "[" + parts.Length + "] { " + string.Join(", ", parts) + " }";
+            }
+            return typed ? Value.ToString() : "(" + ArgumentType.Name + ")" + Value;
+        }
     }
 
-    public readonly struct CustomAttributeNamedArgument
+    public readonly struct CustomAttributeNamedArgument : IEquatable<CustomAttributeNamedArgument>
     {
-        public CustomAttributeNamedArgument(MemberInfo memberInfo, object value) { MemberInfo = memberInfo; TypedValue = new CustomAttributeTypedArgument(value?.GetType(), value); }
+        public CustomAttributeNamedArgument(MemberInfo memberInfo, object value) : this(memberInfo, new CustomAttributeTypedArgument(TypeOf(memberInfo), value)) { }
+        public CustomAttributeNamedArgument(MemberInfo memberInfo, CustomAttributeTypedArgument typedArgument) { MemberInfo = memberInfo ?? throw new ArgumentNullException(nameof(memberInfo)); TypedValue = typedArgument; }
+        static Type TypeOf(MemberInfo member) => member switch { FieldInfo f => f.FieldType, PropertyInfo p => p.PropertyType, null => throw new ArgumentNullException("memberInfo"), _ => throw new ArgumentException("The member must be either a field or a property.") };
         public MemberInfo MemberInfo { get; }
         public string MemberName => MemberInfo.Name;
+        public bool IsField => MemberInfo is FieldInfo;
         public CustomAttributeTypedArgument TypedValue { get; }
+        public bool Equals(CustomAttributeNamedArgument other) => MemberInfo == other.MemberInfo && TypedValue == other.TypedValue;
+        public override bool Equals(object obj) => obj is CustomAttributeNamedArgument other && Equals(other);
+        public override int GetHashCode() => MemberInfo?.GetHashCode() ?? 0;
+        public static bool operator ==(CustomAttributeNamedArgument left, CustomAttributeNamedArgument right) => left.Equals(right);
+        public static bool operator !=(CustomAttributeNamedArgument left, CustomAttributeNamedArgument right) => !left.Equals(right);
+        public override string ToString() => MemberInfo == null ? "" : MemberInfo.Name + " = " + TypedValue.Text(TypeOf(MemberInfo) != typeof(object));
     }
 
     public sealed class ConstructorInvoker
@@ -239,7 +305,18 @@ namespace System.Reflection
             return types.ToArray();
         }
 
-        public static MethodInfo BaseDefinition(MethodInfo m)
+        public static MethodInfo BaseDefinition(MethodInfo m) => AsDeclared(Introduced(m));
+
+        /// <summary>The method as its own type lists it, whoever it was asked of.</summary>
+        static MethodInfo AsDeclared(MethodInfo m)
+        {
+            if (m.ReflectedType == m.DeclaringType) return m;
+            foreach (var o in m.DeclaringType.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly))
+                if (o.Name == m.Name && o.MetadataToken == m.MetadataToken) return o;
+            return m;
+        }
+
+        static MethodInfo Introduced(MethodInfo m)
         {
             if (!m.IsVirtual) return m;
             var mine = m.GetParameters();
@@ -269,28 +346,13 @@ namespace System.Reflection
             Assembly a => a.GetCustomAttributes(type ?? typeof(Attribute)).ToArray(),
             Module m => m.GetCustomAttributes(type ?? typeof(Attribute)).ToArray(),
             ParameterInfo p => p.GetCustomAttributes(type ?? typeof(Attribute)).ToArray(),
-            MemberInfo m => m.GetCustomAttributes(type ?? typeof(Attribute)).ToArray(),
+            MemberInfo m => CustomAttributeExtensions.GetCustomAttributes(m, type ?? typeof(Attribute), inherit).ToArray(),
             _ => throw new ArgumentNullException(nameof(element)),
         };
         public static Attribute AttributeOf(object element, Type type, bool inherit)
         {
             var found = AttributesOf(element, type, inherit);
             return found.Length == 0 ? null : found.Length == 1 ? found[0] : throw new AmbiguousMatchException("Multiple custom attributes of the same type found.");
-        }
-
-        public static int BinarySearch(Array a, object value) => BinarySearch(a, value, null);
-        public static int BinarySearch(Array a, object value, System.Collections.IComparer comparer)
-        {
-            int low = 0, high = a.Length - 1;
-            while (low <= high)
-            {
-                int mid = low + ((high - low) >> 1);
-                object o = a.GetValue(mid);
-                int c = comparer != null ? comparer.Compare(o, value) : o == null ? (value == null ? 0 : -1) : ((IComparable)o).CompareTo(value);
-                if (c == 0) return mid;
-                if (c < 0) low = mid + 1; else high = mid - 1;
-            }
-            return ~low;
         }
     }
 }
@@ -362,7 +424,32 @@ namespace System.Diagnostics.Tracing
         protected void WriteEvent(int eventId, string arg1, long arg2) { }
         protected void WriteEvent(int eventId, string arg1, string arg2) { }
         protected void WriteEvent(int eventId, string arg1, string arg2, string arg3) { }
+        protected void WriteEvent(int eventId, int arg1, string arg2) { }
+        protected void WriteEvent(int eventId, long arg1, long arg2, long arg3) { }
+        protected void WriteEvent(int eventId, long arg1, byte[] arg2) { }
+        protected void WriteEvent(int eventId, byte[] arg1) { }
         protected void WriteEvent(int eventId, params object[] args) { }
+        protected unsafe void WriteEventCore(int eventId, int eventDataCount, EventData* data) { }
+        protected unsafe void WriteEventWithRelatedActivityIdCore(int eventId, Guid* relatedActivityId, int eventDataCount, EventData* data) { }
+        protected void WriteEventWithRelatedActivityId(int eventId, Guid relatedActivityId, params object[] args) { }
+        public void Write(string eventName, EventSourceOptions options) { }
+        public void Write<T>(string eventName, T data) { }
+        public void Write<T>(string eventName, EventSourceOptions options, T data) { }
+        public static void SetCurrentThreadActivityId(Guid activityId) { }
+        public static void SetCurrentThreadActivityId(Guid activityId, out Guid oldActivityThatWillContinue) { oldActivityThatWillContinue = default; }
+        public static Guid CurrentThreadActivityId => default;
+        public static IEnumerable<EventSource> GetSources() => new EventSource[0];
+        public static void SendCommand(EventSource eventSource, EventCommand command, IDictionary<string, string> commandArguments) { }
+        public bool IsEnabled(EventLevel level, EventKeywords keywords, EventChannel channel) => false;
+        public string GetTrait(string key) => null;
+        public event EventHandler<EventCommandEventArgs> EventCommandExecuted { add { } remove { } }
+        public override string ToString() => "EventSource(" + Name + ", " + Guid + ")";
+
+        public struct EventData
+        {
+            public IntPtr DataPointer { get; set; }
+            public int Size { get; set; }
+        }
         protected void WriteEvent(int eventId, params EventSourcePrimitive[] args) { }
         public void Dispose() => Dispose(true);
         protected virtual void Dispose(bool disposing) { }
@@ -379,6 +466,15 @@ namespace System.Diagnostics.Tracing
             public static implicit operator EventSourcePrimitive(string value) => default;
             public static implicit operator EventSourcePrimitive(Guid value) => default;
             public static implicit operator EventSourcePrimitive(DateTime value) => default;
+            public static implicit operator EventSourcePrimitive(sbyte value) => default;
+            public static implicit operator EventSourcePrimitive(char value) => default;
+            public static implicit operator EventSourcePrimitive(short value) => default;
+            public static implicit operator EventSourcePrimitive(ushort value) => default;
+            public static implicit operator EventSourcePrimitive(float value) => default;
+            public static implicit operator EventSourcePrimitive(decimal value) => default;
+            public static implicit operator EventSourcePrimitive(nint value) => default;
+            public static implicit operator EventSourcePrimitive(byte[] value) => default;
+            public static implicit operator EventSourcePrimitive(Enum value) => default;
         }
     }
 }

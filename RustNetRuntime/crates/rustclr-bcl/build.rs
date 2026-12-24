@@ -129,6 +129,18 @@ const PROJECTS: &[(&str, &str, &str, &str)] = &[
         "BigInteger, TimeZoneInfo, ArrayList, serialization, event sources and what else NuGet packages name",
     ),
     (
+        "RustBCL.Machine",
+        "RUSTBCL_MACHINE_DLL",
+        "managed_machine",
+        "FileSystemWatcher, Process, PosixSignalRegistration and event counters",
+    ),
+    (
+        "RustBCL.Secure",
+        "RUSTBCL_SECURE_DLL",
+        "managed_secure",
+        "X509Certificate2, X509Chain, SslStream, its options and what else System.Net.Security has",
+    ),
+    (
         "RustBCL.Expressions",
         "RUSTBCL_EXPRESSIONS_DLL",
         "managed_expressions",

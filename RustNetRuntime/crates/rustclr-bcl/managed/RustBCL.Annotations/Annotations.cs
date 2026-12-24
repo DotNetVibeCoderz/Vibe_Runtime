@@ -50,6 +50,15 @@ public sealed class ValidationContext : IServiceProvider
         Items = items ?? new Dictionary<object, object?>();
     }
 
+    public ValidationContext(object instance, string displayName, IServiceProvider? serviceProvider, IDictionary<object, object?>? items) : this(instance, serviceProvider, items)
+    {
+        if (string.IsNullOrEmpty(displayName)) throw new ArgumentException("The value cannot be an empty string.", nameof(displayName));
+        _displayName = displayName;
+    }
+
+    public void InitializeServiceProvider(Func<Type, object?> serviceProvider) => _asked = serviceProvider;
+    private Func<Type, object?>? _asked;
+
     public object ObjectInstance { get; }
     public Type ObjectType => ObjectInstance.GetType();
     public string? MemberName { get; set; }
@@ -61,7 +70,7 @@ public sealed class ValidationContext : IServiceProvider
         set => _displayName = value;
     }
 
-    public object? GetService(Type serviceType) => _services?.GetService(serviceType);
+    public object? GetService(Type serviceType) => _asked != null ? _asked(serviceType) : _services?.GetService(serviceType);
 }
 
 public interface IValidatableObject
@@ -431,7 +440,17 @@ public enum DataType
 [AttributeUsage(AttributeTargets.Property | AttributeTargets.Field | AttributeTargets.Parameter | AttributeTargets.Method)]
 public class DataTypeAttribute : ValidationAttribute
 {
-    public DataTypeAttribute(DataType dataType) => DataType = dataType;
+    public DataTypeAttribute(DataType dataType)
+    {
+        DataType = dataType;
+        DisplayFormat = dataType switch
+        {
+            DataType.Date => new DisplayFormatAttribute { DataFormatString = "{0:d}", ApplyFormatInEditMode = true },
+            DataType.Time => new DisplayFormatAttribute { DataFormatString = "{0:t}", ApplyFormatInEditMode = true },
+            DataType.Currency => new DisplayFormatAttribute { DataFormatString = "{0:C}" },
+            _ => null,
+        };
+    }
 
     public DataTypeAttribute(string customDataType)
     {
@@ -439,10 +458,21 @@ public class DataTypeAttribute : ValidationAttribute
         CustomDataType = customDataType;
     }
 
-    private protected DataTypeAttribute(DataType dataType, string message) : base(message) => DataType = dataType;
+    private protected DataTypeAttribute(DataType dataType, string message) : base(message)
+    {
+        DataType = dataType;
+        DisplayFormat = dataType switch
+        {
+            DataType.Date => new DisplayFormatAttribute { DataFormatString = "{0:d}", ApplyFormatInEditMode = true },
+            DataType.Time => new DisplayFormatAttribute { DataFormatString = "{0:t}", ApplyFormatInEditMode = true },
+            DataType.Currency => new DisplayFormatAttribute { DataFormatString = "{0:C}" },
+            _ => null,
+        };
+    }
 
     public DataType DataType { get; }
     public string? CustomDataType { get; }
+    public DisplayFormatAttribute? DisplayFormat { get; protected set; }
 
     public virtual string GetDataTypeName() => CustomDataType ?? DataType.ToString();
     public override bool IsValid(object? value) => true;
@@ -711,4 +741,34 @@ public static class Validator
         var results = new List<ValidationResult>();
         if (!TryValidateObject(instance, validationContext, results, validateAllProperties)) throw new ValidationException(results[0], null, instance);
     }
+}
+
+[AttributeUsage(AttributeTargets.Class)]
+public class DisplayColumnAttribute : Attribute
+{
+    public DisplayColumnAttribute(string displayColumn) : this(displayColumn, null, false) { }
+    public DisplayColumnAttribute(string displayColumn, string? sortColumn) : this(displayColumn, sortColumn, false) { }
+    public DisplayColumnAttribute(string displayColumn, string? sortColumn, bool sortDescending) => (DisplayColumn, SortColumn, SortDescending) = (displayColumn, sortColumn, sortDescending);
+    public string DisplayColumn { get; }
+    public string? SortColumn { get; }
+    public bool SortDescending { get; }
+}
+
+[AttributeUsage(AttributeTargets.Property | AttributeTargets.Field, AllowMultiple = true)]
+public class UIHintAttribute : Attribute
+{
+    public UIHintAttribute(string uiHint) : this(uiHint, null, null) { }
+    public UIHintAttribute(string uiHint, string? presentationLayer) : this(uiHint, presentationLayer, null) { }
+    public UIHintAttribute(string uiHint, string? presentationLayer, params object?[]? controlParameters)
+    {
+        (UIHint, PresentationLayer) = (uiHint, presentationLayer);
+        var given = controlParameters ?? Array.Empty<object?>();
+        if (given.Length % 2 != 0) throw new InvalidOperationException("The number of control parameters must be even.");
+        for (int i = 0; i < given.Length; i += 2) ControlParameters.Add((string)given[i]!, given[i + 1]);
+    }
+    public string UIHint { get; }
+    public string? PresentationLayer { get; }
+    public IDictionary<string, object?> ControlParameters { get; } = new Dictionary<string, object?>();
+    public override bool Equals(object? obj) => obj is UIHintAttribute o && o.UIHint == UIHint && o.PresentationLayer == PresentationLayer;
+    public override int GetHashCode() => (UIHint ?? "").GetHashCode();
 }

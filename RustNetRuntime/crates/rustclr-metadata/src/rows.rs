@@ -592,6 +592,12 @@ impl<'a> Metadata<'a> {
         })
     }
 
+    /// What a `FieldMarshal` row is about, and its native type.
+    pub fn field_marshal(&self, index: u32) -> Result<(Token, &'a [u8])> {
+        let mut r = self.row(TableId::FieldMarshal, index)?;
+        Ok((r.coded(CodedIndex::HasFieldMarshal)?, r.blob()?))
+    }
+
     pub fn module_ref(&self, index: u32) -> Result<ModuleRefRow<'a>> {
         let mut r = self.row(TableId::ModuleRef, index)?;
         Ok(ModuleRefRow { name: r.string()? })

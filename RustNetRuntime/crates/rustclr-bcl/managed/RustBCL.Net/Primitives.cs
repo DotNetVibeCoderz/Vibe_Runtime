@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using System.Net.Sockets;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace System.Net
@@ -404,10 +405,26 @@ namespace System.Net
 
         public static string GetHostName() => SocketPal.HostName();
 
-        public static Task<IPAddress[]> GetHostAddressesAsync(string hostNameOrAddress) =>
-            Task.Run(() => GetHostAddresses(hostNameOrAddress));
+        public static IPAddress[] GetHostAddresses(string hostNameOrAddress, AddressFamily family)
+        {
+            var all = GetHostAddresses(hostNameOrAddress);
+            if (family == AddressFamily.Unspecified) return all;
+            all = Array.FindAll(all, a => a.AddressFamily == family);
+            return all.Length > 0 ? all : throw new SocketException((int)SocketError.NoData);
+        }
 
-        public static Task<IPHostEntry> GetHostEntryAsync(string hostNameOrAddress) =>
-            Task.Run(() => GetHostEntry(hostNameOrAddress));
+        public static IPHostEntry GetHostEntry(string hostNameOrAddress, AddressFamily family) =>
+            new IPHostEntry { HostName = hostNameOrAddress, AddressList = GetHostAddresses(hostNameOrAddress, family) };
+
+        public static Task<IPAddress[]> GetHostAddressesAsync(string hostNameOrAddress) => GetHostAddressesAsync(hostNameOrAddress, AddressFamily.Unspecified, CancellationToken.None);
+        public static Task<IPAddress[]> GetHostAddressesAsync(string hostNameOrAddress, CancellationToken cancellationToken) => GetHostAddressesAsync(hostNameOrAddress, AddressFamily.Unspecified, cancellationToken);
+        public static Task<IPAddress[]> GetHostAddressesAsync(string hostNameOrAddress, AddressFamily family, CancellationToken cancellationToken = default) =>
+            IPAddress.TryParse(hostNameOrAddress, out _) ? Task.FromResult(GetHostAddresses(hostNameOrAddress, family)) : Task.Run(() => GetHostAddresses(hostNameOrAddress, family), cancellationToken).WaitAsync(cancellationToken);
+
+        public static Task<IPHostEntry> GetHostEntryAsync(string hostNameOrAddress) => GetHostEntryAsync(hostNameOrAddress, AddressFamily.Unspecified, CancellationToken.None);
+        public static Task<IPHostEntry> GetHostEntryAsync(string hostNameOrAddress, CancellationToken cancellationToken) => GetHostEntryAsync(hostNameOrAddress, AddressFamily.Unspecified, cancellationToken);
+        public static Task<IPHostEntry> GetHostEntryAsync(string hostNameOrAddress, AddressFamily family, CancellationToken cancellationToken = default) =>
+            Task.Run(() => GetHostEntry(hostNameOrAddress, family), cancellationToken).WaitAsync(cancellationToken);
+        public static Task<IPHostEntry> GetHostEntryAsync(IPAddress address) => Task.FromResult(GetHostEntry(address));
     }
 }

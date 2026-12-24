@@ -46,6 +46,8 @@ pub struct Assumption {
 pub struct Hierarchy {
     /// Types the index covers, counted from the start of the registry.
     seen: usize,
+    /// Those of them that were only a name then and are more by now.
+    seen_later: usize,
     concrete: HashMap<TypeId, Vec<TypeId>>,
     /// What each virtual method resolved to, or why it did not.
     known: HashMap<MethodId, Result<Targets, String>>,
@@ -68,11 +70,13 @@ impl Hierarchy {
     /// changed. Answers whether there was any of that.
     pub fn refresh(&mut self, loader: &Loader) -> bool {
         let count = loader.registry.type_count();
-        if self.seen == count {
+        let later = loader.registry.defined_later();
+        if self.seen == count && self.seen_later == later.len() {
             return false;
         }
         let mut touched: HashSet<TypeId> = HashSet::new();
-        for ty in loader.registry.iter_types().skip(self.seen) {
+        let became = later[self.seen_later..].iter().filter(|t| t.index() < self.seen).map(|t| loader.registry.ty(*t));
+        for ty in became.chain(loader.registry.iter_types().skip(self.seen)) {
             if ty.is_abstract || ty.kind == TypeKind::Interface || ty.is_array() {
                 continue;
             }
@@ -81,7 +85,7 @@ impl Hierarchy {
                 touched.insert(usable_as);
             }
         }
-        self.seen = count;
+        (self.seen, self.seen_later) = (count, later.len());
         let before = self.known.len();
         self.known.retain(|declared, _| !touched.contains(&loader.registry.method(*declared).declaring_type));
         self.known.len() != before

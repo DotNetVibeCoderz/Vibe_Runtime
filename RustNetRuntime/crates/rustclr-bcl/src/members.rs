@@ -79,9 +79,12 @@ fn member(i: &mut Interpreter, owner: &str, line: &str, args: &[TypeId], out: &m
         params.push(FrameworkParameter { name: called.trim_start_matches('*').into(), ty, is_params: called.starts_with('*'), default: default.and_then(constant) });
     }
     let void = i.loader.core().void;
+    let interface = i.loader.registry.find_type_by_name(owner).is_some_and(|t| i.loader.registry.ty(t).kind == rustclr_core::TypeKind::Interface);
     let make = |i: &mut Interpreter, name: String, spelled: &[&str], params: Vec<FrameworkParameter>, returns: TypeId, property: Option<String>| {
         let key = match binding(i, owner, &name, spelled) {
             Some(key) => key,
+            // Its implementers answer for an interface's.
+            None if interface => format!("{owner}::{name}/{}", spelled.len()),
             None => {
                 // Written in C#, then.
                 let open = i.loader.registry.find_type_by_name(owner)?;
@@ -270,6 +273,9 @@ pub(crate) fn methods_of(i: &mut Interpreter, id: TypeId, flags: i32) -> Vec<Met
     found
 }
 
+/// ECMA-335 II.23.1.10.
+const NEW_SLOT: u16 = 0x100;
+
 /// Whether one of the methods found on a derived type takes this one's place.
 fn overridden(i: &mut Interpreter, m: MethodId, found: &[MethodId]) -> bool {
     let info = i.loader.registry.method(m);
@@ -279,7 +285,10 @@ fn overridden(i: &mut Interpreter, m: MethodId, found: &[MethodId]) -> bool {
         .copied()
         .filter(|f| {
             let other = i.loader.registry.method(*f);
-            (native || info.is_virtual() && other.is_virtual()) && other.name == info.name && other.signature.params.len() == info.signature.params.len()
+            // One with a slot of its own hides nothing: `new virtual`, and an
+            // override whose return type is more derived.
+            let overrides = info.is_virtual() && other.is_virtual() && other.flags & NEW_SLOT == 0;
+            (native || overrides) && other.name == info.name && other.signature.params.len() == info.signature.params.len()
         })
         .collect();
     if same.is_empty() {
@@ -296,28 +305,73 @@ fn param_types(i: &mut Interpreter, m: MethodId, closed: &[TypeId]) -> Vec<Optio
     params.iter().map(|p| i.loader.reflect_type_sig_in(assembly, p, closed)).collect()
 }
 
-/// The method of that name whose parameters are these types, else the first
-/// they could be passed to.
+/// The method of that name for arguments of these types.
 pub(crate) fn method_for(i: &mut Interpreter, id: TypeId, name: &str, types: Option<&[TypeId]>, flags: i32) -> Option<MethodId> {
     let ignore_case = flags & 1 != 0;
-    let mut fits = None;
-    for m in methods_of(i, id, flags) {
-        let info = i.loader.registry.method(m);
-        if !(info.name == name || ignore_case && info.name.eq_ignore_ascii_case(name)) {
+    let mut named = methods_of(i, id, flags);
+    named.retain(|m| {
+        let info = i.loader.registry.method(*m);
+        info.name == name || ignore_case && info.name.eq_ignore_ascii_case(name)
+    });
+    match types {
+        Some(types) => best_fit(i, id, &named, types),
+        None => named.first().copied(),
+    }
+}
+
+/// The candidate whose parameters are these types, else the closest one they
+/// could be passed to: what .NET's default binder chooses. Between two of which
+/// neither is closer it is the first, where .NET finds the call ambiguous.
+pub(crate) fn best_fit(i: &mut Interpreter, id: TypeId, candidates: &[MethodId], types: &[TypeId]) -> Option<MethodId> {
+    let closed = i.loader.registry.ty(id).generic_args.clone();
+    let mut best: Option<(MethodId, Vec<Option<TypeId>>)> = None;
+    for &m in candidates {
+        if i.loader.registry.method(m).signature.params.len() != types.len() {
             continue;
         }
-        let Some(types) = types else { return Some(m) };
-        if info.signature.params.len() != types.len() {
-            continue;
-        }
-        let closed = i.loader.registry.ty(id).generic_args.clone();
         let params = param_types(i, m, &closed);
         if params.iter().zip(types).all(|(p, t)| p.map_or(true, |p| p == *t)) {
             return Some(m);
         }
-        if fits.is_none() && params.iter().zip(types).all(|(p, t)| p.map_or(true, |p| i.loader.registry.is_assignable_to(*t, p))) {
-            fits = Some(m);
+        if !params.iter().zip(types).all(|(p, t)| p.map_or(true, |p| takes(i, p, *t))) {
+            continue;
+        }
+        let closer = best.as_ref().is_none_or(|(_, held)| {
+            let mut strictly = false;
+            params.iter().zip(held).all(|(new, old)| match (new, old) {
+                (Some(new), Some(old)) if new != old => {
+                    strictly = true;
+                    takes(i, *old, *new)
+                }
+                _ => true,
+            }) && strictly
+        });
+        if closer {
+            best = Some((m, params));
         }
     }
-    fits
+    best.map(|(m, _)| m)
+}
+
+/// Whether the default binder passes a `from` where a `to` is wanted: what can
+/// be assigned to it, and the numbers that widen.
+fn takes(i: &mut Interpreter, to: TypeId, from: TypeId) -> bool {
+    use rustclr_core::types::Primitive::*;
+    if i.loader.reflect_assignable(to, from) {
+        return true;
+    }
+    let kind = |t: TypeId| i.loader.registry.ty(t).primitive;
+    let (Some(from), Some(to)) = (kind(from), kind(to)) else { return false };
+    match from {
+        Char => matches!(to, UInt16 | Int32 | UInt32 | Int64 | UInt64 | Single | Double),
+        Byte => matches!(to, Char | Int16 | UInt16 | Int32 | UInt32 | Int64 | UInt64 | Single | Double),
+        SByte => matches!(to, Int16 | Int32 | Int64 | Single | Double),
+        Int16 => matches!(to, Int32 | Int64 | Single | Double),
+        UInt16 => matches!(to, Int32 | UInt32 | Int64 | UInt64 | Single | Double),
+        Int32 => matches!(to, Int64 | Single | Double),
+        UInt32 => matches!(to, Int64 | UInt64 | Single | Double),
+        Int64 | UInt64 => matches!(to, Single | Double),
+        Single => to == Double,
+        _ => false,
+    }
 }

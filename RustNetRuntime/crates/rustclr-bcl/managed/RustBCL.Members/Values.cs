@@ -202,6 +202,8 @@ static class System_Decimal
 
 static class System_Boolean
 {
+    public static readonly string TrueString = "True", FalseString = "False";
+
     public static TypeCode GetTypeCode(bool value) => TypeCode.Boolean;
     public static int CompareTo(bool value, object other) => other == null ? 1 : other is bool o ? value.CompareTo(o) : throw Wrong.Type("Boolean");
 }
@@ -349,6 +351,7 @@ static class System_Guid
         return new Guid(a, b, c, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
     }
 
+    public static Guid New(ReadOnlySpan<byte> b) => b.Length == 16 ? new Guid(b.ToArray()) : throw new ArgumentException("Byte array for Guid must be exactly 16 bytes long.", "b");
     public static Guid get_AllBitsSet() => new Guid(-1, -1, -1, 255, 255, 255, 255, 255, 255, 255, 255);
     public static int get_Variant(Guid guid) => guid.ToByteArray()[8] >> 4;
     public static int get_Version(Guid guid) => guid.ToByteArray()[7] >> 4;
@@ -437,7 +440,63 @@ static class System_Buffer
 
 static partial class System_Convert
 {
+    public static readonly object DBNull = System.DBNull.Value;
+
     public static TypeCode GetTypeCode(object value) => value == null ? TypeCode.Empty : value is IConvertible c ? c.GetTypeCode() : TypeCode.Object;
+    public static string ToBase64String(ReadOnlySpan<byte> bytes, Base64FormattingOptions options) => ToBase64String(bytes.ToArray(), options);
+
+    static bool Put(string text, Span<char> chars, out int charsWritten)
+    {
+        bool fits = text.AsSpan().TryCopyTo(chars);
+        charsWritten = fits ? text.Length : 0;
+        return fits;
+    }
+
+    static bool Put(string text, Span<byte> chars, out int bytesWritten)
+    {
+        bool fits = Encoding.ASCII.GetBytes(text).AsSpan().TryCopyTo(chars);
+        bytesWritten = fits ? text.Length : 0;
+        return fits;
+    }
+
+    public static bool TryToBase64Chars(ReadOnlySpan<byte> bytes, Span<char> chars, out int charsWritten, Base64FormattingOptions options) => Put(ToBase64String(bytes, options), chars, out charsWritten);
+    public static bool TryFromBase64String(string s, Span<byte> bytes, out int bytesWritten) => s == null ? throw new ArgumentNullException("s") : TryFromBase64Chars(s, bytes, out bytesWritten);
+
+    public static bool TryFromBase64Chars(ReadOnlySpan<char> chars, Span<byte> bytes, out int bytesWritten)
+    {
+        bytesWritten = 0;
+        byte[] made;
+        try { made = Convert.FromBase64String(chars.ToString()); }
+        catch (FormatException) { return false; }
+        if (!made.AsSpan().TryCopyTo(bytes)) return false;
+        bytesWritten = made.Length;
+        return true;
+    }
+
+    public static string ToHexString(ReadOnlySpan<byte> bytes) => Convert.ToHexString(bytes.ToArray());
+    public static string ToHexStringLower(ReadOnlySpan<byte> bytes) => Convert.ToHexStringLower(bytes.ToArray());
+    public static bool TryToHexString(ReadOnlySpan<byte> source, Span<char> destination, out int charsWritten) => Put(ToHexString(source), destination, out charsWritten);
+    public static bool TryToHexStringLower(ReadOnlySpan<byte> source, Span<char> destination, out int charsWritten) => Put(ToHexStringLower(source), destination, out charsWritten);
+    public static bool TryToHexString(ReadOnlySpan<byte> source, Span<byte> utf8Destination, out int bytesWritten) => Put(ToHexString(source), utf8Destination, out bytesWritten);
+    public static bool TryToHexStringLower(ReadOnlySpan<byte> source, Span<byte> utf8Destination, out int bytesWritten) => Put(ToHexStringLower(source), utf8Destination, out bytesWritten);
+    public static byte[] FromHexString(ReadOnlySpan<char> chars) => Convert.FromHexString(chars.ToString());
+    public static byte[] FromHexString(ReadOnlySpan<byte> utf8Source) => Convert.FromHexString(Encoding.ASCII.GetString(utf8Source));
+    public static System.Buffers.OperationStatus FromHexString(string source, Span<byte> destination, out int charsConsumed, out int bytesWritten) => FromHexString(source.AsSpan(), destination, out charsConsumed, out bytesWritten);
+
+    public static System.Buffers.OperationStatus FromHexString(ReadOnlySpan<char> source, Span<byte> destination, out int charsConsumed, out int bytesWritten)
+    {
+        int n = 0;
+        for (; n * 2 + 1 < source.Length; n++)
+        {
+            char a = source[n * 2], b = source[n * 2 + 1];
+            if (!char.IsAsciiHexDigit(a) || !char.IsAsciiHexDigit(b)) { (charsConsumed, bytesWritten) = (char.IsAsciiHexDigit(a) ? n * 2 + 1 : n * 2, n); return System.Buffers.OperationStatus.InvalidData; }
+            if (n == destination.Length) { (charsConsumed, bytesWritten) = (n * 2, n); return System.Buffers.OperationStatus.DestinationTooSmall; }
+            destination[n] = (byte)(System_Uri.FromHex(a) << 4 | System_Uri.FromHex(b));
+        }
+        (charsConsumed, bytesWritten) = (n * 2, n);
+        return source.Length % 2 == 0 ? System.Buffers.OperationStatus.Done : System.Buffers.OperationStatus.NeedMoreData;
+    }
+
     public static string ToBase64String(byte[] inArray, Base64FormattingOptions options) => inArray == null ? throw new ArgumentNullException("inArray") : ToBase64String(inArray, 0, inArray.Length, options);
     public static string ToBase64String(byte[] inArray, int offset, int length) => ToBase64String(inArray, offset, length, Base64FormattingOptions.None);
 
@@ -480,4 +539,9 @@ static partial class System_Convert
         if (offset > inArray.Length - length) throw new ArgumentOutOfRangeException("offset", "Offset and length must refer to a position in the string.");
         return Convert.FromBase64String(new string(inArray, offset, length));
     }
+}
+
+static class System_Reflection_ConstructorInfo
+{
+    public static readonly string ConstructorName = ".ctor", TypeConstructorName = ".cctor";
 }

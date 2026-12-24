@@ -1048,6 +1048,59 @@ generates code.
 
 ---
 
+## ASP.NET Core runs
+
+The assemblies of `Microsoft.AspNetCore.App` (10.0), unmodified and beside the program as a
+self-contained publish puts them: Kestrel over HTTP/1.1, routing, minimal APIs, MVC with
+views, Razor Pages, Blazor's server rendering, static files, antiforgery and data protection.
+Every page of the four web templates of `dotnet new` comes out as on .NET.
+
+Not there: HTTPS (`SslStream` has its options and checks certificates, but the handshake is
+not written), HTTP/3 (`QuicConnection.IsSupported` is false) and Windows authentication
+(`NegotiateAuthentication`). Not tried: Blazor's interactive circuits over a WebSocket.
+Kestrel listens after about four seconds on a PC and the first request takes a few more,
+since everything it touches is compiled as it goes.
+
+---
+
+## The machine a program runs on
+
+`Process` describes the running program (starting another is up to the host, and a desktop
+build starts none);
+`FileSystemWatcher` looks at the folder every second or two, so a file made and deleted
+between two looks is not seen; `NetworkInterface`, `PosixSignalRegistration`,
+`EventSource`, `ActivitySource` and `X509Store` (in memory, empty at first) are there.
+`OperatingSystem.Is...` and `RuntimeInformation` tell the system the runtime is on;
+`RUSTCLR_OS=windows|linux|macos|own` makes a desktop build answer as another, and `own` as a
+device does. The offset of the local time zone is today's: a date in the past has no other
+daylight-saving rule.
+
+**Certificates** (`managed/RustBCL.Secure`): reading X.509 in DER and PEM, its
+extensions, names and public keys, and building a chain from what is at hand. Not there:
+making certificates (`CertificateRequest`), private keys from PEM, PFX and PKCS #7 files.
+
+**No processor intrinsics.** Every `IsSupported` of `System.Runtime.Intrinsics` and
+`Vector.IsHardwareAccelerated` is false; code asks before it uses them. `Vector128<T>` and
+its family are types whose operations throw.
+
+---
+
+## Smaller differences
+
+- An `AsyncLocal<T>` with a change handler tells it of changes the program makes, and of
+  those `ExecutionContext.Run` makes; not of each switch between threads.
+- A `ValueTask` over an `IValueTaskSource` asks the source when it is made; equality of two
+  `ValueTask`s is that of their tasks. `ManualResetValueTaskSourceCore` ignores
+  `UseSchedulingContext`.
+- `ContinueWith` on a task that is over runs in place on a thread without a context. A
+  program's own `TaskScheduler` is not asked.
+- `ReadOnlyCollection<T>` over a program's own `IList<T>` is a copy of it.
+- `[UnsafeAccessor]` reaches the members of programs, packages and everything written in C#,
+  not the fields of types implemented in Rust.
+- An ambiguous call through reflection's binder takes the first match instead of throwing.
+
+---
+
 ## Members written in C#
 
 A member of a type that is native here (`String`, `Task`, `Encoding`,
@@ -1055,7 +1108,8 @@ A member of a type that is native here (`String`, `Task`, `Encoding`,
 `RustBCL.Members` or `RustBCL.Further`, called after the type with every
 character that is no letter or digit as an underscore, answers for the ones with
 no native: `System_Text_Encoding.GetEncodings()`. The loader looks there before
-it reports a member as missing. `cargo run --example missing_members [Type...]`
+it reports a member as missing. A public static readonly field of such a class answers for
+a static field in the same way. `cargo run --example missing_members [Type...]`
 lists what is still missing of .NET's reference assemblies.
 
 ---
@@ -1074,7 +1128,9 @@ zlib, zipfile and tarfile).
 They work on whole buffers: a compressing stream compresses what was written
 when it is disposed, a decompressing one inflates its whole base stream on the
 first read, a zip is read from a seekable stream into memory and rewritten in
-full when an `Update` archive is disposed. Not there: `BrotliStream`, encrypted
+full when an `Update` archive is disposed. `BrotliStream`, `BrotliEncoder` and
+`BrotliDecoder` are there too, over whole buffers: `Flush` on a compressing stream sends
+nothing yet. Not there: encrypted
 zip entries (they throw `InvalidDataException`), deflate64, sparse and
 multi-volume tar entries, `TarEntry.ExtractToFile` for links and devices
 (skipped), and asynchronous variants.
@@ -1222,39 +1278,35 @@ an array of references (its elements are handles, not bytes).
 
 ## Interop constraints
 
-**Argument count.** Up to six. Raising it means adding arms to the dispatch
-table, because each arity needs its own concrete function type.
+**Arguments are put where the C ABI wants them** (`crates/rustclr-interop/src/call.rs`):
+x86-64 (Windows and System V), AArch64 and RISC-V, any number of them, whole numbers and
+floating-point ones mixed. There is no table of signatures any more.
 
-**Mixed argument kinds.** A call taking both integers and floats is refused. The
-table does not model per-position ABI slots, and mis-ordering registers is
-undefined behaviour — an error is strictly better than a guess.
+| Crosses the boundary | How |
+|---|---|
+| Whole numbers, `float`, `double`, `bool`, `char`, enums | By value; `[MarshalAs]` of a `bool` is honoured |
+| `string` | UTF-8 or UTF-16, as `CharSet`, `StringMarshalling` or `[MarshalAs]` says |
+| Arrays of numbers, `fixed`, `Span` through `GetPinnableReference` | The address of the elements themselves; nothing is copied |
+| `ref`, `out`, `in`, `&local`, `&field` | The address of a copy, written back after the call |
+| Structs without references | Behind a pointer always; by value up to 8 bytes without floating-point fields, on Windows of any size |
+| `SafeHandle`, `HandleRef` | The handle in it; a returned one is made with its own constructor |
+| `[LibraryImport]` and its generated marshallers | Run as generated |
 
-**Strings marshal as UTF-8 `char*`.** Wide-string marshalling is not
-implemented. A declaration expecting `wchar_t*` will receive the wrong encoding,
-so it is refused rather than mis-encoded.
+**Refused, with a message:** function pointers and delegates (no callbacks from native
+code yet), arrays of references, structs with references, structs over 8 bytes by value
+outside Windows, `ref SafeHandle`. `NativeLibrary` loads nothing yet.
 
-**Structs do not cross the P/Invoke boundary.** Only strings and blittable
-primitives.
+### `Marshal` works
 
-### `Marshal` works, but on the managed heap
+`Marshal.SizeOf<T>()`, `StructureToPtr`, `PtrToStructure<T>`, the string and `Read*` /
+`Write*` members run for a **blittable** struct -- one whose fields are primitives at
+their natural widths, which is what a C# struct is by default -- and through a pointer a
+native function returned as well.
 
-`Marshal.SizeOf<T>()`, `AllocHGlobal`, `FreeHGlobal`, `StructureToPtr` and
-`PtrToStructure<T>` all run for a **blittable** struct — one whose fields are
-primitives at their natural widths, which is what a C# struct is by default.
-A `struct { int A; short B; long C; }` round-trips with its widths intact.
-
-Two things had to exist first, and both arrived above: a raw pointer, so there
-is somewhere to put the bytes, and a generic method that knows its type
-arguments, so `SizeOf<T>()` can ask what `T` is.
-
-**`AllocHGlobal` does not allocate unmanaged memory.** It allocates a byte
-buffer on the managed heap, so `FreeHGlobal` does nothing — the collector owns
-the buffer and reclaims it when the last pointer to it is gone. A program that
-frees correctly cannot tell the difference. One that uses memory *after*
-freeing it finds it still valid here and crashes on .NET, which is the safe
-direction to differ in. What it cannot do is hand that pointer to native code:
-that needs a real address, and P/Invoke still takes only strings and blittable
-primitives.
+**`AllocHGlobal` gives a buffer of the managed heap.** Its address is real and native code
+may use it; what it does not do is die at `FreeHGlobal`: the collector takes it when the
+last pointer to it is gone. A program that uses memory *after* freeing it finds it still
+valid here and crashes on .NET, which is the safe direction to differ in.
 
 **A struct with a reference field is refused**, by name, rather than
 marshalled. The field is a handle into the GC's table, and writing its bits
@@ -1780,7 +1832,7 @@ that is missing.
 
 ## Roslyn compiles C# on RustCLR
 
-`Microsoft.CodeAnalysis.CSharp` 4.12, unmodified, parses, binds, emits and
+`Microsoft.CodeAnalysis.CSharp` (4.12 and 5.3), unmodified, parses, binds, emits and
 the program `Assembly.Load(byte[])`s and runs the result: a `CSharpCompilation`
 with `System.Runtime` and `System.Console` reference assemblies turns a
 summing loop into a 2,560-byte DLL **identical byte for byte to the one .NET's
@@ -1807,6 +1859,10 @@ to hang, for three reasons, each with a check in
   method with a loop or a call now always gets one, and a loop whose back-edge
   has a non-empty evaluation stack -- where a poll cannot describe the frame --
   is no longer compiled.
+
+**Source generators and the Razor compiler run too**, as they come in the SDK and in their
+packages: those of `System.Text.Json`, `Regex` and `LibraryImport`, `Mediator` and
+`CommunityToolkit.Mvvm` were checked, and the programs print what they print on .NET.
 
 What it took, each with a check in
 `tests/fixtures/Conformance/CompilerGapChecks.cs`:

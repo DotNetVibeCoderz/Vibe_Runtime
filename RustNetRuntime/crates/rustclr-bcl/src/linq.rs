@@ -70,7 +70,7 @@ pub(crate) fn call(interp: &mut Interpreter, delegate: &Value, args: &[Value]) -
     for target in only.into_iter().chain(targets) {
         let mut call_args = Vec::with_capacity(args.len() + 1);
         if !target.receiver.is_null() {
-            call_args.push(Value::Obj(target.receiver));
+            call_args.push(interp.delegate_receiver(&target));
         }
         call_args.extend_from_slice(args);
         result = interp.invoke_in_construction(target.method, call_args, target.construction)?.unwrap_or(Value::Null);
@@ -376,7 +376,7 @@ fn counted(i: &mut Interpreter, a: &[Value]) -> ExecResult<i64> {
 }
 
 /// What a sorted sequence sorts: there are as many of them in any order.
-fn unsorted(i: &Interpreter, mut source: Value) -> Value {
+fn unsorted(i: &mut Interpreter, mut source: Value) -> Value {
     while let Some(h) = source.as_handle().filter(|h| !h.is_null()) {
         if !i.type_of(h).is_some_and(|t| i.loader.registry.ty(t).name == "OrderedEnumerable`1") {
             break;
@@ -823,7 +823,7 @@ fn ordered(i: &mut Interpreter, source: Value, mut levels: Vec<Value>, level: [V
     Ok(Some(Value::Obj(made)))
 }
 
-fn is_ordered(i: &Interpreter, h: Handle) -> bool {
+fn is_ordered(i: &mut Interpreter, h: Handle) -> bool {
     i.type_of(h).is_some_and(|t| i.loader.registry.ty(t).name == "OrderedEnumerable`1")
 }
 

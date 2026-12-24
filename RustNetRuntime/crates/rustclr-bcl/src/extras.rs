@@ -94,6 +94,38 @@ pub(crate) fn store_out(interp: &mut Interpreter, args: &[Value], index: usize, 
 
 /// The type argument of the generic method being run natively, or of the
 /// generic type it was called on.
+/// A format given as text or as a `CompositeFormat` made of one.
+pub(crate) fn format_argument(i: &mut Interpreter, a: &[Value], n: usize) -> ExecResult<String> {
+    let parsed = arg(i, a, n)?.as_handle().filter(|h| !h.is_null()).and_then(|h| {
+        let ty = i.type_of(h)?;
+        let ty = i.loader.registry.ty(ty);
+        if &*ty.name != "CompositeFormat" {
+            return None;
+        }
+        let field = ty.instance_fields.iter().map(|f| i.loader.registry.field(*f)).find(|f| f.name == "<Format>k__BackingField")?;
+        let slot = field.slot as usize;
+        i.heap.with::<rustclr_core::ClrObject, _>(h, |o| o.fields.get(slot).cloned()).flatten()
+    });
+    match parsed {
+        Some(text) => arg_string(i, &[text], 0),
+        None => arg_string(i, a, n),
+    }
+}
+
+/// The arguments from `from` on, those of a generic method's own types boxed.
+pub(crate) fn own_arguments(i: &mut Interpreter, a: &[Value], from: usize) -> ExecResult<Vec<Value>> {
+    let types = i.current_native_method().map(|m| i.loader.registry.method(m).generic_args.to_vec()).unwrap_or_default();
+    (from..a.len())
+        .map(|n| {
+            let value = arg(i, a, n)?;
+            Ok(match types.get(n - from) {
+                Some(t) => crate::collections::box_for_object(i, value, Some(*t)),
+                None => value,
+            })
+        })
+        .collect()
+}
+
 pub(crate) fn type_arg(interp: &Interpreter, index: usize) -> Option<TypeId> {
     if let Some(m) = interp.current_native_method() {
         if let Some(t) = interp.loader.registry.method(m).generic_args.get(index) {
@@ -737,6 +769,10 @@ fn register_datetimeoffset(interp: &mut Interpreter) {
         let text = format::format_date_offset(clock, minutes, &spec);
         Ok(Some(string_value(i, &text)))
     });
+    interp.register_native("System.DateTimeOffset::Unread/1", |i, a| {
+        let text = arg_string_or_empty(i, a, 0)?;
+        Ok(Some(string_value(i, &format::no_date(&text))))
+    });
     interp.register_native("System.DateTimeOffset::Read/4", |i, a| {
         let text = arg_string_or_empty(i, a, 0)?;
         let formats = match arg(i, a, 1)?.as_handle().filter(|h| !h.is_null()) {
@@ -752,7 +788,11 @@ fn register_datetimeoffset(interp: &mut Interpreter) {
                 let (clock, minutes) = format::split_offset(&text);
                 format::parse_date(clock).map(|ticks| (ticks, minutes))
             }
-            Some(formats) => formats.iter().find_map(|f| format::parse_exact(&text, f)).map(|d| (d.ticks, d.offset)),
+            Some(formats) => formats.iter().find_map(|f| {
+                let d = format::parse_exact(&text, f)?;
+                // These two formats are of UTC, and say so with a literal.
+                Some((d.ticks, d.offset.or(matches!(f.as_str(), "r" | "R" | "u").then_some(0))))
+            }),
         };
         drop(_culture);
         let (clock, minutes) = found.unwrap_or((-1, None));
@@ -1131,10 +1171,8 @@ fn fill_value_statics(interp: &mut Interpreter) {
         ("System.UIntPtr", "Zero", Value::NativeInt(0)),
         ("System.BitConverter", "IsLittleEndian", Value::I32(cfg!(target_endian = "little") as i32)),
         ("System.Text.RegularExpressions.Regex", "InfiniteMatchTimeout", Value::I64(-10_000)),
-        // `Path.Combine` here always joins with '/', which every host (and
-        // Windows) accepts, so that is the separator it reports.
-        ("System.IO.Path", "DirectorySeparatorChar", Value::I32('/' as i32)),
-        ("System.IO.Path", "AltDirectorySeparatorChar", Value::I32('\\' as i32)),
+        ("System.IO.Path", "DirectorySeparatorChar", Value::I32(crate::paths::SEPARATOR as i32)),
+        ("System.IO.Path", "AltDirectorySeparatorChar", Value::I32('/' as i32)),
         ("System.IO.Path", "PathSeparator", Value::I32(if cfg!(windows) { ';' } else { ':' } as i32)),
         ("System.IO.Path", "VolumeSeparatorChar", Value::I32(if cfg!(windows) { ':' } else { '/' } as i32)),
     ] {
@@ -1669,6 +1707,11 @@ fn register_strings(interp: &mut Interpreter) {
         let n = arg_i32(i, a, 2)?.max(0) as usize;
         Ok(Some(string_from_units(i, vec![c; n])))
     });
+    // `new string(span)`: the exact shapes around it are found first.
+    interp.register_native(key(".ctor/1"), |i, a| {
+        let chars = crate::spans::char_units(i, a, 1)?;
+        Ok(Some(string_from_units(i, chars)))
+    });
     // `new string(char*)`, to the zero, and `new string(char*, start, length)`.
     interp.register_native(key(".ctor(char*)"), |i, a| {
         let p = arg(i, a, 1)?;
@@ -1752,11 +1795,12 @@ fn register_strings(interp: &mut Interpreter) {
         let text = composite(i, &format_text, &values);
         Ok(Some(string_value(i, &text)))
     });
-    // Format(IFormatProvider, string, args...).
+    // Format(IFormatProvider, string, args...), and with a CompositeFormat and
+    // arguments of types of their own.
     for name in ["Format/3", "Format/4", "Format/5"] {
         interp.register_native(key(name), |i, a| {
-            let format_text = arg_string(i, a, 1)?;
-            let mut values: Vec<Value> = (2..a.len()).map(|n| arg(i, a, n)).collect::<ExecResult<_>>()?;
+            let format_text = format_argument(i, a, 1)?;
+            let mut values = own_arguments(i, a, 2)?;
             // Format(provider, format, object[]).
             if values.len() == 1 {
                 if let Value::Obj(h) = values[0] {
@@ -2067,8 +2111,8 @@ fn register_string_builder(interp: &mut Interpreter) {
             // A provider may come before the format.
             let first = arg(i, a, 1)?;
             let at = 1 + !matches!(first, Value::Obj(h) if i.string_value(h).is_some()) as usize;
-            let format_text = arg_string(i, a, at)?;
-            let mut values: Vec<Value> = (at + 1..a.len()).map(|n| arg(i, a, n)).collect::<ExecResult<_>>()?;
+            let format_text = format_argument(i, a, at)?;
+            let mut values = own_arguments(i, a, at + 1)?;
             if values.len() == 1 {
                 if let Value::Obj(h) = values[0] {
                     if i.heap.with::<ClrArray, _>(h, |_| ()).is_some() && i.string_value(h).is_none() {
@@ -2396,21 +2440,79 @@ pub(crate) fn enum_text(interp: &Interpreter, ty: TypeId, value: i64, spec: &str
     })
 }
 
-fn parse_enum(interp: &Interpreter, ty: TypeId, text: &str, ignore_case: bool) -> Option<i64> {
+enum NoEnum {
+    Missing,
+    Empty,
+    Overflow,
+}
+
+/// The number `text` names: member names with commas between them, or one
+/// number, which the enum's own type has to hold.
+fn parse_enum(interp: &Interpreter, ty: TypeId, text: &str, ignore_case: bool) -> Result<i64, NoEnum> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(NoEnum::Empty);
+    }
+    let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        let under = crate::runtime::enum_underlying(interp, ty).unwrap_or(Primitive::Int32);
+        let (low, high): (i128, i128) = match under {
+            Primitive::SByte => (i8::MIN as i128, i8::MAX as i128),
+            Primitive::Byte => (0, u8::MAX as i128),
+            Primitive::Int16 => (i16::MIN as i128, i16::MAX as i128),
+            Primitive::UInt16 | Primitive::Char => (0, u16::MAX as i128),
+            Primitive::UInt32 => (0, u32::MAX as i128),
+            Primitive::Int64 => (i64::MIN as i128, i64::MAX as i128),
+            Primitive::UInt64 => (0, u64::MAX as i128),
+            _ => (i32::MIN as i128, i32::MAX as i128),
+        };
+        let n = text.trim_start_matches('+').parse::<i128>().map_err(|_| NoEnum::Overflow)?;
+        return if (low..=high).contains(&n) { Ok(n as i64) } else { Err(NoEnum::Overflow) };
+    }
     let members = enum_members(interp, ty);
     let mut total = 0i64;
     for part in text.split(',') {
         let part = part.trim();
-        if let Ok(n) = part.parse::<i64>() {
-            total |= n;
-            continue;
-        }
-        let found = members.iter().find(|(name, _)| {
-            if ignore_case { name.eq_ignore_ascii_case(part) } else { name == part }
-        })?;
-        total |= found.1;
+        let found = members.iter().find(|(name, _)| if ignore_case { name.eq_ignore_ascii_case(part) } else { name == part });
+        total |= found.ok_or(NoEnum::Missing)?.1;
     }
-    Some(total)
+    Ok(total)
+}
+
+/// [`parse_enum`] where .NET throws.
+fn parsed_enum(interp: &Interpreter, ty: TypeId, text: &str, ignore_case: bool) -> ExecResult<i64> {
+    parse_enum(interp, ty, text, ignore_case).map_err(|e| match e {
+        NoEnum::Missing => argument(&format!("Requested value '{text}' was not found.")),
+        NoEnum::Empty => argument("Must specify valid information for parsing in the string. (Parameter 'value')"),
+        NoEnum::Overflow => {
+            let under = crate::runtime::enum_underlying(interp, ty).unwrap_or(Primitive::Int32);
+            let name = match under {
+                Primitive::SByte => "a signed byte",
+                Primitive::Byte => "an unsigned byte",
+                Primitive::Int16 => "an Int16",
+                Primitive::UInt16 => "a UInt16",
+                Primitive::UInt32 => "a UInt32",
+                Primitive::Int64 => "an Int64",
+                Primitive::UInt64 => "a UInt64",
+                _ => "an Int32",
+            };
+            ExecutionError::exception(ClrExceptionKind::Overflow, format!("Value was either too large or too small for {name}."))
+        }
+    })
+}
+
+/// What an enum is read from, a string or a `ReadOnlySpan<char>`.
+fn enum_source(i: &mut Interpreter, a: &[Value], n: usize) -> ExecResult<Option<String>> {
+    let v = arg(i, a, n)?;
+    let Some(h) = v.as_handle().filter(|h| !h.is_null()) else { return Ok(None) };
+    match i.string_value(h) {
+        Some(text) => Ok(Some(text)),
+        None => crate::compiler::span_text(i, a, n).map(Some),
+    }
+}
+
+fn enum_text_or_throw(i: &mut Interpreter, a: &[Value], n: usize) -> ExecResult<String> {
+    enum_source(i, a, n)?.ok_or_else(|| ExecutionError::exception(ClrExceptionKind::ArgumentNull, "Value cannot be null. (Parameter 'value')"))
 }
 
 fn enum_value(interp: &Interpreter, ty: TypeId, v: i64) -> Value {
@@ -2422,63 +2524,49 @@ fn enum_value(interp: &Interpreter, ty: TypeId, v: i64) -> Value {
 }
 
 fn register_enums(interp: &mut Interpreter) {
-    // Enum.Parse<T>(string), Enum.Parse<T>(string, bool ignoreCase).
-    for name in ["Parse(string)", "Parse/2"] {
+    // Parse<T>(text), Parse<T>(text, bool ignoreCase), Parse(Type, text) and
+    // Parse(Type, text, bool); the text is a string or a span.
+    for name in ["Parse(string)", "Parse/1", "Parse/2", "Parse/3"] {
         interp.register_native(k(format!("System.Enum::{name}")), |i, a| {
-            // Parse(Type, string) also has arity 2; it is told apart by its
-            // first argument being a type object.
-            let first = arg(i, a, 0)?;
-            if let Value::Obj(h) = first {
-                if let Some(ty) = i.type_from_object(h) {
-                    let text = arg_string(i, a, 1)?;
-                    let v = parse_enum(i, ty, &text, false).ok_or_else(|| argument(&format!("Requested value '{text}' was not found.")))?;
-                    let value = enum_value(i, ty, v);
-                    return Ok(Some(Value::Obj(i.box_value(ty, value))));
-                }
+            // Told apart by the first argument being a type object.
+            let given = arg(i, a, 0)?.as_handle().and_then(|h| i.type_from_object(h));
+            let at = given.is_some() as usize;
+            let ty = match given {
+                Some(ty) => ty,
+                None if a.len() == 3 => return Err(ExecutionError::exception(ClrExceptionKind::ArgumentNull, "Value cannot be null. (Parameter 'enumType')")),
+                None => type_arg(i, 0).ok_or_else(|| argument("Enum.Parse needs a type."))?,
+            };
+            if i.loader.registry.ty(ty).kind != rustclr_core::types::TypeKind::Enum {
+                return Err(argument("Type provided must be an Enum. (Parameter 'enumType')"));
             }
-            let ty = type_arg(i, 0).ok_or_else(|| argument("Enum.Parse needs a type."))?;
-            let text = arg_string(i, a, 0)?;
-            let ignore = a.len() > 1 && arg_bool(i, a, 1)?;
-            let v = parse_enum(i, ty, &text, ignore).ok_or_else(|| argument(&format!("Requested value '{text}' was not found.")))?;
-            Ok(Some(enum_value(i, ty, v)))
+            let text = enum_text_or_throw(i, a, at)?;
+            let ignore = a.len() > at + 1 && arg_bool(i, a, at + 1)?;
+            let v = parsed_enum(i, ty, &text, ignore)?;
+            let value = enum_value(i, ty, v);
+            Ok(Some(if given.is_some() { Value::Obj(i.box_value(ty, value)) } else { value }))
         });
     }
-    interp.register_native("System.Enum::Parse/3", |i, a| {
-        let ty = { let h__ = arg_handle(i, a, 0)?; i.type_from_object(h__) }.ok_or_else(|| argument("enumType"))?;
-        let text = arg_string(i, a, 1)?;
-        let ignore = arg_bool(i, a, 2)?;
-        let v = parse_enum(i, ty, &text, ignore).ok_or_else(|| argument(&format!("Requested value '{text}' was not found.")))?;
-        let value = enum_value(i, ty, v);
-        Ok(Some(Value::Obj(i.box_value(ty, value))))
-    });
-    // TryParse<T>(string, out T) and TryParse<T>(string, bool, out T).
-    for name in ["TryParse/2", "TryParse/3"] {
+    // TryParse<T>(text, out T), TryParse<T>(text, bool, out T),
+    // TryParse(Type, text, out object) and TryParse(Type, text, bool, out object).
+    for name in ["TryParse/2", "TryParse/3", "TryParse/4"] {
         interp.register_native(k(format!("System.Enum::{name}")), |i, a| {
-            let Some(ty) = type_arg(i, 0) else { return Ok(Some(Value::I32(0))) };
-            let text = arg_string_or_empty(i, a, 0)?;
-            let ignore = a.len() == 3 && arg_bool(i, a, 1)?;
-            let parsed = parse_enum(i, ty, &text, ignore);
+            let given = arg(i, a, 0)?.as_handle().and_then(|h| i.type_from_object(h));
+            let at = given.is_some() as usize;
+            let Some(ty) = given.or_else(|| type_arg(i, 0)) else { return Ok(Some(Value::I32(0))) };
+            let text = enum_source(i, a, at)?.unwrap_or_default();
+            let last = a.len() - 1;
+            let ignore = last > at + 1 && arg_bool(i, a, at + 1)?;
+            let parsed = parse_enum(i, ty, &text, ignore).ok();
             let value = enum_value(i, ty, parsed.unwrap_or(0));
-            store_out(i, a, a.len() - 1, value)?;
+            let value = match (given, parsed) {
+                (Some(_), None) => Value::Null,
+                (Some(_), Some(_)) => Value::Obj(i.box_value(ty, value)),
+                (None, _) => value,
+            };
+            store_out(i, a, last, value)?;
             Ok(Some(Value::I32(parsed.is_some() as i32)))
         });
     }
-    // TryParse(Type, string, bool, out object).
-    interp.register_native("System.Enum::TryParse/4", |i, a| {
-        let ty = type_arg_of(i, a, 0)?;
-        let text = arg_string_or_empty(i, a, 1)?;
-        let ignore = arg_bool(i, a, 2)?;
-        let parsed = parse_enum(i, ty, &text, ignore);
-        let boxed = match parsed {
-            Some(v) => {
-                let value = enum_value(i, ty, v);
-                Value::Obj(i.box_value(ty, value))
-            }
-            None => Value::Null,
-        };
-        store_out(i, a, 3, boxed)?;
-        Ok(Some(Value::I32(parsed.is_some() as i32)))
-    });
     for name in ["System.Enum::GetUnderlyingType/1", "System.Type::GetEnumUnderlyingType()"] {
         interp.register_native(name, |i, a| {
             let ty = type_arg_of(i, a, 0)?;
@@ -3539,6 +3627,37 @@ fn register_delegates(interp: &mut Interpreter) {
             interp.loader.registry.ty_mut(ty).cctor_state = rustclr_core::CctorState::NotRun;
         }
     }
+    if let Some(ty) = interp.loader.registry.find_type_by_name("System.Uri") {
+        let signature = rustclr_core::metadata::MethodSig {
+            calling_convention: 0,
+            has_this: false,
+            explicit_this: false,
+            generic_param_count: 0,
+            return_type: rustclr_core::metadata::TypeSig::Void,
+            params: Vec::new(),
+            sentinel_at: None,
+        };
+        let cctor = interp.loader.intern_internal_call(ty, ".cctor", signature, "System.Uri::.cctor()".into(), rustclr_core::AssemblyId(0));
+        interp.loader.registry.ty_mut(ty).cctor = Some(cctor);
+        interp.loader.registry.ty_mut(ty).cctor_state = rustclr_core::CctorState::NotRun;
+    }
+    interp.register_native("System.Uri::.cctor()", |i, _| {
+        let Some(ty) = i.loader.registry.find_type_by_name("System.Uri") else { return Ok(None) };
+        for name in rustclr_core::URI_CONSTANTS {
+            let field = i.loader.registry.ty(ty).static_fields.iter().copied().find(|f| i.loader.registry.field(*f).name == *name);
+            let Some(field) = field else { continue };
+            let text = match *name {
+                "SchemeDelimiter" => "://".to_string(),
+                "UriSchemeNetPipe" => "net.pipe".to_string(),
+                "UriSchemeNetTcp" => "net.tcp".to_string(),
+                other => other.trim_start_matches("UriScheme").to_ascii_lowercase(),
+            };
+            // `Uri.UriSchemeHttp` is the literal "http", the same object.
+            let text = i.intern_string(rustclr_core::ClrString::from_str(&text));
+            i.loader.set_static(field, Value::Obj(text));
+        }
+        Ok(None)
+    });
     interp.register_native("System.Type::.cctor()", |i, _| {
         let Some(ty) = i.loader.registry.find_type_by_name("System.Type") else { return Ok(None) };
         let field = |i: &Interpreter, name: &str| i.loader.registry.ty(ty).static_fields.iter().copied().find(|f| i.loader.registry.field(*f).name == name);
@@ -3565,21 +3684,32 @@ fn register_delegates(interp: &mut Interpreter) {
     });
 }
 
-fn delegates_equal(i: &Interpreter, x: &Value, y: &Value) -> bool {
+/// Two delegates of one type are equal when they call the same methods on the
+/// same objects, whoever made them.
+pub(crate) fn delegates_equal(i: &Interpreter, x: &Value, y: &Value) -> bool {
     match (delegate_targets(i, x), delegate_targets(i, y)) {
         (None, None) => true,
-        (Some((_, a)), Some((_, b))) => {
-            a.len() == b.len() && a.iter().zip(&b).all(|(p, q)| p.method == q.method && p.receiver == q.receiver && p.construction == q.construction)
+        (Some((of, a)), Some((and, b))) => {
+            i.loader.registry.same_type(of, and) && a.len() == b.len() && a.iter().zip(&b).all(|(p, q)| p.method == q.method && p.receiver == q.receiver && p.construction == q.construction)
         }
         _ => false,
     }
+}
+
+/// A number equal delegates share.
+pub(crate) fn delegate_hash(i: &Interpreter, h: Handle) -> Option<u64> {
+    i.heap.with::<ClrDelegate, _>(h, |d| {
+        d.targets.iter().fold(d.targets.len() as u64, |all, t| {
+            all.rotate_left(7).wrapping_mul(0x100_0000_01B3) ^ t.receiver.to_bits() ^ ((t.method.0 as u64) << 40)
+        })
+    })
 }
 
 // ── everything else ──────────────────────────────────────────────────────────
 
 /// A `StringComparer` object: its single field is 1 for a case-insensitive
 /// comparer. `None` when the value is not a `StringComparer` at all.
-pub(crate) fn string_comparer_ignores_case(i: &Interpreter, v: &Value) -> Option<bool> {
+pub(crate) fn string_comparer_ignores_case(i: &mut Interpreter, v: &Value) -> Option<bool> {
     let h = v.as_handle().filter(|h| !h.is_null())?;
     let ty = i.type_of(h)?;
     if i.loader.registry.ty(ty).full_name() != "System.StringComparer" {
@@ -3620,6 +3750,16 @@ pub(crate) fn text_hash(i: &Interpreter, x: &Value, ignore_case: bool) -> i32 {
         .into_iter()
         .map(|u| if ignore_case { fold(u) } else { u })
         .fold(2_166_136_261u32, |acc, u| (acc ^ u as u32).wrapping_mul(16_777_619)) as i32
+}
+
+/// Argument `n`; the characters of a span as a string, for the
+/// `IAlternateEqualityComparer<ReadOnlySpan<char>, string>` side.
+fn text_or_span(i: &mut Interpreter, a: &[Value], n: usize) -> ExecResult<Value> {
+    let v = arg(i, a, n)?;
+    match v.as_handle().filter(|h| !h.is_null()) {
+        Some(h) if i.heap.with::<ClrObject, _>(h, |_| ()).is_some() => Ok(crate::spans::span_to_string(i, &a[n..])?.unwrap_or(v)),
+        _ => Ok(v),
+    }
 }
 
 fn new_string_comparer(i: &mut Interpreter, ignore_case: bool) -> ExecResult<Option<Value>> {
@@ -3892,14 +4032,15 @@ fn register_misc(interp: &mut Interpreter) {
     });
     interp.register_native("System.StringComparer::Equals/2", |i, a| {
         let ignore = { let v__ = arg(i, a, 0)?; string_comparer_ignores_case(i, &v__) }.unwrap_or(false);
-        let (x, y) = (arg(i, a, 1)?, arg(i, a, 2)?);
+        let (x, y) = (text_or_span(i, a, 1)?, arg(i, a, 2)?);
         Ok(Some(Value::I32(text_equal(i, &x, &y, ignore) as i32)))
     });
     interp.register_native("System.StringComparer::GetHashCode/1", |i, a| {
         let ignore = { let v__ = arg(i, a, 0)?; string_comparer_ignores_case(i, &v__) }.unwrap_or(false);
-        let x = arg(i, a, 1)?;
+        let x = text_or_span(i, a, 1)?;
         Ok(Some(Value::I32(text_hash(i, &x, ignore))))
     });
+    interp.register_native("System.StringComparer::Create/1", |i, a| crate::spans::span_to_string(i, &a[1..]));
 
     interp.register_native("System.String::Join(string,string[],int,int)", |i, a| {
         let separator = arg_string_or_empty(i, a, 0)?;
@@ -4224,26 +4365,29 @@ fn register_collection_interfaces(interp: &mut Interpreter) {
         set_field(i, entry, 1, value);
         Ok(None)
     });
-    interp.register_native("System.Collections.DictionaryEntry::set_Key(object)", |i, a| {
-        let this = receiver(i, a)?;
+    // `default(DictionaryEntry)` is no object, and gets to be one when a part
+    // of it is set.
+    fn set_part(i: &mut Interpreter, a: &[Value], part: usize) -> ExecResult<Option<Value>> {
         let v = arg(i, a, 1)?;
-        set_field(i, this, 0, v);
+        let mut this = arg_handle(i, a, 0)?;
+        if this.is_null() {
+            let (Some(Value::Ref(place)), Some(entry)) = (a.first().cloned(), i.loader.registry.find_type_by_name("System.Collections.DictionaryEntry")) else {
+                return Err(ExecutionError::null_reference());
+            };
+            this = i.alloc_object(entry);
+            i.store_indirect_public(place, Value::Obj(this))?;
+        }
+        set_field(i, this, part, v);
         Ok(None)
-    });
-    interp.register_native("System.Collections.DictionaryEntry::set_Value(object)", |i, a| {
-        let this = receiver(i, a)?;
-        let v = arg(i, a, 1)?;
-        set_field(i, this, 1, v);
-        Ok(None)
-    });
-    interp.register_native("System.Collections.DictionaryEntry::get_Key()", |i, a| {
-        let this = receiver(i, a)?;
-        Ok(Some(field(i, this, 0)))
-    });
-    interp.register_native("System.Collections.DictionaryEntry::get_Value()", |i, a| {
-        let this = receiver(i, a)?;
-        Ok(Some(field(i, this, 1)))
-    });
+    }
+    fn part(i: &mut Interpreter, a: &[Value], part: usize) -> ExecResult<Option<Value>> {
+        let this = arg_handle(i, a, 0)?;
+        Ok(Some(if this.is_null() { Value::Null } else { field(i, this, part) }))
+    }
+    interp.register_native("System.Collections.DictionaryEntry::set_Key(object)", |i, a| set_part(i, a, 0));
+    interp.register_native("System.Collections.DictionaryEntry::set_Value(object)", |i, a| set_part(i, a, 1));
+    interp.register_native("System.Collections.DictionaryEntry::get_Key()", |i, a| part(i, a, 0));
+    interp.register_native("System.Collections.DictionaryEntry::get_Value()", |i, a| part(i, a, 1));
     // The non-generic `IList`, which a serializer fills a `List<T>` through
     // once it has made one from a `Type`. Values arrive boxed; a `List<int>`
     // stores them unboxed, as its own `Add` would.
@@ -4257,10 +4401,10 @@ fn register_collection_interfaces(interp: &mut Interpreter) {
     fn fixed_size(i: &Interpreter, a: &[Value]) -> bool {
         a.first().and_then(|v| v.as_handle()).map(|h| i.heap.with::<ClrArray, _>(h, |_| ()).is_some()).unwrap_or(false)
     }
-    fn view(i: &Interpreter, a: &[Value]) -> bool {
+    fn view(i: &mut Interpreter, a: &[Value]) -> bool {
         a.first().and_then(|v| v.as_handle()).is_some_and(|h| is_read_only_view(i, h))
     }
-    fn changeable(i: &Interpreter, a: &[Value]) -> ExecResult<()> {
+    fn changeable(i: &mut Interpreter, a: &[Value]) -> ExecResult<()> {
         if fixed_size(i, a) {
             return Err(ExecutionError::exception(ClrExceptionKind::NotSupported, "Collection was of a fixed size."));
         }
@@ -4430,7 +4574,7 @@ fn register_collection_interfaces(interp: &mut Interpreter) {
 }
 
 /// Whether it is a `ReadOnlyCollection<T>`, a list by another name here.
-pub(crate) fn is_read_only_view(i: &Interpreter, h: Handle) -> bool {
+pub(crate) fn is_read_only_view(i: &mut Interpreter, h: Handle) -> bool {
     i.type_of(h).is_some_and(|t| i.loader.registry.ty(t).name == "ReadOnlyCollection`1")
 }
 
@@ -4559,6 +4703,17 @@ fn register_framework_gaps(interp: &mut Interpreter) {
         Ok(Some(Value::Obj(this)))
     });
     interp.register_native("System.Text.StringBuilder::AppendLine/1", |i, a| append_any(i, a, true));
+    // (IFormatProvider, ref handler): the handler was made with the provider.
+    interp.register_native("System.Text.StringBuilder::AppendLine/2", |i, a| append_any(i, &[a[0].clone(), a[2].clone()], true));
+    interp.register_native("System.Text.StringBuilder::Append(char*,int)", |i, a| {
+        let this = arg_handle(i, a, 0)?;
+        let count = arg_i32(i, a, 2)?;
+        if count > 0 {
+            let units = crate::spans::units_at(i, &a[1].clone(), 0, count)?;
+            crate::strings::builder_append_units(i, this, &units);
+        }
+        Ok(Some(Value::Obj(this)))
+    });
     interp.register_native("System.Text.StringBuilder::Append/2", |i, a| {
         // Append(IFormatProvider, ref handler)
         let this = arg_handle(i, a, 0)?;
@@ -4775,7 +4930,11 @@ fn primitive_bytes(storage: &rustclr_core::ArrayStorage) -> Option<Vec<u8>> {
         S::U64(v) => le!(v),
         S::F32(v) => le!(v),
         S::F64(v) => le!(v),
-        S::Refs(_) | S::Values(_) => return None,
+        S::Text(_) => {
+            out.resize(storage.len() * 2, 0);
+            storage.read_raw(0, &mut out);
+        }
+        S::Refs(_) | S::Values(_) | S::Native(_) => return None,
     }
     Some(out)
 }
@@ -4812,7 +4971,10 @@ fn store_primitive_bytes(storage: &mut rustclr_core::ArrayStorage, bytes: &[u8])
         S::U64(v) => from_le!(v, u64),
         S::F32(v) => from_le!(v, f32),
         S::F64(v) => from_le!(v, f64),
-        S::Refs(_) | S::Values(_) => {}
+        text @ S::Text(_) => {
+            text.write_raw(0, &bytes[..bytes.len().min(text.len() * 2)]);
+        }
+        S::Refs(_) | S::Values(_) | S::Native(_) => {}
     }
 }
 
@@ -4830,6 +4992,7 @@ fn copy_same_storage(i: &mut Interpreter, src: Handle, si: usize, dst: Handle, d
         ($st:expr, $($k:ident),*) => {
             match $st {
                 $(S::$k(v) => S::$k(v[si..si + len].to_vec()),)*
+                S::Native(_) | S::Text(_) => return None,
             }
         };
     }
@@ -4838,8 +5001,8 @@ fn copy_same_storage(i: &mut Interpreter, src: Handle, si: usize, dst: Handle, d
         return Some(Err(argument("Source array was not long enough.")));
     }
     let piece = i.heap.with::<ClrArray, _>(src, |x| {
-        piece!(&x.storage, Bool, I8, U8, I16, U16, Char, I32, U32, I64, U64, F32, F64, Refs, Values)
-    })?;
+        piece!(&x.storage, Bool, I8, U8, I16, U16, Char, I32, U32, I64, U64, F32, F64, Refs, Values).into()
+    })??;
     let done = i.heap.with_mut::<ClrArray, _>(dst, |arr| {
         if di.checked_add(len).map_or(true, |e| e > arr.len()) {
             return Some(Err(argument("Destination array was not long enough.")));

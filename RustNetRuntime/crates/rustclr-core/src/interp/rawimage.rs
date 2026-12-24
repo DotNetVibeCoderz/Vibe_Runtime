@@ -40,6 +40,15 @@ pub(crate) struct Layout {
     native: Option<NativeImage>,
 }
 
+/// See [`Interpreter::overlaps_of`].
+pub(crate) struct Overlaps {
+    /// Where each slot's field is, with its type and size unless it holds a
+    /// reference.
+    places: Vec<(usize, Option<(TypeId, usize)>)>,
+    /// The slots each shares bytes with.
+    touching: Vec<Vec<usize>>,
+}
+
 impl Layout {
     fn plain(size: usize, align: usize) -> Self {
         Layout { size, align, fields: Vec::new(), union: false, native: None }
@@ -103,6 +112,16 @@ impl Interpreter {
         Some((s.type_id, of, self.image_size(of).unwrap_or(0)))
     }
 
+    /// `r` for code that takes what it refers to for `of`s: byte by byte when
+    /// they are of another size than the variable.
+    pub fn seen_as(&mut self, r: ByRef, of: TypeId) -> ByRef {
+        let own = self.place_type(&r).and_then(|t| self.image_size(t));
+        match (own, self.image_size(of)) {
+            (Some(x), Some(y)) if x != y => self.as_bytes(r),
+            _ => r,
+        }
+    }
+
     /// The type of the variable `r` refers to.
     fn place_type(&mut self, r: &ByRef) -> Option<TypeId> {
         match r {
@@ -146,6 +165,28 @@ impl Interpreter {
                 }
             }
             ByRef::Bytes { .. } => None,
+        }
+    }
+
+    /// The bytes of the variable `r` refers to, from there to its end.
+    pub fn place_size(&mut self, r: &ByRef) -> Option<usize> {
+        if let ByRef::Bytes { base, offset } = r {
+            return self.place_size(base)?.checked_sub(usize::try_from(*offset).ok()?);
+        }
+        self.place_type(r).and_then(|t| self.image_size(t))
+    }
+
+    /// The type a signature of `assembly` names.
+    pub fn resolve_sig_in(&self, assembly: AssemblyId, sig: &crate::metadata::TypeSig) -> Option<TypeId> {
+        self.loader.resolve_type_sig(self.loader.assembly_opt(assembly)?, sig)
+    }
+
+    /// Whether some field of a struct is a floating-point number: those are
+    /// passed in registers of their own.
+    pub fn holds_floats(&self, t: TypeId) -> bool {
+        match self.image_primitive(t) {
+            Some(p) => matches!(p, Primitive::Single | Primitive::Double),
+            None => self.layout_of(t).is_none_or(|l| l.native.is_some() || l.fields.iter().any(|(_, f)| self.holds_floats(*f))),
         }
     }
 
@@ -509,6 +550,13 @@ impl Interpreter {
     }
 
     /// The place and the type of a struct's field `slot` in its bytes.
+    /// Where a field is in the byte image of its struct.
+    pub fn field_place(&self, owner: TypeId, name: &str) -> Option<usize> {
+        let layout = self.layout_of(owner)?;
+        let slot = self.instance_fields(owner).iter().position(|f| self.loader.registry.field(*f).name == name)?;
+        layout.fields.get(slot).map(|(at, _)| *at)
+    }
+
     pub(super) fn member_at(&self, owner: TypeId, slot: usize) -> Option<(usize, TypeId)> {
         self.layout_of(owner)?.fields.get(slot).copied()
     }
@@ -523,6 +571,73 @@ impl Interpreter {
         let (at, of) = *self.layout_of(owner).filter(|l| l.union)?.fields.get(slot)?;
         let ByRef::Bytes { base, offset } = self.as_bytes(place.clone()) else { return None };
         Some((ByRef::Bytes { base, offset: offset + at as i32 }, of))
+    }
+
+    /// The fields of `t` that share their place with others, where some hold
+    /// references: such a struct has no bytes to keep, so each field has a
+    /// slot of its own and [`Self::spread`] keeps those that overlap alike.
+    pub(super) fn overlaps_of(&self, t: TypeId) -> Option<Arc<Overlaps>> {
+        if let Some(known) = self.overlaps.borrow().get(&t) {
+            return known.clone();
+        }
+        let fields = self.instance_fields(t);
+        let at = |f: &FieldId| self.loader.registry.field(*f).offset;
+        let found = (fields.iter().any(|f| at(f).is_some()) && self.layout_of(t).is_none()).then(|| {
+            let places: Vec<(usize, Option<(TypeId, usize)>)> = fields
+                .iter()
+                .enumerate()
+                .map(|(slot, f)| {
+                    let of = self.slot_type(t, slot, *f).and_then(|of| self.image_size(of).map(|size| (of, size)));
+                    (at(f).unwrap_or(0) as usize, of)
+                })
+                .collect();
+            let touching: Vec<Vec<usize>> = (0..places.len())
+                .map(|n| {
+                    (0..places.len())
+                        .filter(|m| *m != n)
+                        .filter(|m| match (places[n], places[*m]) {
+                            ((a, None), (b, None)) => a == b,
+                            ((a, Some((_, x))), (b, Some((_, y)))) => a < b + y && b < a + x,
+                            _ => false,
+                        })
+                        .collect()
+                })
+                .collect();
+            Arc::new(Overlaps { places, touching })
+        });
+        let found = found.filter(|o| o.touching.iter().any(|t| !t.is_empty()));
+        self.overlaps.borrow_mut().insert(t, found.clone());
+        if found.is_some() {
+            self.overlaps_seen.set(true);
+        }
+        found
+    }
+
+    /// Slot `slot` of a `t` was written: so were the others in its place.
+    pub(super) fn spread(&mut self, t: TypeId, fields: &mut [Value], slot: usize) {
+        let Some(overlaps) = self.overlaps_of(t) else { return };
+        let (Some(touching), Some((from, of))) = (overlaps.touching.get(slot), overlaps.places.get(slot)) else { return };
+        let count = fields.len();
+        for other in touching.iter().copied().filter(|n| *n < count) {
+            let (to, as_type) = overlaps.places[other];
+            let (Some((of, _)), Some((as_type, _))) = (of, as_type) else {
+                fields[other] = fields[slot].clone();
+                continue;
+            };
+            let (Some(written), Some(mut bytes)) =
+                (self.bytes_of_values(*of, &fields[slot..=slot]), self.bytes_of_values(as_type, &fields[other..=other]))
+            else {
+                continue;
+            };
+            for (n, b) in written.iter().enumerate() {
+                if let Some(place) = (from + n).checked_sub(to).and_then(|n| bytes.get_mut(n)) {
+                    *place = *b;
+                }
+            }
+            if let Some(v) = self.values_of_bytes(as_type, &bytes).and_then(|v| v.into_iter().next()) {
+                fields[other] = v;
+            }
+        }
     }
 
     /// The values of type `t` these bytes are.

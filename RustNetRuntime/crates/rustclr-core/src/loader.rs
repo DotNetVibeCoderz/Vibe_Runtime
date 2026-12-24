@@ -50,6 +50,26 @@ pub struct CoreTypes {
     pub type_handle: TypeId,
 }
 
+/// What [`Loader::implementation_for`] finds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Implementation {
+    One(MethodId),
+    /// The arguments fit more than one, and have to say more.
+    Several,
+    /// They decide nothing: the name does.
+    Unknown,
+}
+
+/// An explicit implementation of a member of a constructed interface.
+#[derive(Debug, Clone)]
+pub struct ConstructedImpl {
+    /// The interface's type arguments, as far as the declaration says.
+    pub args: Vec<TypeId>,
+    /// The `TypeSpec` they are in, if some of them are the class's own.
+    pub open: Option<Token>,
+    pub body: MethodId,
+}
+
 /// One loaded assembly.
 #[derive(Clone)]
 pub struct LoadedAssembly {
@@ -66,6 +86,9 @@ pub struct LoadedAssembly {
     /// on a microcontroller an assembly arrives as bytes and has no path.
     #[cfg(feature = "std")]
     pub path: Option<PathBuf>,
+    /// The file it is, as `Assembly.Location` says it. An embedder that reads
+    /// the bytes itself tells with [`Loader::set_location`].
+    pub location: Option<String>,
     /// Copy of the `#US` heap, so `ldstr` needs no live metadata borrow.
     pub user_strings: Vec<u8>,
     /// `TypeDef` row to registry id.
@@ -129,6 +152,15 @@ pub struct LoadedAssembly {
     /// most attributes are never read, and decoding one means running its
     /// constructor, which cannot happen during loading.
     pub attributes: HashMap<u32, Vec<CustomAttribute>>,
+    /// What the compiler says of null, by the token it decorates, sorted:
+    /// thousands in a library, so numbers instead of attributes. The kind (0
+    /// `Nullable`, 1 `NullableContext`, 2 `NullablePublicOnly`), and its byte,
+    /// or 256 more than where its bytes are in `nullable_flags`.
+    pub nullable: Vec<(u32, u8, u32)>,
+    /// Each a length and the bytes.
+    pub nullable_flags: Vec<u8>,
+    /// Their constructors' `MemberRef` rows, a handful.
+    nullable_constructors: Vec<u32>,
     /// Explicit interface implementations: `(implementing type, interface
     /// method)` to the method that implements it.
     ///
@@ -140,13 +172,12 @@ pub struct LoadedAssembly {
     /// The interface members some interface here has a body for that extends
     /// theirs; see [`Loader::inherited_implementation`].
     pub overridden_defaults: alloc::collections::BTreeSet<MethodId>,
-    /// The interface type arguments of an explicit implementation whose
-    /// declaration names a closed construction: `(type, interface method)` to
-    /// the arguments. With generics erased, `IValidator<ILogical>.Validate`
-    /// on a base class and `IValidator<Visual>.Validate` on a derived one name
-    /// the same interface method; these tell them apart at a call site that
-    /// knows its own arguments.
-    pub method_impl_args: HashMap<(TypeId, MethodId), Vec<TypeId>>,
+    /// The explicit implementations whose declaration names a construction:
+    /// `(type, interface method)` to one for each. With generics erased,
+    /// `IValidator<ILogical>.Validate` on a base class and
+    /// `IValidator<Visual>.Validate` on a derived one name the same interface
+    /// method; the arguments tell them apart at a call site that knows its own.
+    pub method_impl_args: HashMap<(TypeId, MethodId), Vec<ConstructedImpl>>,
     /// Signature blobs of `TypeSpec` rows, kept for generic instantiation.
     pub type_specs: RowMap<TypeSig>,
     /// The `TypeSpec`s that name a closed vector (`int[]`, `string[][]`), as
@@ -179,6 +210,8 @@ pub struct LoadedAssembly {
     /// `GenericParamAttributes` of the ones that have any, by the same token
     /// and the parameter's place.
     pub generic_param_flags: HashMap<(u32, u32), u16>,
+    /// The `[UnsafeAccessor]` methods, by row.
+    pub accessors: HashMap<u32, Arc<Accessor>>,
     /// The types a type parameter is constrained to, by the same.
     pub generic_param_constraints: HashMap<(u32, u32), Vec<Token>>,
     /// The `params` of framework methods, which have no attribute to say it:
@@ -227,6 +260,10 @@ pub struct LoadedAssembly {
     /// the `TypeSpec` that says of what: the one trace of the `int` in
     /// `new List<int>()`, which the object keeps for `GetType()`.
     pub made_class: HashMap<u32, Token>,
+    /// The same for a member of an interface whose arguments have some of
+    /// their own, `IEnumerable<KeyValuePair<string, int>>`: which of a type's
+    /// implementations it means can hang on those.
+    pub interface_class: HashMap<u32, Token>,
     /// `MemberRef` rows whose owner is a multi-dimensional array type
     /// (`int[,]`): the element type and the rank. Their `.ctor`, `Get`, `Set`
     /// and `Address` are provided by the interpreter, as on CoreCLR.
@@ -249,6 +286,29 @@ pub struct LoadedAssembly {
     pub references: Vec<String>,
 }
 
+impl LoadedAssembly {
+    /// What the compiler says of null on a token: the kind, the flags, and
+    /// whether they were written as an array.
+    pub fn nullable_on(&self, token: u32) -> Vec<(u8, Vec<u8>, bool)> {
+        let from = self.nullable.partition_point(|(t, _, _)| *t < token);
+        self.nullable[from..]
+            .iter()
+            .take_while(|(t, _, _)| *t == token)
+            .map(|(_, kind, flags)| match flags.checked_sub(256) {
+                Some(at) => {
+                    let (at, length) = (at as usize + 1, self.nullable_flags[at as usize] as usize);
+                    (*kind, self.nullable_flags[at..at + length].to_vec(), true)
+                }
+                None => (*kind, vec![*flags as u8], false),
+            })
+            .collect()
+    }
+}
+
+/// What the compiler writes on nearly everything, by the kind it is in
+/// [`LoadedAssembly::nullable`].
+const NULLABLE: [&str; 3] = ["NullableAttribute", "NullableContextAttribute", "NullablePublicOnlyAttribute"];
+
 /// One custom attribute applied to a type, method or field.
 #[derive(Debug, Clone)]
 pub struct CustomAttribute {
@@ -256,6 +316,8 @@ pub struct CustomAttribute {
     pub constructor: MethodId,
     /// The encoded arguments, as ECMA-335 II.23.3 defines them.
     pub value: Vec<u8>,
+    /// Its row: they are in the order of the metadata, whenever each was bound.
+    pub row: u32,
 }
 
 /// A type written in terms of a generic definition's own parameters.
@@ -300,8 +362,9 @@ pub struct Loader {
     /// Assembly names the runtime supplies itself in place of a package
     /// (System.Drawing.Common, SkiaSharp): never loaded from beside a program.
     supplied_assemblies: alloc::collections::BTreeSet<String>,
-    #[cfg(feature = "std")]
-    search_paths: Vec<PathBuf>,
+    search_paths: Vec<String>,
+    /// Where the files of programs are; none on a microcontroller.
+    files: Option<Arc<dyn crate::files::ProgramFiles>>,
     /// Portable PDBs, per assembly. Only ever loaded when asked for: a program
     /// that is not being debugged should not pay to read them.
     ///
@@ -370,6 +433,13 @@ pub struct Loader {
     loading_offer: bool,
     /// The offers being loaded, the innermost last.
     offers_begun: Vec<usize>,
+    /// See [`Self::missing_type`].
+    missing_types: HashMap<String, TypeId>,
+    /// Types laid out before the base type, interface or struct field of
+    /// another offer they name was there, because that offer was waiting for
+    /// this one: their vtables lack what they inherit. Always empty; a test
+    /// loads every offer and looks.
+    pub circular_shapes: Vec<String>,
     /// The assemblies of RustBCL's own C# that were loaded.
     own_assemblies: Vec<AssemblyId>,
     /// Generic method instantiations made at run time — a virtual call that
@@ -388,6 +458,8 @@ pub struct Loader {
     native_opens: HashMap<MethodId, MethodId>,
     /// What [`Self::stand_in`] found.
     stand_ins: HashMap<MethodId, Option<MethodId>>,
+    /// And [`Self::stand_in_field`], by the reference.
+    stand_in_fields: HashMap<(AssemblyId, u32), Option<FieldId>>,
     /// The C# a framework type has for a member of `Object`.
     own_overrides: HashMap<(TypeId, &'static str), Option<MethodId>>,
     /// Natives bound to every overload of a shape, which give way to C# written
@@ -441,7 +513,6 @@ enum Growth {
     /// An assembly loaded while the program runs: every copy loads it.
     /// `from_memory` for `Assembly.Load(byte[])`.
     Image { bytes: Arc<Vec<u8>>, from_memory: bool },
-    #[cfg(feature = "std")]
     Named(String),
     /// The offered framework assembly at that position, asked for by a native.
     Offer(usize),
@@ -550,6 +621,8 @@ pub struct LateRefs {
     types: HashMap<u32, usize>,
     /// The other tokens that mention one of them, and which.
     tokens: HashMap<u32, Vec<u32>>,
+    /// What is marked with an attribute of theirs, and the offers it is in.
+    marked: HashMap<u32, Vec<usize>>,
 }
 
 impl LateRefs {
@@ -601,7 +674,20 @@ impl LateRefs {
                 add(Token::new(TableId::MethodSpec, row), &found);
             }
         }
-        Self { image, types, tokens }
+        let mut marked: HashMap<u32, Vec<usize>> = HashMap::new();
+        {
+            let md = image.metadata();
+            for ca in (1..=md.row_count(TableId::CustomAttribute)).filter_map(|row| md.custom_attribute(row).ok()) {
+                let rows = tokens.get(&ca.constructor.raw()).filter(|_| ca.constructor.table() == Some(TableId::MemberRef));
+                for n in rows.into_iter().flatten().filter_map(|row| types.get(row)) {
+                    let offers = marked.entry(ca.parent.raw()).or_default();
+                    if !offers.contains(n) {
+                        offers.push(*n);
+                    }
+                }
+            }
+        }
+        Self { image, types, tokens, marked }
     }
 }
 
@@ -666,6 +752,71 @@ fn shaping_type_refs(md: &rustclr_metadata::Metadata<'_>) -> HashMap<u32, ()> {
 }
 
 /// The `TypeRef`s an assembly uses for more than an attribute on something.
+/// What an `[UnsafeAccessor]` says (see `interp/accessor.rs`).
+#[derive(Debug, Clone, Default)]
+pub struct Accessor {
+    /// `UnsafeAccessorKind`.
+    pub kind: u8,
+    /// The member's name, where it is not the method's own.
+    pub name: Option<String>,
+    /// `[UnsafeAccessorType]`: 0 for the result and then the parameters.
+    pub types: Vec<(usize, String)>,
+}
+
+/// The `[UnsafeAccessor]` of the method at `row`, whose attributes are `marks`.
+fn accessor_of(md: &rustclr_metadata::Metadata<'_>, row: u32) -> Option<Accessor> {
+    fn text(b: &[u8]) -> Option<(String, usize)> {
+        let (length, skip) = match *b.first()? {
+            0xFF => return None,
+            n if n & 0x80 == 0 => (n as usize, 1),
+            n => (((n & 0x3F) as usize) << 8 | *b.get(1)? as usize, 2),
+        };
+        Some((String::from_utf8_lossy(b.get(skip..skip + length)?).into_owned(), skip + length))
+    }
+    let marks = |parent: Token, name: &str| -> Option<&[u8]> {
+        (1..=md.row_count(TableId::CustomAttribute))
+            .filter_map(|r| md.custom_attribute(r).ok())
+            .find(|ca| ca.parent == parent && attribute_type_name(md, ca.constructor).as_deref() == Some(name))
+            .map(|ca| ca.value)
+    };
+    let blob = marks(Token::new(TableId::MethodDef, row), "System.Runtime.CompilerServices.UnsafeAccessorAttribute")?;
+    let mut found = Accessor { kind: *blob.get(2)?, ..Default::default() };
+    // One named argument: 0x54 (a property), 0x0E (a string), its name, its value.
+    if blob.get(6).is_some_and(|n| *n > 0) {
+        let (_, at) = text(blob.get(10..)?)?;
+        found.name = text(blob.get(10 + at..)?).map(|(name, _)| name);
+    }
+    for p in md.params_of(row).ok()? {
+        let Ok(param) = md.param(p) else { continue };
+        if let Some(blob) = marks(Token::new(TableId::Param, p), "System.Runtime.CompilerServices.UnsafeAccessorTypeAttribute") {
+            found.types.extend(text(blob.get(2..)?).map(|(name, _)| (param.sequence as usize, name)));
+        }
+    }
+    Some(found)
+}
+
+/// `Ns.Outer+Nested`.
+fn nested_full_name(md: &rustclr_metadata::Metadata<'_>, nested: u32, enclosing_of: &HashMap<u32, u32>) -> ExecResult<String> {
+    let mut names = Vec::new();
+    let mut row = nested;
+    // Bounded by the row count, so a cyclic table cannot spin here.
+    for _ in 0..=md.row_count(TableId::TypeDef) {
+        let td = md.type_def(row).map_err(ExecutionError::Metadata)?;
+        match enclosing_of.get(&row) {
+            Some(&outer) => {
+                names.push(td.name.to_string());
+                row = outer;
+            }
+            None => {
+                names.push(td.full_name());
+                break;
+            }
+        }
+    }
+    names.reverse();
+    Ok(names.join("+"))
+}
+
 fn used_type_refs(image: &Image) -> HashMap<u32, ()> {
     let (md, pe, bytes) = (&image.metadata(), image.pe(), image.bytes());
     let mut found = Vec::new();
@@ -804,6 +955,12 @@ impl FrameworkOffer {
     }
 }
 
+/// `Uri`'s `static readonly` strings.
+pub const URI_CONSTANTS: &[&str] = &[
+    "SchemeDelimiter", "UriSchemeFile", "UriSchemeFtp", "UriSchemeFtps", "UriSchemeGopher", "UriSchemeHttp", "UriSchemeHttps", "UriSchemeMailto",
+    "UriSchemeNetPipe", "UriSchemeNetTcp", "UriSchemeNews", "UriSchemeNntp", "UriSchemeSftp", "UriSchemeSsh", "UriSchemeTelnet", "UriSchemeWs", "UriSchemeWss",
+];
+
 impl Loader {
     /// Creates a loader with the framework contract pre-registered.
     pub fn new() -> Self {
@@ -815,8 +972,11 @@ impl Loader {
             package_assemblies: alloc::collections::BTreeSet::new(),
             has_deps_json: false,
             supplied_assemblies: alloc::collections::BTreeSet::new(),
-            #[cfg(feature = "std")]
             search_paths: Vec::new(),
+            #[cfg(feature = "std")]
+            files: Some(Arc::new(crate::files::StdFiles)),
+            #[cfg(not(feature = "std"))]
+            files: None,
             primitives: HashMap::new(),
             // Placeholder; replaced by `install_core_types` below.
             core: CoreTypes {
@@ -848,13 +1008,16 @@ impl Loader {
             framework_offers: Vec::new(),
             loading_offer: false,
             offers_begun: Vec::new(),
+            missing_types: HashMap::new(),
             own_assemblies: Vec::new(),
             method_instantiations: HashMap::new(),
             interface_method_opens: HashMap::new(),
             unlaid: Vec::new(),
+            circular_shapes: Vec::new(),
             native_arguments: HashMap::new(),
             native_opens: HashMap::new(),
             stand_ins: HashMap::new(),
+            stand_in_fields: HashMap::new(),
             own_overrides: HashMap::new(),
             loose_natives: HashMap::new(),
             framework_members: HashMap::new(),
@@ -882,19 +1045,23 @@ impl Loader {
 
     #[cfg(feature = "std")]
     pub fn add_search_path(&mut self, path: impl Into<PathBuf>) {
-        self.search_paths.push(path.into());
+        self.search_paths.push(path.into().to_string_lossy().into_owned());
+    }
+
+    /// Says where the files of programs are, for a host whose files are not
+    /// those of `std`.
+    pub fn set_program_files(&mut self, files: Arc<dyn crate::files::ProgramFiles>) {
+        self.files = Some(files);
     }
 
     /// Loads an assembly by simple name, searching the registered paths.
     ///
     /// This is what `Assembly.Load("Foo")` needs, and it is the one part of
-    /// reflection that cannot exist without a filesystem — which is why it is
-    /// gated on `std` and absent on a microcontroller, where an assembly
-    /// arrives as bytes and there is nowhere to look for a second one.
+    /// reflection that cannot exist without files: a microcontroller, where an
+    /// assembly arrives as bytes, has nowhere to look for a second one.
     ///
     /// Returns the already-loaded id when the name is one this loader has seen,
     /// so loading twice is idempotent rather than duplicating every type.
-    #[cfg(feature = "std")]
     pub fn load_by_name(&mut self, name: &str) -> ExecResult<AssemblyId> {
         match self.by_name.get(name) {
             Some(existing) => Ok(*existing),
@@ -902,32 +1069,24 @@ impl Loader {
         }
     }
 
-    #[cfg(feature = "std")]
     fn load_by_name_now(&mut self, name: &str) -> ExecResult<AssemblyId> {
-
         // Beside an assembly already loaded first, then the registered search
         // paths. A program that references a library almost always ships it in
         // the same directory, and looking there first means the common case
         // needs no configuration at all.
-        let mut roots: Vec<PathBuf> = Vec::new();
-        for assembly in &self.assemblies {
-            if let Some(path) = &assembly.path {
-                if let Some(directory) = path.parent() {
-                    roots.push(directory.to_path_buf());
+        if let Some(files) = self.files.clone().filter(|_| !name.contains(['/', '\\'])) {
+            let mut roots: Vec<String> = Vec::new();
+            for assembly in &self.assemblies {
+                let folder = assembly.location.as_deref().map(|file| crate::files::split(file).0);
+                if let Some(folder) = folder.filter(|f| !roots.iter().any(|r| r == f)) {
+                    roots.push(folder.into());
                 }
             }
-        }
-        roots.extend(self.search_paths.iter().cloned());
-
-        for root in roots {
-            for extension in ["dll", "exe"] {
-                let candidate = root.join(format!("{name}.{extension}"));
-                if candidate.is_file() {
-                    return self.load_from_file(candidate);
-                }
+            roots.extend(self.search_paths.iter().cloned());
+            if let Some(file) = roots.iter().find_map(|root| files.find(root, name)) {
+                return self.load_program(&file);
             }
         }
-
         Err(ExecutionError::MissingImplementation(format!(
             "assembly `{name}` was not found beside the loaded assemblies or on any search path"
         )))
@@ -945,6 +1104,13 @@ impl Loader {
     /// Whether the author asked debuggers not to list this member.
     pub fn is_debugger_hidden(&self, owner: TypeId, name: &str) -> bool {
         self.assemblies.iter().any(|a| a.debugger_hidden.iter().any(|(t, n)| *t == owner && n == name))
+    }
+
+    /// Says which file an assembly that arrived as bytes is.
+    pub fn set_location(&mut self, id: AssemblyId, path: &str) {
+        if let Some(assembly) = self.assemblies.get_mut(id.index()) {
+            Arc::make_mut(assembly).location = Some(path.to_string());
+        }
     }
 
     pub fn assembly(&self, id: AssemblyId) -> &LoadedAssembly {
@@ -1071,12 +1237,16 @@ impl Loader {
         for v in self.statics.lock().iter() {
             v.trace_handles(out);
         }
-        // This thread's `[ThreadStatic]` values. Every thread hands in its own
-        // roots, so each one's values are traced by the thread that owns them.
-        for v in self.thread_values.borrow().values() {
+        self.thread_roots(out);
+        for v in self.thread_static_defaults.values() {
             v.trace_handles(out);
         }
-        for v in self.thread_static_defaults.values() {
+    }
+
+    /// This thread's `[ThreadStatic]` values. Every thread hands in its own,
+    /// one that waits for work too: nobody else knows them.
+    pub fn thread_roots(&self, out: &mut Vec<Handle>) {
+        for v in self.thread_values.borrow().values() {
             v.trace_handles(out);
         }
     }
@@ -1107,6 +1277,7 @@ impl Loader {
             module_name: "<RustBCL>".into(),
             #[cfg(feature = "std")]
             path: None,
+            location: None,
             user_strings: Vec::new(),
             type_by_row: RowMap::new(),
             method_by_row: RowMap::new(),
@@ -1129,6 +1300,9 @@ impl Loader {
             overridden_defaults: alloc::collections::BTreeSet::new(),
             method_impl_args: HashMap::new(),
             attributes: HashMap::new(),
+            nullable: Vec::new(),
+            nullable_flags: Vec::new(),
+            nullable_constructors: Vec::new(),
             type_specs: RowMap::new(),
             vector_specs: RowMap::new(),
             interface_specs: HashMap::new(),
@@ -1140,6 +1314,7 @@ impl Loader {
             param_flags: HashMap::new(),
             generic_param_names: HashMap::new(),
             generic_param_flags: HashMap::new(),
+            accessors: HashMap::new(),
             generic_param_constraints: HashMap::new(),
             param_arrays: Default::default(),
             extension_methods: HashMap::new(),
@@ -1153,6 +1328,7 @@ impl Loader {
             member_ref_open_class: RowMap::new(),
             method_spec_refs: RowMap::new(),
             made_class: HashMap::new(),
+            interface_class: HashMap::new(),
             md_array_refs: RowMap::new(),
             member_ref_type_args: RowMap::new(),
             field_data: HashMap::new(),
@@ -1737,6 +1913,29 @@ impl Loader {
             self.add_native_type(REFLECT, "TypeInfo", TypeKind::Class, Some(type_type), synth());
             self.add_native_type(REFLECT, "IntrospectionExtensions", TypeKind::Class, Some(object), synth());
         }
+        // A program may derive from ParameterInfo and say what it is itself, in
+        // the fields .NET has for that. They follow the two of our own.
+        if let Some(parameter) = self.registry.find_type_by_name("System.Reflection.ParameterInfo") {
+            let token = synth();
+            for (n, name) in ["AttrsImpl", "ClassImpl", "DefaultValueImpl", "MemberImpl", "NameImpl", "PositionImpl"].into_iter().enumerate() {
+                let field = FieldInfo {
+                    id: FieldId::INVALID,
+                    name: name.to_string(),
+                    declaring_type: parameter,
+                    token: Token::new(TableId::Field, token.row() * 16 + n as u32 + 1),
+                    signature: TypeSig::Object,
+                    field_type: TypeId::INVALID,
+                    is_static: false,
+                    is_literal: false,
+                    flags: 0x4,
+                    slot: n as u32 + 2,
+                    offset: None,
+                    constant: None,
+                };
+                let id = self.registry.add_field(field, self.bcl);
+                self.registry.ty_mut(parameter).instance_fields.push(id);
+            }
+        }
         for name in ["Assembly", "Module", "MethodBase", "ParameterInfo", "Binder"] {
             self.add_native_type(REFLECT, name, TypeKind::Class, Some(object), synth());
         }
@@ -1788,6 +1987,9 @@ impl Loader {
             self.add_native_type(REFLECT, name, TypeKind::Class, Some(attribute), synth());
         }
         self.add_native_type("System", "ParamArrayAttribute", TypeKind::Class, Some(attribute), synth());
+        for name in NULLABLE {
+            self.add_native_type("System.Runtime.CompilerServices", name, TypeKind::Class, Some(attribute), synth());
+        }
         self.add_native_type("System.Runtime.Versioning", "TargetFrameworkAttribute", TypeKind::Class, Some(attribute), synth());
         let _ = value_type;
     }
@@ -2245,7 +2447,12 @@ impl Loader {
     }
 
     /// A type with this name and nothing else, which no lookup by name finds.
+    /// When an assembly of the framework that has it is loaded after all, it
+    /// becomes that type: a `typeof` a program kept is still the same.
     fn missing_type(&mut self, full: &str) -> TypeId {
+        if let Some(known) = self.missing_types.get(full) {
+            return *known;
+        }
         let (namespace, name) = full.rsplit_once('.').unwrap_or(("", full));
         let mut stand_in = (*self.registry.ty(self.core.object)).clone();
         stand_in.namespace = namespace.into();
@@ -2255,7 +2462,25 @@ impl Loader {
         stand_in.methods = Vec::new();
         stand_in.vtable = Vec::new();
         stand_in.is_abstract = true;
-        self.registry.add_constructed_type(stand_in)
+        let made = self.registry.add_constructed_type(stand_in);
+        self.missing_types.insert(full.to_string(), made);
+        made
+    }
+
+    /// Loads the framework assembly that has a type which was only named so
+    /// far. Reflection asks this before it looks at one.
+    pub fn complete_type(&mut self, id: TypeId) -> ExecResult<()> {
+        let ty = self.registry.ty(id);
+        if ty.token != Token::new(TableId::TypeRef, 0) {
+            return Ok(());
+        }
+        let full = ty.full_name();
+        let outer = full.split('+').next().unwrap_or(&full);
+        let offer = self.framework_offers.iter().position(|o| o.open() && (o.types.contains(outer) || o.types.contains(&full)));
+        match offer {
+            Some(n) => self.load_as_growth(Growth::Offer(n)).map(|_| ()),
+            None => Ok(()),
+        }
     }
 
     fn add_native_type(
@@ -2312,8 +2537,27 @@ impl Loader {
     pub fn load_from_file(&mut self, path: impl AsRef<Path>) -> ExecResult<AssemblyId> {
         let path = path.as_ref();
         let image = Image::from_file(path).map_err(ExecutionError::Metadata)?;
-        self.load_references_beside(&image, path)?;
+        self.load_references_beside(&image, &path.to_string_lossy())?;
         self.load_image(image)
+    }
+
+    /// [`Self::load_from_file`] through [`Self::set_program_files`].
+    pub fn load_program(&mut self, path: &str) -> ExecResult<AssemblyId> {
+        let files = self.files.clone();
+        let Some((files, bytes)) = files.and_then(|f| f.read(path).map(|bytes| (f, bytes))) else {
+            return Err(ExecutionError::exception(
+                crate::error::ClrExceptionKind::Managed("System.IO.FileNotFoundException".into()),
+                format!("Could not load file or assembly '{path}'. The system cannot find the file specified."),
+            ));
+        };
+        let image = Image::from_bytes(bytes).map_err(ExecutionError::Metadata)?;
+        self.load_references_beside(&image, path)?;
+        let before = self.assemblies.len();
+        let id = self.load_image(image)?;
+        if id.index() >= before {
+            self.set_location(id, &files.full_path(path));
+        }
+        Ok(id)
     }
 
     /// Loads the assemblies this one references, from the directory it sits in.
@@ -2343,17 +2587,16 @@ impl Loader {
     /// A cycle terminates because [`Self::load_image`] returns the existing id
     /// for an assembly already loaded, and the name is recorded before the
     /// references are followed.
-    #[cfg(feature = "std")]
-    fn load_references_beside(&mut self, image: &Image, path: &Path) -> ExecResult<()> {
-        let Some(directory) = path.parent() else { return Ok(()) };
-        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-            if let Ok(text) = std::fs::read_to_string(directory.join(format!("{stem}.deps.json"))) {
-                self.package_assemblies.extend(package_assemblies_in(&text));
-                self.has_deps_json = true;
-            }
+    fn load_references_beside(&mut self, image: &Image, path: &str) -> ExecResult<()> {
+        let Some(files) = self.files.clone() else { return Ok(()) };
+        let (directory, file) = crate::files::split(path);
+        let stem = file.rfind('.').map_or(file, |at| &file[..at]);
+        if let Some(text) = files.read(&format!("{directory}/{stem}.deps.json")) {
+            self.package_assemblies.extend(package_assemblies_in(&String::from_utf8_lossy(&text)));
+            self.has_deps_json = true;
         }
         for offer in &mut self.framework_offers {
-            if offer.library.as_ref().is_some_and(|name| self.package_assemblies.contains(name) && directory.join(format!("{name}.dll")).is_file()) {
+            if offer.library.as_ref().is_some_and(|name| self.package_assemblies.contains(name) && files.is_file(&format!("{directory}/{name}.dll"))) {
                 offer.source = OfferSource::Taken;
             }
         }
@@ -2364,21 +2607,31 @@ impl Loader {
         let names: Vec<String> = (1..=md.row_count(TableId::AssemblyRef)).filter_map(|r| md.assembly_ref(r).ok()).map(|a| a.name.to_string()).collect();
 
         for name in names {
+            if files.is_library(&name) {
+                self.package_assemblies.insert(name.clone());
+            }
             let framework = is_framework_assembly(&name) && !self.package_assemblies.contains(&name);
             if framework && self.has_deps_json || self.by_name.contains_key(&name) || self.supplied_assemblies.contains(&name) {
                 continue;
             }
-            let candidate = directory.join(format!("{name}.dll"));
-            if !candidate.is_file() {
+            let beside = format!("{directory}/{name}.dll");
+            let found = if files.is_file(&beside) { Some(beside) } else if framework { None } else { files.find(directory, &name) };
+            let Some(candidate) = found else {
+                if !framework {
+                    files.missing(&image.assembly_name(), &name);
+                }
                 continue;
-            }
+            };
             // No `.deps.json` to say what it is: see `defines_known_types`.
-            if framework && Image::from_file(&candidate).map_or(true, |i| self.defines_known_types(&i)) {
-                continue;
+            if framework {
+                if files.read(&candidate).and_then(|b| Image::from_bytes(b).ok()).is_none_or(|i| self.defines_known_types(&i)) {
+                    continue;
+                }
+                self.package_assemblies.insert(name.clone());
             }
             // A file that is there but unreadable is a real problem and says
             // so, rather than becoming an unresolved token later.
-            self.load_from_file(&candidate)?;
+            self.load_program(&candidate)?;
         }
         Ok(())
     }
@@ -2449,6 +2702,10 @@ impl Loader {
             version,
             #[cfg(feature = "std")]
             path: image.path().map(|p| p.to_path_buf()),
+            #[cfg(feature = "std")]
+            location: image.path().map(|p| crate::files::ProgramFiles::full_path(&crate::files::StdFiles, &p.to_string_lossy())),
+            #[cfg(not(feature = "std"))]
+            location: None,
             user_strings: md.user_strings.0.to_vec(),
             type_by_row: RowMap::new(),
             method_by_row: RowMap::new(),
@@ -2471,6 +2728,9 @@ impl Loader {
             overridden_defaults: alloc::collections::BTreeSet::new(),
             method_impl_args: HashMap::new(),
             attributes: HashMap::new(),
+            nullable: Vec::new(),
+            nullable_flags: Vec::new(),
+            nullable_constructors: Vec::new(),
             type_specs: RowMap::new(),
             vector_specs: RowMap::new(),
             interface_specs: HashMap::new(),
@@ -2482,6 +2742,7 @@ impl Loader {
             param_flags: HashMap::new(),
             generic_param_names: HashMap::new(),
             generic_param_flags: HashMap::new(),
+            accessors: HashMap::new(),
             generic_param_constraints: HashMap::new(),
             param_arrays: Default::default(),
             extension_methods: HashMap::new(),
@@ -2495,6 +2756,7 @@ impl Loader {
             member_ref_open_class: RowMap::new(),
             method_spec_refs: RowMap::new(),
             made_class: HashMap::new(),
+            interface_class: HashMap::new(),
             md_array_refs: RowMap::new(),
             member_ref_type_args: RowMap::new(),
             field_data: HashMap::new(),
@@ -2502,13 +2764,23 @@ impl Loader {
             references,
         };
 
+        if !late.is_empty() {
+            assembly.late = Some(Arc::new(LateRefs::new(image.clone(), late.clone())));
+        }
+
+        let mut enclosing_of: HashMap<u32, u32> = HashMap::new();
+        for row in 1..=md.row_count(TableId::NestedClass) {
+            let nc = md.nested_class(row).map_err(ExecutionError::Metadata)?;
+            enclosing_of.insert(nc.nested.row(), nc.enclosing.row());
+        }
+
         // --- pass 1: create a shell for every TypeDef ------------------------
         // `<Module>` (row 1) is a container for global functions, not a type.
         let type_count = md.row_count(TableId::TypeDef);
         for row in 1..=type_count {
             let td = md.type_def(row).map_err(ExecutionError::Metadata)?;
             let kind = if td.is_interface() { TypeKind::Interface } else { TypeKind::Class };
-            let type_id = self.registry.add_type(RuntimeType {
+            let shell = RuntimeType {
                 id: TypeId::INVALID,
                 name: Some(td.name).filter(|_| self.loading_offer).and_then(crate::naming::nested_type_name).unwrap_or_else(|| td.name.to_string()),
                 namespace: td.namespace.to_string(),
@@ -2537,7 +2809,21 @@ impl Loader {
                 explicit_size: None,
                 packing_size: None,
                 inline_length: None,
-            });
+            };
+            let named = match self.loading_offer && !self.missing_types.is_empty() {
+                true => match enclosing_of.get(&row) {
+                    Some(_) => self.missing_types.remove(&nested_full_name(&md, row, &enclosing_of)?),
+                    None => self.missing_types.remove(&shell.full_name()),
+                },
+                false => None,
+            };
+            let type_id = match named {
+                Some(id) => {
+                    self.registry.define_type(id, shell);
+                    id
+                }
+                None => self.registry.add_type(shell),
+            };
             assembly.type_by_row.insert(row, type_id);
             assembly.type_flags.insert(row, td.flags);
         }
@@ -2548,31 +2834,10 @@ impl Loader {
         // (`type_ref_full_name` builds `Ns.Outer+Nested`). Without this
         // spelling a library's public nested type could not be used from a
         // program at all: `new Kit.Checks()` failed as an unresolved token.
-        let mut enclosing_of: HashMap<u32, u32> = HashMap::new();
-        for row in 1..=md.row_count(TableId::NestedClass) {
-            let nc = md.nested_class(row).map_err(ExecutionError::Metadata)?;
-            enclosing_of.insert(nc.nested.row(), nc.enclosing.row());
-        }
-        for (&nested, _) in enclosing_of.iter() {
-            let mut names = Vec::new();
-            let mut row = nested;
-            // Bounded by the row count, so a cyclic table cannot spin here.
-            for _ in 0..=type_count {
-                let td = md.type_def(row).map_err(ExecutionError::Metadata)?;
-                match enclosing_of.get(&row) {
-                    Some(&outer) => {
-                        names.push(td.name.to_string());
-                        row = outer;
-                    }
-                    None => {
-                        names.push(td.full_name());
-                        break;
-                    }
-                }
-            }
-            names.reverse();
+        for &nested in enclosing_of.keys() {
+            let full = nested_full_name(&md, nested, &enclosing_of)?;
             if let Some(&type_id) = assembly.type_by_row.get(&nested) {
-                self.registry.add_type_alias(names.join("+"), type_id);
+                self.registry.add_type_alias(full, type_id);
             }
         }
 
@@ -2646,6 +2911,8 @@ impl Loader {
                 param_constants.insert(c.parent.row(), (c.element_type, c.value.to_vec()));
             }
         }
+
+        read_nullable(&md, &mut assembly).map_err(ExecutionError::Metadata)?;
 
         // Parameters with attributes: their rows, until a method claims them.
         let mut marked_params: HashMap<u32, ()> = HashMap::new();
@@ -2792,6 +3059,17 @@ impl Loader {
             }
         }
 
+        // `[MarshalAs]` on parameters.
+        let mut marshalled: HashMap<u32, u8> = HashMap::new();
+        if !pinvokes.is_empty() {
+            for row in 1..=md.row_count(TableId::FieldMarshal) {
+                let (parent, native) = md.field_marshal(row).map_err(ExecutionError::Metadata)?;
+                if let (Some(TableId::Param), Some(kind)) = (parent.table(), native.first()) {
+                    marshalled.insert(parent.row(), *kind);
+                }
+            }
+        }
+
         for type_row in 1..=type_count {
             let type_id = assembly.type_by_row[&type_row];
             let declaring_name = self.registry.ty(type_id).full_name();
@@ -2812,11 +3090,24 @@ impl Loader {
                             library: lib.clone(),
                             entry_point: if entry.is_empty() { m.name.to_string() } else { entry.clone() },
                             flags: *flags,
+                            marshal: {
+                                let mut all = Vec::new();
+                                if !marshalled.is_empty() {
+                                    for row in md.params_of(method_row).map_err(ExecutionError::Metadata)? {
+                                        let (Some(kind), Ok(param)) = (marshalled.get(&row), md.param(row)) else { continue };
+                                        let at = param.sequence as usize;
+                                        all.resize(all.len().max(at + 1), 0);
+                                        all[at] = *kind;
+                                    }
+                                }
+                                all
+                            },
                         },
                         None => MethodKind::PInvoke {
                             library: String::new(),
                             entry_point: m.name.to_string(),
                             flags: 0,
+                            marshal: Vec::new(),
                         },
                     }
                 } else if m.is_internal_call() {
@@ -2824,6 +3115,11 @@ impl Loader {
                 } else if m.is_runtime_provided() {
                     MethodKind::RuntimeProvided
                 } else if m.is_abstract() || m.rva == 0 {
+                    if !m.is_abstract() && m.is_static() {
+                        if let Some(accessor) = accessor_of(&md, method_row) {
+                            assembly.accessors.insert(method_row, Arc::new(accessor));
+                        }
+                    }
                     MethodKind::Abstract
                 } else {
                     let offset = pe.rva_to_offset(m.rva).map_err(ExecutionError::Metadata)?;
@@ -3106,10 +3402,12 @@ impl Loader {
                     assembly.overridden_defaults.insert(declaration);
                 }
                 if mi.declaration.table() == Some(TableId::MemberRef) {
-                    if let Some(args) = assembly.member_ref_type_args.get(&mi.declaration.row()) {
-                        if !args.is_empty() {
-                            assembly.method_impl_args.insert((class, declaration), args.clone());
-                        }
+                    let row = mi.declaration.row();
+                    let args = assembly.member_ref_type_args.get(&row).cloned().unwrap_or_default();
+                    let open = assembly.member_ref_open_class.get(&row).copied();
+                    if !args.is_empty() || open.is_some() {
+                        let of = assembly.method_impl_args.entry((class, declaration)).or_default();
+                        of.push(ConstructedImpl { args, open, body });
                     }
                 }
             }
@@ -3234,7 +3532,9 @@ impl Loader {
         // loading — so the blob is kept and decoded on first request.
         for row in 1..=md.row_count(TableId::CustomAttribute) {
             let ca = md.custom_attribute(row).map_err(ExecutionError::Metadata)?;
+            let nullable = ca.constructor.table() == Some(TableId::MemberRef) && assembly.nullable_constructors.contains(&ca.constructor.row());
             let constructor = match ca.constructor.table() {
+                _ if nullable => continue,
                 Some(TableId::MethodDef) => {
                     assembly.method_by_row.get(&ca.constructor.row()).copied()
                 }
@@ -3327,12 +3627,9 @@ impl Loader {
                 .attributes
                 .entry(ca.parent.raw())
                 .or_default()
-                .push(CustomAttribute { constructor, value: ca.value.to_vec() });
+                .push(CustomAttribute { constructor, value: ca.value.to_vec(), row });
         }
 
-        if !late.is_empty() {
-            assembly.late = Some(Arc::new(LateRefs::new(image.clone(), late)));
-        }
         assembly.from_memory = from_memory;
         if !from_memory || known.is_none_or(|k| self.assembly(k).from_memory) {
             self.by_name.insert(name, id);
@@ -3450,6 +3747,13 @@ impl Loader {
             if (mr.name == ".ctor" || mr.signature.first() == Some(&6)) && self.registry.framework_generic(parent) {
                 assembly.made_class.insert(row, mr.class);
             }
+            if self.registry.ty(parent).kind == TypeKind::Interface && mr.class.table() == Some(TableId::TypeSpec) {
+                if let Some(TypeSig::GenericInst { args, .. }) = assembly.type_specs.get(&mr.class.row()) {
+                    if args.iter().any(|a| matches!(a.unwrap_modifiers(), TypeSig::GenericInst { .. } | TypeSig::SzArray(_))) {
+                        assembly.interface_class.insert(row, mr.class);
+                    }
+                }
+            }
 
             // The arguments the reference itself names, whether or not the
             // definition got a runtime type per construction.
@@ -3484,6 +3788,10 @@ impl Loader {
                     .copied()
                 {
                     assembly.field_ref_by_row.insert(row, f);
+                } else {
+                    // C# may have it, or nobody: see [`Self::stand_in_field`].
+                    let owner = self.registry.ty(parent).full_name();
+                    assembly.unresolved_members.insert(row, format!("{owner}::{}", mr.name));
                 }
                 continue;
             }
@@ -3630,6 +3938,17 @@ impl Loader {
             .copied()
             .collect();
 
+        // An override with a more derived return type (`override Oak Grow()` of
+        // `Tree Grow()`) has a slot of its own, and says with a `MethodImpl`
+        // which one it takes besides.
+        let mut covariant: HashMap<TypeId, Vec<(MethodId, MethodId)>> = HashMap::new();
+        for ((class, declared), body) in &self.assemblies[assembly.index()].method_impls {
+            let of = self.registry.method(*declared).declaring_type;
+            if self.registry.ty(of).kind != TypeKind::Interface && self.registry.ty(*class).kind != TypeKind::Interface {
+                covariant.entry(*class).or_default().push((*declared, *body));
+            }
+        }
+
         // Base types must be laid out first.
         let mut ordered = type_ids.clone();
         ordered.sort_by_key(|id| self.registry.base_chain(*id).count());
@@ -3699,7 +4018,9 @@ impl Loader {
 
                 let slot = match existing {
                     Some(index) => {
-                        vtable[index] = method_id;
+                        // Every slot it has: see `covariant`.
+                        let before = vtable[index];
+                        vtable.iter_mut().filter(|m| **m == before).for_each(|m| *m = method_id);
                         index
                     }
                     None => {
@@ -3708,6 +4029,12 @@ impl Loader {
                     }
                 };
                 self.registry.method_mut(method_id).vtable_slot = Some(slot as u32);
+            }
+            for (declared, body) in covariant.get(&type_id).into_iter().flatten() {
+                let slot = self.registry.method(*declared).vtable_slot;
+                if let Some(taken) = slot.and_then(|slot| vtable.get(slot as usize)).copied() {
+                    vtable.iter_mut().filter(|m| **m == taken).for_each(|m| *m = *body);
+                }
             }
 
             self.registry.ty_mut(type_id).vtable = vtable;
@@ -3873,7 +4200,7 @@ impl Loader {
                     self.resolve_type_token(b_from, *d2),
                 ) {
                     (Some(x), Some(y)) => x == y,
-                    _ => d1 == d2,
+                    _ => self.same_name_while_late(*d1, a_from, *d2, b_from).unwrap_or(d1 == d2),
                 };
                 same_definition
                     && a1.len() == a2.len()
@@ -3929,9 +4256,11 @@ impl Loader {
             (ValueType(_) | Class(_), _) | (_, ValueType(_) | Class(_)) => {
                 match (self.named_type(a, a_from), self.named_type(b, b_from)) {
                     (Some(x), Some(y)) => x == y,
-                    (Some(known), None) if b_from.late.is_some() => self.is_late(b, b_from, known).unwrap_or_else(|| type_sigs_match(a, b)),
-                    (None, Some(known)) if a_from.late.is_some() => self.is_late(a, a_from, known).unwrap_or_else(|| type_sigs_match(a, b)),
-                    _ => type_sigs_match(a, b),
+                    _ => match (a, b) {
+                        (ValueType(x) | Class(x), ValueType(y) | Class(y)) => self.same_name_while_late(*x, a_from, *y, b_from),
+                        _ => None,
+                    }
+                    .unwrap_or_else(|| type_sigs_match(a, b)),
                 }
             }
             // `Action<string>` written in two assemblies: the definitions are
@@ -3950,7 +4279,7 @@ impl Loader {
                     self.resolve_type_token(b_from, *d2),
                 ) {
                     (Some(x), Some(y)) => x == y,
-                    _ => d1 == d2,
+                    _ => self.same_name_while_late(*d1, a_from, *d2, b_from).unwrap_or(d1 == d2),
                 };
                 same_definition
                     && a1.len() == a2.len()
@@ -3977,13 +4306,21 @@ impl Loader {
         }
     }
 
-    /// Whether a type reference not bound yet (see [`LateRefs`]) names
-    /// `known`; `None` for any other token.
-    fn is_late(&self, sig: &TypeSig, from: &LoadedAssembly, known: TypeId) -> Option<bool> {
-        let (TypeSig::ValueType(t) | TypeSig::Class(t)) = sig else { return None };
-        let late = from.late.as_ref().filter(|late| t.table() == Some(TableId::TypeRef) && late.types.contains_key(&t.row()))?;
-        let row = late.image.metadata().type_ref(t.row()).ok()?;
-        Some(self.registry.ty(known).is_named(row.namespace, row.name))
+    /// Whether two tokens name one type, where a reference not bound yet (see
+    /// [`LateRefs`]) can only be told by its name. `None` when neither is one.
+    fn same_name_while_late(&self, a: Token, a_from: &LoadedAssembly, b: Token, b_from: &LoadedAssembly) -> Option<bool> {
+        let late = |t: Token, from: &LoadedAssembly| {
+            let late = from.late.as_ref().filter(|l| t.table() == Some(TableId::TypeRef) && l.types.contains_key(&t.row()))?;
+            let row = late.image.metadata().type_ref(t.row()).ok()?;
+            Some((row.namespace.to_string(), row.name.to_string()))
+        };
+        let known = |t: Token, from: &LoadedAssembly| self.resolve_type_token(from, t).map(|t| self.registry.ty(t));
+        match (late(a, a_from), late(b, b_from)) {
+            (Some(x), Some(y)) => Some(x == y),
+            (Some((space, name)), None) => known(b, b_from).map(|t| t.is_named(&space, &name)),
+            (None, Some((space, name))) => known(a, a_from).map(|t| t.is_named(&space, &name)),
+            (None, None) => None,
+        }
     }
 
     /// Resolves a `TypeDefOrRef`-shaped token within an assembly.
@@ -4140,6 +4477,8 @@ impl Loader {
             ("System.BitConverter", &["IsLittleEndian"][..]),
             ("System.Decimal", &["Zero", "One", "MinusOne", "MaxValue", "MinValue"][..]),
             ("System.IO.Path", &["DirectorySeparatorChar", "AltDirectorySeparatorChar", "PathSeparator", "VolumeSeparatorChar"][..]),
+            // Made by a native class constructor too.
+            ("System.Uri", URI_CONSTANTS),
         ] {
             if let Some(type_id) = self.registry.find_type_by_name(ty) {
                 for name in names {
@@ -4424,7 +4763,6 @@ impl Loader {
                     .and_then(|image| self.load_image_as(image, *from_memory));
                 self.loaded_now(loaded)
             }
-            #[cfg(feature = "std")]
             Growth::Named(name) => {
                 let loaded = self.load_by_name_now(name);
                 self.loaded_now(loaded)
@@ -4483,6 +4821,27 @@ impl Loader {
         }
         let found = self.find_stand_in(open);
         self.stand_ins.insert(open, found);
+        found
+    }
+
+    /// The C# for a static field a framework type does not have here,
+    /// `bool.TrueString`: one of the same name in the class for that type.
+    pub fn stand_in_field(&mut self, assembly: AssemblyId, token: Token) -> Option<FieldId> {
+        if token.table() != Some(TableId::MemberRef) {
+            return None;
+        }
+        if let Some(known) = self.stand_in_fields.get(&(assembly, token.row())) {
+            return *known;
+        }
+        let named = self.assembly(assembly).unresolved_members.get(&token.row()).cloned();
+        let found = named.and_then(|named| {
+            let (owner, name) = named.rsplit_once("::")?;
+            let owner = self.registry.find_type_by_name(owner).filter(|t| self.is_own_type(*t))?;
+            let places = self.stand_ins_of(owner);
+            let of = |t: &TypeId| self.registry.ty(*t).static_fields.iter().copied().find(|f| self.registry.field(*f).name == name);
+            places.iter().find_map(of)
+        });
+        self.stand_in_fields.insert((assembly, token.row()), found);
         found
     }
 
@@ -4576,14 +4935,17 @@ impl Loader {
     #[allow(clippy::too_many_arguments)]
     pub fn stand_in_for(&mut self, open: TypeId, name: &str, instance: bool, params: &[TypeId], returns: Option<TypeId>, class: &[TypeId], own: &[TypeId]) -> Option<MethodId> {
         let places = self.stand_ins_of(open);
-        self.stand_in_among(&places, name, instance, self.registry.ty(open).kind.is_value_like(), params, returns, class, own)
+        // A string is made by its constructor, too: its length is the text's.
+        let made = self.registry.ty(open).kind.is_value_like() || open == self.core.string;
+        self.stand_in_among(&places, name, instance, made, params, returns, class, own)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn stand_in_among(&mut self, places: &[TypeId], name: &str, instance: bool, value: bool, params: &[TypeId], returns: Option<TypeId>, class: &[TypeId], own: &[TypeId]) -> Option<MethodId> {
         let constructs = name == ".ctor";
         let name = if constructs { "New" } else { name };
-        // A struct's constructor returns the value; an object is there already.
+        // The constructor of a struct or a string returns it; an object is
+        // there already.
         let receiver = (instance && !(constructs && value)) as usize;
         let args = [class, own].concat();
         // Two conversions can differ in what they return and nothing else,
@@ -5167,7 +5529,7 @@ impl Loader {
             "System.Collections.IDictionary", "System.Collections.IList", "System.Collections.ICollection", "System.Collections.IEnumerable",
             "System.Collections.Generic.IComparer`1", "System.Collections.Generic.IEqualityComparer`1",
             "System.Collections.IComparer", "System.Collections.IEqualityComparer",
-            "System.Collections.IStructuralComparable", "System.Collections.IStructuralEquatable",
+            "System.Collections.IStructuralComparable", "System.Collections.IStructuralEquatable", "System.IAsyncResult",
         ];
         for name in NAMES {
             let Some(interface) = self.registry.find_type_by_name(name) else { continue };
@@ -5557,24 +5919,33 @@ impl Loader {
     }
 
     /// Whether `image` publicly defines a type this runtime has already, or
-    /// forwards types to others: a copy of a framework assembly rather than a
+    /// defines none at all (it forwards them to others): a copy of a framework assembly rather than a
     /// package that is merely named like one
     /// (`Microsoft.Extensions.Logging.dll`).
     pub fn defines_known_types(&self, image: &Image) -> bool {
         let md = image.metadata();
-        let mut public = 0;
+        let mut own = 0;
         for row in 1..=md.row_count(TableId::TypeDef) {
             let Ok(td) = md.type_def(row) else { continue };
-            if td.flags & rustclr_metadata::rows::type_attributes::VISIBILITY_MASK != 1 || td.namespace.is_empty() {
+            if td.namespace.is_empty() {
                 continue;
             }
-            public += 1;
+            // `Microsoft.AspNetCore.Cryptography.Internal` has internal ones
+            // only, for its friends.
+            own += 1;
+            if td.flags & rustclr_metadata::rows::type_attributes::VISIBILITY_MASK != 1 {
+                continue;
+            }
             let full = format!("{}.{}", td.namespace, td.name);
-            if self.registry.find_type_by_name(&full).is_some() || self.framework_offers.iter().any(|o| o.types.contains(&full)) {
+            // The runtime's own, that is: two packages may well define a type
+            // of one name (`Microsoft.Extensions.Logging.LoggingBuilderExtensions`
+            // is in three).
+            let ours = self.registry.find_type_by_name(&full).is_some_and(|t| self.is_framework_part(self.registry.ty(t).assembly));
+            if ours || self.framework_offers.iter().any(|o| o.types.contains(&full)) {
                 return true;
             }
         }
-        public == 0
+        own == 0
     }
 
     pub fn offer_framework_assembly(&mut self, bytes: &'static [u8]) -> ExecResult<()> {
@@ -5706,13 +6077,19 @@ impl Loader {
                 continue;
             }
             if let Some(constructor) = assembly.member_ref_by_row.get(&ca.constructor.row()).copied() {
-                assembly.attributes.entry(ca.parent.raw()).or_default().push(CustomAttribute { constructor, value: ca.value.to_vec() });
+                let on = assembly.attributes.entry(ca.parent.raw()).or_default();
+                on.push(CustomAttribute { constructor, value: ca.value.to_vec(), row });
+                on.sort_by_key(|a| a.row);
             }
         }
         assembly.late = None;
         if late.types.len() > bound.len() {
             let mut rest = (*late).clone();
             rest.types.retain(|row, _| !bound.contains_key(row));
+            rest.marked.retain(|_, offers| {
+                offers.retain(|o| *o != n);
+                !offers.is_empty()
+            });
             rest.tokens.retain(|_, rows| {
                 rows.retain(|r| !bound.contains_key(r));
                 !rows.is_empty()
@@ -5785,6 +6162,9 @@ impl Loader {
                 // One that named this assembly while it was read, and is not
                 // there itself yet.
                 if self.offers_begun.contains(&n) && offer.types.contains(sought) {
+                    if shaping.contains_key(&row) {
+                        self.circular_shapes.push(format!("{} -> {full}", image.assembly_name()));
+                    }
                     late.insert(row, n);
                     break;
                 }
@@ -5799,7 +6179,7 @@ impl Loader {
                     if offer.library.is_some() {
                         late.insert(row, n);
                     }
-                } else if patient && offer.library.is_some() && !shaping.contains_key(&row) {
+                } else if patient && !shaping.contains_key(&row) {
                     late.insert(row, n);
                 } else if !wanted.contains(&n) {
                     wanted.push(n);
@@ -5849,9 +6229,28 @@ impl Loader {
         Ok(())
     }
 
+    /// Loads the `n`th assembly on offer, and what it is built of; `false` past
+    /// the last. For tests.
+    pub fn load_offer(&mut self, n: usize) -> ExecResult<bool> {
+        if n < self.framework_offers.len() {
+            self.load_offer_now(n)?;
+        }
+        Ok(n < self.framework_offers.len())
+    }
+
     /// Names of the offered framework assemblies that have been loaded.
     pub fn loaded_framework_offers(&self) -> usize {
         self.framework_offers.iter().filter(|o| !o.open()).count()
+    }
+
+    /// Loads what defines the attributes on a token that still wait for it:
+    /// about to be asked for, they are used after all.
+    pub fn load_attributes_on(&mut self, assembly: AssemblyId, token: Token) -> ExecResult<()> {
+        let late = self.assemblies.get(assembly.index()).and_then(|a| a.late.clone());
+        for n in late.iter().filter_map(|l| l.marked.get(&token.raw())).flatten() {
+            self.load_as_growth(Growth::Offer(*n))?;
+        }
+        Ok(())
     }
 
     /// Custom attributes applied to a metadata token, across every assembly.
@@ -5918,36 +6317,141 @@ impl Loader {
         found
     }
 
-    /// The explicit implementation of `declared` for the interface
-    /// construction with these type arguments, when the receiver's hierarchy
-    /// implements that interface more than once -- `IValidator<ILogical>` on a
-    /// base class, `IValidator<Visual>` on a derived one. `None` when no
-    /// implementation names exactly these arguments.
-    pub fn explicit_implementation_for(
-        &self,
-        type_id: TypeId,
-        declared: MethodId,
-        args: &[TypeId],
-    ) -> Option<MethodId> {
-        if args.is_empty() {
-            return None;
-        }
-        let mut variants = 0;
-        let mut chosen = None;
+    /// The method a `type_id` has for `declared` of the construction of its
+    /// interface with these type arguments, where the arguments say more than
+    /// the name does: the hierarchy implements the interface more than once --
+    /// `IValidator<ILogical>` on a base class, `IValidator<Visual>` on a
+    /// derived one --, or has other methods of that name.
+    ///
+    /// Arguments that say no more than `KeyValuePair<,>` fit every construction
+    /// of it, and may leave [`Implementation::Several`].
+    pub fn implementation_for(&mut self, type_id: TypeId, declared: MethodId, args: &[TypeId]) -> Implementation {
+        let stub = matches!(self.registry.method(declared).kind, MethodKind::InternalCall);
+        let mut explicit: Vec<(AssemblyId, Vec<TypeId>, ConstructedImpl)> = Vec::new();
         for base in self.registry.base_chain(type_id) {
-            let definition = self.registry.ty(base).generic_definition;
-            for owner in core::iter::once(base).chain(definition) {
+            let info = self.registry.ty(base);
+            for owner in core::iter::once(base).chain(info.generic_definition) {
                 for assembly in &self.assemblies {
-                    if let Some(named) = assembly.method_impl_args.get(&(owner, declared)) {
-                        variants += 1;
-                        if chosen.is_none() && named.as_slice() == args {
-                            chosen = assembly.method_impls.get(&(owner, declared)).copied();
-                        }
+                    // A member of an interface that is native is another method
+                    // in each assembly that names it.
+                    let here = assembly.method_impl_args.get(&(owner, declared)).into_iter();
+                    let named_so = assembly.method_impl_args.iter().filter(|((of, decl), _)| {
+                        stub && *of == owner && *decl != declared && self.same_stub(*decl, declared)
+                    });
+                    for one in here.chain(named_so.map(|(_, all)| all)).flatten() {
+                        explicit.push((assembly.id, info.generic_args.clone(), one.clone()));
                     }
                 }
             }
         }
-        if variants > 1 { chosen } else { None }
+        let mut fitting: Vec<(Vec<TypeId>, MethodId)> = Vec::new();
+        for (assembly, own, one) in &explicit {
+            let named = match one.open {
+                None => Some(one.args.clone()),
+                // `IMap<K, List<V>>`, of what this type has for `K` and `V`.
+                Some(class) => self.construction_arguments(*assembly, class, own),
+            };
+            // Nobody knows for what: it may be for these.
+            let Some(named) = named else { return Implementation::Unknown };
+            if named == args {
+                return Implementation::One(one.body);
+            }
+            let fits = named.len() == args.len() && named.iter().zip(args).all(|(a, b)| self.may_be_same(*a, *b));
+            // Of one a derived class has again, the derived class's counts.
+            if fits && fitting.iter().all(|(known, _)| *known != named) {
+                fitting.push((named, one.body));
+            }
+        }
+        if explicit.is_empty() && self.explicit_implementation(type_id, declared).is_some() {
+            return Implementation::Unknown;
+        }
+        let named = self.namesakes(type_id, declared);
+        if named.len() < 2 && explicit.is_empty() {
+            return Implementation::Unknown;
+        }
+        // What it takes and answers with, as an implementation has it too.
+        let shape = |info: &MethodInfo| {
+            let sig = &info.signature;
+            (info.assembly, sig.params.iter().chain([&sig.return_type]).cloned().collect::<Vec<_>>())
+        };
+        let (from, types) = shape(self.registry.method(declared));
+        let wanted: Option<Vec<TypeId>> = types.iter().map(|p| self.reflect_type_sig_in(from, p, args)).collect();
+        let Some(wanted) = wanted else { return Implementation::Unknown };
+        for m in named {
+            let info = self.registry.method(m);
+            let ((from, types), owner) = (shape(info), info.declaring_type);
+            let made = self.registry.base_chain(type_id).find(|t| *t == owner || self.registry.ty(*t).generic_definition == Some(owner));
+            let own = made.map(|t| self.registry.ty(t).generic_args.clone()).unwrap_or_default();
+            let has: Option<Vec<TypeId>> = types.iter().map(|p| self.reflect_type_sig_in(from, p, &own)).collect();
+            let Some(has) = has else { continue };
+            if has == wanted && fitting.is_empty() {
+                return Implementation::One(m);
+            }
+            if has.iter().zip(&wanted).all(|(a, b)| self.may_be_same(*a, *b)) && fitting.iter().all(|(known, _)| *known != has) {
+                fitting.push((has, m));
+            }
+        }
+        match fitting[..] {
+            [] => Implementation::Unknown,
+            [(_, only)] => Implementation::One(only),
+            _ => Implementation::Several,
+        }
+    }
+
+    /// Whether one of these is the other with less said about its arguments:
+    /// execution keeps `List<int>` as a `List<>`.
+    pub(crate) fn may_be_same(&self, a: TypeId, b: TypeId) -> bool {
+        if a == b {
+            return true;
+        }
+        let (one, other) = (self.registry.ty(a), self.registry.ty(b));
+        if let (Some(x), Some(y)) = (one.element_type, other.element_type) {
+            return one.kind == other.kind && self.may_be_same(x, y);
+        }
+        match (one.generic_definition, other.generic_definition) {
+            (Some(x), Some(y)) => {
+                x == y
+                    && one.generic_args.len() == other.generic_args.len()
+                    && one.generic_args.iter().zip(&other.generic_args).all(|(x, y)| self.may_be_same(*x, *y))
+            }
+            (Some(x), None) => x == b,
+            (None, Some(y)) => y == a,
+            (None, None) => false,
+        }
+    }
+
+    /// The arguments of the construction `class` names, for a type with these
+    /// of its own. `None` when it names one the type does not say.
+    fn construction_arguments(&mut self, assembly: AssemblyId, class: Token, own: &[TypeId]) -> Option<Vec<TypeId>> {
+        let TypeSig::GenericInst { args, .. } = self.assembly(assembly).type_specs.get(&class.row())?.clone() else {
+            return None;
+        };
+        if own.is_empty() {
+            return None;
+        }
+        args.iter().map(|a| self.reflect_type_sig_in(assembly, a, own)).collect()
+    }
+
+    /// The instance methods of a type and its bases, most derived first, that
+    /// are called what `declared` is and take as many arguments.
+    pub fn namesakes(&self, type_id: TypeId, declared: MethodId) -> Vec<MethodId> {
+        let info = self.registry.method(declared);
+        let mut found: Vec<MethodId> = Vec::new();
+        for t in self.registry.base_chain(type_id) {
+            for owner in core::iter::once(t).chain(self.registry.ty(t).generic_definition) {
+                for m in &self.registry.ty(owner).methods {
+                    let other = self.registry.method(*m);
+                    if other.name == info.name
+                        && other.signature.params.len() == info.signature.params.len()
+                        && !other.is_static()
+                        && !found.contains(m)
+                    {
+                        found.push(*m);
+                    }
+                }
+            }
+        }
+        found
     }
 
     /// The same search when `declared` is a synthesised stub.
@@ -5978,12 +6482,7 @@ impl Loader {
                         if *impl_owner != owner {
                             continue;
                         }
-                        let d = self.registry.method(*decl);
-                        if d.declaring_type == want.declaring_type
-                            && d.name == want.name
-                            && d.signature.params.len() == want.signature.params.len()
-                            && d.signature.generic_param_count == want.signature.generic_param_count
-                        {
+                        if self.same_stub(*decl, declared) {
                             if found.is_some_and(|f| f != *body) {
                                 return None;
                             }
@@ -5997,6 +6496,15 @@ impl Loader {
             }
         }
         None
+    }
+
+    /// Whether two methods name one member of a native interface.
+    fn same_stub(&self, a: MethodId, b: MethodId) -> bool {
+        let (a, b) = (self.registry.method(a), self.registry.method(b));
+        a.declaring_type == b.declaring_type
+            && a.name == b.name
+            && a.signature.params.len() == b.signature.params.len()
+            && a.signature.generic_param_count == b.signature.generic_param_count
     }
 
     /// Binds `name` on `type_id` to a native implementation, on demand.
@@ -6495,7 +7003,6 @@ pub const STRING_COMPARER_SLOTS: [&str; 6] = [
 /// The framework is supplied by RustBCL natively; loading a real
 /// `System.*.dll` from beside a self-contained publish would give the program
 /// two of every framework type and bind its `TypeRef`s to the wrong one.
-#[cfg(feature = "std")]
 fn is_framework_assembly(name: &str) -> bool {
     name == "mscorlib"
         || name == "netstandard"
@@ -6512,7 +7019,6 @@ fn is_framework_assembly(name: &str) -> bool {
 /// The format is JSON; this reads exactly that shape and nothing else, and
 /// anything it cannot follow yields an empty list, which leaves the
 /// name-based rule in force.
-#[cfg(feature = "std")]
 fn package_assemblies_in(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut parser = DepsJson { bytes: text.as_bytes(), at: 0, path: Vec::new(), out: &mut out };
@@ -6522,7 +7028,6 @@ fn package_assemblies_in(text: &str) -> Vec<String> {
     out
 }
 
-#[cfg(feature = "std")]
 struct DepsJson<'a, 'o> {
     bytes: &'a [u8],
     at: usize,
@@ -6530,7 +7035,6 @@ struct DepsJson<'a, 'o> {
     out: &'o mut Vec<String>,
 }
 
-#[cfg(feature = "std")]
 impl DepsJson<'_, '_> {
     fn skip_space(&mut self) {
         while self.at < self.bytes.len() && self.bytes[self.at].is_ascii_whitespace() {
@@ -6666,6 +7170,59 @@ fn fixed_element_size(sig: &TypeSig) -> u32 {
 /// Notes that `t` is a buffer of `length` elements.
 fn ty_inline(registry: &mut TypeRegistry, t: TypeId, length: Option<u32>) {
     registry.ty_mut(t).inline_length = length.filter(|n| *n > 0);
+}
+
+/// Fills [`LoadedAssembly::nullable`].
+fn read_nullable(md: &rustclr_metadata::Metadata<'_>, assembly: &mut LoadedAssembly) -> rustclr_metadata::Result<()> {
+    let mut types: Vec<(u32, u8)> = Vec::new();
+    for row in 1..=md.row_count(TableId::TypeRef) {
+        let of = md.type_ref(row)?;
+        if of.namespace == "System.Runtime.CompilerServices" {
+            types.extend(NULLABLE.iter().position(|n| *n == of.name).map(|kind| (row, kind as u8)));
+        }
+    }
+    if types.is_empty() {
+        return Ok(());
+    }
+    // The constructor, its kind, and whether it takes an array.
+    let mut constructors: Vec<(u32, u8, bool)> = Vec::new();
+    for row in 1..=md.row_count(TableId::MemberRef) {
+        let member = md.member_ref(row)?;
+        if member.class.table() == Some(TableId::TypeRef) {
+            if let Some((_, kind)) = types.iter().find(|(t, _)| *t == member.class.row()) {
+                constructors.push((row, *kind, member.signature.contains(&0x1D)));
+            }
+        }
+    }
+    assembly.nullable_constructors = constructors.iter().map(|(row, _, _)| *row).collect();
+    let mut kept: HashMap<Vec<u8>, u32> = HashMap::new();
+    for row in 1..=md.row_count(TableId::CustomAttribute) {
+        let ca = md.custom_attribute(row)?;
+        if ca.constructor.table() != Some(TableId::MemberRef) {
+            continue;
+        }
+        let Some((_, kind, many)) = constructors.iter().find(|(c, _, _)| *c == ca.constructor.row()).copied() else { continue };
+        // The prolog, then a byte, or a count of four bytes and the bytes.
+        let flags = if many {
+            let Some(bytes) = ca.value.get(6..ca.value.len().saturating_sub(2)).filter(|b| b.len() < 256) else { continue };
+            match kept.get(bytes) {
+                Some(at) => *at,
+                None => {
+                    let at = 256 + assembly.nullable_flags.len() as u32;
+                    assembly.nullable_flags.push(bytes.len() as u8);
+                    assembly.nullable_flags.extend_from_slice(bytes);
+                    kept.insert(bytes.to_vec(), at);
+                    at
+                }
+            }
+        } else {
+            ca.value.get(2).copied().unwrap_or(0) as u32
+        };
+        assembly.nullable.push((ca.parent.raw(), kind, flags));
+    }
+    assembly.nullable.sort_by_key(|(on, _, _)| *on);
+    assembly.nullable.shrink_to_fit();
+    Ok(())
 }
 
 fn attribute_type_name(md: &rustclr_metadata::Metadata<'_>, constructor: Token) -> Option<String> {
@@ -7193,7 +7750,8 @@ impl Loader {
             };
             let slot = match existing {
                 Some(index) => {
-                    vtable[index] = id;
+                    let before = vtable[index];
+                    vtable.iter_mut().filter(|m| **m == before).for_each(|m| *m = id);
                     index
                 }
                 None => {
@@ -7527,6 +8085,7 @@ fn emit_assembly(id: AssemblyId) -> LoadedAssembly {
         module_name: "RefEmit_InMemoryManifestModule".into(),
         #[cfg(feature = "std")]
         path: None,
+        location: None,
         user_strings: vec![0],
         type_by_row: RowMap::new(),
         method_by_row: RowMap::new(),
@@ -7549,6 +8108,9 @@ fn emit_assembly(id: AssemblyId) -> LoadedAssembly {
         overridden_defaults: alloc::collections::BTreeSet::new(),
         method_impl_args: HashMap::new(),
         attributes: HashMap::new(),
+        nullable: Vec::new(),
+        nullable_flags: Vec::new(),
+        nullable_constructors: Vec::new(),
         type_specs: RowMap::new(),
         vector_specs: RowMap::new(),
         interface_specs: HashMap::new(),
@@ -7560,6 +8122,7 @@ fn emit_assembly(id: AssemblyId) -> LoadedAssembly {
         param_flags: HashMap::new(),
         generic_param_names: HashMap::new(),
         generic_param_flags: HashMap::new(),
+        accessors: HashMap::new(),
         generic_param_constraints: HashMap::new(),
         param_arrays: Default::default(),
         extension_methods: HashMap::new(),
@@ -7573,6 +8136,7 @@ fn emit_assembly(id: AssemblyId) -> LoadedAssembly {
         member_ref_open_class: RowMap::new(),
         method_spec_refs: RowMap::new(),
         made_class: HashMap::new(),
+        interface_class: HashMap::new(),
         md_array_refs: RowMap::new(),
         member_ref_type_args: RowMap::new(),
         field_data: HashMap::new(),

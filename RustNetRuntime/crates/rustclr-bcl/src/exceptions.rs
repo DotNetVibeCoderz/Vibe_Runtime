@@ -31,15 +31,17 @@ pub(crate) fn canceled(i: &mut Interpreter, of_task: bool, message: &str, source
 }
 
 /// Whether it is a `TaskCanceledException`.
-pub(crate) fn is_task_canceled(i: &Interpreter, exception: Handle) -> bool {
+pub(crate) fn is_task_canceled(i: &mut Interpreter, exception: Handle) -> bool {
+    let of = i.type_of(exception);
     let registry = &i.loader.registry;
-    i.type_of(exception).is_some_and(|t| registry.base_chain(t).any(|b| registry.ty(b).full_name() == TASK_CANCELED))
+    of.is_some_and(|t| registry.base_chain(t).any(|b| registry.ty(b).full_name() == TASK_CANCELED))
 }
 
 /// Whether it is an `OperationCanceledException`, or one derived from it.
-pub(crate) fn is_canceled(i: &Interpreter, exception: Handle) -> bool {
+pub(crate) fn is_canceled(i: &mut Interpreter, exception: Handle) -> bool {
+    let of = i.type_of(exception);
     let registry = &i.loader.registry;
-    i.type_of(exception).is_some_and(|t| registry.base_chain(t).any(|b| registry.ty(b).full_name() == CANCELED))
+    of.is_some_and(|t| registry.base_chain(t).any(|b| registry.ty(b).full_name() == CANCELED))
 }
 
 /// What the `CancellationToken` of an `OperationCanceledException` is of.

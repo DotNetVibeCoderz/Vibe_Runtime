@@ -195,6 +195,18 @@ static class System_Uri
         return (char)(FromHex(pattern[index - 2]) << 4 | FromHex(pattern[index - 1]));
     }
 
+    public static string EscapeDataString(ReadOnlySpan<char> charsToEscape) => Uri.EscapeDataString(charsToEscape.ToString());
+    public static string UnescapeDataString(ReadOnlySpan<char> charsToUnescape) => Uri.UnescapeDataString(charsToUnescape.ToString());
+    public static bool TryEscapeDataString(ReadOnlySpan<char> charsToEscape, Span<char> destination, out int charsWritten) => Put(Uri.EscapeDataString(charsToEscape.ToString()), destination, out charsWritten);
+    public static bool TryUnescapeDataString(ReadOnlySpan<char> charsToUnescape, Span<char> destination, out int charsWritten) => Put(Uri.UnescapeDataString(charsToUnescape.ToString()), destination, out charsWritten);
+
+    static bool Put(string text, Span<char> destination, out int charsWritten)
+    {
+        bool fits = text.AsSpan().TryCopyTo(destination);
+        charsWritten = fits ? text.Length : 0;
+        return fits;
+    }
+
     public static string MakeRelative(Uri uri, Uri toUri) => uri.MakeRelativeUri(toUri).ToString();
 
     public static string GetComponents(Uri uri, UriComponents components, UriFormat format)

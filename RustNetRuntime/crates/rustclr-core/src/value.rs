@@ -121,6 +121,23 @@ mod pointer_numbers {
     pub(super) static TABLE: [AtomicU64; SLOTS] = [EMPTY; SLOTS];
     pub(super) static USED: AtomicUsize = AtomicUsize::new(1);
 
+    /// Stretches of memory that are not ours, which pointers of native
+    /// libraries point into: where each starts, and the array that stands for
+    /// it. Never given up; [`REGION`] bytes apart at least.
+    pub(super) static NATIVE: [(AtomicU64, AtomicU64); 128] = [const { (AtomicU64::new(0), AtomicU64::new(0)) }; 128];
+    pub(super) static NATIVE_USED: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) fn native_of(n: u64) -> Option<(u64, u64)> {
+        let base = n & !(super::REGION as u64 - 1);
+        NATIVE.iter().take(NATIVE_USED.load(Ordering::Acquire).min(NATIVE.len())).find_map(|(at, bits)| {
+            (at.load(Ordering::Relaxed) == base).then(|| (base, bits.load(Ordering::Acquire))).filter(|(_, bits)| *bits != 0)
+        })
+    }
+
+    pub(super) fn native_base(bits: u64) -> Option<u64> {
+        NATIVE.iter().take(NATIVE_USED.load(Ordering::Acquire).min(NATIVE.len())).find_map(|(at, of)| (of.load(Ordering::Relaxed) == bits).then(|| at.load(Ordering::Relaxed)))
+    }
+
     pub(super) fn slot_of(bits: u64) -> usize {
         let used = USED.load(Ordering::Acquire).min(SLOTS);
         for (k, t) in TABLE.iter().enumerate().take(used).skip(1) {
@@ -137,7 +154,39 @@ mod pointer_numbers {
     }
 }
 
+/// Set once the program has called into a native library.
+static NATIVE_MEMORY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Numbers that are addresses may be followed from now on: a native library
+/// is about to hand some out. Until then such a number is a mistake, and is
+/// refused rather than read.
+pub fn allow_native_memory() {
+    NATIVE_MEMORY.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn native_memory_allowed() -> bool {
+    NATIVE_MEMORY.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// How much memory of others one array stands for ([`RawPtr::adopt`]): it
+/// starts at a multiple of this, and goes on for as much again, for what lies
+/// across the end.
+pub const REGION: usize = 1 << 30;
+
 impl RawPtr {
+    /// Makes `array`, which stands for the memory from `base` on, what
+    /// pointers with an address there point into. False when there is no room
+    /// for another.
+    #[cfg(target_has_atomic = "64")]
+    pub fn adopt(base: usize, array: Handle) -> bool {
+        use core::sync::atomic::Ordering;
+        let n = pointer_numbers::NATIVE_USED.fetch_add(1, Ordering::AcqRel);
+        let Some((at, bits)) = pointer_numbers::NATIVE.get(n) else { return false };
+        at.store(base as u64, Ordering::Relaxed);
+        bits.store(array.to_bits(), Ordering::Release);
+        true
+    }
+
     pub const NULL: RawPtr = RawPtr { buffer: Handle::NULL, offset: 0 };
 
     /// This pointer as a number (`(long)p`): its offset when null, else a
@@ -149,6 +198,9 @@ impl RawPtr {
         }
         #[cfg(target_has_atomic = "64")]
         {
+            if let Some(base) = pointer_numbers::native_base(self.buffer.to_bits()) {
+                return (base as i64).wrapping_add(self.offset);
+            }
             let slot = pointer_numbers::slot_of(self.buffer.to_bits()) as i64;
             (1i64 << 61 | slot << 40).wrapping_add(self.offset)
         }
@@ -164,7 +216,8 @@ impl RawPtr {
         #[cfg(target_has_atomic = "64")]
         {
             if (n >> 61) & 0b111 != 1 {
-                return None;
+                let (base, bits) = pointer_numbers::native_of(n as u64)?;
+                return Some(RawPtr { buffer: Handle::from_bits(bits), offset: n - base as i64 });
             }
             let slot = ((n >> 40) & 0x1F_FFFF) as usize;
             if slot == 0 || slot >= pointer_numbers::SLOTS {

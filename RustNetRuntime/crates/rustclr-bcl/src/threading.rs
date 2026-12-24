@@ -36,7 +36,6 @@ pub fn register(interp: &mut Interpreter) {
     register_interlocked_rest(interp);
     register_volatile(interp);
     register_type(interp);
-    register_operating_system(interp);
 }
 
 // ── Thread ───────────────────────────────────────────────────────────────────
@@ -146,7 +145,24 @@ fn register_thread(interp: &mut Interpreter) {
     interp.register_native("System.Threading.ThreadPool::QueueUserWorkItem/1", |i, a| queue_user_work(i, a));
     interp.register_native("System.Threading.ThreadPool::QueueUserWorkItem/2", |i, a| queue_user_work(i, a));
     interp.register_native("System.Threading.ThreadPool::QueueUserWorkItem/3", |i, a| queue_user_work(i, a));
-    interp.register_native("System.Threading.ThreadPool::UnsafeQueueUserWorkItem/3", |i, a| queue_user_work(i, a));
+    interp.register_native("System.Threading.ThreadPool::UnsafeQueueUserWorkItem/3", |i, a| {
+        i.with_flow(rustclr_gc::Handle::NULL, |i| queue_user_work(i, a))
+    });
+    // The execution context of this thread, as RustBCL.Framework's
+    // ExecutionContext keeps it.
+    interp.register_native("System.Threading.ExecutionContext::get_Now()", |i, _a| Ok(Some(Value::Obj(i.flow.context))));
+    interp.register_native("System.Threading.ExecutionContext::IsFlowSuppressed()", |i, _a| Ok(Some(Value::I32(i.flow.suppressed as i32))));
+    interp.register_native("System.Threading.ExecutionContext::Switch/2", |i, a| {
+        let context = arg(i, a, 0)?.as_handle().unwrap_or(rustclr_gc::Handle::NULL);
+        let suppressed = arg(i, a, 1)?.as_i32().unwrap_or(0) != 0;
+        i.flow = rustclr_core::Flow { context, suppressed, ..i.flow };
+        Ok(None)
+    });
+    interp.register_native("System.Threading.SynchronizationContext::get_Current()", |i, _a| Ok(Some(Value::Obj(i.flow.posting))));
+    interp.register_native("System.Threading.SynchronizationContext::SetSynchronizationContext/1", |i, a| {
+        i.flow.posting = arg(i, a, 0)?.as_handle().unwrap_or(rustclr_gc::Handle::NULL);
+        Ok(None)
+    });
 }
 
 /// Slots on a `Thread` object beyond the delegate (0) and the OS id (1).
@@ -242,7 +258,15 @@ fn start_thread(interp: &mut Interpreter, args: &[Value]) -> ExecResult<Option<V
         .unwrap_or(Value::Null);
     let parameter = if args.len() > 1 { Some(arg(interp, args, 1)?) } else { None };
 
+    let context = interp.flow.captured();
+    if !context.is_null() {
+        interp.heap.pin(context);
+    }
     let id = interp.spawn(interp.new_host(), move |worker| {
+        worker.flow = rustclr_core::Flow { context, ..Default::default() };
+        if !context.is_null() {
+            worker.heap.unpin(context);
+        }
         set_thread_slot(worker, this, MANAGED_ID, Value::I32(crate::runtime::managed_thread_id()));
         adopt_thread(worker, this);
         invoke_delegate(worker, body, parameter).map(|_| ())
@@ -314,7 +338,7 @@ fn invoke_delegate(
     for target in targets {
         let mut call_args = Vec::with_capacity(2);
         if !target.receiver.is_null() {
-            call_args.push(Value::Obj(target.receiver));
+            call_args.push(interp.delegate_receiver(&target));
         }
         // Pass the state argument only when the target expects one.
         if let Some(value) = parameter.clone() {
@@ -656,19 +680,3 @@ fn register_type(interp: &mut Interpreter) {
 
 }
 
-// ── OperatingSystem ──────────────────────────────────────────────────────────
-
-fn register_operating_system(interp: &mut Interpreter) {
-    interp.register_native("System.OperatingSystem::IsWindows()", |_i, _a| {
-        Ok(Some(Value::I32(cfg!(windows) as i32)))
-    });
-    interp.register_native("System.OperatingSystem::IsLinux()", |_i, _a| {
-        Ok(Some(Value::I32(cfg!(target_os = "linux") as i32)))
-    });
-    interp.register_native("System.OperatingSystem::IsMacOS()", |_i, _a| {
-        Ok(Some(Value::I32(cfg!(target_os = "macos") as i32)))
-    });
-    interp.register_native("System.OperatingSystem::IsBrowser()", |_i, _a| {
-        Ok(Some(Value::I32(cfg!(target_arch = "wasm32") as i32)))
-    });
-}

@@ -9,6 +9,8 @@ assembly System.Web.HttpUtility System.Runtime.Numerics System.Collections.Immut
 assembly System.Diagnostics.TraceSource System.Diagnostics.TextWriterTraceListener System.ObjectModel
 
 assembly System.Net.Primitives System.Net.WebHeaderCollection System.Net.WebProxy
+assembly System.Diagnostics.DiagnosticSource System.Security.Claims
+assembly System.Net.WebSockets System.Net.WebSockets.Client System.Net.Http System.Net.Http.Json System.Net.ServerSentEvents
 
 never System.Numerics.I* System.Runtime.Intrinsics.* System.Numerics.Vector System.Numerics.Vector`1 System.Numerics.BitOperations
 never Internal.* Interop* System.RuntimeType* System.Runtime.InteropServices.* System.Runtime.Loader.*
@@ -20,7 +22,7 @@ never System.IO.*Strategy System.IO.File* System.IO.Strategies.* System.Threadin
 # Plain code of System.Private.CoreLib, and what it needs.
 core System.Globalization.*Calendar System.Globalization.DaylightTime System.Globalization.ISOWeek System.Globalization.IdnMapping
 core System.Globalization.StringInfo System.Globalization.TextElementEnumerator System.Globalization.SortVersion
-core System.CodeDom.Compiler.IndentedTextWriter System.Collections.ObjectModel.ReadOnlySet`1 System.Collections.ObjectModel.ReadOnlyCollection
+core System.Collections.ObjectModel.ReadOnlySet`1 System.Collections.ObjectModel.ReadOnlyCollection
 core System.DuplicateWaitObjectException System.NotFiniteNumberException System.Lazy`2 System.TupleExtensions System.Tuple`8 System.TimeZone
 core System.Diagnostics.Contracts.Contract System.Diagnostics.Contracts.ContractException System.Diagnostics.Contracts.ContractFailedEventArgs
 core System.IO.BufferedStream System.IO.EnumerationOptions System.IO.Enumeration.FileSystemName
@@ -29,6 +31,8 @@ core System.Runtime.Versioning.FrameworkName System.Security.SecurityElement Sys
 # Attributes are looked up by name; these are for a program that asks for one.
 core System.*Attribute System.Diagnostics.DebuggableAttribute/*
 core System.Text.CompositeFormat System.Runtime.Remoting.ObjectHandle
+# What LibraryImport's generated code calls.
+core System.Runtime.InteropServices.Marshalling.*StringMarshaller System.Runtime.InteropServices.Marshalling.*StringMarshaller/* System.Runtime.InteropServices.Marshalling.MarshalMode System.Runtime.InteropServices.Marshalling.*ArrayMarshaller`2 System.Runtime.InteropServices.Marshalling.*ArrayMarshaller`2/* System.Runtime.InteropServices.Marshalling.*SpanMarshaller`2 System.Runtime.InteropServices.Marshalling.*SpanMarshaller`2/* System.Runtime.InteropServices.Marshalling.SafeHandleMarshaller`1 System.Runtime.InteropServices.Marshalling.SafeHandleMarshaller`1/*
 # Generic math: the interfaces, with what they do by default. Who answers for a
 # type of the framework is in Interpreter::static_answer.
 core System.Numerics.I* System.IParsable`1 System.ISpanParsable`1 System.IUtf8SpanParsable`1

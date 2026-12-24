@@ -15,6 +15,8 @@ static class Known
     [MethodImpl(MethodImplOptions.InternalCall)] public static extern void SetEnvironment(string name, string value);
     /// <summary>Windows 0, a Unix 1, macOS 2, BuitenzorgOS 3.</summary>
     [MethodImpl(MethodImplOptions.InternalCall)] public static extern int System();
+    /// <summary>The system's version, four numbers.</summary>
+    [MethodImpl(MethodImplOptions.InternalCall)] public static extern string Release();
     /// <summary>The program's file, or null.</summary>
     [MethodImpl(MethodImplOptions.InternalCall)] public static extern string Program();
     /// <summary>Sets when a file was written, in Unix milliseconds. False where it cannot be.</summary>
@@ -67,6 +69,53 @@ static class System_Console
 
     public static (int Left, int Top) GetCursorPosition() => (Console.CursorLeft, Console.CursorTop);
 
+    /// <summary>Bytes to and from a console that takes text.</summary>
+    sealed class Raw(bool read, bool error) : Stream
+    {
+        readonly System.Text.Decoder _text = System.Text.Encoding.UTF8.GetDecoder();
+        byte[] _left = [];
+        int _at;
+
+        public override bool CanRead => read;
+        public override bool CanWrite => !read;
+        public override bool CanSeek => false;
+        public override long Length => throw new NotSupportedException("Stream does not support seeking.");
+        public override long Position { get => throw new NotSupportedException("Stream does not support seeking."); set => throw new NotSupportedException("Stream does not support seeking."); }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException("Stream does not support seeking.");
+        public override void SetLength(long value) => throw new NotSupportedException("Stream does not support seeking.");
+        public override void Flush() { }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            if (!read) throw new NotSupportedException("Stream does not support reading.");
+            if (_at == _left.Length)
+            {
+                string line = Console.In.ReadLine();
+                if (line == null) return 0;
+                (_left, _at) = (System.Text.Encoding.UTF8.GetBytes(line + "\n"), 0);
+            }
+            int n = Math.Min(count, _left.Length - _at);
+            Array.Copy(_left, _at, buffer, offset, n);
+            _at += n;
+            return n;
+        }
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            if (read) throw new NotSupportedException("Stream does not support writing.");
+            var chars = new char[_text.GetCharCount(buffer, offset, count)];
+            string s = new string(chars, 0, _text.GetChars(buffer, offset, count, chars, 0));
+            if (error) Console.Error.Write(s); else Console.Out.Write(s);
+        }
+    }
+
+    public static Stream OpenStandardInput() => new Raw(true, false);
+    public static Stream OpenStandardInput(int bufferSize) => new Raw(true, false);
+    public static Stream OpenStandardOutput() => new Raw(false, false);
+    public static Stream OpenStandardOutput(int bufferSize) => new Raw(false, false);
+    public static Stream OpenStandardError() => new Raw(false, true);
+    public static Stream OpenStandardError(int bufferSize) => new Raw(false, true);
+
     public static int Read() => Console.In.Read();
     public static void Write(char[] buffer) { if (buffer != null) Console.Write(new string(buffer)); }
     public static void Write(char[] buffer, int index, int count) => Console.Write(Part(buffer, index, count));
@@ -106,7 +155,7 @@ static class System_Environment
     public static bool get_UserInteractive() => true;
     public static long get_WorkingSet() => GC.GetTotalMemory(false);
     public static Version get_Version() => new Version(10, 0, 0);
-    public static OperatingSystem get_OSVersion() => Known.System() switch { 0 => new OperatingSystem(PlatformID.Win32NT, new Version(10, 0, 19045, 0)), _ => new OperatingSystem(PlatformID.Unix, new Version(6, 0, 0, 0)) };
+    public static OperatingSystem get_OSVersion() => new OperatingSystem(Known.System() == 0 ? PlatformID.Win32NT : PlatformID.Unix, new Version(Known.Release()));
     public static string get_CurrentDirectory() => Directory.GetCurrentDirectory();
     public static void set_CurrentDirectory(string value) => Directory.SetCurrentDirectory(value);
     public static string[] GetLogicalDrives() => Directory.GetLogicalDrives();
@@ -170,14 +219,6 @@ static class System_OperatingSystem
     public static bool IsMacCatalystVersionAtLeast(int major, int minor, int build) => false;
     public static bool IsTvOSVersionAtLeast(int major, int minor, int build) => false;
     public static bool IsWatchOSVersionAtLeast(int major, int minor, int build) => false;
-}
-
-static class System_AppContext
-{
-    static readonly System.Collections.Generic.Dictionary<string, object> s_data = new();
-    public static string get_TargetFrameworkName() => ".NETCoreApp,Version=v10.0";
-    public static object GetData(string name) => name == null ? throw new ArgumentNullException("name") : s_data.TryGetValue(name, out object value) ? value : null;
-    public static void SetData(string name, object data) => s_data[name ?? throw new ArgumentNullException("name")] = data;
 }
 
 static class System_GC
@@ -249,6 +290,8 @@ static class System_IO_Path
     static int Root(string path) => Path.GetPathRoot(path)?.Length ?? 0;
     public static bool EndsInDirectorySeparator(string path) => !string.IsNullOrEmpty(path) && Slash(path[path.Length - 1]);
     public static string TrimEndingDirectorySeparator(string path) => EndsInDirectorySeparator(path) && Root(path) < path.Length ? path.Substring(0, path.Length - 1) : path;
+
+    public static string Combine(params ReadOnlySpan<string> paths) => Combine(paths.ToArray());
 
     public static string Combine(params string[] paths)
     {
@@ -353,8 +396,16 @@ static class System_IO_File
         Move(sourceFileName, destinationFileName, true);
     }
 
+    /// <summary>There are no attributes to set: only that the file is there is asked.</summary>
+    public static void SetAttributes(string path, FileAttributes fileAttributes) => GetAttributes(path);
+
     public static FileAttributes GetAttributes(string path) => Directory.Exists(path) ? FileAttributes.Directory : File.Exists(path) ? FileAttributes.Archive
         : throw new FileNotFoundException("Could not find file '" + Path.GetFullPath(path) + "'.", Path.GetFullPath(path));
+}
+
+static class System_IO_FileNotFoundException
+{
+    public static string get_FusionLog(FileNotFoundException e) => null;
 }
 
 static class System_ObjectDisposedException

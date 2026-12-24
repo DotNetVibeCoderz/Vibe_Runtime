@@ -60,15 +60,25 @@ namespace System.Threading.Tasks
 {
     [Flags] public enum TaskCreationOptions { None = 0, PreferFairness = 1, LongRunning = 2, AttachedToParent = 4, DenyChildAttach = 8, HideScheduler = 16, RunContinuationsAsynchronously = 64 }
 
-    /// <summary>There is one: the pool. Of a program's own scheduler, nothing is
-    /// asked.</summary>
+    /// <summary>There is one, the pool, and one for each synchronization context.
+    /// Of a program's own scheduler, nothing is asked.</summary>
     public abstract class TaskScheduler
     {
         sealed class Pool : TaskScheduler { }
         static readonly TaskScheduler s_pool = new Pool();
         public static TaskScheduler Default => s_pool;
         public static TaskScheduler Current => s_pool;
-        public static TaskScheduler FromCurrentSynchronizationContext() => s_pool;
+        public static TaskScheduler FromCurrentSynchronizationContext()
+            => new Posting(SynchronizationContext.Current ?? throw new InvalidOperationException("The current SynchronizationContext may not be used as a TaskScheduler."));
+
+        /// <summary>The runtime reads what it is made of.</summary>
+        sealed class Posting : TaskScheduler
+        {
+            readonly SynchronizationContext _context;
+            internal Posting(SynchronizationContext context) { _context = context; }
+            public override int MaximumConcurrencyLevel => 1;
+        }
+
         public virtual int MaximumConcurrencyLevel => Environment.ProcessorCount;
         public int Id => 1;
         public static event EventHandler<UnobservedTaskExceptionEventArgs> UnobservedTaskException { add { } remove { } }

@@ -11,6 +11,9 @@ namespace RustBCL.Further
     {
         static ReadOnlySpan<T> Read<T>(Span<T> span) => span;
 
+        public static void CopyTo<T>(T[] source, Span<T> destination) => new ReadOnlySpan<T>(source).CopyTo(destination);
+        public static void CopyTo<T>(T[] source, Memory<T> destination) => new ReadOnlySpan<T>(source).CopyTo(destination.Span);
+
         // ---- values between two others
 
         static int InRange<T>(ReadOnlySpan<T> span, T low, T high, bool outside, bool last) where T : IComparable<T>

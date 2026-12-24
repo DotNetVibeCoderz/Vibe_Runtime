@@ -1,7 +1,10 @@
+using System.Buffers;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Runtime.CompilerServices;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 
 // System.IO.Compression: DeflateStream / GZipStream / ZLibStream, ZipArchive,
 // ZipFile and its extensions. The DEFLATE coding and the checksums are native
@@ -42,10 +45,61 @@ namespace System.IO.Compression
         }
     }
 
-    /// <summary>What the three streams share; only the framing differs.</summary>
+    internal static class BrotliPal
+    {
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern byte[] Compress(byte[] data, int offset, int count, int quality, int window);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern byte[] Decompress(byte[] data, int offset, int count, int[] state);
+
+        internal static int Quality(CompressionLevel level) => level switch
+        {
+            CompressionLevel.NoCompression => 0,
+            CompressionLevel.Fastest => 1,
+            CompressionLevel.SmallestSize => 11,
+            CompressionLevel.Optimal => 4,
+            _ => throw new ArgumentException("Value was invalid.", nameof(level)),
+        };
+
+        internal static void Check(int quality, int window)
+        {
+            if ((uint)quality > 11) throw new ArgumentOutOfRangeException(nameof(quality), "Provided BrotliEncoder Quality of " + quality + " is not between the minimum value of 0 and the maximum value of 11.");
+            if (window < 10 || window > 24) throw new ArgumentOutOfRangeException(nameof(window), "Provided BrotliEncoder Window of " + window + " is not between the minimum value of 10 and the maximum value of 24.");
+        }
+    }
+
+    public enum ZLibCompressionStrategy { Default = 0, Filtered = 1, HuffmanOnly = 2, RunLengthEncoding = 3, Fixed = 4 }
+
+    public sealed class ZLibCompressionOptions
+    {
+        int _level = -1;
+        ZLibCompressionStrategy _strategy;
+        public int CompressionLevel
+        {
+            get => _level;
+            set => _level = value is < -1 or > 9 ? throw new ArgumentOutOfRangeException(nameof(value)) : value;
+        }
+        public ZLibCompressionStrategy CompressionStrategy
+        {
+            get => _strategy;
+            set => _strategy = (uint)value > 4 ? throw new ArgumentOutOfRangeException(nameof(value)) : value;
+        }
+        internal static int Of(ZLibCompressionOptions options) =>
+            options == null ? throw new ArgumentNullException("compressionOptions") : options._level < 0 ? 6 : options._level;
+    }
+
+    public sealed class BrotliCompressionOptions
+    {
+        int _quality = 4;
+        public int Quality
+        {
+            get => _quality;
+            set => _quality = (uint)value > 11 ? throw new ArgumentOutOfRangeException(nameof(value)) : value;
+        }
+    }
+
+    /// <summary>What the streams share; only the framing differs.</summary>
     public abstract class CompressionStreamBase : Stream
     {
-        internal const int Raw = 0, GZip = 1, ZLib = 2;
+        internal const int Raw = 0, GZip = 1, ZLib = 2, Brotli = 3;
         private readonly Stream _base;
         private readonly bool _leaveOpen;
         private readonly CompressionMode _mode;
@@ -60,9 +114,9 @@ namespace System.IO.Compression
             : this(stream, mode, 6, leaveOpen, format) { }
 
         internal CompressionStreamBase(Stream stream, CompressionLevel level, bool leaveOpen, int format)
-            : this(stream, CompressionMode.Compress, DeflatePal.Level(level), leaveOpen, format) { }
+            : this(stream, CompressionMode.Compress, format == Brotli ? BrotliPal.Quality(level) : DeflatePal.Level(level), leaveOpen, format) { }
 
-        private CompressionStreamBase(Stream stream, CompressionMode mode, int level, bool leaveOpen, int format)
+        internal CompressionStreamBase(Stream stream, CompressionMode mode, int level, bool leaveOpen, int format)
         {
             if (stream == null) throw new ArgumentNullException(nameof(stream));
             if (mode == CompressionMode.Compress && !stream.CanWrite) throw new ArgumentException("The base stream is not writable.", nameof(stream));
@@ -98,11 +152,52 @@ namespace System.IO.Compression
             if (_disposed) throw new ObjectDisposedException(GetType().Name);
             if (_mode != CompressionMode.Decompress) throw new InvalidOperationException("Reading is not supported on a compressing stream.");
             if (_out == null) _out = Decode(DeflatePal.ReadAll(_base));
-            int n = Math.Min(count, _out.Length - _at);
+            return Take(buffer.AsSpan(offset, count));
+        }
+
+        private int Take(Span<byte> to)
+        {
+            int n = Math.Min(to.Length, _out.Length - _at);
             if (n <= 0) return 0;
-            Array.Copy(_out, _at, buffer, offset, n);
+            _out.AsSpan(_at, n).CopyTo(to);
             _at += n;
             return n;
+        }
+
+        // A server refuses blocking calls on its streams, so what is awaited
+        // here awaits the stream under it too.
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (_disposed) throw new ObjectDisposedException(GetType().Name);
+            if (_mode != CompressionMode.Decompress) throw new InvalidOperationException("Reading is not supported on a compressing stream.");
+            if (_out == null)
+            {
+                var all = new MemoryStream();
+                await _base.CopyToAsync(all, cancellationToken);
+                _out = Decode(all.ToArray());
+            }
+            return Take(buffer.Span);
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            ReadAsync(new Memory<byte>(buffer, offset, count), cancellationToken).AsTask();
+
+        public override Task FlushAsync(CancellationToken cancellationToken) => _disposed ? Task.CompletedTask : _base.FlushAsync(cancellationToken);
+
+        public override async ValueTask DisposeAsync()
+        {
+            if (!_disposed)
+            {
+                _disposed = true;
+                if (_mode == CompressionMode.Compress)
+                {
+                    byte[] body = Encode();
+                    await _base.WriteAsync(body, 0, body.Length, CancellationToken.None);
+                    await _base.FlushAsync(CancellationToken.None);
+                }
+                if (!_leaveOpen) await _base.DisposeAsync();
+            }
+            GC.SuppressFinalize(this);
         }
 
         public override int ReadByte()
@@ -114,6 +209,16 @@ namespace System.IO.Compression
         private byte[] Decode(byte[] d)
         {
             if (_format == Raw) return DeflatePal.Inflate(d, 0, d.Length);
+            if (_format == Brotli)
+            {
+                if (d.Length == 0) return d;
+                var state = new int[2];
+                byte[] plain = BrotliPal.Decompress(d, 0, d.Length, state);
+                if (state[0] != 1) throw state[0] == 2
+                    ? new InvalidDataException("Decoder ran into truncated data.")
+                    : new InvalidOperationException("Decoder ran into invalid data.");
+                return plain;
+            }
             if (_format == ZLib)
             {
                 if (d.Length < 6 || (d[0] & 0x0F) != 8 || ((d[0] << 8) | d[1]) % 31 != 0)
@@ -147,31 +252,34 @@ namespace System.IO.Compression
             return all.ToArray();
         }
 
-        private void Encode()
+        private byte[] Encode()
         {
             byte[] data = _pending.ToArray();
+            if (_format == Brotli) return BrotliPal.Compress(data, 0, data.Length, _level, 22);
             byte[] body = DeflatePal.Deflate(data, 0, data.Length, _level);
+            if (_format == Raw) return body;
+            var all = new MemoryStream(body.Length + 18);
             if (_format == GZip)
             {
-                _base.Write(new byte[] { 0x1F, 0x8B, 8, 0, 0, 0, 0, 0, (byte)(_level >= 9 ? 2 : _level <= 1 ? 4 : 0), 255 }, 0, 10);
-                _base.Write(body, 0, body.Length);
-                uint crc = DeflatePal.Crc32(0, data, 0, data.Length);
-                WriteLe(crc); WriteLe((uint)data.Length);
+                all.Write(new byte[] { 0x1F, 0x8B, 8, 0, 0, 0, 0, 0, (byte)(_level >= 9 ? 2 : _level <= 1 ? 4 : 0), 255 }, 0, 10);
+                all.Write(body, 0, body.Length);
+                WriteLe(all, DeflatePal.Crc32(0, data, 0, data.Length));
+                WriteLe(all, (uint)data.Length);
             }
-            else if (_format == ZLib)
+            else
             {
-                _base.WriteByte(0x78);
-                _base.WriteByte(_level >= 7 ? (byte)0xDA : _level <= 1 ? (byte)0x01 : (byte)0x9C);
-                _base.Write(body, 0, body.Length);
+                all.WriteByte(0x78);
+                all.WriteByte(_level >= 7 ? (byte)0xDA : _level <= 1 ? (byte)0x01 : (byte)0x9C);
+                all.Write(body, 0, body.Length);
                 uint a = DeflatePal.Adler32(1, data, 0, data.Length);
-                _base.WriteByte((byte)(a >> 24)); _base.WriteByte((byte)(a >> 16)); _base.WriteByte((byte)(a >> 8)); _base.WriteByte((byte)a);
+                all.WriteByte((byte)(a >> 24)); all.WriteByte((byte)(a >> 16)); all.WriteByte((byte)(a >> 8)); all.WriteByte((byte)a);
             }
-            else _base.Write(body, 0, body.Length);
+            return all.ToArray();
         }
 
-        private void WriteLe(uint v)
+        private static void WriteLe(Stream to, uint v)
         {
-            _base.WriteByte((byte)v); _base.WriteByte((byte)(v >> 8)); _base.WriteByte((byte)(v >> 16)); _base.WriteByte((byte)(v >> 24));
+            to.WriteByte((byte)v); to.WriteByte((byte)(v >> 8)); to.WriteByte((byte)(v >> 16)); to.WriteByte((byte)(v >> 24));
         }
 
         protected override void Dispose(bool disposing)
@@ -179,7 +287,7 @@ namespace System.IO.Compression
             if (!_disposed)
             {
                 _disposed = true;
-                if (_mode == CompressionMode.Compress) { Encode(); _base.Flush(); }
+                if (_mode == CompressionMode.Compress) { byte[] body = Encode(); _base.Write(body, 0, body.Length); _base.Flush(); }
                 if (!_leaveOpen) _base.Dispose();
             }
             base.Dispose(disposing);
@@ -190,6 +298,7 @@ namespace System.IO.Compression
     {
         public DeflateStream(Stream stream, CompressionMode mode) : base(stream, mode, false, Raw) { }
         public DeflateStream(Stream stream, CompressionMode mode, bool leaveOpen) : base(stream, mode, leaveOpen, Raw) { }
+        public DeflateStream(Stream stream, ZLibCompressionOptions compressionOptions, bool leaveOpen = false) : base(stream, CompressionMode.Compress, ZLibCompressionOptions.Of(compressionOptions), leaveOpen, Raw) { }
         public DeflateStream(Stream stream, CompressionLevel compressionLevel) : base(stream, compressionLevel, false, Raw) { }
         public DeflateStream(Stream stream, CompressionLevel compressionLevel, bool leaveOpen) : base(stream, compressionLevel, leaveOpen, Raw) { }
     }
@@ -198,6 +307,7 @@ namespace System.IO.Compression
     {
         public GZipStream(Stream stream, CompressionMode mode) : base(stream, mode, false, GZip) { }
         public GZipStream(Stream stream, CompressionMode mode, bool leaveOpen) : base(stream, mode, leaveOpen, GZip) { }
+        public GZipStream(Stream stream, ZLibCompressionOptions compressionOptions, bool leaveOpen = false) : base(stream, CompressionMode.Compress, ZLibCompressionOptions.Of(compressionOptions), leaveOpen, GZip) { }
         public GZipStream(Stream stream, CompressionLevel compressionLevel) : base(stream, compressionLevel, false, GZip) { }
         public GZipStream(Stream stream, CompressionLevel compressionLevel, bool leaveOpen) : base(stream, compressionLevel, leaveOpen, GZip) { }
     }
@@ -206,8 +316,129 @@ namespace System.IO.Compression
     {
         public ZLibStream(Stream stream, CompressionMode mode) : base(stream, mode, false, ZLib) { }
         public ZLibStream(Stream stream, CompressionMode mode, bool leaveOpen) : base(stream, mode, leaveOpen, ZLib) { }
+        public ZLibStream(Stream stream, ZLibCompressionOptions compressionOptions, bool leaveOpen = false) : base(stream, CompressionMode.Compress, ZLibCompressionOptions.Of(compressionOptions), leaveOpen, ZLib) { }
         public ZLibStream(Stream stream, CompressionLevel compressionLevel) : base(stream, compressionLevel, false, ZLib) { }
         public ZLibStream(Stream stream, CompressionLevel compressionLevel, bool leaveOpen) : base(stream, compressionLevel, leaveOpen, ZLib) { }
+    }
+
+    public sealed class BrotliStream : CompressionStreamBase
+    {
+        public BrotliStream(Stream stream, CompressionMode mode) : this(stream, mode, false) { }
+        public BrotliStream(Stream stream, CompressionMode mode, bool leaveOpen) : base(stream, mode, 4, leaveOpen, Brotli) { }
+        public BrotliStream(Stream stream, CompressionLevel compressionLevel) : base(stream, compressionLevel, false, Brotli) { }
+        public BrotliStream(Stream stream, CompressionLevel compressionLevel, bool leaveOpen) : base(stream, compressionLevel, leaveOpen, Brotli) { }
+        public BrotliStream(Stream stream, BrotliCompressionOptions compressionOptions, bool leaveOpen = false)
+            : base(stream, CompressionMode.Compress, (compressionOptions ?? throw new ArgumentNullException(nameof(compressionOptions))).Quality, leaveOpen, Brotli) { }
+    }
+
+    /// <summary>Keeps what it is given and encodes it with the last block.</summary>
+    public struct BrotliEncoder : IDisposable
+    {
+        readonly int _quality, _window;
+        readonly bool _made;
+        MemoryStream _in;
+        byte[] _out;
+        int _at;
+        bool _disposed;
+
+        public BrotliEncoder(int quality, int window)
+        {
+            BrotliPal.Check(quality, window);
+            _quality = quality; _window = window; _made = true;
+            _in = null; _out = null; _at = 0; _disposed = false;
+        }
+
+        public void Dispose() { _disposed = true; _in = null; _out = null; }
+
+        public static int GetMaxCompressedLength(int inputSize)
+        {
+            if (inputSize < 0 || inputSize > 2147483132) throw new ArgumentOutOfRangeException(nameof(inputSize));
+            if (inputSize == 0) return 1;
+            int blocks = inputSize >> 24, tail = inputSize & 0xFFFFFF;
+            return inputSize + 2 + 4 * blocks + (tail > 1 << 20 ? 4 : 3) + 1;
+        }
+
+        public OperationStatus Compress(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesConsumed, out int bytesWritten, bool isFinalBlock)
+        {
+            if (_disposed) throw new ObjectDisposedException(nameof(BrotliEncoder), "Can not access a closed Encoder.");
+            bytesConsumed = bytesWritten = 0;
+            if (_out == null)
+            {
+                _in ??= new MemoryStream();
+                _in.Write(source.ToArray(), 0, source.Length);
+                bytesConsumed = source.Length;
+                if (!isFinalBlock) return OperationStatus.Done;
+                byte[] data = _in.ToArray();
+                _out = BrotliPal.Compress(data, 0, data.Length, _made ? _quality : 4, _made ? _window : 22);
+            }
+            bytesWritten = Math.Min(destination.Length, _out.Length - _at);
+            _out.AsSpan(_at, bytesWritten).CopyTo(destination);
+            _at += bytesWritten;
+            return _at == _out.Length ? OperationStatus.Done : OperationStatus.DestinationTooSmall;
+        }
+
+        public OperationStatus Flush(Span<byte> destination, out int bytesWritten)
+        {
+            if (_disposed) throw new ObjectDisposedException(nameof(BrotliEncoder), "Can not access a closed Encoder.");
+            bytesWritten = 0;
+            return OperationStatus.Done;
+        }
+
+        public static bool TryCompress(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesWritten) => TryCompress(source, destination, out bytesWritten, 4, 22);
+
+        public static bool TryCompress(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesWritten, int quality, int window)
+        {
+            BrotliPal.Check(quality, window);
+            byte[] body = BrotliPal.Compress(source.ToArray(), 0, source.Length, quality, window);
+            bytesWritten = 0;
+            if (body.Length > destination.Length) return false;
+            body.AsSpan().CopyTo(destination);
+            bytesWritten = body.Length;
+            return true;
+        }
+    }
+
+    /// <summary>Decodes from the start again with every piece it gets.</summary>
+    public struct BrotliDecoder : IDisposable
+    {
+        MemoryStream _in;
+        byte[] _out;
+        int _at, _state;
+        bool _disposed;
+
+        public void Dispose() { _disposed = true; _in = null; _out = null; }
+
+        public OperationStatus Decompress(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesConsumed, out int bytesWritten)
+        {
+            if (_disposed) throw new ObjectDisposedException(nameof(BrotliDecoder), "Can not access a closed Decoder.");
+            bytesConsumed = bytesWritten = 0;
+            if (_state == -1) return OperationStatus.InvalidData;
+            if (_state != 1 && (source.Length > 0 || _out == null))
+            {
+                _in ??= new MemoryStream();
+                long before = _in.Length;
+                _in.Write(source.ToArray(), 0, source.Length);
+                byte[] data = _in.ToArray();
+                var state = new int[2];
+                _out = BrotliPal.Decompress(data, 0, data.Length, state);
+                _state = state[0] == 0 ? -1 : state[0];
+                if (_state == -1) return OperationStatus.InvalidData;
+                bytesConsumed = _state == 1 ? (int)(state[1] - before) : source.Length;
+            }
+            bytesWritten = Math.Min(destination.Length, _out.Length - _at);
+            _out.AsSpan(_at, bytesWritten).CopyTo(destination);
+            _at += bytesWritten;
+            return _at < _out.Length ? OperationStatus.DestinationTooSmall : _state == 1 ? OperationStatus.Done : OperationStatus.NeedMoreData;
+        }
+
+        public static bool TryDecompress(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesWritten)
+        {
+            var state = new int[2];
+            byte[] plain = BrotliPal.Decompress(source.ToArray(), 0, source.Length, state);
+            bytesWritten = Math.Min(plain.Length, destination.Length);
+            plain.AsSpan(0, bytesWritten).CopyTo(destination);
+            return state[0] == 1 && plain.Length <= destination.Length;
+        }
     }
 
     // ------------------------------------------------------------------ zip

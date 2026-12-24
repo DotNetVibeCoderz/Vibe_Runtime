@@ -18,8 +18,17 @@ static class System_Threading_Thread
     public static void set_CurrentUICulture(Thread thread, System.Globalization.CultureInfo value) => System.Globalization.CultureInfo.CurrentUICulture = value;
     public static int GetHashCode(Thread thread) => thread.ManagedThreadId;
     public static bool Join(Thread thread, TimeSpan timeout) => thread.Join((int)timeout.TotalMilliseconds);
-    public static void UnsafeStart(Thread thread) => thread.Start();
-    public static void UnsafeStart(Thread thread, object parameter) => thread.Start(parameter);
+    public static void UnsafeStart(Thread thread)
+    {
+        if (ExecutionContext.IsFlowSuppressed()) thread.Start();
+        else using (ExecutionContext.SuppressFlow()) thread.Start();
+    }
+
+    public static void UnsafeStart(Thread thread, object parameter)
+    {
+        if (ExecutionContext.IsFlowSuppressed()) thread.Start(parameter);
+        else using (ExecutionContext.SuppressFlow()) thread.Start(parameter);
+    }
     public static void SpinWait(int iterations) { for (int i = 0; i < iterations; i++) MemoryBarrier(); }
     public static void MemoryBarrier() => Interlocked.MemoryBarrier();
     public static int GetCurrentProcessorId() => 0;
@@ -79,12 +88,16 @@ static class System_Threading_ThreadPool
         return true;
     }
 
-    public static bool UnsafeQueueUserWorkItem(WaitCallback callBack, object state) => ThreadPool.QueueUserWorkItem(callBack, state);
+    public static bool UnsafeQueueUserWorkItem(WaitCallback callBack, object state)
+    {
+        Wrong.Null(callBack, "callBack");
+        return ThreadPool.UnsafeQueueUserWorkItem(s => callBack(s), state, false);
+    }
 
     public static bool UnsafeQueueUserWorkItem(IThreadPoolWorkItem callBack, bool preferLocal)
     {
         Wrong.Null(callBack, "callBack");
-        return ThreadPool.QueueUserWorkItem(_ => callBack.Execute());
+        return ThreadPool.UnsafeQueueUserWorkItem(static c => c.Execute(), callBack, preferLocal);
     }
 }
 

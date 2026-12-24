@@ -221,7 +221,9 @@ pub enum MethodKind {
     /// Implemented natively by RustBCL, looked up by `Type::Method` key.
     InternalCall,
     /// Forwarded to a native library through the interop bridge.
-    PInvoke { library: String, entry_point: String, flags: u16 },
+    /// `marshal` is the `[MarshalAs]` of the result and of each parameter, 0
+    /// for none; empty when nothing has one.
+    PInvoke { library: String, entry_point: String, flags: u16, marshal: Vec<u8> },
     /// Supplied by the runtime itself (delegate `Invoke`, array accessors).
     RuntimeProvided,
     /// Declared but not implemented here.
@@ -404,7 +406,13 @@ impl RuntimeType {
     /// Whether the program knows this as a struct. A `KeyValuePair` is one,
     /// though its instances here are objects.
     pub fn is_struct_or_primitive(&self) -> bool {
-        self.kind.is_value_like() || self.is_named("System.Collections.Generic", "KeyValuePair`2")
+        self.kind.is_value_like() || self.is_struct_held_as_object()
+    }
+
+    /// The structs that are classes here: `default` of one is null in a
+    /// variable, and an object of zeros where one has to be seen.
+    pub fn is_struct_held_as_object(&self) -> bool {
+        self.is_named("System.Collections.Generic", "KeyValuePair`2") || self.is_named("System.Collections", "DictionaryEntry")
     }
 
     pub fn is_array(&self) -> bool {
@@ -441,6 +449,9 @@ pub struct TypeRegistry {
     field_by_token: Arc<HashMap<(AssemblyId, u32), FieldId>>,
     /// Constructed array types, keyed by element.
     sz_arrays: HashMap<TypeId, TypeId>,
+    /// Types that had only a name when they were added, and got the rest
+    /// afterwards.
+    defined_later: Vec<TypeId>,
 }
 
 /// Room for the types the loader registers natively before any assembly
@@ -458,6 +469,14 @@ impl TypeRegistry {
 
     pub fn type_count(&self) -> usize {
         self.types.len()
+    }
+    /// A number that changes whenever there is more to know about the types.
+    pub fn growth(&self) -> usize {
+        self.types.len() + self.defined_later.len()
+    }
+    /// The types that were only named at first, in the order they became more.
+    pub fn defined_later(&self) -> &[TypeId] {
+        &self.defined_later
     }
     pub fn method_count(&self) -> usize {
         self.methods.len()
@@ -570,6 +589,17 @@ impl TypeRegistry {
         id
     }
 
+    /// [`Self::add_type`] for one that has its id already: something named it
+    /// before the assembly it is in was loaded.
+    pub fn define_type(&mut self, id: TypeId, mut ty: RuntimeType) {
+        self.defined_later.push(id);
+        ty.id = id;
+        let full = ty.full_name();
+        Arc::make_mut(&mut self.by_token).insert((ty.assembly, ty.token.raw()), id);
+        self.types[id.index()] = Arc::new(ty);
+        self.add_type_alias(full, id);
+    }
+
     /// Interns a type that is a *closed construction* of a generic definition.
     ///
     /// Unlike [`Self::add_type`] this registers no name and no token. Both
@@ -631,6 +661,11 @@ impl TypeRegistry {
     #[inline]
     pub fn method(&self, id: MethodId) -> &MethodInfo {
         &self.methods[id.index()]
+    }
+
+    /// A method to look at while the interpreter goes on.
+    pub fn method_shared(&self, id: MethodId) -> Arc<MethodInfo> {
+        self.methods[id.index()].clone()
     }
 
     #[inline]
@@ -750,6 +785,17 @@ impl TypeRegistry {
         }
         // The framework is the first assembly a loader makes.
         self.ty(id).generic_definition.filter(|d| self.ty(*d).assembly == AssemblyId(0))
+    }
+
+    /// A struct with type arguments, or what one is made of.
+    pub fn is_generic_struct(&self, id: TypeId) -> bool {
+        let ty = self.ty(id);
+        ty.generic_param_count > 0 && ty.is_struct_or_primitive()
+    }
+
+    /// One of the framework's of which a type id does not say the arguments.
+    pub fn is_open_struct(&self, id: TypeId) -> bool {
+        self.framework_generic(id) && self.is_generic_struct(id)
     }
 
     /// Whether this is the open definition of one of the framework's own generics.
@@ -891,7 +937,9 @@ impl TypeRegistry {
                 TypeKind::SzArray | TypeKind::Array => iface == "ICloneable",
                 _ if a.name.starts_with("ValueTuple") => iface == "IComparable",
                 _ if a.is_named("System.Globalization", "CultureInfo") => iface == "ICloneable",
-                _ if a.is_named("System.Threading.Tasks", "Task") => matches!(iface, "IAsyncResult" | "IDisposable"),
+                _ if a.is_named("System.Threading.Tasks", "Task") || a.is_named("System.Threading.Tasks", "Task`1") => matches!(iface, "IAsyncResult" | "IDisposable"),
+                _ if a.is_named("System.Threading", "CancellationTokenSource") => iface == "IDisposable",
+                _ if a.is_named("System", "Uri") => matches!(iface, "IFormattable" | "ISpanFormattable" | "IEquatable`1"),
                 _ if a.namespace == "System" && a.name == "CharEnumerator" => matches!(iface, "ICloneable" | "IDisposable"),
                 _ if a.name.ends_with("+Enumerator") => iface == "IDisposable",
                 TypeKind::Interface => iface == "IDisposable" && a.name.starts_with("IEnumerator`"),
@@ -906,6 +954,15 @@ impl TypeRegistry {
             let a = self.ty(actual);
             return matches!(a.kind, TypeKind::SzArray | TypeKind::Array)
                 || a.namespace == "System" && (a.name == "Array" || a.name.starts_with("ValueTuple"));
+        }
+        if self.ty(actual).is_named("System", "StringComparer") {
+            let of_strings = || t.generic_args.first().is_none_or(|a| !valid(*a) || matches!(self.ty(*a).kind, TypeKind::String));
+            return match (ns, iface) {
+                ("System.Collections", "IEqualityComparer" | "IComparer") => true,
+                ("System.Collections.Generic", "IEqualityComparer`1" | "IComparer`1") => of_strings(),
+                ("System.Collections.Generic", "IAlternateEqualityComparer`2") => true,
+                _ => false,
+            };
         }
         // `EqualityComparer<T>.Default`, which may not know its `T`.
         if let Some(own) = match (ns, iface) {

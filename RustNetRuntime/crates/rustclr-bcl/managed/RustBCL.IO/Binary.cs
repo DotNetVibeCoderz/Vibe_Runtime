@@ -135,6 +135,15 @@ namespace System.IO
 
         public virtual void Write(double value) => Write(BitConverter.DoubleToInt64Bits(value));
 
+        public virtual void Write(decimal value)
+        {
+            foreach (int part in decimal.GetBits(value)) Write(part);
+        }
+
+        public virtual void Write(Half value) => Write(BitConverter.HalfToInt16Bits(value));
+
+        public virtual void Write(ReadOnlySpan<char> chars) => Write(_encoding.GetBytes(chars.ToArray()));
+
         public virtual void Write(string value)
         {
             if (value == null) throw new ArgumentNullException("value");
@@ -269,6 +278,16 @@ namespace System.IO
         public virtual float ReadSingle() => BitConverter.Int32BitsToSingle(ReadInt32());
 
         public virtual double ReadDouble() => BitConverter.Int64BitsToDouble(ReadInt64());
+
+        public virtual Half ReadHalf() => BitConverter.Int16BitsToHalf(ReadInt16());
+
+        public virtual decimal ReadDecimal()
+        {
+            var parts = new int[4];
+            for (int i = 0; i < 4; i++) parts[i] = ReadInt32();
+            try { return new decimal(parts); }
+            catch (ArgumentException e) { throw new IOException("Decimal byte array constructor requires an array of length four containing valid decimal bytes.", e); }
+        }
 
         public virtual byte[] ReadBytes(int count)
         {

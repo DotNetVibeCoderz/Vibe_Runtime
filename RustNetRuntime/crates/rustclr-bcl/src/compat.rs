@@ -167,6 +167,18 @@ fn register_remaining_exceptions(interp: &mut Interpreter) {
     // The name is in the message, as this library and .NET write it.
     for name in ["FileNotFoundException", "FileLoadException", "BadImageFormatException"] {
         let space = if name.starts_with('B') { "System" } else { "System.IO" };
+        // (message, fileName, innerException)
+        interp.register_native(format!("{space}.{name}::.ctor/3"), |i, a| {
+            let this = arg_handle(i, a, 0)?;
+            crate::extras::exception_with_inner(i, &[a[0].clone(), a[1].clone(), a[3].clone()])?;
+            if let (Some(file), true) = (a[2].as_handle(), i.type_of(this).is_some_and(|t| i.loader.is_framework_type(t))) {
+                i.heap.with_mut::<ClrObject, _>(this, |o| {
+                    o.fields.resize(3, Value::Null);
+                    o.fields[2] = Value::Obj(file);
+                });
+            }
+            Ok(None)
+        });
         interp.register_native(format!("{space}.{name}::get_FileName()"), |i, a| {
             let this = arg_handle(i, a, 0)?;
             if i.type_of(this).is_some_and(|t| i.loader.is_framework_type(t)) {
@@ -372,7 +384,11 @@ fn register_types(interp: &mut Interpreter) {
         interp.register_native(format!("System.Reflection.Assembly::{name}"), |_i, _a| Ok(Some(Value::I32(0))));
     }
     for name in ["get_Location()", "get_CodeBase()"] {
-        interp.register_native(format!("System.Reflection.Assembly::{name}"), |i, _a| Ok(Some(string_value(i, ""))));
+        interp.register_native(format!("System.Reflection.Assembly::{name}"), |i, a| {
+            let id = member(i, a)?;
+            let file = i.loader.assembly(rustclr_core::AssemblyId(id)).location.clone().unwrap_or_default();
+            Ok(Some(string_value(i, &file)))
+        });
     }
     interp.register_native("System.Reflection.Assembly::get_ManifestModule()", |i, a| {
         let id = member(i, a)?;
@@ -497,6 +513,9 @@ fn register_members(interp: &mut Interpreter) {
         Ok(Some(new_member(i, "ParameterInfo", id << 8 | 0xFF, declaring)))
     });
     interp.register_native("System.Reflection.ParameterInfo::get_Member()", |i, a| {
+        if let Some(own) = crate::reflection::own_parameter(i, a, 5) {
+            return Ok(Some(own));
+        }
         let id = member(i, a)? >> 8;
         let info = i.loader.registry.method(MethodId(id));
         let (kind, declaring) = (if info.name.starts_with('.') { "ConstructorInfo" } else { "MethodInfo" }, info.declaring_type);
@@ -521,7 +540,7 @@ fn register_members(interp: &mut Interpreter) {
     });
     for full in ["MemberInfo", "MethodInfo", "FieldInfo", "PropertyInfo", "EventInfo", "ParameterInfo", "ConstructorInfo", "Assembly", "Module"] {
         for name in ["GetCustomAttributesData()", "get_CustomAttributes()"] {
-            interp.register_native(format!("System.Reflection.{full}::{name}"), |i, a| forward_static(i, "System.Reflection.CustomAttributeData", "None", a.to_vec(), false));
+            interp.register_native(format!("System.Reflection.{full}::{name}"), |i, a| forward_static(i, "System.Reflection.CustomAttributeData", "Of", a.to_vec(), false));
         }
     }
     for name in ["System.Runtime.CompilerServices.RuntimeHelpers::GetUninitializedObject/1"] {
@@ -532,20 +551,30 @@ fn register_members(interp: &mut Interpreter) {
     }
     interp.register_native("System.Runtime.CompilerServices.RuntimeHelpers::TryEnsureSufficientExecutionStack()", |_i, _a| Ok(Some(Value::I32(1))));
     // Attribute.GetCustomAttribute(element, type[, inherit]) and its like.
+    /// `inherit`, the last argument where there is one.
+    fn inherit(i: &mut Interpreter, a: &[Value]) -> ExecResult<Value> {
+        let last = arg(i, a, a.len() - 1)?;
+        Ok(Value::I32(last.as_i32().unwrap_or(1)))
+    }
     for name in ["GetCustomAttribute/2", "GetCustomAttribute/3"] {
-        interp.register_native(format!("System.Attribute::{name}"), |i, a| forward_static(i, TYPE_EXTRAS, "AttributeOf", vec![a[0].clone(), a[1].clone(), Value::I32(1)], false));
+        interp.register_native(format!("System.Attribute::{name}"), |i, a| {
+            let inherit = inherit(i, a)?;
+            forward_static(i, TYPE_EXTRAS, "AttributeOf", vec![a[0].clone(), a[1].clone(), inherit], false)
+        });
     }
     interp.register_native("System.Attribute::GetCustomAttributes/1", |i, a| forward_static(i, TYPE_EXTRAS, "AttributesOf", vec![a[0].clone(), Value::Null, Value::I32(1)], false));
     for name in ["GetCustomAttributes/2", "GetCustomAttributes/3"] {
         interp.register_native(format!("System.Attribute::{name}"), |i, a| {
             // (element, Type) or (element, bool)
             let kind = if arg(i, a, 1)?.as_handle().is_some() { a[1].clone() } else { Value::Null };
-            forward_static(i, TYPE_EXTRAS, "AttributesOf", vec![a[0].clone(), kind, Value::I32(1)], false)
+            let inherit = inherit(i, a)?;
+            forward_static(i, TYPE_EXTRAS, "AttributesOf", vec![a[0].clone(), kind, inherit], false)
         });
     }
     for name in ["IsDefined/2", "IsDefined/3"] {
         interp.register_native(format!("System.Attribute::{name}"), |i, a| {
-            let found = forward_static(i, TYPE_EXTRAS, "AttributesOf", vec![a[0].clone(), a[1].clone(), Value::I32(1)], false)?;
+            let inherit = inherit(i, a)?;
+            let found = forward_static(i, TYPE_EXTRAS, "AttributesOf", vec![a[0].clone(), a[1].clone(), inherit], false)?;
             let n = found.and_then(|v| v.as_handle()).and_then(|h| i.heap.with::<ClrArray, _>(h, |x| x.len())).unwrap_or(0);
             Ok(Some(Value::I32((n > 0) as i32)))
         });
@@ -575,6 +604,9 @@ fn field_access(i: &mut Interpreter, a: &[Value], access: u16) -> ExecResult<Opt
 
 /// `ParameterAttributes`: [In], [Out], [Optional] and whether there is a default.
 pub(crate) fn parameter_flags(i: &mut Interpreter, a: &[Value]) -> ExecResult<i32> {
+    if let Some(own) = crate::reflection::own_parameter(i, a, 2) {
+        return Ok(own.as_i32().unwrap_or(0));
+    }
     let packed = member(i, a)?;
     let info = i.loader.registry.method(MethodId(packed >> 8));
     let (assembly, row) = (info.assembly, info.token.row());
@@ -753,7 +785,7 @@ fn register_values(interp: &mut Interpreter) {
         Ok(Some(string_value(i, text)))
     });
 
-    // Array.GetValue(int[]) / SetValue(object, int[]) / BinarySearch(array, value).
+    // Array.GetValue(int[]) / SetValue(object, int[]).
     interp.register_native("System.Array::GetValue(int[])", |i, a| at_indices(i, a, 1, None));
     for name in ["GetValue(int,int)", "GetValue(int,int,int)"] {
         interp.register_native(format!("System.Array::{name}"), |i, a| at_indices(i, a, 1, None));
@@ -823,17 +855,6 @@ fn register_values(interp: &mut Interpreter) {
             _ => Ok(Some(Value::I32(0))),
         }
     });
-    for name in ["System.Array::BinarySearch/2", "System.Array::BinarySearch/3"] {
-        interp.register_native(name, |i, a| {
-            let array = arg_handle(i, a, 0)?;
-            let element = i.heap.with::<ClrArray, _>(array, |x| x.element_type).ok_or_else(ExecutionError::null_reference)?;
-            let value = arg(i, a, 1)?;
-            let value = if value.as_handle().is_some() { value } else { Value::Obj(i.box_value(element, value)) };
-            let mut args = vec![Value::Obj(array), value];
-            args.extend(a.get(2).cloned());
-            forward_static(i, TYPE_EXTRAS, "BinarySearch", args, false)
-        });
-    }
     interp.register_native("System.Array::get_LongLength()", |i, a| {
         let array = arg_handle(i, a, 0)?;
         let n = i.heap.with::<ClrArray, _>(array, |x| x.len()).ok_or_else(ExecutionError::null_reference)?;

@@ -47,6 +47,10 @@ pub struct Planned {
     pub constrained: BTreeMap<u32, Token>,
     /// The string literals it loads.
     pub literals: Vec<Token>,
+    /// What the calls spliced in from elsewhere name, and whether the receiver
+    /// has a say in it: the interpreter's frame is of another method, and
+    /// cannot look their tokens up.
+    pub named: BTreeMap<u32, (MethodId, bool)>,
 }
 
 /// What the methods of one backend share.
@@ -341,7 +345,7 @@ impl Planner<'_, '_> {
         }
         // Whatever else is called is compiled when it has been called often
         // enough, and by then its type is ready.
-        if by_ref || (self.context.bound)(self.at) {
+        if by_ref {
             self.ready(info.declaring_type)?;
             if !itself {
                 self.out.must.insert(method);
@@ -409,6 +413,9 @@ impl Planner<'_, '_> {
         let effect = Effect { pops: args.clone(), push: returns.map(|_| ret.clone()), given: None };
         let is_virtual = is_virtual && info.signature.has_this;
         let by_ref = args.iter().any(|a| matches!(a, TypeSig::ByRef(_)));
+        if (self.context.bound)(self.at) {
+            self.out.named.insert(self.at, (method, is_virtual));
+        }
 
         if is_virtual && self.shared.devirtualise {
             if let Some(cases) = crate::devirt::cases_for(self.loader, method) {
@@ -514,7 +521,8 @@ impl Planner<'_, '_> {
             let sig = TypeSig::ValueType(Token(layout));
             let words = self.shared.types.layouts[layout as usize].words;
             let (args, _) = self.signature(info)?;
-            let by_ref = args[1..].iter().any(|a| matches!(a, TypeSig::ByRef(_)));
+            // Spliced in, only compiled code can make it: `this` is an address.
+            let by_ref = (self.context.bound)(self.at) || args[1..].iter().any(|a| matches!(a, TypeSig::ByRef(_)));
             let callee = self.target(constructor, args.len(), by_ref, false)?;
             let effect = Effect { pops: args[1..].to_vec(), push: Some(sig), given: None };
             return Ok((Action::NewStruct { callee, args: args.len(), words }, effect));
@@ -543,6 +551,9 @@ impl Planner<'_, '_> {
         let (args, _) = self.signature(info)?;
         let by_ref = args[1..].iter().any(|a| matches!(a, TypeSig::ByRef(_)));
         let callee = self.target(constructor, args.len(), by_ref, false)?;
+        if (self.context.bound)(self.at) {
+            self.out.named.insert(self.at, (constructor, false));
+        }
         let effect = Effect { pops: args[1..].to_vec(), push: Some(TypeSig::Object), given: None };
         Ok((Action::NewObject { class, constructor: Some((callee, args.len())) }, effect))
     }

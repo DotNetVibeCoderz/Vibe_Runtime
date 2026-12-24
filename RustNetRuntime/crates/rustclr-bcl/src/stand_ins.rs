@@ -51,9 +51,6 @@ pub(crate) fn register(interp: &mut Interpreter) {
         });
         Ok(None)
     });
-    interp.register_native("RustBCL.Members.Known::System()", |_i, _a| {
-        Ok(Some(Value::I32(if cfg!(windows) { 0 } else if cfg!(target_os = "macos") { 2 } else if cfg!(feature = "std") { 1 } else { 3 })))
-    });
     interp.register_native("RustBCL.Members.Known::Program()", |i, _a| {
         #[cfg(feature = "std")]
         if let Ok(path) = std::env::current_exe() {

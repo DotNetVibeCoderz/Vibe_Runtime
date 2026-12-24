@@ -112,9 +112,41 @@ namespace System.Reflection
         private static object[] Find(MemberInfo element, Type type, bool inherit)
         {
             var found = element.GetCustomAttributes(type, inherit);
-            // A class inherits its base's attributes where it has none of the kind.
-            if (inherit && found.Length == 0 && element is Type t && t.BaseType is { } parent && parent != typeof(object)) return Find(parent, type, true);
-            return found;
+            // Asked themselves, a property and an event know nothing of what
+            // they override: only these methods look there.
+            if (!inherit || !(element is PropertyInfo || element is EventInfo)) return found;
+            List<object> all = null;
+            foreach (MemberInfo above in Overridden(element))
+                foreach (object one in above.GetCustomAttributes(type, false))
+                {
+                    var usage = one.GetType().GetCustomAttributes(typeof(AttributeUsageAttribute), true);
+                    if (usage.Length > 0 && !((AttributeUsageAttribute)usage[0]).Inherited) continue;
+                    bool several = usage.Length > 0 && ((AttributeUsageAttribute)usage[0]).AllowMultiple, there = false;
+                    if (all == null) all = new List<object>(found);
+                    foreach (object other in all) there |= other.GetType() == one.GetType();
+                    if (several || !there) all.Add(one);
+                }
+            return all == null ? found : all.ToArray();
+        }
+
+        private static MethodInfo Accessor(MemberInfo element) => element is PropertyInfo p
+            ? p.GetGetMethod(true) ?? p.GetSetMethod(true)
+            : ((EventInfo)element).GetAddMethod(true);
+
+        private static IEnumerable<MemberInfo> Overridden(MemberInfo element)
+        {
+            const BindingFlags Own = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly;
+            MethodInfo accessor = Accessor(element);
+            if (accessor == null || !accessor.IsVirtual) yield break;
+            MethodInfo first = accessor.GetBaseDefinition();
+            if (first.DeclaringType == accessor.DeclaringType) yield break;
+            for (Type t = element.DeclaringType.BaseType; t != null && t != typeof(object); t = t.BaseType)
+            {
+                MemberInfo[] those = element is PropertyInfo ? t.GetProperties(Own) : t.GetEvents(Own);
+                foreach (MemberInfo one in those)
+                    if (one.Name == element.Name && Accessor(one)?.GetParameters().Length == accessor.GetParameters().Length) yield return one;
+                if (t == first.DeclaringType) yield break;
+            }
         }
 
         private static Attribute One(object[] found) => found.Length switch
@@ -142,10 +174,14 @@ namespace System.Reflection
 
         public static IEnumerable<Attribute> GetCustomAttributes(this MemberInfo element) => Typed<Attribute>(element, true);
 
-        public static IEnumerable<Attribute> GetCustomAttributes(this MemberInfo element, Type attributeType)
+        public static IEnumerable<Attribute> GetCustomAttributes(this MemberInfo element, bool inherit) => Typed<Attribute>(element, inherit);
+
+        public static IEnumerable<Attribute> GetCustomAttributes(this MemberInfo element, Type attributeType) => GetCustomAttributes(element, attributeType, true);
+
+        public static IEnumerable<Attribute> GetCustomAttributes(this MemberInfo element, Type attributeType, bool inherit)
         {
             var typed = new List<Attribute>();
-            foreach (var one in Find(element, attributeType, true)) typed.Add((Attribute)one);
+            foreach (var one in Find(element, attributeType, inherit)) typed.Add((Attribute)one);
             return typed.ToArray();
         }
 

@@ -17,7 +17,7 @@ default = ["std", "managed", "cultures", "net11", "drawing", "sockets", "crypto"
 net11 = []
 # The parts of RustBCL written in C# (`managed/`), compiled by the build script
 # and loaded only when a program names one of their types. Off for a board.
-managed = ["dep:miniz_oxide"]
+managed = ["dep:miniz_oxide", "dep:brotli"]
 # .NET's own System.Xml, System.Data, System.Text.Json and the rest that is
 # plain IL (`managed/library/library.pack`, made by `tools/dotnet-library`),
 # loaded when a program names one of their types. 2.4 MB in the executable: a
@@ -64,6 +64,8 @@ rustclr-canvas = { path = "../rustclr-canvas", version = "0.1.0", default-featur
 # for every identifier character). no_std.
 # Raw DEFLATE behind System.IO.Compression (feature `managed`). no_std.
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"], optional = true }
+# Brotli behind BrotliStream (feature `managed`). no_std, its own allocator trait.
+brotli = { version = "9.1", default-features = false, optional = true }
 unicode-properties = { version = "0.1.5", default-features = false, features = ["general-category"] }
 # The MQTT client behind `RustNet.Net`. `std`-only, like its sockets.
 rustclr-net = { path = "../rustclr-net", version = "0.1.0", optional = true }

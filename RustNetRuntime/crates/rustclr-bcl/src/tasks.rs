@@ -96,7 +96,26 @@ const ENTRY_WHEN_ALL: i32 = 4;
 /// `[ENTRY_CHILD, parent]`: the task was made with `AttachedToParent`.
 const ENTRY_CHILD: i32 = 5;
 
-/// Of `TaskContinuationOptions`: what the antecedent must not have ended as.
+/// `[ENTRY_ACTION, action, context, posting]`: what `TaskAwaiter.OnCompleted`
+/// was given.
+const ENTRY_ACTION: i32 = 6;
+
+/// `[ENTRY_QUIET, outer]`: the outer task ends well whatever this one did.
+const ENTRY_QUIET: i32 = 7;
+
+/// `[ENTRY_START, body, state, task, options, unwrap, token]`: a task started
+/// on a synchronization context.
+const ENTRY_START: i32 = 8;
+
+/// In a task's options, for what `ConfigureAwait` answers: `await` goes on in
+/// its synchronization context, and `await` gives the thread up even though
+/// the task is over.
+const POSTS: i32 = 0x1000;
+const YIELDS: i32 = 0x2000;
+
+/// Of `TaskContinuationOptions`: run where the antecedent ended.
+const EXECUTE_SYNCHRONOUSLY: i32 = 0x80000;
+/// What the antecedent must not have ended as.
 const NOT_ON_COMPLETED: i32 = 0x10000;
 const NOT_ON_FAULTED: i32 = 0x20000;
 const NOT_ON_CANCELED: i32 = 0x40000;
@@ -695,8 +714,89 @@ fn resume_all(interp: &mut Interpreter, task: Handle, waiting: Vec<Value>) -> Ex
     })
 }
 
-/// Runs one waiting-list entry for a task that has just become final.
+/// The synchronization context an `await` made now goes on in: the current one,
+/// unless it is the plain kind, which means the pool. Null for none.
+fn posting(interp: &Interpreter) -> Handle {
+    let current = interp.flow.posting;
+    if current.is_null() {
+        return current;
+    }
+    let plain = interp.peek_type_of(current).is_some_and(|t| {
+        let ty = interp.loader.registry.ty(t);
+        ty.name == "SynchronizationContext" && ty.namespace == "System.Threading"
+    });
+    if plain { Handle::NULL } else { current }
+}
+
+/// As [`posting`], for what awaits a task that `ConfigureAwait` may have
+/// answered: that one says so in its options.
+fn posting_for(interp: &Interpreter, awaiter: Option<TypeId>, task: Option<Handle>) -> Handle {
+    let here = posting(interp);
+    let configured = !here.is_null() && awaiter.is_some_and(|t| interp.loader.registry.ty(t).name.contains("Configured"));
+    let asked = || task.is_some_and(|t| field(interp, t, OPTIONS).as_i32().unwrap_or(0) & POSTS != 0);
+    if configured && !asked() { Handle::NULL } else { here }
+}
+
+/// Where a waiting-list entry is to run: in a synchronization context, on a
+/// thread that has none (null), or `None` when any thread will do.
+fn wanted_place(interp: &Interpreter, entry: Handle) -> Option<Handle> {
+    if let Some(place) = interp.suspended_posting(entry) {
+        return Some(place);
+    }
+    let parts = interp.heap.with::<rustclr_core::ClrArray, _>(entry, |a| {
+        let number = |n| a.storage.get(n).and_then(|v| v.as_i32()).unwrap_or(0);
+        let place = |n| a.storage.get(n).and_then(|v| v.as_handle()).unwrap_or(Handle::NULL);
+        match number(0) {
+            ENTRY_ACTION => Some(place(3)),
+            ENTRY_CONTINUE_WITH if number(3) & EXECUTE_SYNCHRONOUSLY == 0 => Some(place(6)),
+            _ => None,
+        }
+    });
+    match parts {
+        Some(place) => place,
+        // A suspended state machine.
+        None => Some(field(interp, entry, 2).as_handle().unwrap_or(Handle::NULL)),
+    }
+}
+
+/// Runs one waiting-list entry for a task that has just become final, or has
+/// it run where it wants to.
 fn run_entry(interp: &mut Interpreter, task: Handle, entry: Handle) -> ExecResult<()> {
+    let Some(place) = wanted_place(interp, entry) else { return run_here(interp, task, entry) };
+    if place == posting(interp) {
+        return run_here(interp, task, entry);
+    }
+    if !place.is_null() {
+        return post(interp, place, task, entry);
+    }
+    // Whoever completed the task is on a synchronization context's thread,
+    // which this entry did not ask for: it must not keep that thread busy.
+    #[cfg(feature = "threads")]
+    {
+        resume_elsewhere(interp, task, alloc::vec![Value::Obj(entry)]);
+        Ok(())
+    }
+    #[cfg(not(feature = "threads"))]
+    run_here(interp, task, entry)
+}
+
+/// Hands an entry to a synchronization context.
+fn post(interp: &mut Interpreter, place: Handle, task: Handle, entry: Handle) -> ExecResult<()> {
+    let roots = [Value::Obj(place), Value::Obj(task), Value::Obj(entry)];
+    interp.with_roots(&roots, |i| {
+        let step = i.alloc_value_array(2);
+        crate::collections::with_values(i, step, |v| *v = alloc::vec![Value::Obj(task), Value::Obj(entry)]);
+        async_step(i, "Post", alloc::vec![Value::Obj(place), Value::Obj(step)])
+    })
+}
+
+/// A static method of RustBCL.Framework's `AsyncStep`.
+fn async_step(interp: &mut Interpreter, name: &str, args: Vec<Value>) -> ExecResult<()> {
+    interp.with_roots(&args.clone(), |i| crate::gaps::forward_static(i, "System.Runtime.CompilerServices.AsyncStep", name, args, false)).map(|_| ())
+}
+
+/// Runs one waiting-list entry on this thread.
+fn run_here(interp: &mut Interpreter, task: Handle, entry: Handle) -> ExecResult<()> {
     // A runtime-async method parked on this task: resume it with what the
     // task produced. A fault is rethrown inside the method, as `await` does.
     if interp.is_suspended_frame(entry) {
@@ -738,7 +838,8 @@ fn run_entry(interp: &mut Interpreter, task: Handle, entry: Handle) -> ExecResul
             let mut given = alloc::vec![Value::Obj(task)];
             given.extend(parts.get(4).filter(|state| state.as_handle() != Some(entry)).cloned());
             let before = enter(interp, result, options);
-            let outcome = invoke_delegate(interp, &body, &given);
+            let context = parts.get(5).and_then(Value::as_handle).unwrap_or(Handle::NULL);
+            let outcome = interp.with_flow(context, |i| invoke_delegate(i, &body, &given));
             leave(interp, before);
             match outcome {
                 Ok(value) => finish(interp, result, COMPLETED, value),
@@ -748,6 +849,18 @@ fn run_entry(interp: &mut Interpreter, task: Handle, entry: Handle) -> ExecResul
                 }
             }
         }
+        Some(ENTRY_ACTION) => {
+            let action = parts.get(1).cloned().unwrap_or(Value::Null);
+            let context = parts.get(2).and_then(Value::as_handle).unwrap_or(Handle::NULL);
+            let ran = interp.with_flow(context, |i| invoke_delegate(i, &action, &[]));
+            // Nobody holds a task to see it in.
+            #[cfg(feature = "threads")]
+            if let Err(e) = &ran {
+                interp.report_unhandled(e);
+                interp.report_fatal(e);
+            }
+            ran.map(|_| ())
+        }
         Some(ENTRY_WHEN_ALL) => one_fewer(interp, entry),
         Some(ENTRY_CHILD) => match parts.get(1).and_then(Value::as_handle) {
             Some(parent) => child_done(interp, task, parent),
@@ -756,6 +869,19 @@ fn run_entry(interp: &mut Interpreter, task: Handle, entry: Handle) -> ExecResul
         Some(ENTRY_UNWRAP) => {
             let outer = parts.get(1).and_then(|v| v.as_handle()).unwrap_or(Handle::NULL);
             forward_outcome(interp, task, outer)
+        }
+        Some(ENTRY_QUIET) => {
+            let outer = parts.get(1).and_then(|v| v.as_handle()).unwrap_or(Handle::NULL);
+            transition(interp, outer, COMPLETED, Value::Null).map(|_| ())
+        }
+        Some(ENTRY_START) => {
+            let part = |n: usize| parts.get(n).cloned().unwrap_or(Value::Null);
+            // An entry that holds itself there was given no state.
+            let state = Some(part(2)).filter(|state| state.as_handle() != Some(entry));
+            let extras = Extras { options: part(4).as_i32().unwrap_or(0), state, token: part(6), posting: Handle::NULL };
+            let started = part(3).as_handle().unwrap_or(Handle::NULL);
+            run_started(interp, started, &part(1), extras, part(5).as_i32() == Some(1));
+            Ok(())
         }
         Some(ENTRY_WHEN_ANY) => {
             // The first of the set to finish wins; the rest find it final.
@@ -768,8 +894,14 @@ fn run_entry(interp: &mut Interpreter, task: Handle, entry: Handle) -> ExecResul
 }
 
 
-/// Calls `MoveNext` on a state machine held in a one-field heap cell.
+/// Calls `MoveNext` on a state machine held in a heap cell, in the execution
+/// context it stopped in, which the cell holds beside it.
 fn resume(interp: &mut Interpreter, cell: Handle) -> ExecResult<()> {
+    let context = field(interp, cell, 1).as_handle().unwrap_or(Handle::NULL);
+    interp.with_flow(context, |i| go_on(i, cell))
+}
+
+fn go_on(interp: &mut Interpreter, cell: Handle) -> ExecResult<()> {
     // The method may have been started, and its type made, on another thread.
     interp.loader.catch_up();
     let machine = interp
@@ -807,7 +939,7 @@ fn resume(interp: &mut Interpreter, cell: Handle) -> ExecResult<()> {
     Ok(())
 }
 
-fn state_machine_type(interp: &Interpreter, machine: &Value) -> Option<TypeId> {
+fn state_machine_type(interp: &mut Interpreter, machine: &Value) -> Option<TypeId> {
     match machine {
         Value::Struct(s) => Some(s.type_id),
         Value::Obj(h) => interp.type_of(*h),
@@ -894,6 +1026,33 @@ fn observe(interp: &mut Interpreter, task: Handle, wrapped: bool) -> ExecResult<
     }
 }
 
+/// What `ConfigureAwait` answers: the task, which awaited as a configured one
+/// goes on anywhere, or one that stands for it where `ConfigureAwaitOptions`
+/// ask for more. `true` is `ContinueOnCapturedContext`.
+fn configured(interp: &mut Interpreter, task: Handle, asked: i32) -> ExecResult<Handle> {
+    let status = status_of(interp, task);
+    let posts = asked & 1 != 0 && !posting(interp).is_null();
+    let quiet = asked & 2 != 0 && status != COMPLETED;
+    let yields = asked & 4 != 0;
+    if !quiet && !yields && !(posts && status == PENDING) {
+        return Ok(task);
+    }
+    interp.with_roots(&[Value::Obj(task)], |i| {
+        let seen = new_task(i, !quiet);
+        set_field(i, seen, OPTIONS, Value::I32(if posts { POSTS } else { 0 } | if yields { YIELDS } else { 0 }));
+        i.with_roots(&[Value::Obj(seen)], |i| {
+            let entry = i.alloc_value_array(2);
+            let kind = if quiet { ENTRY_QUIET } else { ENTRY_UNWRAP };
+            crate::collections::with_values(i, entry, |v| *v = alloc::vec![Value::I32(kind), Value::Obj(seen)]);
+            match add_continuation(i, task, Value::Obj(entry)) {
+                true => run_here(i, task, entry),
+                false => Ok(()),
+            }
+        })?;
+        Ok(seen)
+    })
+}
+
 fn register_task(interp: &mut Interpreter) {
     for name in [format!("{TASKS}.Task"), format!("{TASKS}.Task`1")] {
         let name: &'static str = Box::leak(name.into_boxed_str());
@@ -903,12 +1062,13 @@ fn register_task(interp: &mut Interpreter) {
         interp.register_native(key(name, "GetAwaiter()"), |i, a| {
             Ok(Some(Value::Obj(as_task(i, a, 0)?)))
         });
-        interp.register_native(key(name, "ConfigureAwait(bool)"), |i, a| {
-            Ok(Some(Value::Obj(as_task(i, a, 0)?)))
-        });
-        interp.register_native(key(name, "ConfigureAwait/1"), |i, a| {
-            Ok(Some(Value::Obj(as_task(i, a, 0)?)))
-        });
+        for member in ["ConfigureAwait(bool)", "ConfigureAwait/1"] {
+            interp.register_native(key(name, member), |i, a| {
+                let task = as_task(i, a, 0)?;
+                let asked = arg_i32(i, a, 1)?;
+                Ok(Some(Value::Obj(configured(i, task, asked)?)))
+            });
+        }
 
         interp.register_native(key(name, "get_Result()"), |i, a| {
             let task = as_task(i, a, 0)?;
@@ -1169,18 +1329,22 @@ fn timeout_millis(interp: &mut Interpreter, args: &[Value], index: usize) -> Exe
 
 /// `ContinueWith`: a new task that runs `body(antecedent)` once the
 /// antecedent is final, however it got there.
-/// `[ENTRY_CONTINUE_WITH, body, result, options, state or itself]`.
+/// `[ENTRY_CONTINUE_WITH, body, result, options, state or itself, context,
+/// posting]`.
 fn continue_with(interp: &mut Interpreter, args: &[Value]) -> ExecResult<Option<Value>> {
     let antecedent = as_task(interp, args, 0)?;
     let body = arg(interp, args, 1)?;
     if body.is_null() {
         return Err(ExecutionError::exception(ClrExceptionKind::ArgumentNull, "Value cannot be null. (Parameter 'continuationAction')"));
     }
-    let Extras { options, state, token } = extras(interp, args, 2)?;
+    let Extras { options, state, token, posting } = extras(interp, args, 2)?;
     let result = new_task(interp, true);
     let entry = interp.with_roots(&[Value::Obj(result), body.clone(), state.clone().unwrap_or(Value::Null)], |i| {
-        let entry = i.alloc_value_array(5);
+        let entry = i.alloc_value_array(7);
+        let context = Value::Obj(i.flow.captured());
         crate::collections::with_values(i, entry, |v| {
+            v[6] = Value::Obj(posting);
+            v[5] = context;
             v[0] = Value::I32(ENTRY_CONTINUE_WITH);
             v[1] = body.clone();
             v[2] = Value::Obj(result);
@@ -1355,25 +1519,27 @@ fn run_delegate(interp: &mut Interpreter, args: &[Value]) -> ExecResult<Option<V
     }
     // `Task.Run(body, token)` is static: its body is argument 0.
     let token = args.get(1).cloned().unwrap_or(Value::Null);
-    start(interp, body, Extras { options: DENY_CHILD_ATTACH, state: None, token }, true)
+    start(interp, body, Extras { options: DENY_CHILD_ATTACH, state: None, token, posting: Handle::NULL }, true)
 }
 
 /// Of `TaskCreationOptions`.
 const ATTACHED_TO_PARENT: i32 = 4;
 const DENY_CHILD_ATTACH: i32 = 8;
 
-/// What the overloads that start a body have besides it. The scheduler some
-/// take is left out: this runtime has one.
+/// What the overloads that start a body have besides it. Of the scheduler some
+/// take only `FromCurrentSynchronizationContext` counts: else there is one.
 pub(crate) struct Extras {
     pub options: i32,
     /// What the body is given, declared an `object`.
     pub state: Option<Value>,
     pub token: Value,
+    /// The synchronization context to run on, null for the pool.
+    pub posting: Handle,
 }
 
 /// Reads them from the arguments of the running native, from `first` on.
 pub(crate) fn extras(interp: &mut Interpreter, args: &[Value], first: usize) -> ExecResult<Extras> {
-    let mut out = Extras { options: 0, state: None, token: Value::Null };
+    let mut out = Extras { options: 0, state: None, token: Value::Null, posting: Handle::NULL };
     let Some(method) = interp.current_native_method().filter(|_| args.len() > first) else { return Ok(out) };
     let info = interp.loader.registry.method(method);
     let (assembly, params, this) = (info.assembly, info.signature.params.clone(), info.signature.has_this as usize);
@@ -1387,6 +1553,13 @@ pub(crate) fn extras(interp: &mut Interpreter, args: &[Value], first: usize) -> 
             "TaskContinuationOptions" | "TaskCreationOptions" => out.options = value.as_i32().unwrap_or(0),
             "CancellationToken" => out.token = value,
             "Object" => out.state = Some(value),
+            "TaskScheduler" => {
+                let given = value.as_handle().filter(|h| !h.is_null());
+                let posts = |h: &Handle| interp.type_of(*h).is_some_and(|t| interp.loader.registry.ty(t).name.ends_with("Posting"));
+                if let Some(scheduler) = given.filter(posts) {
+                    out.posting = field_handle(interp, scheduler, 0);
+                }
+            }
             _ => {}
         }
     }
@@ -1403,6 +1576,22 @@ pub(crate) fn start(interp: &mut Interpreter, body: Value, extras: Extras, unwra
         }
         if extras.options & ATTACHED_TO_PARENT != 0 {
             attach(i, task);
+        }
+        if !extras.posting.is_null() {
+            let place = extras.posting;
+            let entry = i.alloc_value_array(7);
+            crate::collections::with_values(i, entry, |v| {
+                *v = alloc::vec![
+                    Value::I32(ENTRY_START),
+                    body.clone(),
+                    extras.state.clone().unwrap_or(Value::Obj(entry)),
+                    Value::Obj(task),
+                    Value::I32(extras.options),
+                    Value::I32(unwrap as i32),
+                    extras.token.clone(),
+                ]
+            });
+            return post(i, place, task, entry);
         }
         // Queued on the pool rather than given a thread of its own. A thousand
         // tasks used to mean a thousand OS threads, each paying for a copy of
@@ -1771,7 +1960,7 @@ pub(crate) fn invoke_delegate(
     for target in targets {
         let mut call_args = Vec::with_capacity(args.len() + 1);
         if !target.receiver.is_null() {
-            call_args.push(Value::Obj(target.receiver));
+            call_args.push(interp.delegate_receiver(&target));
         }
         call_args.extend_from_slice(args);
         result = interp.invoke_in_construction(target.method, call_args, target.construction)?.unwrap_or(Value::Null);
@@ -1836,6 +2025,40 @@ fn register_builders(interp: &mut Interpreter) {
         interp.register_native(key(full, "AwaitOnCompleted/2"), await_on_completed);
         interp.register_native(key(full, "AwaitUnsafeOnCompleted/2"), await_on_completed);
     }
+
+    // Nobody holds the task of an `async void` method: its synchronization
+    // context is told that it runs and that it ended, and what it throws is
+    // thrown there, or on the pool where nothing catches it. The task has the
+    // context for a result meanwhile.
+    let void = |member: &str| key(&format!("{CS}.AsyncVoidMethodBuilder"), member);
+    interp.register_native(void("Create()"), |i, _a| {
+        let task = new_task(i, true);
+        let place = i.flow.posting;
+        if !place.is_null() {
+            set_field(i, task, RESULT, Value::Obj(place));
+            i.with_roots(&[Value::Obj(task)], |i| async_step(i, "Started", alloc::vec![Value::Obj(place)]))?;
+        }
+        Ok(Some(Value::Obj(task)))
+    });
+    interp.register_native(void("SetResult()"), |i, a| {
+        let task = as_task(i, a, 0)?;
+        let place = field(i, task, RESULT);
+        complete(i, task, Value::Null)?;
+        if !place.is_null() {
+            async_step(i, "Ended", alloc::vec![place])?;
+        }
+        Ok(None)
+    });
+    interp.register_native(void("SetException/1"), |i, a| {
+        let task = as_task(i, a, 0)?;
+        let place = field(i, task, RESULT);
+        let exception = arg(i, a, 1)?;
+        i.with_roots(&[place.clone(), exception.clone()], |i| {
+            fail_method(i, task, exception.clone())?;
+            async_step(i, "Throw", alloc::vec![place.clone(), exception.clone()])
+        })?;
+        Ok(None)
+    });
 }
 
 /// `Start<TStateMachine>(ref TStateMachine)` — runs the body until it either
@@ -1868,7 +2091,12 @@ fn start_state_machine(
     // from the wrong thing, which shows up as a null receiver two frames later.
     let by_value = !interp.loader.registry.ty(type_id).kind.is_value_like();
     let receiver = if by_value { machine } else { machine_ref };
-    interp.invoke(move_next, vec![receiver])?;
+    // What the method makes of the execution context is its own, and that of
+    // what it calls: its caller goes on in the one it had.
+    let flow = interp.flow;
+    let ran = interp.with_roots(&[Value::Obj(flow.context), Value::Obj(flow.posting)], |i| i.invoke(move_next, vec![receiver]));
+    interp.flow = flow;
+    ran?;
     Ok(None)
 }
 
@@ -1883,16 +2111,26 @@ fn await_on_completed(
     let awaited = arg(interp, args, 1)?;
     let machine = arg(interp, args, 2)?;
 
-    let Some(task) = awaited.as_handle().filter(|h| !h.is_null()) else {
-        return Err(ExecutionError::null_reference());
+    let task = match awaited.as_handle().filter(|h| !h.is_null()) {
+        Some(task) if is_task(interp, task) => Some(task),
+        None if !matches!(awaited, Value::Struct(_)) => return Err(ExecutionError::null_reference()),
+        _ => None,
     };
 
     // The state machine is copied onto the heap here, which is what makes an
     // `await` a suspension: it has to outlive the frame it was a local of.
     let object_type = interp.loader.core().object;
-    let mut cell = ClrObject::new(object_type, 1);
+    let awaiter = if interp.flow.posting.is_null() { None } else { crate::extras::type_arg(interp, 0) };
+    let mut cell = ClrObject::new(object_type, 3);
     cell.fields[0] = machine;
+    cell.fields[1] = Value::Obj(interp.flow.captured());
+    // An awaiter of the program's own decides that itself.
+    cell.fields[2] = Value::Obj(if task.is_some() { posting_for(interp, awaiter, task) } else { Handle::NULL });
     let cell = interp.alloc_clr_object(cell);
+    let Some(task) = task else {
+        let receiver = if matches!(awaited, Value::Struct(_)) { args[1].clone() } else { awaited };
+        return hand_over(interp, receiver, cell);
+    };
 
     // Checking the status and joining the queue happen together, against
     // another thread completing the task in between — see `transition`.
@@ -1901,7 +2139,67 @@ fn await_on_completed(
     // Finished before we could queue: nothing will drain the list again, so
     // the resumption is this call's to arrange.
     if already_done {
-        resume_lost_race(interp, cell)?;
+        match field_handle(interp, cell, 2) {
+            place if !place.is_null() => post(interp, place, task, cell)?,
+            _ => resume_lost_race(interp, cell)?,
+        }
+    }
+    Ok(None)
+}
+
+/// Gives an awaiter that is the program's own an `Action` that goes on with
+/// the machine in `cell`.
+///
+/// `UnsafeOnCompleted` when it has one, as `await` prefers: that one need not
+/// take the execution context along, which the machine has itself.
+fn hand_over(interp: &mut Interpreter, awaiter: Value, cell: Handle) -> ExecResult<Option<Value>> {
+    let roots = [awaiter.clone(), Value::Obj(cell)];
+    interp.with_roots(&roots, |i| {
+        let next = crate::gaps::forward_static(i, "System.Runtime.CompilerServices.AsyncStep", "After", vec![Value::Obj(cell)], false)?
+            .unwrap_or(Value::Null);
+        let ty = match &awaiter {
+            Value::Ref(r) => match i.load_indirect_public(r.clone())? {
+                Value::Struct(s) => Some(s.type_id),
+                _ => None,
+            },
+            other => other.as_handle().and_then(|h| i.type_of(h)),
+        };
+        let Some(ty) = ty else { return Err(ExecutionError::null_reference()) };
+        let method = match named_method(i, ty, "UnsafeOnCompleted", 1) {
+            Some(m) => m,
+            None => named_method(i, ty, "OnCompleted", 1).ok_or_else(|| {
+                ExecutionError::MissingImplementation(format!("{} has no OnCompleted", i.loader.registry.ty(ty).full_name()))
+            })?,
+        };
+        i.with_roots(&[next.clone()], |i| i.invoke(method, vec![awaiter.clone(), next.clone()]))?;
+        Ok(None)
+    })
+}
+
+/// `TaskAwaiter.OnCompleted(Action)`, for a program that drives an awaiter by
+/// hand. Of a task that is over the action is queued, never run at once.
+fn on_completed(interp: &mut Interpreter, args: &[Value], flows: bool) -> ExecResult<Option<Value>> {
+    let awaiter = interp.current_native_method().map(|m| interp.loader.registry.method(m).declaring_type);
+    let task = arg(interp, args, 0)?.as_handle().filter(|h| !h.is_null());
+    let action = arg(interp, args, 1)?;
+    if action.is_null() {
+        return Err(ExecutionError::exception(ClrExceptionKind::ArgumentNull, "Value cannot be null. (Parameter 'continuation')"));
+    }
+    let place = posting_for(interp, awaiter, task);
+    let entry = interp.with_roots(&[action.clone()], |i| {
+        let entry = i.alloc_value_array(4);
+        let context = if flows { i.flow.captured() } else { Handle::NULL };
+        crate::collections::with_values(i, entry, |v| {
+            *v = vec![Value::I32(ENTRY_ACTION), action.clone(), Value::Obj(context), Value::Obj(place)]
+        });
+        entry
+    });
+    let over = match task {
+        Some(task) => add_continuation(interp, task, Value::Obj(entry)),
+        None => true,
+    };
+    if over {
+        resume_elsewhere(interp, task.unwrap_or(Handle::NULL), vec![Value::Obj(entry)]);
     }
     Ok(None)
 }
@@ -1957,7 +2255,8 @@ fn register_awaiters(interp: &mut Interpreter) {
         // every `await` sequential.
         interp.register_native(key(full, "get_IsCompleted()"), |i, a| {
             let task = as_task(i, a, 0)?;
-            Ok(Some(Value::I32((status_of(i, task) != PENDING) as i32)))
+            let yields = field(i, task, OPTIONS).as_i32().unwrap_or(0) & YIELDS != 0;
+            Ok(Some(Value::I32((status_of(i, task) != PENDING && !yields) as i32)))
         });
         interp.register_native(key(full, "GetResult()"), |i, a| {
             let task = as_task(i, a, 0)?;
@@ -1972,9 +2271,14 @@ fn register_awaiters(interp: &mut Interpreter) {
             }
             Ok(Some(value))
         });
-        interp.register_native(key(full, "OnCompleted/1"), |_i, _a| Ok(None));
-        interp.register_native(key(full, "UnsafeOnCompleted/1"), |_i, _a| Ok(None));
+        interp.register_native(key(full, "OnCompleted/1"), |i, a| on_completed(i, a, true));
+        interp.register_native(key(full, "UnsafeOnCompleted/1"), |i, a| on_completed(i, a, false));
     }
+
+    // `await Task.Yield()` always gives the thread up: what follows is queued.
+    // With one thread there is nobody to give it to.
+    #[cfg(feature = "threads")]
+    interp.register_native(key(&format!("{CS}.YieldAwaitable+YieldAwaiter"), "get_IsCompleted()"), |_i, _a| Ok(Some(Value::I32(0))));
 
     // `ConfigureAwait` and `Task.Yield` hand back the same reference, so their
     // awaitables need only produce themselves.
@@ -2008,6 +2312,15 @@ fn register_awaiters(interp: &mut Interpreter) {
 /// completed rather than refused, which is why these do not go through
 /// `as_task`.
 fn register_value_task(interp: &mut Interpreter) {
+    /// The members that answer the value task itself; `ConfigureAwait`, the
+    /// one with an argument, may answer one that stands for it.
+    fn configured_value(i: &mut Interpreter, a: &[Value], task: Handle) -> ExecResult<Value> {
+        if a.len() < 2 {
+            return Ok(Value::Obj(task));
+        }
+        let asked = arg_i32(i, a, 1)? & 1;
+        configured(i, task, asked).map(Value::Obj)
+    }
     register_source_wait(interp);
     for name in ["ValueTask", "ValueTask`1"] {
         let full: &'static str = Box::leak(format!("{TASKS}.{name}").into_boxed_str());
@@ -2051,6 +2364,13 @@ fn register_value_task(interp: &mut Interpreter) {
             });
         }
 
+        // One task behind both, or neither has one (`default`). Two that were
+        // made from equal results are told apart here, unlike on .NET.
+        for name in ["op_Equality/2", "Equals/1"] {
+            interp.register_native(key(full, name), |i, a| Ok(Some(Value::I32(same_task(i, a)? as i32))));
+        }
+        interp.register_native(key(full, "op_Inequality/2"), |i, a| Ok(Some(Value::I32(!same_task(i, a)? as i32))));
+
         interp.register_native(key(full, "get_CompletedTask()"), |i, _a| {
             let task = new_task(i, false);
             complete(i, task, Value::Null)?;
@@ -2063,9 +2383,31 @@ fn register_value_task(interp: &mut Interpreter) {
             Ok(Some(Value::Obj(task)))
         });
 
-        // The awaiter is the value task is the task.
+        // The awaiter is the value task is the task. `default(ValueTask)` has
+        // none and is finished, which its awaiter knows; a `Task` is asked for
+        // where one has to be seen, and `default(ValueTask<T>)` has a result.
         for member in ["GetAwaiter()", "ConfigureAwait(bool)", "ConfigureAwait/1", "AsTask()", "Preserve()"] {
-            interp.register_native(key(full, member), |i, a| Ok(Some(arg(i, a, 0)?)));
+            if full.ends_with("`1") || member == "AsTask()" {
+                interp.register_native(key(full, member), |i, a| {
+                    let v = arg(i, a, 0)?;
+                    if let Some(task) = v.as_handle().filter(|h| !h.is_null()) {
+                        return Ok(Some(configured_value(i, a, task)?));
+                    }
+                    let of = i.current_type_arguments().first().copied();
+                    let zero = of.map_or(Value::Null, |t| i.zero_of(t));
+                    let task = new_task(i, of.is_some());
+                    complete(i, task, zero)?;
+                    Ok(Some(Value::Obj(task)))
+                });
+            } else {
+                interp.register_native(key(full, member), |i, a| {
+                    let v = arg(i, a, 0)?;
+                    match v.as_handle().filter(|h| !h.is_null()) {
+                        Some(task) => Ok(Some(configured_value(i, a, task)?)),
+                        None => Ok(Some(v)),
+                    }
+                });
+            }
         }
 
         interp.register_native(key(full, "get_IsCompleted()"), |i, a| {
@@ -2091,7 +2433,7 @@ fn register_value_task(interp: &mut Interpreter) {
         });
         interp.register_native(key(full, "get_Result()"), |i, a| match value_task_handle(i, a)? {
             Some(t) => result_of(i, t),
-            None => Ok(Value::Null),
+            None => Ok(i.current_type_arguments().first().copied().map_or(Value::Null, |t| i.zero_of(t))),
         }
         .map(Some));
     }
@@ -2149,6 +2491,13 @@ fn value_task_handle(
     Ok(v.as_handle().filter(|h| !h.is_null()))
 }
 
+/// Whether the first two arguments, value tasks, stand for one task.
+fn same_task(i: &mut Interpreter, a: &[Value]) -> ExecResult<bool> {
+    let x = arg(i, a, 0)?.as_handle().filter(|h| !h.is_null());
+    let y = arg(i, a, 1)?.as_handle().filter(|h| !h.is_null());
+    Ok(x == y)
+}
+
 /// `default(ValueTask)` is a completed task, so an absent one reads as done.
 fn completed_or_default(interp: &mut Interpreter, args: &[Value]) -> ExecResult<bool> {
     Ok(match value_task_handle(interp, args)? {
@@ -2172,6 +2521,11 @@ const PROMISE_RESULT: usize = 0;
 const PROMISE_HAS_RESULT: usize = 1;
 /// (continuation, state) pairs waiting for the promise.
 const PROMISE_WAITERS: usize = 2;
+
+/// How often it was reset: a value task of an earlier round is refused.
+const PROMISE_VERSION: usize = 3;
+/// `RunContinuationsAsynchronously`.
+const PROMISE_ELSEWHERE: usize = 4;
 
 const PROMISE_PENDING: i32 = 0;
 const PROMISE_SUCCEEDED: i32 = 1;
@@ -2220,8 +2574,22 @@ fn register_async_iterators(interp: &mut Interpreter) {
         settle_promise(i, cell, PROMISE_FAULTED, exception)?;
         Ok(None)
     });
+    interp.register_native(key(promise, "get_RunContinuationsAsynchronously()"), |i, a| {
+        let cell = promise_cell(i, a)?;
+        Ok(Some(Value::I32(field(i, cell, PROMISE_ELSEWHERE).as_i32().unwrap_or(0))))
+    });
+    interp.register_native(key(promise, "set_RunContinuationsAsynchronously/1"), |i, a| {
+        let cell = promise_cell(i, a)?;
+        let on = arg_i32(i, a, 1)?;
+        set_field(i, cell, PROMISE_ELSEWHERE, Value::I32(on));
+        Ok(None)
+    });
     interp.register_native(key(promise, "GetResult/1"), |i, a| {
         let cell = promise_cell(i, a)?;
+        of_this_round(i, cell, a)?;
+        if field(i, cell, PROMISE_HAS_RESULT).as_i32().unwrap_or(PROMISE_PENDING) == PROMISE_PENDING {
+            return Err(not_now());
+        }
         let value = field(i, cell, PROMISE_RESULT);
         if field(i, cell, PROMISE_HAS_RESULT).as_i32() == Some(PROMISE_FAULTED) {
             if let Some(object) = value.as_handle().filter(|h| !h.is_null()) {
@@ -2232,6 +2600,7 @@ fn register_async_iterators(interp: &mut Interpreter) {
     });
     interp.register_native(key(promise, "GetStatus/1"), |i, a| {
         let cell = promise_cell(i, a)?;
+        of_this_round(i, cell, a)?;
         let status = field(i, cell, PROMISE_HAS_RESULT).as_i32().unwrap_or(PROMISE_PENDING);
         Ok(Some(Value::I32(status)))
     });
@@ -2242,6 +2611,12 @@ fn register_async_iterators(interp: &mut Interpreter) {
         let cell = promise_cell(i, a)?;
         let continuation = arg(i, a, 1)?;
         let state = arg(i, a, 2)?;
+        let token = arg_i32(i, a, 3)?;
+        if token as i16 != version_of(i, cell) as i16 {
+            return Err(not_now());
+        }
+        // ValueTaskSourceOnCompletedFlags.FlowExecutionContext.
+        let context = if arg_i32(i, a, 4)? & 2 != 0 { i.flow.captured() } else { Handle::NULL };
         let settled = i.interlocked(|i| {
             if field(i, cell, PROMISE_HAS_RESULT).as_i32().unwrap_or(0) != PROMISE_PENDING {
                 return true;
@@ -2256,10 +2631,15 @@ fn register_async_iterators(interp: &mut Interpreter) {
             };
             crate::collections::push_value(i, list, continuation.clone());
             crate::collections::push_value(i, list, state.clone());
+            crate::collections::push_value(i, list, Value::Obj(context));
             false
         });
         if settled {
-            wake_promise_waiter(i, cell, &continuation, &state)?;
+            // Never under the caller: it is still registering.
+            match continuation.is_null() {
+                true => wake_promise_waiter(i, cell, &continuation, &state, context)?,
+                false => wake_elsewhere(i, cell, vec![continuation, state, Value::Obj(context)]),
+            }
         }
         Ok(None)
     });
@@ -2268,9 +2648,14 @@ fn register_async_iterators(interp: &mut Interpreter) {
         set_field(i, cell, PROMISE_RESULT, Value::Null);
         set_field(i, cell, PROMISE_HAS_RESULT, Value::I32(PROMISE_PENDING));
         set_field(i, cell, PROMISE_WAITERS, Value::Null);
+        let next = (version_of(i, cell) as i16).wrapping_add(1);
+        set_field(i, cell, PROMISE_VERSION, Value::I32(next as i32));
         Ok(None)
     });
-    interp.register_native(key(promise, "get_Version()"), |_i, _a| Ok(Some(Value::I32(0))));
+    interp.register_native(key(promise, "get_Version()"), |i, a| {
+        let cell = promise_cell(i, a)?;
+        Ok(Some(Value::I32(version_of(i, cell))))
+    });
 
     // The `ValueTask` awaiters, registered *after* the shared awaiter loop so
     // these win. The shared ones refuse a null receiver, which is right for a
@@ -2305,35 +2690,82 @@ fn register_async_iterators(interp: &mut Interpreter) {
     }
 }
 
-/// Settles a promise and wakes whoever registered while it was pending.
-fn settle_promise(interp: &mut Interpreter, cell: Handle, status: i32, payload: Value) -> ExecResult<()> {
-    // Rooted across the lock, as in `transition`.
-    let rooted = [Value::Obj(cell), payload.clone()];
-    let waiting = interp.with_roots(&rooted, |interp| interp.interlocked(|i| {
-        set_field(i, cell, PROMISE_RESULT, payload);
-        set_field(i, cell, PROMISE_HAS_RESULT, Value::I32(status));
-        let list = field(i, cell, PROMISE_WAITERS).as_handle().filter(|h| !h.is_null());
-        set_field(i, cell, PROMISE_WAITERS, Value::Null);
-        list.map(|h| elements(i, h)).unwrap_or_default()
-    }));
-    if waiting.is_empty() {
-        return Ok(());
+fn version_of(interp: &Interpreter, cell: Handle) -> i32 {
+    field(interp, cell, PROMISE_VERSION).as_i32().unwrap_or(0)
+}
+
+fn not_now() -> ExecutionError {
+    ExecutionError::exception(ClrExceptionKind::InvalidOperation, "Operation is not valid due to the current state of the object.")
+}
+
+/// Refuses the token of a value task made before the last `Reset`.
+fn of_this_round(interp: &mut Interpreter, cell: Handle, args: &[Value]) -> ExecResult<()> {
+    let token = arg_i32(interp, args, 1)?;
+    if token as i16 != version_of(interp, cell) as i16 {
+        return Err(not_now());
     }
-    interp.with_roots(&waiting, |i| {
-        for pair in waiting.chunks(2) {
-            if let [continuation, state] = pair {
-                wake_promise_waiter(i, cell, continuation, state)?;
+    Ok(())
+}
+
+/// Wakes waiters on the pool: `[continuation, state, context]` each.
+#[cfg(feature = "threads")]
+fn wake_elsewhere(interp: &mut Interpreter, cell: Handle, waiting: Vec<Value>) {
+    let mut held: Vec<Handle> = waiting.iter().filter_map(|v| v.as_handle()).filter(|h| !h.is_null()).collect();
+    held.push(cell);
+    queue_rooted(interp, core::time::Duration::ZERO, &held, move |worker| {
+        if let Err(e) = wake_all(worker, cell, &waiting) {
+            worker.report_unhandled(&e);
+            worker.report_fatal(&e);
+        }
+    });
+}
+
+#[cfg(not(feature = "threads"))]
+fn wake_elsewhere(interp: &mut Interpreter, cell: Handle, waiting: Vec<Value>) {
+    let _ = wake_all(interp, cell, &waiting);
+}
+
+fn wake_all(interp: &mut Interpreter, cell: Handle, waiting: &[Value]) -> ExecResult<()> {
+    interp.with_roots(waiting, |i| {
+        for one in waiting.chunks(3) {
+            if let [continuation, state, context] = one {
+                wake_promise_waiter(i, cell, continuation, state, context.as_handle().unwrap_or(Handle::NULL))?;
             }
         }
         Ok(())
     })
 }
 
+/// Settles a promise and wakes whoever registered while it was pending.
+fn settle_promise(interp: &mut Interpreter, cell: Handle, status: i32, payload: Value) -> ExecResult<()> {
+    // Rooted across the lock, as in `transition`.
+    let rooted = [Value::Obj(cell), payload.clone()];
+    let waiting = interp.with_roots(&rooted, |interp| interp.interlocked(|i| {
+        if field(i, cell, PROMISE_HAS_RESULT).as_i32().unwrap_or(PROMISE_PENDING) != PROMISE_PENDING {
+            return None;
+        }
+        set_field(i, cell, PROMISE_RESULT, payload);
+        set_field(i, cell, PROMISE_HAS_RESULT, Value::I32(status));
+        let list = field(i, cell, PROMISE_WAITERS).as_handle().filter(|h| !h.is_null());
+        set_field(i, cell, PROMISE_WAITERS, Value::Null);
+        Some(list.map(|h| elements(i, h)).unwrap_or_default())
+    }));
+    let Some(waiting) = waiting else { return Err(not_now()) };
+    if waiting.is_empty() {
+        return Ok(());
+    }
+    if field(interp, cell, PROMISE_ELSEWHERE).as_i32().unwrap_or(0) != 0 {
+        wake_elsewhere(interp, cell, waiting);
+        return Ok(());
+    }
+    wake_all(interp, cell, &waiting)
+}
+
 /// Hands a settled promise's outcome to one waiter.
-fn wake_promise_waiter(interp: &mut Interpreter, cell: Handle, continuation: &Value, state: &Value) -> ExecResult<()> {
+fn wake_promise_waiter(interp: &mut Interpreter, cell: Handle, continuation: &Value, state: &Value, context: Handle) -> ExecResult<()> {
     if continuation.as_handle().filter(|h| !h.is_null()).is_some() {
         // A delegate: `Action<object>`, called with its state.
-        invoke_delegate(interp, continuation, &[state.clone()])?;
+        interp.with_flow(context, |i| invoke_delegate(i, continuation, &[state.clone()]))?;
         return Ok(());
     }
     let Some(task) = state.as_handle().filter(|h| !h.is_null()) else { return Ok(()) };
@@ -2376,8 +2808,14 @@ fn source_method(
     let Some(ty) = interp.type_of(source) else {
         return Err(ExecutionError::null_reference());
     };
+    Ok(named_method(interp, ty, name, arity))
+}
+
+/// A type's method of that name, whether it implements an interface's
+/// explicitly or not.
+fn named_method(interp: &Interpreter, ty: TypeId, name: &str, arity: usize) -> Option<MethodId> {
     let suffix = format!(".{name}");
-    Ok(interp
+    interp
         .loader
         .registry
         .base_chain(ty)
@@ -2386,7 +2824,7 @@ fn source_method(
         .find(|m| {
             let info = interp.loader.registry.method(*m);
             (info.name == name || info.name.ends_with(&suffix)) && info.signature.params.len() == arity
-        }))
+        })
 }
 
 /// The value task for `new ValueTask<T>(source, token)`.
@@ -2444,6 +2882,19 @@ fn settle_from_source(interp: &mut Interpreter, task: Handle, source: Handle, to
 }
 
 fn register_source_wait(interp: &mut Interpreter) {
+    // What a synchronization context calls: `[task, entry]`, see `post`.
+    interp.register_native("System.Runtime.CompilerServices.AsyncStep::Go/1", |i, a| {
+        let step = arg_handle(i, a, 0)?;
+        let parts = elements(i, step);
+        let part = |n: usize| parts.get(n).and_then(Value::as_handle).unwrap_or(Handle::NULL);
+        run_here(i, part(0), part(1))?;
+        Ok(None)
+    });
+    interp.register_native("System.Runtime.CompilerServices.AsyncStep::Resume/1", |i, a| {
+        let cell = arg_handle(i, a, 0)?;
+        resume(i, cell)?;
+        Ok(None)
+    });
     interp.register_native("System.Threading.Tasks.Sources.SourceWait::Finish/1", |i, a| {
         let state = arg_handle(i, a, 0)?;
         let parts = elements(i, state);
@@ -2653,6 +3104,7 @@ mod runtime_async {
                 let value = result_of(i, task)?;
                 return Ok(wants_result.then_some(value));
             }
+            i.await_posts = awaits_here(i, task);
             Err(ExecutionError::Suspend { waiter: Value::Obj(task), wants_result })
         });
 
@@ -2663,9 +3115,12 @@ mod runtime_async {
                 let awaiter = arg(i, a, 0)?;
                 match awaiter.as_handle().filter(|h| !h.is_null()) {
                     Some(h) if is_task(i, h) => {
-                        if status_of(i, h) != PENDING {
+                        let kind = crate::extras::type_arg(i, 0);
+                        let yields = cfg!(feature = "threads") && kind.is_some_and(|t| i.loader.registry.ty(t).name.ends_with("YieldAwaiter"));
+                        if status_of(i, h) != PENDING && !yields {
                             return Ok(None);
                         }
+                        i.await_posts = !posting_for(i, kind, Some(h)).is_null();
                         Err(ExecutionError::Suspend { waiter: Value::Obj(h), wants_result: false })
                     }
                     // A program's own awaiter would have to be handed an `Action`
@@ -2693,6 +3148,20 @@ mod runtime_async {
             let value = result_of(i, task)?;
             Ok((!returns_void(i)).then_some(value))
         });
+    }
+
+    /// Whether `AsyncHelpers.Await` of this task goes on in the synchronization
+    /// context: its parameter says whether that is a configured one.
+    fn awaits_here(interp: &mut Interpreter, task: Handle) -> bool {
+        if interp.flow.posting.is_null() {
+            return false;
+        }
+        let given = interp.current_native_method().and_then(|m| {
+            let info = interp.loader.registry.method(m);
+            let (assembly, param) = (info.assembly, info.signature.params.first()?.clone());
+            interp.loader.reflect_type_sig(assembly, &param)
+        });
+        !posting_for(interp, given, Some(task)).is_null()
     }
 
     fn async_returns_value(interp: &Interpreter, method: MethodId) -> bool {
@@ -2737,7 +3206,10 @@ mod runtime_async {
         };
         if add_continuation(interp, task, Value::Obj(cell)) {
             // Finished between the check and the queueing.
-            resume_frame_lost_race(interp, task, cell)?;
+            match interp.suspended_posting(cell).filter(|place| !place.is_null()) {
+                Some(place) => post(interp, place, task, cell)?,
+                None => resume_frame_lost_race(interp, task, cell)?,
+            }
         }
         Ok(())
     }

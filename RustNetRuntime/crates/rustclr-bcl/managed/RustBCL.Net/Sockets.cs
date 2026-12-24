@@ -35,28 +35,53 @@ namespace System.Net.Sockets
 
     public enum SocketError
     {
-        SocketError = -1,
-        Success = 0,
-        Interrupted = 10004,
-        AccessDenied = 10013,
-        InvalidArgument = 10022,
-        WouldBlock = 10035,
-        MessageSize = 10040,
-        OperationNotSupported = 10045,
-        AddressFamilyNotSupported = 10047,
-        AddressAlreadyInUse = 10048,
-        AddressNotAvailable = 10049,
-        NetworkDown = 10050,
-        NetworkUnreachable = 10051,
-        ConnectionAborted = 10053,
-        ConnectionReset = 10054,
-        IsConnected = 10056,
-        NotConnected = 10057,
-        Shutdown = 10058,
-        TimedOut = 10060,
-        ConnectionRefused = 10061,
-        HostUnreachable = 10065,
-        HostNotFound = 11001,
+        SocketError = -1,
+        Success = 0,
+        OperationAborted = 995,
+        IOPending = 997,
+        Interrupted = 10004,
+        AccessDenied = 10013,
+        Fault = 10014,
+        InvalidArgument = 10022,
+        TooManyOpenSockets = 10024,
+        WouldBlock = 10035,
+        InProgress = 10036,
+        AlreadyInProgress = 10037,
+        NotSocket = 10038,
+        DestinationAddressRequired = 10039,
+        MessageSize = 10040,
+        ProtocolType = 10041,
+        ProtocolOption = 10042,
+        ProtocolNotSupported = 10043,
+        SocketNotSupported = 10044,
+        OperationNotSupported = 10045,
+        ProtocolFamilyNotSupported = 10046,
+        AddressFamilyNotSupported = 10047,
+        AddressAlreadyInUse = 10048,
+        AddressNotAvailable = 10049,
+        NetworkDown = 10050,
+        NetworkUnreachable = 10051,
+        NetworkReset = 10052,
+        ConnectionAborted = 10053,
+        ConnectionReset = 10054,
+        NoBufferSpaceAvailable = 10055,
+        IsConnected = 10056,
+        NotConnected = 10057,
+        Shutdown = 10058,
+        TimedOut = 10060,
+        ConnectionRefused = 10061,
+        HostDown = 10064,
+        HostUnreachable = 10065,
+        ProcessLimit = 10067,
+        SystemNotReady = 10091,
+        VersionNotSupported = 10092,
+        NotInitialized = 10093,
+        Disconnecting = 10101,
+        TypeNotFound = 10109,
+        HostNotFound = 11001,
+        TryAgain = 11002,
+        NoRecovery = 11003,
+        NoData = 11004,
     }
 
     [Flags]
@@ -135,6 +160,11 @@ namespace System.Net.Sockets
                 case SocketError.OperationNotSupported: return "The operation is not supported: this host has no network stack.";
                 case SocketError.NetworkUnreachable: return "A socket operation was attempted to an unreachable network.";
                 case SocketError.HostUnreachable: return "A socket operation was attempted to an unreachable host.";
+                case SocketError.OperationAborted: return "The I/O operation has been aborted because of either a thread exit or an application request.";
+                case SocketError.Interrupted: return "A blocking operation was interrupted by a call to WSACancelBlockingCall.";
+                case SocketError.AddressFamilyNotSupported: return "An address incompatible with the requested protocol was used.";
+                case SocketError.AddressNotAvailable: return "The requested address is not valid in its context.";
+                case SocketError.NoData: return "The requested name is valid, but no data of the requested type was found.";
                 case SocketError.AccessDenied: return "An attempt was made to access a socket in a way forbidden by its access permissions.";
                 default: return "A socket operation failed (" + code + ").";
             }
@@ -184,10 +214,11 @@ namespace System.Net.Sockets
     }
 
     /// <summary>A TCP or UDP socket over the host's network stack.</summary>
-    public class Socket : IDisposable
+    public partial class Socket : IDisposable
     {
         private long _h;
         private bool _listening, _connected, _disposed, _noDelay;
+        private AddressFamily _family;
         private int _recvTimeout, _sendTimeout;
         private IPEndPoint _bound;
 
@@ -198,7 +229,9 @@ namespace System.Net.Sockets
         {
             if (socketType != SocketType.Stream && socketType != SocketType.Dgram)
                 throw new SocketException((int)SocketError.OperationNotSupported);
-            AddressFamily = addressFamily;
+            if (addressFamily != AddressFamily.InterNetwork && addressFamily != AddressFamily.InterNetworkV6)
+                throw new SocketException((int)SocketError.AddressFamilyNotSupported);
+            _family = addressFamily;
             SocketType = socketType;
             ProtocolType = protocolType == ProtocolType.Unspecified
                 ? (socketType == SocketType.Stream ? ProtocolType.Tcp : ProtocolType.Udp)
@@ -209,18 +242,18 @@ namespace System.Net.Sockets
         {
             _h = handle;
             _connected = true;
-            AddressFamily = family;
+            _family = family;
             SocketType = SocketType.Stream;
             ProtocolType = ProtocolType.Tcp;
         }
 
-        public AddressFamily AddressFamily { get; }
+        public AddressFamily AddressFamily => _family;
         public SocketType SocketType { get; }
         public ProtocolType ProtocolType { get; }
         public bool DualMode { get; set; }
         public bool Blocking { get; set; } = true;
         public bool Connected => _connected && !_disposed;
-        public bool IsBound => _h != 0;
+        public bool IsBound => _h != 0 || _bound != null;
         public bool ExclusiveAddressUse { get; set; }
         public bool EnableBroadcast { get; set; }
         public int ReceiveBufferSize { get; set; } = 65536;
@@ -284,8 +317,11 @@ namespace System.Net.Sockets
             ThrowIfDisposed();
             string _;
             _bound = Resolve(localEP, out _);
-            if (SocketType == SocketType.Dgram)
-                _h = SocketPal.Check(SocketPal.UdpBind(Bytes(_bound.Address), _bound.Port));
+            // The host has no socket that is bound and does not listen yet: a
+            // stream socket listens from here on, and Listen allows Accept.
+            _h = SocketPal.Check(SocketType == SocketType.Dgram
+                ? SocketPal.UdpBind(Bytes(_bound.Address), _bound.Port)
+                : SocketPal.Listen(Bytes(_bound.Address), _bound.Port, 128));
         }
 
         public void Listen() => Listen(128);
@@ -293,8 +329,7 @@ namespace System.Net.Sockets
         public void Listen(int backlog)
         {
             ThrowIfDisposed();
-            var at = _bound ?? new IPEndPoint(IPAddress.Any, 0);
-            _h = SocketPal.Check(SocketPal.Listen(Bytes(at.Address), at.Port, backlog));
+            if (_h == 0) Bind(new IPEndPoint(IPAddress.Any, 0));
             _listening = true;
         }
 
@@ -302,12 +337,12 @@ namespace System.Net.Sockets
         {
             ThrowIfDisposed();
             if (!_listening) throw new InvalidOperationException("You must call the Listen method before performing this operation.");
-            long r = SocketPal.Check(SocketPal.Accept(_h, -1));
-            return new Socket(r, AddressFamily);
+            long r;
+            // in pieces: closing the socket ends the wait
+            while ((r = SocketPal.Accept(_h, 250)) == SocketPal.TimedOut && !_disposed) { }
+            if (_disposed) throw new SocketException((int)SocketError.Interrupted);
+            return new Socket(SocketPal.Check(r), AddressFamily);
         }
-
-        public Task<Socket> AcceptAsync() => Task.Run(() => Accept());
-        public Task<Socket> AcceptAsync(CancellationToken cancellationToken) => Task.Run(() => Accept(), cancellationToken);
 
         public void Connect(EndPoint remoteEP)
         {
@@ -330,7 +365,10 @@ namespace System.Net.Sockets
             }
             long r = SocketPal.Connect(Bytes(address), port, Wait(_sendTimeout));
             if (r == SocketPal.TimedOut) throw new SocketException((int)SocketError.TimedOut);
-            _h = SocketPal.Check(r);
+            SocketPal.Check(r);
+            if (_disposed) { SocketPal.Close(r); throw new ObjectDisposedException(GetType().FullName); }
+            if (_h != 0) SocketPal.Close(_h); // it was bound to an address of ours
+            _h = r;
             _connected = true;
             if (_noDelay) SocketPal.NoDelay(_h, true);
         }
@@ -351,10 +389,7 @@ namespace System.Net.Sockets
 
         private IPEndPoint _peer;
 
-        public Task ConnectAsync(EndPoint remoteEP) => Task.Run(() => Connect(remoteEP));
-        public Task ConnectAsync(IPAddress address, int port) => Task.Run(() => Connect(address, port));
-        public Task ConnectAsync(string host, int port) => Task.Run(() => Connect(host, port));
-        public Task ConnectAsync(string host, int port, CancellationToken cancellationToken) => Task.Run(() => Connect(host, port), cancellationToken);
+
 
         public int Send(byte[] buffer) => Send(buffer, 0, buffer.Length, SocketFlags.None);
         public int Send(byte[] buffer, SocketFlags socketFlags) => Send(buffer, 0, buffer.Length, socketFlags);
@@ -391,11 +426,7 @@ namespace System.Net.Sockets
             return (int)SocketPal.Check(n);
         }
 
-        public Task<int> SendAsync(ArraySegment<byte> buffer, SocketFlags socketFlags) =>
-            Task.Run(() => Send(buffer.Array, buffer.Offset, buffer.Count, socketFlags));
 
-        public Task<int> ReceiveAsync(ArraySegment<byte> buffer, SocketFlags socketFlags) =>
-            Task.Run(() => Receive(buffer.Array, buffer.Offset, buffer.Count, socketFlags));
 
         public int SendTo(byte[] buffer, EndPoint remoteEP) => SendTo(buffer, 0, buffer.Length, SocketFlags.None, remoteEP);
         public int SendTo(byte[] buffer, SocketFlags socketFlags, EndPoint remoteEP) => SendTo(buffer, 0, buffer.Length, socketFlags, remoteEP);
@@ -502,6 +533,8 @@ namespace System.Net.Sockets
         private bool _disposed;
 
         public NetworkStream(Socket socket) : this(socket, false) { }
+        public NetworkStream(Socket socket, FileAccess access) : this(socket, access, false) { }
+        public NetworkStream(Socket socket, FileAccess access, bool ownsSocket) : this(socket, ownsSocket) { }
         public NetworkStream(Socket socket, bool ownsSocket)
         {
             if (socket == null) throw new ArgumentNullException("socket");
@@ -539,11 +572,45 @@ namespace System.Net.Sockets
             catch (SocketException e) { throw new IOException("Unable to write data to the transport connection: " + e.Message, e); }
         }
 
-        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
-            Task.Run(() => Read(buffer, offset, count), cancellationToken);
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            Socket.CheckRange(buffer, offset, count);
+            return ReadAsync(new Memory<byte>(buffer, offset, count), cancellationToken).AsTask();
+        }
 
-        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
-            Task.Run(() => Write(buffer, offset, count), cancellationToken);
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            Socket.CheckRange(buffer, offset, count);
+            return WriteAsync(new ReadOnlyMemory<byte>(buffer, offset, count), cancellationToken).AsTask();
+        }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (_disposed) throw new ObjectDisposedException(GetType().FullName);
+            try { return await _socket.ReceiveAsync(buffer, SocketFlags.None, cancellationToken).ConfigureAwait(false); }
+            catch (SocketException e) { throw new IOException("Unable to read data from the transport connection: " + e.Message, e); }
+        }
+
+        public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (_disposed) throw new ObjectDisposedException(GetType().FullName);
+            try { await _socket.SendAsync(buffer, SocketFlags.None, cancellationToken).ConfigureAwait(false); }
+            catch (SocketException e) { throw new IOException("Unable to write data to the transport connection: " + e.Message, e); }
+        }
+
+        public override int Read(Span<byte> buffer)
+        {
+            if (_disposed) throw new ObjectDisposedException(GetType().FullName);
+            try { return _socket.Receive(buffer, SocketFlags.None); }
+            catch (SocketException e) { throw new IOException("Unable to read data from the transport connection: " + e.Message, e); }
+        }
+
+        public override void Write(ReadOnlySpan<byte> buffer)
+        {
+            if (_disposed) throw new ObjectDisposedException(GetType().FullName);
+            try { _socket.Send(buffer, SocketFlags.None); }
+            catch (SocketException e) { throw new IOException("Unable to write data to the transport connection: " + e.Message, e); }
+        }
 
         public override void Flush() { }
         public override Task FlushAsync(CancellationToken cancellationToken) => Task.CompletedTask;
@@ -591,10 +658,15 @@ namespace System.Net.Sockets
         public void Connect(IPEndPoint remoteEP) { _socket.Connect(remoteEP); Active = true; }
         public void Connect(IPAddress[] ipAddresses, int port) { _socket.Connect(ipAddresses, port); Active = true; }
 
-        public Task ConnectAsync(string host, int port) => Task.Run(() => Connect(host, port));
-        public Task ConnectAsync(IPAddress address, int port) => Task.Run(() => Connect(address, port));
-        public Task ConnectAsync(IPEndPoint remoteEP) => Task.Run(() => Connect(remoteEP));
-        public Task ConnectAsync(string host, int port, CancellationToken cancellationToken) => Task.Run(() => Connect(host, port), cancellationToken);
+        public Task ConnectAsync(string host, int port) => Opened(_socket.ConnectAsync(host, port));
+        public Task ConnectAsync(IPAddress address, int port) => Opened(_socket.ConnectAsync(address, port));
+        public Task ConnectAsync(IPAddress[] addresses, int port) => Opened(_socket.ConnectAsync(addresses, port));
+        public Task ConnectAsync(IPEndPoint remoteEP) => Opened(_socket.ConnectAsync(remoteEP));
+        public ValueTask ConnectAsync(string host, int port, CancellationToken cancellationToken) => new(Opened(_socket.ConnectAsync(host, port, cancellationToken).AsTask()));
+        public ValueTask ConnectAsync(IPAddress address, int port, CancellationToken cancellationToken) => new(Opened(_socket.ConnectAsync(address, port, cancellationToken).AsTask()));
+        public ValueTask ConnectAsync(IPAddress[] addresses, int port, CancellationToken cancellationToken) => new(Opened(_socket.ConnectAsync(addresses, port, cancellationToken).AsTask()));
+        public ValueTask ConnectAsync(IPEndPoint remoteEP, CancellationToken cancellationToken) => new(Opened(_socket.ConnectAsync(remoteEP, cancellationToken).AsTask()));
+        async Task Opened(Task connecting) { await connecting.ConfigureAwait(false); Active = true; }
 
         public NetworkStream GetStream()
         {
@@ -614,7 +686,7 @@ namespace System.Net.Sockets
         }
     }
 
-    public class TcpListener
+    public class TcpListener : IDisposable
     {
         private readonly IPEndPoint _local;
         private Socket _server;
@@ -672,9 +744,14 @@ namespace System.Net.Sockets
 
         public TcpClient AcceptTcpClient() => new TcpClient(AcceptSocket());
 
-        public Task<Socket> AcceptSocketAsync() => Task.Run(() => AcceptSocket());
-        public Task<TcpClient> AcceptTcpClientAsync() => Task.Run(() => AcceptTcpClient());
-        public Task<TcpClient> AcceptTcpClientAsync(CancellationToken cancellationToken) => Task.Run(() => AcceptTcpClient(), cancellationToken);
+        public Task<Socket> AcceptSocketAsync() => AcceptSocketAsync(CancellationToken.None).AsTask();
+        public ValueTask<Socket> AcceptSocketAsync(CancellationToken cancellationToken)
+        {
+            if (!_active) throw new InvalidOperationException("Not listening. You must call the Start() method before calling this method.");
+            return _server.AcceptAsync(cancellationToken);
+        }
+        public Task<TcpClient> AcceptTcpClientAsync() => AcceptTcpClientAsync(CancellationToken.None).AsTask();
+        public async ValueTask<TcpClient> AcceptTcpClientAsync(CancellationToken cancellationToken) => new TcpClient(await AcceptSocketAsync(cancellationToken).ConfigureAwait(false));
 
         public void Dispose() => Stop();
     }
@@ -712,6 +789,9 @@ namespace System.Net.Sockets
         public void Connect(IPAddress addr, int port) { _socket.Connect(addr, port); Active = true; }
         public void Connect(IPEndPoint endPoint) { _socket.Connect(endPoint); Active = true; }
 
+        public void JoinMulticastGroup(IPAddress multicastAddr) => throw new SocketException((int)SocketError.OperationNotSupported);
+        public void DropMulticastGroup(IPAddress multicastAddr) => throw new SocketException((int)SocketError.OperationNotSupported);
+
         public int Send(byte[] dgram, int bytes) => _socket.Send(dgram, 0, bytes, SocketFlags.None);
         public int Send(byte[] dgram, int bytes, IPEndPoint endPoint) =>
             endPoint == null ? Send(dgram, bytes) : _socket.SendTo(dgram, 0, bytes, SocketFlags.None, endPoint);
@@ -733,12 +813,22 @@ namespace System.Net.Sockets
         public Task<int> SendAsync(byte[] datagram, int bytes, IPEndPoint endPoint) => Task.Run(() => Send(datagram, bytes, endPoint));
         public Task<int> SendAsync(byte[] datagram, int bytes, string hostname, int port) => Task.Run(() => Send(datagram, bytes, hostname, port));
 
-        public Task<UdpReceiveResult> ReceiveAsync() => Task.Run(() =>
+        public ValueTask<int> SendAsync(ReadOnlyMemory<byte> datagram, CancellationToken cancellationToken = default) => _socket.SendAsync(datagram, SocketFlags.None, cancellationToken);
+        public ValueTask<int> SendAsync(ReadOnlyMemory<byte> datagram, IPEndPoint endPoint, CancellationToken cancellationToken = default) =>
+            endPoint == null ? SendAsync(datagram, cancellationToken) : _socket.SendToAsync(datagram, SocketFlags.None, endPoint, cancellationToken);
+        public ValueTask<int> SendAsync(ReadOnlyMemory<byte> datagram, string hostname, int port, CancellationToken cancellationToken = default) =>
+            SendAsync(datagram, hostname == null ? null : new IPEndPoint(Dns.GetHostAddresses(hostname)[0], port), cancellationToken);
+        public int Send(ReadOnlySpan<byte> datagram) => _socket.Send(datagram, SocketFlags.None);
+        public int Send(ReadOnlySpan<byte> datagram, IPEndPoint endPoint) => endPoint == null ? Send(datagram) : _socket.SendTo(datagram, endPoint);
+        public int Send(ReadOnlySpan<byte> datagram, string hostname, int port) => Send(datagram, hostname == null ? null : new IPEndPoint(Dns.GetHostAddresses(hostname)[0], port));
+
+        public Task<UdpReceiveResult> ReceiveAsync() => ReceiveAsync(CancellationToken.None).AsTask();
+        public async ValueTask<UdpReceiveResult> ReceiveAsync(CancellationToken cancellationToken)
         {
-            IPEndPoint from = null;
-            byte[] data = Receive(ref from);
-            return new UdpReceiveResult(data, from);
-        });
+            var buffer = new byte[65536];
+            var got = await _socket.ReceiveFromAsync(buffer, SocketFlags.None, new IPEndPoint(IPAddress.Any, 0), cancellationToken).ConfigureAwait(false);
+            return new UdpReceiveResult(buffer.AsSpan(0, got.ReceivedBytes).ToArray(), (IPEndPoint)got.RemoteEndPoint);
+        }
 
         public void Close() => Dispose();
 

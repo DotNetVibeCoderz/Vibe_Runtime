@@ -154,14 +154,15 @@ impl NativeLibrary {
         &self.name
     }
 
-    /// Resolves and caches an exported symbol.
-    pub fn symbol(&mut self, name: &str) -> Result<Symbol, LoadError> {
+    /// Resolves and caches an exported symbol. `wide`: the declaration has
+    /// `CharSet.Unicode`, so of two variants the one for UTF-16 is meant.
+    pub fn symbol(&mut self, name: &str, wide: bool) -> Result<Symbol, LoadError> {
         if let Some(s) = self.symbols.get(name) {
             return Ok(*s);
         }
-        // Windows exports `stdcall` functions with a `@n` suffix and both
-        // ANSI/wide variants; try the decorations P/Invoke would.
-        for candidate in [name.to_string(), format!("{name}A"), format!("{name}W")] {
+        // Windows exports both ANSI and wide variants.
+        let (first, second) = if wide { ("W", "A") } else { ("A", "W") };
+        for candidate in [name.to_string(), format!("{name}{first}"), format!("{name}{second}")] {
             if let Some(s) = platform::symbol(self.handle, &candidate) {
                 self.symbols.insert(name.to_string(), s);
                 return Ok(s);
@@ -217,8 +218,8 @@ mod tests {
     #[test]
     fn the_platform_c_runtime_loads_and_exports_known_symbols() {
         let mut lib = NativeLibrary::open("kernel32.dll").expect("kernel32 is always present");
-        assert!(lib.symbol("GetTickCount").is_ok());
-        assert!(lib.symbol("NoSuchExport").is_err());
+        assert!(lib.symbol("GetTickCount", false).is_ok());
+        assert!(lib.symbol("NoSuchExport", false).is_err());
         assert_eq!(lib.cached_symbol_count(), 1);
     }
 }

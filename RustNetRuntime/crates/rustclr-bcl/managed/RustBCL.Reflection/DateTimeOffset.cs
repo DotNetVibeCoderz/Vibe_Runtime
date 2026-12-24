@@ -157,6 +157,9 @@ namespace System
         [MethodImpl(MethodImplOptions.InternalCall)]
         static extern long Read(string text, object formats, IFormatProvider provider, out int minutes);
 
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        static extern string Unread(string text);
+
         public override string ToString() => Shown(Clock, _minutes, null, null);
         public string ToString(string format) => Shown(Clock, _minutes, format, null);
         public string ToString(IFormatProvider formatProvider) => Shown(Clock, _minutes, null, formatProvider);
@@ -189,7 +192,7 @@ namespace System
         static DateTimeOffset Need(string text, object formats, IFormatProvider provider, DateTimeStyles styles, string name)
         {
             if (text == null) throw new ArgumentNullException(name);
-            return From(text, formats, provider, styles, out var result) ? result : throw new FormatException("String '" + text + "' was not recognized as a valid DateTime.");
+            return From(text, formats, provider, styles, out var result) ? result : throw new FormatException(Unread(text));
         }
 
         public static DateTimeOffset Parse(string input) => Need(input, null, null, DateTimeStyles.None, nameof(input));

@@ -598,9 +598,10 @@ impl Step<'_, '_> {
             | ConvOvfU2 | ConvOvfU4 | ConvOvfI1Un | ConvOvfI2Un | ConvOvfI4Un | ConvOvfU1Un | ConvOvfU2Un
             | ConvOvfU4Un => Some(K::I32),
             ConvI8 | ConvU8 | ConvOvfI8 | ConvOvfU8 | ConvOvfI8Un | ConvOvfU8Un => Some(K::I64),
-            // Of a pointer this is a pointer still.
+            // Of a pointer this is a pointer still, and of a string one to its
+            // characters.
             ConvI | ConvU | ConvOvfI | ConvOvfU | ConvOvfIUn | ConvOvfUUn => {
-                Some(if operands == [K::Opaque] { K::Opaque } else { K::N })
+                Some(if matches!(operands, [K::Opaque | K::Ref]) { K::Opaque } else { K::N })
             }
             ConvR4 | LdindR4 | LdelemR4 => Some(K::S),
             ConvR8 | ConvRUn => Some(K::F),
@@ -645,12 +646,8 @@ impl Step<'_, '_> {
             });
             self.stack.extend(push);
             // The interpreter can make the call instead, unless it would have
-            // to follow an address of ours or read tokens that are not its
-            // frame's.
-            if matches!(ins.op, Call | Callvirt | Newobj)
-                && !passed.iter().any(|k| matches!(k, K::Addr(_)))
-                && !(self.body.bound)(at)
-            {
+            // to follow an address of ours.
+            if matches!(ins.op, Call | Callvirt | Newobj) && !passed.iter().any(|k| matches!(k, K::Addr(_))) {
                 self.out.calls.insert(at, Given { operands: passed, push, why: String::new() });
             }
             return Ok(());

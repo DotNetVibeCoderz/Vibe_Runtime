@@ -100,10 +100,7 @@ pub fn display(interp: &mut Interpreter, v: &Value) -> String {
         Value::NativeInt(i) => i.to_string(),
         Value::F(f) => crate::culture::plain(format_double(*f)),
         Value::FnPtr(..) => "System.IntPtr".into(),
-        // .NET renders a pointer as its address. There is no address here, so
-        // the offset stands in: it is what distinguishes two pointers into the
-        // same buffer, which is the only comparison a program can make.
-        Value::Ptr(p) => p.offset.to_string(),
+        Value::Ptr(p) => p.to_number().to_string(),
         Value::Ref(r) => match interp.load_indirect_public(r.clone()) {
             Ok(inner) => display(interp, &inner),
             Err(_) => String::new(),
@@ -429,8 +426,12 @@ pub fn format_single(f: f32) -> String {
 
 /// Allocates a managed `char[]` from a string.
 pub fn char_array(interp: &mut Interpreter, s: &str) -> Handle {
+    char_array_of(interp, s.encode_utf16().collect())
+}
+
+/// [`char_array`] of UTF-16 units, paired or not.
+pub fn char_array_of(interp: &mut Interpreter, units: Vec<u16>) -> Handle {
     let char_type = interp.loader.primitive_type(Primitive::Char);
-    let units: Vec<u16> = s.encode_utf16().collect();
     let array = interp.alloc_array(char_type, units.len());
     interp.heap.with_mut::<ClrArray, _>(array, |a| {
         for (i, u) in units.iter().enumerate() {

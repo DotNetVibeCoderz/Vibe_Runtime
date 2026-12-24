@@ -201,8 +201,7 @@ namespace SkiaSharp
             int bytes = Math.Max(4, RowBytes * Height);
             if (mirror == IntPtr.Zero || mirrorBytes != bytes)
             {
-                if (mirror != IntPtr.Zero) System.Runtime.InteropServices.Marshal.FreeHGlobal(mirror);
-                mirror = System.Runtime.InteropServices.Marshal.AllocHGlobal(bytes);
+                mirror = CanvasPal.Memory(bytes);
                 mirrorBytes = bytes;
                 handedOut = false;
             }

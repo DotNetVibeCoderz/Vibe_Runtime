@@ -89,6 +89,83 @@ pub enum ArrayStorage {
     Refs(Vec<Handle>),
     /// Value-type elements, or anything without a specialised representation.
     Values(Vec<Value>),
+    /// Bytes this runtime did not allocate: what a native library returned a
+    /// pointer to. See [`NativeBytes`].
+    Native(NativeBytes),
+    /// The characters of a string, for a pointer to them. See [`TextUnits`].
+    Text(TextUnits),
+}
+
+/// The characters of `owner`, a [`ClrString`], and the NUL behind them, where
+/// they are: `fixed (char* p = text)`. A library that fills a string it has
+/// just made writes them this way, so they are not a copy.
+///
+/// They stay where they are while the string lives, which this keeps it doing:
+/// room for the NUL is made before the address is taken, and nothing adds to a
+/// string a program can see (`StringBuilder`'s own is not one).
+#[derive(Debug, Clone, Copy)]
+pub struct TextUnits {
+    owner: Handle,
+    base: usize,
+    len: usize,
+}
+
+impl TextUnits {
+    pub fn of(owner: Handle, text: &mut ClrString) -> Self {
+        let len = text.units.len();
+        text.units.reserve(1);
+        // SAFETY: there is room for one more; it is not counted in.
+        unsafe { text.units.as_mut_ptr().add(len).write(0) };
+        Self { owner, base: text.units.as_mut_ptr() as usize, len: len + 1 }
+    }
+    fn bytes(&self) -> NativeBytes {
+        NativeBytes { base: self.base, len: self.len * 2 }
+    }
+    fn get(&self, i: usize) -> Option<u16> {
+        // SAFETY: inside the string's units, see above.
+        (i < self.len).then(|| unsafe { (self.base as *const u16).add(i).read() })
+    }
+    fn set(&self, i: usize, unit: u16) -> bool {
+        if i >= self.len {
+            return false;
+        }
+        // SAFETY: as in `get`.
+        unsafe { (self.base as *mut u16).add(i).write(unit) };
+        true
+    }
+    /// Where they are, and how many (the NUL too).
+    pub fn extent(&self) -> (usize, usize) {
+        (self.base, self.len)
+    }
+}
+
+/// A stretch of the address space, read and written as the array of bytes it
+/// is. A pointer into memory of a native library is a place in one of these,
+/// so everything that works on pointers and spans works there too. Whether
+/// something is mapped at an address is known to nobody, here as in .NET: a
+/// wrong pointer ends the program.
+#[derive(Debug, Clone, Copy)]
+pub struct NativeBytes {
+    pub base: usize,
+    pub len: usize,
+}
+
+impl NativeBytes {
+    fn at(&self, at: usize, count: usize) -> Option<*mut u8> {
+        (at.checked_add(count)? <= self.len).then(|| (self.base + at) as *mut u8)
+    }
+    fn read(&self, at: usize, out: &mut [u8]) -> bool {
+        let Some(from) = self.at(at, out.len()) else { return false };
+        // SAFETY: that memory is there is what the program says by reading.
+        unsafe { core::ptr::copy_nonoverlapping(from, out.as_mut_ptr(), out.len()) };
+        true
+    }
+    fn write(&self, at: usize, bytes: &[u8]) -> bool {
+        let Some(to) = self.at(at, bytes.len()) else { return false };
+        // SAFETY: as in `read`.
+        unsafe { core::ptr::copy(bytes.as_ptr(), to, bytes.len()) };
+        true
+    }
 }
 
 impl ArrayStorage {
@@ -101,11 +178,32 @@ impl ArrayStorage {
     /// references and boxed values — where byte addressing has no meaning.
     pub fn element_width(&self) -> Option<usize> {
         Some(match self {
-            ArrayStorage::Bool(_) | ArrayStorage::I8(_) | ArrayStorage::U8(_) => 1,
-            ArrayStorage::I16(_) | ArrayStorage::U16(_) | ArrayStorage::Char(_) => 2,
+            ArrayStorage::Bool(_) | ArrayStorage::I8(_) | ArrayStorage::U8(_) | ArrayStorage::Native(_) => 1,
+            ArrayStorage::I16(_) | ArrayStorage::U16(_) | ArrayStorage::Char(_) | ArrayStorage::Text(_) => 2,
             ArrayStorage::I32(_) | ArrayStorage::U32(_) | ArrayStorage::F32(_) => 4,
             ArrayStorage::I64(_) | ArrayStorage::U64(_) | ArrayStorage::F64(_) => 8,
             ArrayStorage::Refs(_) | ArrayStorage::Values(_) => return None,
+        })
+    }
+
+    /// Where the elements are, for native code to read and write. They stay
+    /// there for as long as the array lives and is not resized.
+    pub fn address(&mut self) -> Option<usize> {
+        Some(match self {
+            Self::Bool(v) => v.as_mut_ptr() as usize,
+            Self::I8(v) => v.as_mut_ptr() as usize,
+            Self::U8(v) => v.as_mut_ptr() as usize,
+            Self::I16(v) => v.as_mut_ptr() as usize,
+            Self::U16(v) | Self::Char(v) => v.as_mut_ptr() as usize,
+            Self::I32(v) => v.as_mut_ptr() as usize,
+            Self::U32(v) => v.as_mut_ptr() as usize,
+            Self::I64(v) => v.as_mut_ptr() as usize,
+            Self::U64(v) => v.as_mut_ptr() as usize,
+            Self::F32(v) => v.as_mut_ptr() as usize,
+            Self::F64(v) => v.as_mut_ptr() as usize,
+            Self::Native(m) => m.base,
+            Self::Text(t) => t.base,
+            Self::Refs(_) | Self::Values(_) => return None,
         })
     }
 
@@ -153,6 +251,8 @@ impl ArrayStorage {
             Self::I64(v) => wide!(v, 8),
             Self::U64(v) => wide!(v, 8),
             Self::F64(v) => wide!(v, 8),
+            Self::Native(m) => m.read(at, out),
+            Self::Text(t) => t.bytes().read(at, out),
             Self::Refs(_) | Self::Values(_) => false,
         }
     }
@@ -201,6 +301,8 @@ impl ArrayStorage {
             Self::I64(v) => wide!(v, i64, 8),
             Self::U64(v) => wide!(v, u64, 8),
             Self::F64(v) => wide!(v, f64, 8),
+            Self::Native(m) => m.write(at, bytes),
+            Self::Text(t) => t.bytes().write(at, bytes),
             Self::Refs(_) | Self::Values(_) => false,
         }
     }
@@ -240,6 +342,8 @@ impl ArrayStorage {
             Self::F64(v) => v.len(),
             Self::Refs(v) => v.len(),
             Self::Values(v) => v.len(),
+            Self::Native(m) => m.len,
+            Self::Text(t) => t.len,
         }
     }
 
@@ -263,6 +367,7 @@ impl ArrayStorage {
             Self::F64(v) => v.len() * 8,
             Self::Refs(v) => v.len() * core::mem::size_of::<Handle>(),
             Self::Values(v) => v.len() * core::mem::size_of::<Value>(),
+            Self::Native(_) | Self::Text(_) => 0,
         }
     }
 
@@ -327,6 +432,11 @@ impl ArrayStorage {
                 if h.is_null() { Value::Null } else { Value::Obj(h) }
             }
             Self::Values(v) => v.get(i)?.clone(),
+            Self::Native(m) => {
+                let mut byte = [0];
+                m.read(i, &mut byte).then_some(Value::I32(byte[0] as i32))?
+            }
+            Self::Text(t) => Value::I32(t.get(i)? as i32),
         })
     }
 
@@ -357,6 +467,8 @@ impl ArrayStorage {
             Self::F64(v) => put!(v, value.as_f64().unwrap_or(0.0)),
             Self::Refs(v) => put!(v, value.as_handle().unwrap_or(Handle::NULL)),
             Self::Values(v) => put!(v, value.clone()),
+            Self::Native(m) => m.write(i, &[value.as_i32().unwrap_or(0) as u8]),
+            Self::Text(t) => t.set(i, value.as_i32().unwrap_or(0) as u16),
         }
     }
 }
@@ -391,6 +503,7 @@ impl GcObject for ClrArray {
                 }
                 tracer.edges(handles);
             }
+            ArrayStorage::Text(t) => tracer.edges([t.owner]),
             _ => {} // primitive storage holds no references
         }
     }

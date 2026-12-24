@@ -109,7 +109,7 @@ fn settled(i: &mut Interpreter, clock: i64, offset: Option<i64>, zulu: bool, sty
 }
 
 fn is_zulu(text: &str) -> bool {
-    text.trim_end().ends_with(['Z', 'z'])
+    format::split_offset(text).0.len() < text.trim().len() && text.trim_end().ends_with(['Z', 'z', 'T', 't', 'C', 'c'])
 }
 
 fn parsed(i: &mut Interpreter, text: &str, styles: i32) -> Option<i64> {
@@ -293,7 +293,7 @@ pub(crate) fn register(interp: &mut Interpreter) {
             parsed(i, &s, styles).map(|t| Some(Value::I64(t))).ok_or_else(|| {
                 ExecutionError::exception(
                     ClrExceptionKind::Format,
-                    format!("String '{s}' was not recognized as a valid DateTime."),
+                    format::no_date(&s),
                 )
             })
         });
@@ -307,7 +307,7 @@ pub(crate) fn register(interp: &mut Interpreter) {
             parsed_exactly(i, a, &s, styles)?.map(|t| Some(Value::I64(t))).ok_or_else(|| {
                 ExecutionError::exception(
                     ClrExceptionKind::Format,
-                    format!("String '{s}' was not recognized as a valid DateTime."),
+                    format::no_date(&s),
                 )
             })
         });

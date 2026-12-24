@@ -28,7 +28,7 @@ bool Skipped(string name) => name.StartsWith("System.Text.StringBuilder+") || na
 string[] more =
 [
     "System.Collections.IEnumerator", "System.Collections.Generic.IEnumerator`1", "System.Collections.Generic.ISet`1", "System.Collections.Generic.IReadOnlySet`1", "System.Collections.Generic.LinkedList`1",
-    "System.Collections.Generic.IComparer`1", "System.Collections.Generic.IEqualityComparer`1", "System.IDisposable", "System.IFormattable", "System.ICloneable", "System.IEquatable`1",
+    "System.Collections.Generic.IComparer`1", "System.Collections.Generic.IEqualityComparer`1", "System.IDisposable", "System.IAsyncDisposable", "System.IFormattable", "System.ICloneable", "System.IEquatable`1",
     "System.Predicate`1", "System.Comparison`1", "System.Converter`2", "System.EventHandler", "System.EventHandler`1", "System.AsyncCallback", "System.Threading.ThreadStart", "System.Threading.ParameterizedThreadStart",
     "System.Action", .. Enumerable.Range(1, 16).Select(n => "System.Action`" + n), .. Enumerable.Range(1, 17).Select(n => "System.Func`" + n),
 ];

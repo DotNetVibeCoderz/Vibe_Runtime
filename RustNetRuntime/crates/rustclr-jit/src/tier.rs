@@ -289,11 +289,7 @@ impl<A: Arch> Inner<A> {
                         built?;
                     }
                     self.backend.refused.insert(current.method);
-                    for m in group {
-                        if self.native(m).is_some_and(|n| n.body.must.contains(&current.method)) {
-                            self.drop_native(m);
-                        }
-                    }
+                    self.withdraw(Vec::new(), HashSet::from_iter([current.method]));
                     continue 'again;
                 }
                 for callee in &self.native(current).expect("just built").body.must {
@@ -318,16 +314,28 @@ impl<A: Arch> Inner<A> {
                 unsafe { entry.cast::<[i64; 2]>().write([0, 0]) };
             }
         }
-        let table = native.table.as_ptr_range();
-        for callee in &native.calls {
-            if let Some(entries) = self.entries.get_mut(callee) {
-                entries.retain(|e| !table.contains(&(*e as *const i64)));
-            }
-        }
+        Self::unlist_table(&mut self.entries, &native);
         if native.linked {
             self.retired.push(native);
         } else {
             self.forget(&native);
+        }
+    }
+
+    /// Leaves a method's own table as it is from now on, whatever becomes of
+    /// its callees.
+    fn unlist(&mut self, unit: Unit) {
+        if let Some(native) = self.by_unit.get(&unit).and_then(|at| self.natives[*at as usize].as_deref()) {
+            Self::unlist_table(&mut self.entries, native);
+        }
+    }
+
+    fn unlist_table(entries: &mut HashMap<MethodId, Vec<*mut i64>>, native: &Native) {
+        let table = native.table.as_ptr_range();
+        for callee in &native.calls {
+            if let Some(entries) = entries.get_mut(callee) {
+                entries.retain(|e| !table.contains(&(*e as *const i64)));
+            }
         }
     }
 
@@ -372,8 +380,12 @@ impl<A: Arch> Inner<A> {
         // left to it altogether.
         let (own, asked) = self.native(unit).expect("just built").body.work;
         if threshold > 0 && asked > own {
-            self.drop_native(unit);
-            self.decline(unit);
+            if self.needed(unit) {
+                *self.state(method) = State::Declined;
+            } else {
+                self.drop_native(unit);
+                self.decline(unit);
+            }
             return Next::Interpret;
         }
         for m in &group {
@@ -426,7 +438,7 @@ impl<A: Arch> Inner<A> {
 
     /// Takes in types loaded since the last call.
     fn types_changed(&mut self, loader: &Loader) {
-        self.types_seen = loader.registry.type_count();
+        self.types_seen = loader.registry.growth();
         // An array type may exist now that did not when its element was met.
         // SAFETY: no helper is running.
         let tables = unsafe { &mut *self.backend.tables() };
@@ -463,6 +475,34 @@ impl<A: Arch> Inner<A> {
                 wrong.push(native.unit);
             }
         }
+        self.withdraw(wrong, HashSet::new());
+    }
+
+    /// Drops these, and what cannot do without them or a method in `gone`: it
+    /// has to have a compiled callee, and could not have the interpreter make
+    /// the call instead. Whoever is not refused is compiled afresh when it is
+    /// called again.
+    fn withdraw(&mut self, mut wrong: Vec<Unit>, mut gone: HashSet<MethodId>) {
+        gone.extend(wrong.iter().filter(|u| u.entry.is_none()).map(|u| u.method));
+        loop {
+            let known = wrong.len();
+            for native in self.natives.iter().flatten() {
+                if native.body.must.iter().any(|m| gone.contains(m)) && !wrong.contains(&native.unit) {
+                    wrong.push(native.unit);
+                    if native.unit.entry.is_none() {
+                        gone.insert(native.unit.method);
+                    }
+                }
+            }
+            if wrong.len() == known {
+                break;
+            }
+        }
+        // Where one of them is running it goes on with the callees it had,
+        // which stay until nothing runs. So their tables first, all of them.
+        for unit in &wrong {
+            self.unlist(*unit);
+        }
         for unit in wrong {
             self.drop_native(unit);
             if unit.entry.is_none() && matches!(self.state(unit.method), State::Ready(_)) {
@@ -471,9 +511,15 @@ impl<A: Arch> Inner<A> {
         }
     }
 
+    /// Whether other compiled code cannot do without this method's.
+    fn needed(&self, unit: Unit) -> bool {
+        let needs = |n: &Native| n.unit != unit && n.body.must.contains(&unit.method);
+        unit.entry.is_none() && self.natives.iter().flatten().any(|n| needs(n))
+    }
+
     /// What to do about a call of `method`, which is counted.
     fn next(&mut self, loader: &Loader, method: MethodId, threshold: u32) -> Next {
-        if self.types_seen != loader.registry.type_count() {
+        if self.types_seen != loader.registry.growth() {
             self.types_changed(loader);
         }
         let state = self.state(method);
@@ -500,7 +546,7 @@ impl<A: Arch> Inner<A> {
 
     /// What to do about a loop that has gone round often.
     fn next_loop(&mut self, loader: &Loader, unit: Unit, threshold: u32) -> Next {
-        if self.types_seen != loader.registry.type_count() {
+        if self.types_seen != loader.registry.growth() {
             self.types_changed(loader);
         }
         match self.declined_loops.contains(&unit) {
@@ -763,7 +809,7 @@ impl<A: Arch> NativeCodeTier<A> {
         sink.stack_limit = A::own_stack().map_or(self.bottom.get() + MARGIN, |(_, bottom)| bottom + (64 << 10));
         sink.arguments = args;
         // SAFETY: as above.
-        sink.types_seen = unsafe { (*interp).loader.registry.type_count() };
+        sink.types_seen = unsafe { (*interp).loader.registry.growth() };
         sink.tier = (self as *const Self as *const (), Self::recheck);
         sink.scan(words);
         sink.scan(&area);

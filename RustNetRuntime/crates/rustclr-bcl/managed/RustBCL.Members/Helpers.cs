@@ -34,7 +34,6 @@ static class Wrong
     }
 }
 
-/// <summary>Any number into an integer, for CreateChecked and its two companions (0, 1 and 2).</summary>
 /// <summary>Its members may ask a number of any type, a program's own among them, what it is as another.</summary>
 interface IAsk<TSelf> : INumberBase<TSelf> where TSelf : INumberBase<TSelf>
 {
@@ -43,9 +42,11 @@ interface IAsk<TSelf> : INumberBase<TSelf> where TSelf : INumberBase<TSelf>
             ? r : throw new NotSupportedException("Specified method is not supported.");
 }
 
+/// <summary>Any number into an integer, for CreateChecked and its two companions (0, 1 and 2).</summary>
 static class Into
 {
-    static TTo Ask<TTo, TFrom>(TFrom value, int how) where TTo : INumberBase<TTo> where TFrom : INumberBase<TFrom> => IAsk<int>.Ask<TTo, TFrom>(value, how);
+    /// <summary>RustBCL.Types asks through this one, by name.</summary>
+    internal static TTo Ask<TTo, TFrom>(TFrom value, int how) where TTo : INumberBase<TTo> where TFrom : INumberBase<TFrom> => IAsk<int>.Ask<TTo, TFrom>(value, how);
 
     /// <summary>A number of a type C# has a word for: the value, or what its type says it is as a TTo.</summary>
     public static object Known<TTo, TFrom>(TFrom value, int how) where TTo : INumberBase<TTo> where TFrom : INumberBase<TFrom>

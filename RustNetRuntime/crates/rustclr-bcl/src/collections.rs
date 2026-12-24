@@ -204,7 +204,10 @@ pub fn values_equal(interp: &Interpreter, a: &Value, b: &Value) -> bool {
                     // the same property are equal.
                     (None, None) => {
                         let member = crate::reflection::member_identity(interp, *x);
-                        member.is_some() && member == crate::reflection::member_identity(interp, *y)
+                        match member {
+                            Some(_) => member == crate::reflection::member_identity(interp, *y),
+                            None => crate::extras::delegate_targets(interp, &a).is_some() && crate::extras::delegates_equal(interp, &a, &b),
+                        }
                     }
                     _ => false,
                 },
@@ -302,7 +305,7 @@ pub fn value_hash(interp: &Interpreter, v: &Value) -> u64 {
                 None if is_uri(interp, *h) => mix(crate::strings::string_hash(&crate::uri::identity(interp, *h)) as u32 as u64),
                 None => match crate::reflection::member_identity(interp, *h) {
                     Some((_, id, _)) => mix(id as u32 as u64),
-                    None => mix(h.to_bits()),
+                    None => mix(crate::extras::delegate_hash(interp, *h).unwrap_or(h.to_bits())),
                 },
             },
         },
@@ -316,7 +319,7 @@ pub fn value_hash(interp: &Interpreter, v: &Value) -> u64 {
 /// An address compares by its text. It is the one class here that overrides
 /// `Equals` natively, where no managed override can be found.
 fn is_uri(interp: &Interpreter, h: Handle) -> bool {
-    interp.type_of(h).is_some_and(|t| {
+    interp.old_type_of(h).is_some_and(|t| {
         let ty = interp.loader.registry.ty(t);
         ty.name == "Uri" && ty.namespace == "System"
     })
@@ -571,7 +574,15 @@ fn register_list(interp: &mut Interpreter) {
         interp.register_native(format!("System.Collections.ObjectModel.ReadOnlyCollection`1::{member}"), |_, _| Err(read_only()));
     }
     // For a class derived from it.
-    interp.register_native("System.Collections.ObjectModel.ReadOnlyCollection`1::get_Items()", |i, a| Ok(Some(Value::Obj(receiver(i, a)?))));
+    // The list it is a view of, which it may write to.
+    interp.register_native("System.Collections.ObjectModel.ReadOnlyCollection`1::get_Items()", |i, a| {
+        let this = receiver(i, a)?;
+        let items = ensure_list(i, this);
+        let open = i.loader.registry.find_type_by_name("System.Collections.Generic.List`1").unwrap_or(i.loader.core().object);
+        let list = i.alloc_object(open);
+        set_field(i, list, LIST_ITEMS, Value::Obj(items));
+        Ok(Some(Value::Obj(list)))
+    });
     interp.register_native("System.Collections.ObjectModel.ReadOnlyCollection`1::get_Empty()", |i, _| {
         let open = i.loader.registry.find_type_by_name("System.Collections.ObjectModel.ReadOnlyCollection`1").unwrap_or(i.loader.core().object);
         let of = i.current_type_arguments().to_vec();
@@ -796,7 +807,7 @@ pub(crate) fn sort_with_comparer(
 /// Whether an object is a sequence to copy from (a framework collection, or a
 /// type with `GetEnumerator`), as opposed to a comparer passed to the same
 /// constructor arity.
-pub(crate) fn is_collection(interp: &Interpreter, h: Handle) -> bool {
+pub(crate) fn is_collection(interp: &mut Interpreter, h: Handle) -> bool {
     if interp.heap.with::<ClrArray, _>(h, |_| ()).is_some() {
         return true;
     }
@@ -954,7 +965,7 @@ use crate::table;
 
 /// What the constructor arguments after `this` hold: a collection to copy
 /// and a comparer, either of which may be missing. A capacity is neither.
-fn source_and_comparer(interp: &Interpreter, args: &[Value]) -> (Option<Value>, Value) {
+fn source_and_comparer(interp: &mut Interpreter, args: &[Value]) -> (Option<Value>, Value) {
     let (mut source, mut comparer) = (None, Value::Null);
     for v in args.iter().skip(1) {
         match v.as_handle().filter(|h| !h.is_null()) {
@@ -1448,18 +1459,10 @@ fn register_key_value_pair(interp: &mut Interpreter) {
         set_field(i, this, 1, v);
         Ok(None)
     });
-    interp.register_native(key("KeyValuePair`2", "get_Key()"), |i, a| {
-        let this = receiver(i, a)?;
-        Ok(Some(field(i, this, 0)))
-    });
-    interp.register_native(key("KeyValuePair`2", "get_Value()"), |i, a| {
-        let this = receiver(i, a)?;
-        Ok(Some(field(i, this, 1)))
-    });
+    interp.register_native(key("KeyValuePair`2", "get_Key()"), |i, a| Ok(Some(pair_parts(i, a)?.0)));
+    interp.register_native(key("KeyValuePair`2", "get_Value()"), |i, a| Ok(Some(pair_parts(i, a)?.1)));
     interp.register_native(key("KeyValuePair`2", "Deconstruct(!0&,!1&)"), |i, a| {
-        let this = receiver(i, a)?;
-        let k = field(i, this, 0);
-        let v = field(i, this, 1);
+        let (k, v) = pair_parts(i, a)?;
         for (slot, value) in [(1usize, k), (2usize, v)] {
             if let Some(Value::Ref(target)) = a.get(slot) {
                 let target = target.clone();
@@ -1469,12 +1472,30 @@ fn register_key_value_pair(interp: &mut Interpreter) {
         Ok(None)
     });
     interp.register_native(key("KeyValuePair`2", "ToString()"), |i, a| {
-        let this = receiver(i, a)?;
-        let k = field(i, this, 0);
-        let v = field(i, this, 1);
-        let text = pair_text(i, this, &k, &v);
+        let this = arg_handle(i, a, 0)?;
+        let (k, v) = pair_parts(i, a)?;
+        let text = if this.is_null() {
+            let of = i.current_type_arguments().to_vec();
+            let k = crate::support::display_as(i, &k, of.first().copied());
+            let v = crate::support::display_as(i, &v, of.get(1).copied());
+            format!("[{k}, {v}]")
+        } else {
+            pair_text(i, this, &k, &v)
+        };
         Ok(Some(string_value(i, &text)))
     });
+}
+
+/// The key and the value of the pair a native was called on. A pair is an
+/// object here and `default` is no object: that one holds two zeros.
+fn pair_parts(i: &mut Interpreter, a: &[Value]) -> ExecResult<(Value, Value)> {
+    let this = arg_handle(i, a, 0)?;
+    if !this.is_null() {
+        return Ok((field(i, this, 0), field(i, this, 1)));
+    }
+    let of = i.current_type_arguments();
+    let zero = |n: usize| of.get(n).map_or(Value::Null, |t| i.zero_of(*t));
+    Ok((zero(0), zero(1)))
 }
 
 /// `[key, value]`, each through its own type.
@@ -1538,12 +1559,13 @@ pub(crate) fn new_enumerator(interp: &mut Interpreter, type_name: &str, source: 
 /// A number that changes when a collection does so that a `foreach` over it
 /// has to end. For a list it is how many elements there are, which misses one
 /// put in the place of another.
-fn version_of(interp: &Interpreter, source: Handle) -> i32 {
+fn version_of(interp: &mut Interpreter, source: Handle) -> i32 {
     if let Some(n) = interp.heap.with::<ClrArray, _>(source, |a| a.len()) {
         return n as i32;
     }
+    let of = interp.type_of(source);
     let registry = &interp.loader.registry;
-    let linear = interp.type_of(source).is_some_and(|t| {
+    let linear = of.is_some_and(|t| {
         registry.base_chain(t).any(|t| registry.ty(t).namespace == GENERIC && matches!(registry.ty(t).name.as_str(), "Queue`1" | "Stack`1"))
     });
     if linear { linear_version(interp, source) } else { table::version(interp, source) }
@@ -1592,7 +1614,7 @@ pub(crate) fn told_by(made: Value, interp: &mut Interpreter, from: Handle) -> Va
 /// The type of what a sequence yields, where it is known: an array's elements,
 /// or the `T` of a framework collection. Values are held bare, so nothing but
 /// this says that a 1 is `true`.
-pub(crate) fn element_type(interp: &Interpreter, sequence: Handle) -> Option<TypeId> {
+pub(crate) fn element_type(interp: &mut Interpreter, sequence: Handle) -> Option<TypeId> {
     if sequence.is_null() {
         return None;
     }
@@ -1600,7 +1622,8 @@ pub(crate) fn element_type(interp: &Interpreter, sequence: Handle) -> Option<Typ
     if array.is_some() {
         return array.filter(|t| t.is_valid() && *t != interp.loader.core().object);
     }
-    let own = &interp.loader.registry.ty(interp.type_of(sequence)?).name;
+    let own = interp.type_of(sequence)?;
+    let own = &interp.loader.registry.ty(own).name;
     let n = match own.as_str() {
         // Their elements are pairs, which know.
         "Dictionary`2" | "Dictionary`2+Enumerator" => return None,
@@ -1986,7 +2009,7 @@ pub(crate) fn find_object_equals(interp: &Interpreter, type_id: TypeId) -> Optio
 fn compare_boxed(interp: &mut Interpreter, args: &[Value]) -> ExecResult<Option<Value>> {
     let this = arg(interp, args, 0)?;
     let other = arg(interp, args, 1)?;
-    let open = |interp: &Interpreter, v: &Value| -> (Value, Option<TypeId>) {
+    let open = |interp: &mut Interpreter, v: &Value| -> (Value, Option<TypeId>) {
         match v {
             Value::Obj(h) if !h.is_null() => match interp.heap.with::<ClrBox, _>(*h, |b| (b.value.clone(), b.type_id)) {
                 Some((inner, t)) => (inner, Some(t)),

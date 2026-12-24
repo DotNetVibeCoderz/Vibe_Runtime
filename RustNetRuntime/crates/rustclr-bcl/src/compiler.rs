@@ -5,7 +5,7 @@
 #[allow(unused_imports)]
 use crate::prelude::*;
 use crate::support::*;
-use rustclr_core::{ArrayStorage, ClrArray, ExecResult, ExecutionError, Interpreter, Value};
+use rustclr_core::{ExecResult, ExecutionError, Interpreter, Value};
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
 /// .NET's `UnicodeCategory` number of `c`.
@@ -106,22 +106,21 @@ fn chunk_state(i: &mut Interpreter, a: &[Value]) -> ExecResult<rustclr_gc::Handl
 /// `len` bytes at a raw pointer: a `Value::Ptr` into a byte buffer, or a
 /// managed pointer to a `byte[]` element (`fixed (byte* p = array)`).
 pub(crate) fn ptr_bytes(i: &mut Interpreter, v: &Value, len: usize) -> ExecResult<Vec<u8>> {
-    use rustclr_core::{ArrayStorage, ByRef, ClrArray, ExecutionError};
+    use rustclr_core::{ByRef, ClrArray, ExecutionError};
     let (buf, off) = match v {
         Value::Ptr(p) if !p.is_null() && p.offset >= 0 => (p.buffer, p.offset as usize),
         Value::Ref(ByRef::ArrayElement { array, index }) => (*array, *index as usize),
-        Value::NativeInt(n) | Value::I64(n) if rustclr_core::RawPtr::from_number(*n).is_some() => {
-            let p = rustclr_core::RawPtr::from_number(*n).unwrap_or(rustclr_core::RawPtr::NULL);
+        Value::NativeInt(n) | Value::I64(n) if i.pointer_from(*n).is_some() => {
+            let p = i.pointer_from(*n).unwrap_or(rustclr_core::RawPtr::NULL);
             (p.buffer, p.offset as usize)
         }
         _ if len == 0 => return Ok(Vec::new()),
         other => return Err(ExecutionError::Unsupported(alloc::format!("byte pointer {other:?}"))),
     };
     i.heap
-        .with::<ClrArray, _>(buf, |a| match &a.storage {
-            ArrayStorage::U8(b) => b.get(off..off + len).map(|s| s.to_vec()),
-            ArrayStorage::I8(b) => b.get(off..off + len).map(|s| s.iter().map(|x| *x as u8).collect()),
-            _ => None,
+        .with::<ClrArray, _>(buf, |a| {
+            let mut bytes = vec![0; len];
+            a.storage.read_raw(off, &mut bytes).then_some(bytes)
         })
         .flatten()
         .ok_or_else(|| ExecutionError::Unsupported("a byte pointer into something other than bytes".into()))
@@ -143,23 +142,11 @@ pub(crate) fn span_text(i: &mut Interpreter, a: &[Value], n: usize) -> ExecResul
 
 pub(crate) fn register(interp: &mut Interpreter) {
     register_as_bytes(interp);
-    // `fixed (char* p = text)`: a copy of the characters plus the
-    // terminating NUL .NET strings carry. Writes through the pointer do not
-    // reach the string, which is immutable anyway.
+    // `fixed (char* p = text)`: the characters where they are, and the NUL
+    // behind them. A library fills a string it has just made through it.
     interp.register_native("System.String::GetPinnableReference()", |i, a| {
-        let this = a.first().cloned().unwrap_or(Value::Null);
-        let units = this
-            .as_handle()
-            .filter(|h| !h.is_null())
-            .and_then(|h| i.heap.with::<rustclr_core::ClrString, _>(h, |s| s.units.clone()))
-            .ok_or_else(ExecutionError::null_reference)?;
-        let char_type = i.loader.primitive_type(rustclr_core::Primitive::Char);
-        let array = i.alloc_array(char_type, units.len() + 1);
-        i.heap.with_mut::<ClrArray, _>(array, |arr| {
-            if let ArrayStorage::Char(dst) | ArrayStorage::U16(dst) = &mut arr.storage {
-                dst[..units.len()].copy_from_slice(&units);
-            }
-        });
+        let text = a.first().and_then(Value::as_handle).filter(|h| !h.is_null()).ok_or_else(ExecutionError::null_reference)?;
+        let array = i.string_storage(text).ok_or_else(ExecutionError::null_reference)?;
         Ok(Some(Value::Ref(rustclr_core::ByRef::ArrayElement { array, index: 0 })))
     });
     // `string.GetHashCode(ReadOnlySpan<char>)`: the hash `GetHashCode()` of
@@ -192,9 +179,7 @@ pub(crate) fn register(interp: &mut Interpreter) {
     // reference `Unsafe.AsRef<T>(null)` stays the native int 0 it was made
     // from.
     const UNSAFE: &str = "System.Runtime.CompilerServices.Unsafe::";
-    for k in ["AsRef(void*)", "AsRef/1"] {
-        interp.register_native(Box::leak(format!("{UNSAFE}{k}").into_boxed_str()), |i, a| Ok(Some(arg(i, a, 0)?)));
-    }
+    interp.register_native(Box::leak(format!("{UNSAFE}AsRef(void*)").into_boxed_str()), |_, a| Ok(Some(a.first().cloned().unwrap_or(Value::NativeInt(0)))));
     for k in ["AsPointer(!!0&)", "AsPointer/1"] {
         interp.register_native(Box::leak(format!("{UNSAFE}{k}").into_boxed_str()), |i, a| {
             Ok(Some(match a.first() {

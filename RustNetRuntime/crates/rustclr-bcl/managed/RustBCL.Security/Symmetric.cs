@@ -112,6 +112,16 @@ namespace System.Security.Cryptography
         public int GetCiphertextLengthCbc(int plaintextLength, PaddingMode paddingMode = PaddingMode.PKCS7) => Padded(plaintextLength, paddingMode);
         public int GetCiphertextLengthEcb(int plaintextLength, PaddingMode paddingMode) => Padded(plaintextLength, paddingMode);
 
+        public void SetKey(ReadOnlySpan<byte> key) => Key = CryptoPal.Copy(key);
+        public int EncryptCbc(ReadOnlySpan<byte> plaintext, ReadOnlySpan<byte> iv, Span<byte> destination, PaddingMode paddingMode = PaddingMode.PKCS7) { var r = EncryptCbc(CryptoPal.Copy(plaintext), CryptoPal.Copy(iv), paddingMode); CryptoPal.Put(r, destination); return r.Length; }
+        public bool TryEncryptCbc(ReadOnlySpan<byte> plaintext, ReadOnlySpan<byte> iv, Span<byte> destination, out int bytesWritten, PaddingMode paddingMode = PaddingMode.PKCS7) { var r = EncryptCbc(CryptoPal.Copy(plaintext), CryptoPal.Copy(iv), paddingMode); if (!CryptoPal.TryPut(r.Length, destination, out bytesWritten)) return r.Length == 0; CryptoPal.Put(r, destination); return true; }
+        public int DecryptCbc(ReadOnlySpan<byte> ciphertext, ReadOnlySpan<byte> iv, Span<byte> destination, PaddingMode paddingMode = PaddingMode.PKCS7) { var r = DecryptCbc(CryptoPal.Copy(ciphertext), CryptoPal.Copy(iv), paddingMode); CryptoPal.Put(r, destination); return r.Length; }
+        public bool TryDecryptCbc(ReadOnlySpan<byte> ciphertext, ReadOnlySpan<byte> iv, Span<byte> destination, out int bytesWritten, PaddingMode paddingMode = PaddingMode.PKCS7) { var r = DecryptCbc(CryptoPal.Copy(ciphertext), CryptoPal.Copy(iv), paddingMode); if (!CryptoPal.TryPut(r.Length, destination, out bytesWritten)) return r.Length == 0; CryptoPal.Put(r, destination); return true; }
+        public int EncryptEcb(ReadOnlySpan<byte> plaintext, Span<byte> destination, PaddingMode paddingMode) { var r = EncryptEcb(CryptoPal.Copy(plaintext), paddingMode); CryptoPal.Put(r, destination); return r.Length; }
+        public bool TryEncryptEcb(ReadOnlySpan<byte> plaintext, Span<byte> destination, PaddingMode paddingMode, out int bytesWritten) { var r = EncryptEcb(CryptoPal.Copy(plaintext), paddingMode); if (!CryptoPal.TryPut(r.Length, destination, out bytesWritten)) return r.Length == 0; CryptoPal.Put(r, destination); return true; }
+        public int DecryptEcb(ReadOnlySpan<byte> ciphertext, Span<byte> destination, PaddingMode paddingMode) { var r = DecryptEcb(CryptoPal.Copy(ciphertext), paddingMode); CryptoPal.Put(r, destination); return r.Length; }
+        public bool TryDecryptEcb(ReadOnlySpan<byte> ciphertext, Span<byte> destination, PaddingMode paddingMode, out int bytesWritten) { var r = DecryptEcb(CryptoPal.Copy(ciphertext), paddingMode); if (!CryptoPal.TryPut(r.Length, destination, out bytesWritten)) return r.Length == 0; CryptoPal.Put(r, destination); return true; }
+
         private static int Padded(int n, PaddingMode p) =>
             p == PaddingMode.None || (p == PaddingMode.Zeros && n % 16 == 0) ? n : (n / 16 + 1) * 16;
 

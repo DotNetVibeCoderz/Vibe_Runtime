@@ -1124,8 +1124,8 @@ fn glyphs_path(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
 fn pointer_arg(i: &mut Interpreter, a: &[Value], at: usize) -> ExecResult<Option<(Handle, usize)>> {
     match arg(i, a, at)? {
         Value::Ptr(p) if !p.is_null() && p.offset >= 0 => Ok(Some((p.buffer, p.offset as usize))),
-        Value::NativeInt(n) | Value::I64(n) if rustclr_core::RawPtr::from_number(n).is_some() => {
-            let p = rustclr_core::RawPtr::from_number(n).unwrap_or(rustclr_core::RawPtr::NULL);
+        Value::NativeInt(n) | Value::I64(n) if i.pointer_from(n).is_some() => {
+            let p = i.pointer_from(n).unwrap_or(rustclr_core::RawPtr::NULL);
             Ok(Some((p.buffer, p.offset as usize)))
         }
         _ => Ok(None),
@@ -1300,6 +1300,11 @@ const NATIVES: &[(&str, rustclr_core::interp::NativeFn)] = &[
     ("FontTableTags(int)", font_table_tags),
     ("FontBytes(int)", font_bytes),
     ("GlyphsPath(int,int[],float[],float)", glyphs_path),
+    // Memory that goes with what holds the pointer, unlike AllocHGlobal's.
+    ("Memory/1", |i, a| {
+        let size = arg(i, a, 0)?.as_i64().unwrap_or(0).max(0) as usize;
+        Ok(Some(Value::Ptr(i.alloc_pointer(size))))
+    }),
     ("PixelsToPtr/6", pixels_to_ptr),
     ("PtrToPixels/6", ptr_to_pixels),
     ("BytesToPtr/4", bytes_to_ptr),

@@ -1,16 +1,6 @@
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 
-namespace System
-{
-    /// <summary>The base of System.Drawing's handle types (RustBCL has no
-    /// remoting; this is just the type).</summary>
-    public abstract class MarshalByRefObject
-    {
-        protected MarshalByRefObject() { }
-    }
-}
-
 namespace System.Drawing
 {
     /// <summary>The engine's paint record (see rustclr-canvas `Paint`).</summary>

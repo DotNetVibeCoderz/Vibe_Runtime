@@ -65,12 +65,17 @@ pub struct AsyncRuntime {
 pub struct SuspendedFrame {
     frame: Option<Frame>,
     wants_result: bool,
+    /// The execution context it was parked in, and goes on in.
+    flow: Handle,
+    /// The synchronization context it goes on in, null for anywhere.
+    posting: Handle,
 }
 
 impl GcObject for SuspendedFrame {
     fn trace(&self, tracer: &mut Tracer) {
         let Some(frame) = &self.frame else { return };
         let mut handles = Vec::new();
+        handles.extend([self.flow, self.posting].into_iter().filter(|h| !h.is_null()));
         for v in frame.args.iter().chain(&frame.locals).chain(&frame.stack) {
             v.trace_handles(&mut handles);
         }
@@ -174,7 +179,11 @@ impl Interpreter {
                 f.async_task = task;
             }
         }
-        let cell = self.with_roots(&waiter_root, |i| i.heap.alloc(SuspendedFrame { frame: None, wants_result }));
+        let cell = self.with_roots(&waiter_root, |i| {
+            let flow = i.flow.captured();
+            let posting = if core::mem::take(&mut i.await_posts) { i.flow.posting } else { Handle::NULL };
+            i.heap.alloc(SuspendedFrame { frame: None, wants_result, flow, posting })
+        });
 
         let mut frame = self.frames.pop();
         self.heap.with_mut::<SuspendedFrame, _>(cell, |c| c.frame = frame.take());
@@ -196,6 +205,12 @@ impl Interpreter {
         }
     }
 
+    /// The synchronization context the frame parked in `cell` goes on in, null
+    /// for anywhere; `None` when `cell` is no parked frame.
+    pub fn suspended_posting(&self, cell: Handle) -> Option<Handle> {
+        self.heap.with::<SuspendedFrame, _>(cell, |c| c.posting)
+    }
+
     /// Resumes the frame parked in `cell`, on this thread, and runs it until
     /// it returns or parks again.
     ///
@@ -203,8 +218,8 @@ impl Interpreter {
     /// rethrows, which is raised *inside* the resumed method so that the
     /// method's own `catch` and `finally` see it.
     pub fn resume_suspended(&mut self, cell: Handle, outcome: ExecResult<Value>) -> ExecResult<()> {
-        let taken = self.heap.with_mut::<SuspendedFrame, _>(cell, |c| (c.frame.take(), c.wants_result));
-        let Some((Some(mut frame), wants_result)) = taken else {
+        let taken = self.heap.with_mut::<SuspendedFrame, _>(cell, |c| (c.frame.take(), c.wants_result, c.flow));
+        let Some((Some(mut frame), wants_result, flow)) = taken else {
             return Err(ExecutionError::InvalidProgram(
                 "a suspended async method was resumed twice, or was never suspended".into(),
             ));
@@ -221,7 +236,7 @@ impl Interpreter {
         let base = self.frames.len();
         let previous_floor = core::mem::replace(&mut self.frame_floor, base);
         self.frames.push(frame);
-        let result = self.run_resumed(base, outcome, wants_result);
+        let result = self.with_flow(flow, |i| i.run_resumed(base, outcome, wants_result));
         self.frame_floor = previous_floor;
         if result.is_err() {
             self.frames.truncate(base);

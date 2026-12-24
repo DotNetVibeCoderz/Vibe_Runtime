@@ -34,15 +34,18 @@ fn register_object(interp: &mut Interpreter) {
     interp.register_native("System.Object::.ctor()", |_i, _a| Ok(None));
     interp.register_native("System.ValueType::.ctor()", |_i, _a| Ok(None));
 
-    interp.register_native("System.Object::ToString()", |i, a| {
+    for name in ["System.Object::ToString()", "System.Enum::ToString()"] {
+    interp.register_native(name, |i, a| {
         let v = arg(i, a, 0)?;
         let s = display(i, &v);
         Ok(Some(string_value(i, &s)))
     });
+    }
     // A boxed value (an enum, a struct without its own overrides) hashes and
     // compares by what it holds, as ValueType and Enum do on .NET; anything
     // else by identity.
-    interp.register_native("System.Object::GetHashCode()", |i, a| {
+    for name in ["System.Object::GetHashCode()", "System.Enum::GetHashCode()"] {
+    interp.register_native(name, |i, a| {
         let h = arg_handle(i, a, 0)?;
         if let Some((method, this)) = own_method(i, h, "GetHashCode") {
             return i.invoke(method, vec![this]);
@@ -55,10 +58,19 @@ fn register_object(interp: &mut Interpreter) {
             Some(Value::I32(v)) => v,
             Some(Value::I64(v)) | Some(Value::NativeInt(v)) => (v as i32) ^ ((v >> 32) as i32),
             Some(v) => crate::equality::hash(i, &v)? as i32,
-            None => h.identity_hash(),
+            None => match crate::equality::held_hash(i, &Value::Obj(h))? {
+                Some(all) => all as i32,
+                None => match crate::extras::delegate_hash(i, h) {
+                    Some(all) => (all ^ (all >> 32)) as i32,
+                    None => h.identity_hash(),
+                },
+            },
         })))
     });
-    interp.register_native("System.Object::Equals(object)", |i, a| {
+    }
+    // `Enum` has its own too: `ValueType`'s stand before `Object`'s.
+    for name in ["System.Object::Equals(object)", "System.Enum::Equals(object)"] {
+    interp.register_native(name, |i, a| {
         let x = arg_handle(i, a, 0)?;
         let y = arg_handle(i, a, 1)?;
         if x == y {
@@ -67,12 +79,50 @@ fn register_object(interp: &mut Interpreter) {
         if let Some((method, this)) = own_method(i, x, "Equals") {
             return i.invoke(method, vec![this, Value::Obj(y)]);
         }
+        if !x.is_null() && !y.is_null() {
+            if let Some(answer) = crate::equality::held_equal(i, &Value::Obj(x), &Value::Obj(y))? {
+                let same = match (i.told_type_of(x), i.told_type_of(y)) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => true,
+                };
+                return Ok(Some(Value::I32((answer && same) as i32)));
+            }
+        }
+        if crate::extras::delegate_targets(i, &Value::Obj(x)).is_some() {
+            return Ok(Some(Value::I32(crate::extras::delegates_equal(i, &Value::Obj(x), &Value::Obj(y)) as i32)));
+        }
         let left = i.heap.with::<rustclr_core::ClrBox, _>(x, |b| (b.type_id, b.value.clone()));
         let right = i.heap.with::<rustclr_core::ClrBox, _>(y, |b| (b.type_id, b.value.clone()));
         Ok(Some(Value::I32(match (left, right) {
             (Some((tx, vx)), Some((ty, vy))) => (tx == ty && crate::equality::equal(i, &vx, &vy)?) as i32,
             _ => 0,
         })))
+    });
+    }
+    // `base.Equals(other)` in a struct that has its own: field by field.
+    interp.register_native("System.ValueType::Equals(object)", |i, a| {
+        let (x, y) = (arg(i, a, 0)?, arg_handle(i, a, 1)?);
+        let opened = |i: &Interpreter, h: Handle| i.heap.with::<rustclr_core::ClrBox, _>(h, |b| (b.type_id, b.value.clone()));
+        let x = match x {
+            Value::Obj(h) => opened(i, h),
+            Value::Struct(s) => Some((s.type_id, Value::Struct(s))),
+            _ => None,
+        };
+        let (Some((tx, x)), Some((ty, y))) = (x, opened(i, y)) else { return Ok(Some(Value::I32(0))) };
+        if !i.loader.registry.same_type(tx, ty) {
+            return Ok(Some(Value::I32(0)));
+        }
+        let same = match (&x, &y) {
+            (Value::Struct(p), Value::Struct(q)) if !crate::decimal::is_decimal(i, &x) => {
+                let mut same = p.fields.len() == q.fields.len();
+                for (p, q) in p.fields.iter().zip(q.fields.iter()) {
+                    same = same && crate::equality::equal(i, p, q)?;
+                }
+                same
+            }
+            _ => crate::equality::equal(i, &x, &y)?,
+        };
+        Ok(Some(Value::I32(same as i32)))
     });
     interp.register_native("System.Object::ReferenceEquals(object,object)", |i, a| {
         let x = arg_handle(i, a, 0)?;
@@ -148,7 +198,7 @@ fn register_compiler_services(interp: &mut Interpreter) {
     });
     interp.register_native(
         "System.Runtime.CompilerServices.RuntimeHelpers::get_OffsetToStringData()",
-        |_i, _a| Ok(Some(Value::I32(12))),
+        |_i, _a| Ok(Some(Value::I32(rustclr_core::interp::OFFSET_TO_STRING_DATA as i32))),
     );
     // A record's generated `PrintMembers` calls this before recursing. It is a
     // guard, not an operation: on .NET it throws if the native stack is nearly
@@ -281,7 +331,7 @@ pub(crate) fn copy_initial_data(storage: &mut rustclr_core::ArrayStorage, data: 
         ])),
         // Reference elements are never initialised this way; enum elements
         // are handled by `copy_enum_data`.
-        S::Refs(_) | S::Values(_) => {}
+        S::Refs(_) | S::Values(_) | S::Native(_) | S::Text(_) => {}
     }
 }
 
@@ -641,7 +691,7 @@ fn with_parameter(message: &str, parameter: &str) -> String {
 /// a plain object whose first field holds the message. Reading only the first
 /// shape is what made `e.Message` come back empty for every exception a program
 /// threw itself.
-pub fn exception_message(interp: &Interpreter, handle: Handle) -> String {
+pub fn exception_message(interp: &mut Interpreter, handle: Handle) -> String {
     if let Some(message) = interp.heap.with::<ClrException, _>(handle, |e| e.message.clone()) {
         return message;
     }
@@ -739,7 +789,6 @@ fn register_environment(interp: &mut Interpreter) {
     interp.register_native("System.Environment::Exit(int)", |i, a| {
         let code = arg_i32(i, a, 0)?;
         i.request_exit(code);
-        i.host.exit(code);
         Ok(None)
     });
     interp.register_native("System.Environment::get_TickCount()", |i, _a| {
@@ -795,30 +844,14 @@ fn register_environment(interp: &mut Interpreter) {
         Ok(Some(Value::I32(id)))
     });
     // The folder the entry assembly was loaded from, with a trailing
-    // separator, as .NET reports it. An assembly that arrived as bytes (no
-    // `std`, a board) has no folder: the root of the host's file system.
-    interp.register_native("System.AppContext::get_BaseDirectory()", |i, _a| {
-        #[cfg(feature = "std")]
-        {
-            let dir = i
-                .loader
-                .assemblies()
-                .find(|a| a.entry_point.is_some())
-                .and_then(|a| a.path.as_ref())
-                .and_then(|p| std::fs::canonicalize(p).ok().or_else(|| Some(p.clone())))
-                .and_then(|p| p.parent().map(|d| d.to_path_buf()));
-            if let Some(dir) = dir {
-                let mut text = dir.to_string_lossy().into_owned();
-                if let Some(stripped) = text.strip_prefix("\\\\?\\") {
-                    text = stripped.to_string();
-                }
-                if !text.ends_with(['/', '\\']) {
-                    text.push('/');
-                }
-                return Ok(Some(string_value(i, &text)));
-            }
-        }
-        Ok(Some(string_value(i, "/")))
+    // separator, as .NET reports it. An assembly nobody gave a file (a board)
+    // has none: the root of the host's file system.
+    let folder = if cfg!(managed_types) { "RustBCL.Further.Program::Folder()" } else { "System.AppContext::get_BaseDirectory()" };
+    interp.register_native(folder, |i, _a| {
+        let file = i.loader.assemblies().find(|a| a.entry_point.is_some()).and_then(|a| a.location.as_deref()).unwrap_or("");
+        let folder = file.rfind(['/', '\\']).map_or("/", |at| &file[..=at]);
+        let folder = String::from(folder);
+        Ok(Some(string_value(i, &folder)))
     });
 }
 

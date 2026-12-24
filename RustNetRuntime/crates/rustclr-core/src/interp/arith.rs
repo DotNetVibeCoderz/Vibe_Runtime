@@ -420,6 +420,14 @@ impl Interpreter {
             if let Value::Ref(r) = v {
                 return Ok(Value::Ref(self.as_bytes(r.clone())));
             }
+            // `fixed (char* p = text)` as compilers wrote it before there was
+            // `GetPinnableReference`: the string's own address, to which the
+            // program adds `RuntimeHelpers.OffsetToStringData`.
+            if let Value::Obj(h) = v {
+                if let Some(buffer) = self.string_storage(*h) {
+                    return Ok(Value::Ptr(RawPtr { buffer, offset: -OFFSET_TO_STRING_DATA }));
+                }
+            }
         }
 
         Ok(match op {

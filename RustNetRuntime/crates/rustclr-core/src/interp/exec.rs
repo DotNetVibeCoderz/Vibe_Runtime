@@ -334,7 +334,13 @@ impl Interpreter {
                 let obj = self.pop()?;
                 let declared = self.resolve_method(token)?;
                 let target = match obj.as_handle() {
-                    Some(h) if !h.is_null() => self.resolve_virtual_target(h, declared)?,
+                    Some(h) if !h.is_null() => {
+                        let args = self.call_site_type_arguments(token);
+                        match self.interface_variant(h, declared, token, &args) {
+                            Some(m) => m,
+                            None => self.resolve_virtual_target(h, declared)?,
+                        }
+                    }
                     _ => declared,
                 };
                 self.push(Value::FnPtr(target, TypeId::INVALID));
@@ -346,7 +352,7 @@ impl Interpreter {
                 let mut obj = self.pop()?;
                 // `ptr[i].X` with `T* ptr = stackalloc T[n]`: the struct's
                 // byte image at the pointer.
-                if let Some(p) = pointed(&obj) {
+                if let Some(p) = self.pointed(&obj) {
                     let field = self.resolve_field(token)?;
                     let (at, of) = self.member_of(token, field).ok_or_else(unlaid)?;
                     let v = self.load_image(p.offset_by(at as i64), of)?;
@@ -372,7 +378,7 @@ impl Interpreter {
                 let token = ins.operand.as_token().ok_or_else(|| self.bad_operand(ins))?;
                 let value = self.pop()?;
                 let mut obj = self.pop()?;
-                if let Some(p) = pointed(&obj) {
+                if let Some(p) = self.pointed(&obj) {
                     let field = self.resolve_field(token)?;
                     let (at, of) = self.member_of(token, field).ok_or_else(unlaid)?;
                     self.store_image(p.offset_by(at as i64), of, &value)?;
@@ -411,8 +417,8 @@ impl Interpreter {
                 // `ldloca p; ldflda X`, and there is no object to point at.
                 let address = match &obj {
                     // `&ptr[i].X`: the field's place in the struct's image.
-                    v if pointed(v).is_some() => {
-                        let p = pointed(v).unwrap_or(RawPtr::NULL);
+                    v if self.pointed(v).is_some() => {
+                        let p = self.pointed(v).unwrap_or(RawPtr::NULL);
                         let (at, _) = self.member_of(token, field).ok_or_else(unlaid)?;
                         self.push(Value::Ptr(p.offset_by(at as i64)));
                         return Ok(StepOutcome::Continue);
@@ -435,12 +441,15 @@ impl Interpreter {
                                     .field_slot(s.type_id, field)
                                     .ok_or_else(|| self.missing_field(field))?
                                     as u32;
+                                if self.loader.registry.field(field).offset.is_some() {
+                                    self.overlaps_of(s.type_id);
+                                }
                                 ByRef::StructField { base: Box::new(base.clone()), slot }
                             }
                             // A pointer to a slot holding a reference: the
                             // field lives on the object it refers to.
                             Value::Obj(h) if !h.is_null() => {
-                                let type_id = self.live_type_of(h).unwrap_or(TypeId::INVALID);
+                                let type_id = self.type_of(h).unwrap_or(TypeId::INVALID);
                                 let slot = self
                                     .field_slot(type_id, field)
                                     .ok_or_else(|| self.missing_field(field))?
@@ -455,7 +464,7 @@ impl Interpreter {
                             .as_handle()
                             .filter(|h| !h.is_null())
                             .ok_or_else(ExecutionError::null_reference)?;
-                        let type_id = self.live_type_of(handle).unwrap_or(TypeId::INVALID);
+                        let type_id = self.type_of(handle).unwrap_or(TypeId::INVALID);
                         let slot = self
                             .field_slot(type_id, field)
                             .ok_or_else(|| self.missing_field(field))?
@@ -500,8 +509,8 @@ impl Interpreter {
                 // A raw pointer is byte-addressed; a managed one is a path.
                 let v = match addr {
                     Value::Ptr(p) => self.load_through_pointer(p, ins.op)?,
-                    Value::NativeInt(n) | Value::I64(n) if RawPtr::from_number(n).is_some() => {
-                        self.load_through_pointer(RawPtr::from_number(n).unwrap_or(RawPtr::NULL), ins.op)?
+                    Value::NativeInt(n) | Value::I64(n) if self.pointer_from(n).is_some() => {
+                        self.load_through_pointer(self.pointer_from(n).unwrap_or(RawPtr::NULL), ins.op)?
                     }
                     other => {
                         let r = other.as_byref().ok_or_else(ExecutionError::null_reference)?;
@@ -520,8 +529,8 @@ impl Interpreter {
                 let narrowed = self.narrow_for_stind(ins.op, value);
                 match addr {
                     Value::Ptr(p) => self.store_through_pointer(p, narrowed, ins.op)?,
-                    Value::NativeInt(n) | Value::I64(n) if RawPtr::from_number(n).is_some() => {
-                        self.store_through_pointer(RawPtr::from_number(n).unwrap_or(RawPtr::NULL), narrowed, ins.op)?
+                    Value::NativeInt(n) | Value::I64(n) if self.pointer_from(n).is_some() => {
+                        self.store_through_pointer(self.pointer_from(n).unwrap_or(RawPtr::NULL), narrowed, ins.op)?
                     }
                     other => {
                         let r = other.as_byref().ok_or_else(ExecutionError::null_reference)?;
@@ -541,7 +550,7 @@ impl Interpreter {
                 let tuple = self.loader.registry.ty(type_id).name.starts_with("ValueTuple`");
                 let made = if tuple { self.boxed_construction(token, type_id) } else { None };
                 let zero = self.zero_of(made.unwrap_or(type_id));
-                if let Some(p) = pointed(&addr) {
+                if let Some(p) = self.pointed(&addr) {
                     let type_id = self.image_type(token)?;
                     self.store_image(p, type_id, &zero)?;
                 } else {
@@ -552,7 +561,7 @@ impl Interpreter {
             }
             Op::Ldobj => {
                 let addr = self.pop()?;
-                if let Some(p) = pointed(&addr) {
+                if let Some(p) = self.pointed(&addr) {
                     let token = ins.operand.as_token().ok_or_else(|| self.bad_operand(ins))?;
                     let type_id = self.image_type(token)?;
                     let v = self.load_image(p, type_id)?;
@@ -567,13 +576,23 @@ impl Interpreter {
                         }
                         _ => self.load_indirect(r)?,
                     };
+                    let v = match (&v, ins.operand.as_token()) {
+                        // `Unsafe.As<T[], ImmutableArray<T>>(ref array)`: the
+                        // slot has the array, what is asked for is the struct
+                        // that holds nothing else.
+                        (Value::Obj(h), Some(token)) if !h.is_null() && self.heap.with::<ClrBox, _>(*h, |_| ()).is_none() => {
+                            let type_id = self.image_type(token)?;
+                            self.wrapped(v, type_id)
+                        }
+                        _ => v,
+                    };
                     self.push(v);
                 }
             }
             Op::Stobj => {
                 let value = self.pop()?;
                 let addr = self.pop()?;
-                if let Some(p) = pointed(&addr) {
+                if let Some(p) = self.pointed(&addr) {
                     let token = ins.operand.as_token().ok_or_else(|| self.bad_operand(ins))?;
                     let type_id = self.image_type(token)?;
                     self.store_image(p, type_id, &value)?;
@@ -618,7 +637,7 @@ impl Interpreter {
                         let underlying = self.frame_nullable_argument(token).unwrap_or_else(|| match &inner {
                             Value::I64(_) => self.loader.primitive_type(Primitive::Int64),
                             Value::F(_) => self.loader.primitive_type(Primitive::Double),
-                            Value::Struct(s) => s.type_id,
+                            Value::Struct(s) => self.known(s.type_id),
                             _ => self.loader.primitive_type(Primitive::Int32),
                         });
                         if self.loader.registry.ty(underlying).kind.is_value_like() {
@@ -638,6 +657,9 @@ impl Interpreter {
                         self.show_as(h, shown);
                     }
                     self.push(Value::Obj(h));
+                } else if v.is_null() && self.loader.registry.ty(type_id).is_struct_held_as_object() {
+                    let zeros = self.zeros_held_as_object(token, type_id);
+                    self.push(zeros);
                 } else {
                     self.push(v);
                 }
@@ -663,7 +685,7 @@ impl Interpreter {
                 match v.as_handle() {
                     Some(h) if h.is_null() => self.push(Value::Null),
                     Some(h) => {
-                        let actual = self.live_type_of(h).unwrap_or(TypeId::INVALID);
+                        let actual = self.type_of(h).unwrap_or(TypeId::INVALID);
                         // A native that knows no better makes an `object[]`
                         // where the program was promised a `string[]`.
                         let vague = |core: &Self| {
@@ -695,7 +717,7 @@ impl Interpreter {
                 }
                 match v.as_handle() {
                     Some(h) if !h.is_null() => {
-                        let actual = self.live_type_of(h).unwrap_or(TypeId::INVALID);
+                        let actual = self.type_of(h).unwrap_or(TypeId::INVALID);
                         if self.is_named_instance(token, h, actual, target) {
                             self.push(Value::Obj(h));
                         } else {
@@ -716,8 +738,8 @@ impl Interpreter {
                 let element = self.resolve_vector_or_type(token)?;
                 let h = self.alloc_array(element, count as usize);
                 // An element nobody wrote is `(0, null)`, and only the site
-                // says which tuple.
-                if self.loader.registry.ty(element).name.starts_with("ValueTuple`") {
+                // says which tuple. What a cast asks, it says of others too.
+                if self.loader.registry.is_open_struct(element) {
                     if let Some(made) = self.boxed_construction(token, element) {
                         self.heap.with_mut::<ClrArray, _>(h, |a| a.element_type = made);
                     }
@@ -1212,6 +1234,16 @@ impl Interpreter {
         if let Some(known) = want.and_then(|w| self.known_to_be(h, actual, w)) {
             return known;
         }
+        // `KeyValuePair<int, string>[]`: exactly that, if the array says.
+        let element = |t: TypeId| self.loader.registry.ty(t).element_type;
+        if let Some(wanted) = want.and_then(element).filter(|t| self.loader.registry.is_generic_struct(*t)) {
+            let has = self.heap.with::<ClrArray, _>(h, |a| (a.element_type, a.dimensions.len()));
+            let (object, array) = (self.loader.core().object, self.loader.core().array);
+            return has.is_some_and(|(has, rank)| {
+                // One a native made may know nothing of what is in it.
+                rank < 2 && (has == object || has == array || self.loader.may_be_same(has, wanted))
+            });
+        }
         self.is_instance(h, actual, target) && want.is_none_or(|w| self.is_told_as(h, w))
     }
 
@@ -1245,6 +1277,25 @@ impl Interpreter {
         let owner = self.field_owner(token, field);
         let slot = self.field_slot(owner, field)?;
         self.member_at(owner, slot)
+    }
+
+    /// `default(KeyValuePair<K, V>)` where an object has to be seen.
+    fn zeros_held_as_object(&mut self, token: Token, type_id: TypeId) -> Value {
+        let shown = self.boxed_construction(token, type_id);
+        let zeros: Vec<Value> = match shown {
+            Some(t) => self.loader.registry.ty(t).generic_args.clone().into_iter().map(|t| self.zero_of(t)).collect(),
+            None => Vec::new(),
+        };
+        let h = self.alloc_object(type_id);
+        self.heap.with_mut::<ClrObject, _>(h, |o| {
+            for (field, zero) in o.fields.iter_mut().zip(zeros) {
+                *field = zero;
+            }
+        });
+        if let Some(shown) = shown {
+            self.show_as(h, shown);
+        }
+        Value::Obj(h)
     }
 
     /// The construction a `box` of a framework's generic struct names, or an
@@ -1328,7 +1379,7 @@ impl Interpreter {
 
     /// Whether the object is a `want`, as `is` answers.
     pub fn is_a(&mut self, h: Handle, want: TypeId) -> bool {
-        let Some(actual) = self.live_type_of(h) else { return false };
+        let Some(actual) = self.type_of(h) else { return false };
         match self.known_to_be(h, actual, want) {
             Some(known) => known,
             None => self.is_instance(h, actual, want) && self.is_told_as(h, want),
@@ -1388,7 +1439,11 @@ impl Interpreter {
                 if element == core.array && registry.ty(wanted).kind == TypeKind::SzArray {
                     return true;
                 }
-                return self.loader.is_element_compatible(element, wanted);
+                // Either side may name no more than the definition: a `T[]`
+                // for a `T` that is a framework's generic struct. An array of
+                // structs is no array of anything else, objects least of all.
+                return registry.same_type(element, wanted)
+                    || !registry.is_generic_struct(element) && self.loader.is_element_compatible(element, wanted);
             }
         }
         self.loader.registry.is_assignable_to(actual, target)
@@ -1415,7 +1470,7 @@ impl Interpreter {
     /// to the definition's field. Each construction has its own copy, so the
     /// access is moved to the one belonging to `Cache<string>` -- known from
     /// the frame's construction, or from the receiver of an instance method.
-    fn static_in_construction(&self, field: FieldId) -> FieldId {
+    fn static_in_construction(&mut self, field: FieldId) -> FieldId {
         let declaring = self.loader.registry.field(field).declaring_type;
         let ty = self.loader.registry.ty(declaring);
         if ty.generic_param_count == 0 || !ty.generic_args.is_empty() {
@@ -1428,9 +1483,9 @@ impl Interpreter {
                 return None;
             }
             let h = frame.args.first()?.as_handle().filter(|h| !h.is_null())?;
-            self.type_of(h)
+            self.peek_type_of(h)
         });
-        let Some(construction) = construction else { return field };
+        let Some(construction) = construction.map(|t| self.known(t)) else { return field };
         // Walk up from the receiver's type to the construction of this definition.
         let mut candidate = Some(construction);
         while let Some(c) = candidate {
@@ -1511,7 +1566,7 @@ impl Interpreter {
         out.clear();
         for arg in &args {
             match self.frame_type_of_sig(arg) {
-                Some(t) if self.loader.is_open_tuple(t) => out.push(self.frame_argument_of_sig(arg).unwrap_or(t)),
+                Some(t) if self.loader.registry.is_open_struct(t) => out.push(self.frame_argument_of_sig(arg).unwrap_or(t)),
                 Some(t) => out.push(t),
                 None => {
                     self.recycle_type_args(out);
@@ -1704,9 +1759,9 @@ impl Interpreter {
         });
         let receiver = match self.frame_ref().args.first().cloned() {
             Some(Value::Obj(h)) if !h.is_null() => self.type_of(h),
-            Some(Value::Struct(s)) => Some(s.type_id),
+            Some(Value::Struct(s)) => Some(self.known(s.type_id)),
             Some(Value::Ref(r)) => match self.load_indirect(r).ok() {
-                Some(Value::Struct(s)) => Some(s.type_id),
+                Some(Value::Struct(s)) => Some(self.known(s.type_id)),
                 Some(Value::Obj(h)) if !h.is_null() => self.type_of(h),
                 _ => None,
             },
@@ -1818,18 +1873,30 @@ impl Interpreter {
             .ok_or_else(|| self.unresolved(assembly, token, "method"))
     }
 
-    /// The error for a member that is nowhere, with its name where that is kept.
+    /// The error for a member that is nowhere, with its name where that is kept,
+    /// and else with whose token it is.
     fn unresolved(&self, assembly: AssemblyId, token: Token, what: &str) -> ExecutionError {
         let known = self.loader.assembly_opt(assembly).filter(|_| token.table() == Some(TableId::MemberRef));
         let name = known.and_then(|a| a.unresolved_members.get(&token.row()));
-        ExecutionError::UnresolvedToken { token, context: name.map_or_else(|| what.into(), |n| alloc::format!("{what} {n}")) }
+        let context = match (name, self.loader.assembly_opt(assembly)) {
+            (Some(name), _) => alloc::format!("{what} {name}"),
+            (None, Some(user)) => {
+                let running = self.frames.last().map(|f| self.loader.registry.method(f.method));
+                let running = running.filter(|m| m.assembly == assembly).map_or("", |m| &m.qualified_name);
+                alloc::format!("{what} in {} {running}", user.name)
+            }
+            (None, None) => what.into(),
+        };
+        ExecutionError::UnresolvedToken { token, context }
     }
 
     pub(super) fn resolve_field(&mut self, token: Token) -> ExecResult<FieldId> {
         let assembly = self.frame_ref().assembly;
-        self.loader
-            .resolve_field_token(self.loader.assembly(assembly), token)
-            .ok_or_else(|| self.unresolved(assembly, token, "field"))
+        let known = self.loader.resolve_field_token(self.loader.assembly(assembly), token);
+        match known.or_else(|| self.loader.stand_in_field(assembly, token)) {
+            Some(field) => Ok(field),
+            None => Err(self.unresolved(assembly, token, "field")),
+        }
     }
 
     // -- calls -------------------------------------------------------------------
@@ -2185,7 +2252,7 @@ impl Interpreter {
         // Memory a pointer stands at is a place like another, typed by who
         // is called: `p->Move(1)` changes it.
         if has_this {
-            if let Some(p) = args.first().and_then(pointed).filter(|p| !p.is_null()) {
+            if let Some(p) = args.first().and_then(|v| self.pointed(v)).filter(|p| !p.is_null()) {
                 let of = match constrained {
                     Some(ct) => self.image_type(ct)?,
                     None => self.loader.registry.method(declared).declaring_type,
@@ -2196,6 +2263,9 @@ impl Interpreter {
                 } else if constrained.is_some() && ty.kind.is_value_like() && self.image_size(of).is_some() {
                     let v = self.load_image(p, of)?;
                     args[0] = Value::Obj(self.box_value(of, v));
+                } else if constrained.is_none() && ty.kind.is_value_like() && self.image_size(of).is_some() {
+                    // `p[1].ToString()` of a number: what is there.
+                    args[0] = self.load_image(p, of)?;
                 }
             }
         }
@@ -2234,9 +2304,13 @@ impl Interpreter {
                 if let Value::Ref(r) = first.clone() {
                     let of = if let ByRef::Bytes { .. } = r { self.image_type(ct)? } else { type_id };
                     let inner = self.load_as(r.clone(), of)?;
+                    let zeros = (inner.is_null() && self.loader.registry.ty(type_id).is_struct_held_as_object())
+                        .then(|| self.zeros_held_as_object(ct, type_id));
                     let Some(first) = args.first_mut() else { return Err(ExecutionError::null_reference()) };
                     *first = if value_like {
                         Value::Obj(self.box_value(type_id, inner))
+                    } else if zeros.is_some() && inner.is_null() {
+                        zeros.unwrap_or(Value::Null)
                     } else {
                         inner
                     };
@@ -2258,7 +2332,7 @@ impl Interpreter {
         } else if virtual_call && has_this {
             match args.first().and_then(|v| v.as_handle()) {
                 Some(h) if !h.is_null() => match self
-                    .interface_variant(h, declared, &call_site_args)
+                    .interface_variant(h, declared, token, &call_site_args)
                     .or_else(|| self.interface_overload_by_argument(h, declared, &args))
                 {
                     Some(m) => m,
@@ -2412,7 +2486,7 @@ impl Interpreter {
             crate::naming::native_key_typed(&receiver, name, sig),
             crate::naming::native_key(&receiver, name, sig),
         ] {
-            if self.natives.contains_key(&candidate) {
+            if self.natives.contains_key(candidate.as_str()) {
                 return Some(self.loader.intern_internal_call(
                     actual_type,
                     name,
@@ -2478,7 +2552,7 @@ impl Interpreter {
         receiver: Handle,
         declared: MethodId,
     ) -> ExecResult<MethodId> {
-        let actual_type = match self.live_type_of(receiver) {
+        let actual_type = match self.type_of(receiver) {
             Some(t) => t,
             None => return Ok(declared),
         };
@@ -2494,17 +2568,43 @@ impl Interpreter {
     /// hierarchy, for different type arguments: the call site's arguments
     /// pick the implementation (the dispatch cache is keyed by method and
     /// type only, so it cannot hold this).
-    fn interface_variant(&mut self, receiver: Handle, declared: MethodId, call_site_args: &[TypeId]) -> Option<MethodId> {
-        if call_site_args.is_empty() {
+    fn interface_variant(&mut self, receiver: Handle, declared: MethodId, token: Token, args: &[TypeId]) -> Option<MethodId> {
+        if args.is_empty() {
             return None;
         }
         let declaring = self.loader.registry.method(declared).declaring_type;
         if self.loader.registry.ty(declaring).kind != TypeKind::Interface {
             return None;
         }
-        let actual = self.live_type_of(receiver)?;
-        let m = self.loader.explicit_implementation_for(actual, declared, call_site_args)?;
-        Some(self.most_derived(actual, m))
+        let actual = self.type_of(receiver)?;
+        match self.interface_choice(actual, declared, args) {
+            Implementation::One(m) => return Some(m),
+            Implementation::Unknown => return None,
+            Implementation::Several => {}
+        }
+        // Execution's arguments leave out what a framework generic is of.
+        let row = self.member_row(token)?;
+        let loaded = self.loader.assembly(self.frame_ref().assembly);
+        let class = *loaded.member_ref_open_class.get(&row).or_else(|| loaded.interface_class.get(&row))?;
+        let TypeSig::GenericInst { args, .. } = loaded.type_specs.get(&class.row())?.clone() else { return None };
+        let exact: Vec<TypeId> = args.iter().map(|a| self.frame_argument_of_sig(a)).collect::<Option<_>>()?;
+        match self.interface_choice(actual, declared, &exact) {
+            Implementation::One(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    fn interface_choice(&mut self, actual: TypeId, declared: MethodId, args: &[TypeId]) -> Implementation {
+        let known = self.interface_choices.get(&(declared, actual));
+        if let Some((_, choice)) = known.and_then(|list| list.iter().find(|(of, _)| of == args)) {
+            return *choice;
+        }
+        let choice = match self.loader.implementation_for(actual, declared, args) {
+            Implementation::One(m) => Implementation::One(self.most_derived(actual, m)),
+            other => other,
+        };
+        self.interface_choices.entry((declared, actual)).or_default().push((args.to_vec(), choice));
+        choice
     }
 
     /// A class that implements one generic interface for two type arguments
@@ -2524,26 +2624,11 @@ impl Interpreter {
         {
             return None;
         }
-        let actual = self.live_type_of(receiver)?;
-        let info = self.loader.registry.method(declared);
-        let name = info.name.clone();
-        let arity = info.signature.params.len();
+        let actual = self.type_of(receiver)?;
         let candidates = match self.overload_candidates.get(&(declared, actual)) {
             Some(c) => c.clone(),
             None => {
-                let mut found: Vec<MethodId> = Vec::new();
-                let chain: Vec<TypeId> = self.loader.registry.base_chain(actual).collect();
-                for t in chain {
-                    let owners = core::iter::once(t).chain(self.loader.registry.ty(t).generic_definition);
-                    for owner in owners.collect::<Vec<_>>() {
-                        for m in self.loader.registry.ty(owner).methods.clone() {
-                            let mi = self.loader.registry.method(m);
-                            if mi.name == name && mi.signature.params.len() == arity && !mi.is_static() && !found.contains(&m) {
-                                found.push(m);
-                            }
-                        }
-                    }
-                }
+                let mut found = self.loader.namesakes(actual, declared);
                 if found.len() < 2 {
                     found.clear();
                 }
@@ -2574,7 +2659,12 @@ impl Interpreter {
     }
 
     /// How well `args` fit `method`'s parameters: None = one cannot fit.
-    fn overload_score(&self, method: MethodId, args: &[Value]) -> Option<i32> {
+    fn overload_score(&mut self, method: MethodId, args: &[Value]) -> Option<i32> {
+        for a in args {
+            if let Value::Obj(h) = a {
+                self.type_of(*h);
+            }
+        }
         let info = self.loader.registry.method(method);
         let assembly = self.loader.assembly_opt(info.assembly)?;
         let mut score = 0;
@@ -2582,7 +2672,7 @@ impl Interpreter {
             let p = p.unwrap_modifiers();
             let arg_type = match a {
                 Value::Struct(s) => Some(s.type_id),
-                Value::Obj(h) if !h.is_null() => self.type_of(*h),
+                Value::Obj(h) if !h.is_null() => self.peek_type_of(*h),
                 _ => None,
             };
             let definition_of = |t: TypeId| self.loader.registry.ty(t).generic_definition.unwrap_or(t);
@@ -3035,6 +3125,11 @@ impl Interpreter {
                 if let Some((to, of)) = self.union_member(r, field) {
                     return self.store_as(to, of, value);
                 }
+                if self.overlaps_of(declaring).is_some() {
+                    let mut current = self.load_indirect(r.clone())?;
+                    self.set_struct_field(&mut current, field, value)?;
+                    return self.store_indirect(r.clone(), current);
+                }
             }
             let mut value = Some(value);
             if let Some(slot) = self.field_slot(declaring, field) {
@@ -3081,6 +3176,7 @@ impl Interpreter {
     /// in a box — must see the zero struct, as `stfld` already does.
     fn promote_collapsed(&self, value: Value, field: FieldId) -> Value {
         match value {
+            Value::Obj(h) if !h.is_null() => self.wrapped(value, self.loader.registry.field(field).declaring_type),
             Value::I32(0) | Value::Null => {
                 let declaring = self.loader.registry.field(field).declaring_type;
                 let ty = self.loader.registry.ty(declaring);
@@ -3091,6 +3187,22 @@ impl Interpreter {
                 }
             }
             other => other,
+        }
+    }
+
+    /// A reference read as a struct whose one field it is (`Unsafe.As` from
+    /// `T[]` to `ImmutableArray<T>`): the struct. Anything else unchanged.
+    fn wrapped(&self, value: Value, type_id: TypeId) -> Value {
+        let ty = self.loader.registry.ty(type_id);
+        if !ty.kind.is_value_like() || ty.primitive.is_some() {
+            return value;
+        }
+        match self.zero_of(type_id) {
+            Value::Struct(mut s) if s.fields.len() == 1 => {
+                crate::value::StructRef::make_mut(&mut s).fields[0] = value;
+                Value::Struct(s)
+            }
+            _ => value,
         }
     }
 
@@ -3121,6 +3233,9 @@ impl Interpreter {
                     s.fields.resize(slot + 1, Value::Null);
                 }
                 s.fields[slot] = value;
+                if self.loader.registry.field(field).offset.is_some() {
+                    self.spread(declaring, &mut s.fields, slot);
+                }
                 Ok(())
             }
             // A struct with no fields has nothing to write.
@@ -3304,12 +3419,59 @@ impl Interpreter {
         }
     }
 
+    /// The pointer the number `n` is: one of ours, or -- once the program has
+    /// called into a native library -- an address.
+    pub fn pointer_from(&self, n: i64) -> Option<RawPtr> {
+        if let Some(p) = RawPtr::from_number(n) {
+            return Some(p);
+        }
+        #[cfg(target_has_atomic = "64")]
+        if crate::value::native_memory_allowed() && (0x1_0000..1 << 47).contains(&n) {
+            let base = n as usize & !(crate::value::REGION - 1);
+            let byte = self.loader.primitive_type(Primitive::Byte);
+            let array = self.heap.alloc(ClrArray {
+                array_type: byte,
+                element_type: byte,
+                storage: crate::ArrayStorage::Native(crate::objects::NativeBytes { base, len: 2 * crate::value::REGION }),
+                dimensions: vec![2 * crate::value::REGION as u32],
+            });
+            self.heap.pin(array);
+            if RawPtr::adopt(base, array) {
+                return RawPtr::from_number(n);
+            }
+        }
+        None
+    }
+
+    /// The characters of the string `h` as an array, for a pointer to them;
+    /// `None` when it is not a string.
+    pub fn string_storage(&mut self, h: Handle) -> Option<Handle> {
+        let text = self.heap.with_mut::<crate::ClrString, _>(h, |s| crate::objects::TextUnits::of(h, s))?;
+        let char_type = self.loader.primitive_type(Primitive::Char);
+        let array_type = self.loader.registry.find_sz_array(char_type).unwrap_or_else(|| self.loader.core().array);
+        self.stats.allocations += 1;
+        Some(self.heap.alloc(ClrArray {
+            array_type,
+            element_type: char_type,
+            dimensions: vec![text.extent().1 as u32],
+            storage: crate::ArrayStorage::Text(text),
+        }))
+    }
+
+    /// `v`, with a number that is a pointer as that pointer.
+    pub fn as_pointer_value(&self, v: Value) -> Value {
+        match v {
+            Value::NativeInt(n) | Value::I64(n) => self.pointer_from(n).map_or(v, Value::Ptr),
+            v => v,
+        }
+    }
+
     /// The bytes a managed pointer into an array stands at; any other pointer
     /// as it is.
     pub fn as_raw_pointer(&self, v: &Value) -> Option<RawPtr> {
         match v {
             Value::Ptr(p) => Some(*p),
-            Value::NativeInt(n) | Value::I64(n) => RawPtr::from_number(*n),
+            Value::NativeInt(n) | Value::I64(n) => self.pointer_from(*n),
             Value::Ref(ByRef::ArrayElement { array, index }) => {
                 let width = self.heap.with::<ClrArray, _>(*array, |a| a.storage.element_width()).flatten()?;
                 Some(RawPtr { buffer: *array, offset: (*index as usize * width) as i64 })
@@ -3532,7 +3694,9 @@ impl Interpreter {
                 // In place where the struct can be reached.
                 let mut value = Some(value);
                 let r = ByRef::StructField { base, slot };
-                self.slot_mut(&r, &mut |f| *f = value.take().unwrap_or(Value::Null));
+                if !self.overlaps_seen.get() {
+                    self.slot_mut(&r, &mut |f| *f = value.take().unwrap_or(Value::Null));
+                }
                 let (Some(value), ByRef::StructField { base, .. }) = (value, r) else { return Ok(()) };
                 // Value types are copied, not aliased: read the container,
                 // write the field, write the container back through the same
@@ -3541,8 +3705,12 @@ impl Interpreter {
                 let mut container = self.load_indirect((*base).clone())?;
                 match &mut container {
                     Value::Struct(s) => {
-                        if let Some(f) = crate::value::StructRef::make_mut(s).fields.get_mut(slot as usize) {
+                        let s = crate::value::StructRef::make_mut(s);
+                        if let Some(f) = s.fields.get_mut(slot as usize) {
                             *f = value;
+                            if self.overlaps_seen.get() {
+                                self.spread(s.type_id, &mut s.fields, slot as usize);
+                            }
                         }
                     }
                     other => {
@@ -3674,7 +3842,7 @@ impl Interpreter {
                 // value, so a boxed `bool` came out as an `Int32` (Avalonia's
                 // `BindingValue<T>.GetValueOrDefault<object>`).
                 if any && !self.loader.registry.ty(target).kind.is_value_like() {
-                    let actual = self.live_type_of(h).unwrap_or(TypeId::INVALID);
+                    let actual = self.type_of(h).unwrap_or(TypeId::INVALID);
                     if self.is_instance(h, actual, target) {
                         return Ok(Value::Obj(h));
                     }
@@ -3685,6 +3853,7 @@ impl Interpreter {
                 if let Some((inner, boxed_type)) =
                     self.heap.with::<ClrBox, _>(h, |b| (b.value.clone(), b.type_id))
                 {
+                    self.known(boxed_type);
                     if boxed_type == target
                         || self.loader.registry.is_assignable_to(boxed_type, target)
                     {
@@ -3724,7 +3893,7 @@ impl Interpreter {
                 }
                 if any {
                     // `unbox.any` on a reference type is a cast.
-                    let actual = self.live_type_of(h).unwrap_or(TypeId::INVALID);
+                    let actual = self.type_of(h).unwrap_or(TypeId::INVALID);
                     if self.is_instance(h, actual, target) {
                         return Ok(Value::Obj(h));
                     }
@@ -3853,12 +4022,14 @@ impl Interpreter {
     }
 }
 
-/// The pointer `v` is, which may have been a number in memory.
-fn pointed(v: &Value) -> Option<RawPtr> {
-    match v {
-        Value::Ptr(p) => Some(*p),
-        Value::NativeInt(n) | Value::I64(n) => RawPtr::from_number(*n),
-        _ => None,
+impl Interpreter {
+    /// The pointer `v` is, which may have been a number in memory.
+    fn pointed(&self, v: &Value) -> Option<RawPtr> {
+        match v {
+            Value::Ptr(p) => Some(*p),
+            Value::NativeInt(n) | Value::I64(n) => self.pointer_from(*n),
+            _ => None,
+        }
     }
 }
 

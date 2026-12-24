@@ -229,9 +229,32 @@ namespace RustBCL.Further
 
     static class System_Runtime_InteropServices_Marshal
     {
+        public static readonly int SystemDefaultCharSize = 2, SystemMaxDBCSCharSize = OperatingSystem.IsWindows() ? 1 : 3;
+
         public static bool IsComObject(object o) => o == null ? throw new ArgumentNullException(nameof(o)) : false;
         public static int GetHRForException(Exception e) => e?.HResult ?? 0;
-        public static int GetHRForLastWin32Error() => 0;
+        [ThreadStatic] static int t_invoke, t_system;
+        public static int GetLastPInvokeError() => t_invoke;
+        public static void SetLastPInvokeError(int error) => t_invoke = error;
+        public static int GetLastSystemError() => t_system;
+        public static void SetLastSystemError(int error) => t_system = error;
+        public static int GetLastWin32Error() => t_invoke;
+        public static string GetLastPInvokeErrorMessage() => GetPInvokeErrorMessage(t_invoke);
+        public static string GetPInvokeErrorMessage(int error) => error == 0 ? "Success" : "Error " + error;
+        public static int GetHRForLastWin32Error() => t_invoke <= 0 ? t_invoke : unchecked((int)0x80070000) | t_invoke & 0xFFFF;
+        public static Exception GetExceptionForHR(int errorCode) => errorCode >= 0 ? null : errorCode switch
+        {
+            unchecked((int)0x80004001) => new NotImplementedException(),
+            unchecked((int)0x80004002) => new InvalidCastException(),
+            unchecked((int)0x80070002) => new System.IO.FileNotFoundException(),
+            unchecked((int)0x80070005) => new UnauthorizedAccessException(),
+            unchecked((int)0x8007000E) => new OutOfMemoryException(),
+            unchecked((int)0x80070057) => new ArgumentException(),
+            _ => new System.Runtime.InteropServices.COMException(null, errorCode),
+        };
+        public static Exception GetExceptionForHR(int errorCode, nint errorInfo) => GetExceptionForHR(errorCode);
+        public static void ThrowExceptionForHR(int errorCode) { if (errorCode < 0) throw GetExceptionForHR(errorCode); }
+        public static void ThrowExceptionForHR(int errorCode, nint errorInfo) => ThrowExceptionForHR(errorCode);
         public static bool AreComObjectsAvailableForCleanup() => false;
         static Exception None() => new PlatformNotSupportedException("COM Interop is not supported on this platform.");
         public static int Release(nint pUnk) => throw None();
@@ -239,14 +262,14 @@ namespace RustBCL.Further
         public static nint GetIUnknownForObject(object o) => throw None();
         public static object GetObjectForIUnknown(nint pUnk) => throw None();
 
-        public static unsafe string PtrToStringUni(nint ptr)
-        {
-            if (ptr == 0) return null;
-            char* p = (char*)ptr;
-            int n = 0;
-            while (p[n] != 0) n++;
-            return new string(p, 0, n);
-        }
+        public static unsafe nint UnsafeAddrOfPinnedArrayElement(Array arr, int index) =>
+            arr == null ? throw new ArgumentNullException(nameof(arr)) : (nint)System.Runtime.CompilerServices.Unsafe.AsPointer(ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(arr)) + index * (Buffer.ByteLength(arr) / Math.Max(arr.Length, 1));
+        public static unsafe nint UnsafeAddrOfPinnedArrayElement<T>(T[] arr, int index) =>
+            arr == null ? throw new ArgumentNullException(nameof(arr)) : (nint)System.Runtime.CompilerServices.Unsafe.AsPointer(ref arr[index]);
+        public static void InitHandle(System.Runtime.InteropServices.SafeHandle safeHandle, nint handle) =>
+            typeof(System.Runtime.InteropServices.SafeHandle).GetMethod("SetHandle", BindingFlags.Instance | BindingFlags.NonPublic).Invoke(safeHandle, new object[] { handle });
+        public static void WriteInt16(nint ptr, char val) => System.Runtime.InteropServices.Marshal.WriteInt16(ptr, (short)val);
+        public static void WriteInt16(nint ptr, int ofs, char val) => System.Runtime.InteropServices.Marshal.WriteInt16(ptr, ofs, (short)val);
 
         static unsafe nint Wide(SecureString s, bool task)
         {
@@ -260,6 +283,12 @@ namespace RustBCL.Further
 
         static unsafe void Wipe(nint s) { for (char* p = (char*)s; *p != 0; p++) *p = '\0'; }
         public static nint SecureStringToGlobalAllocUnicode(SecureString s) => Wide(s, false);
+        static unsafe void Wipe8(nint s) { for (byte* p = (byte*)s; *p != 0; p++) *p = 0; }
+        public static nint SecureStringToGlobalAllocAnsi(SecureString s) => s == null ? throw new ArgumentNullException(nameof(s)) : System.Runtime.InteropServices.Marshal.StringToHGlobalAnsi(s.Text);
+        public static nint SecureStringToCoTaskMemAnsi(SecureString s) => SecureStringToGlobalAllocAnsi(s);
+        public static void ZeroFreeGlobalAllocAnsi(nint s) { if (s == 0) return; Wipe8(s); System.Runtime.InteropServices.Marshal.FreeHGlobal(s); }
+        public static void ZeroFreeCoTaskMemAnsi(nint s) => ZeroFreeGlobalAllocAnsi(s);
+        public static void ZeroFreeCoTaskMemUTF8(nint s) => ZeroFreeGlobalAllocAnsi(s);
         public static nint SecureStringToCoTaskMemUnicode(SecureString s) => Wide(s, true);
         public static void ZeroFreeGlobalAllocUnicode(nint s) { if (s == 0) return; Wipe(s); System.Runtime.InteropServices.Marshal.FreeHGlobal(s); }
         public static void ZeroFreeCoTaskMemUnicode(nint s) { if (s == 0) return; Wipe(s); System.Runtime.InteropServices.Marshal.FreeCoTaskMem(s); }
@@ -274,6 +303,7 @@ namespace RustBCL.Further
 
     static class System_ValueType
     {
+        public static string ToString(ValueType value) => value.GetType().ToString();
         public static int GetHashCode(ValueType value)
         {
             // By its fields, as Equals compares it.

@@ -472,6 +472,8 @@ impl<A: Arch> Jit<A> {
                 Origin::Spliced(_) => unreachable!("`kinds` gives none of these to the interpreter"),
             },
             trail: trail.as_ref(),
+            spliced: &bound,
+            named: &planned.named,
             constrained: &planned.constrained,
             assembly: info.assembly.0 as i64,
             literals: &planned.literals,

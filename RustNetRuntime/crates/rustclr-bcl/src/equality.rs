@@ -54,7 +54,7 @@ fn opened(interp: &Interpreter, v: &Value) -> Value {
 
 /// The type that may have its own `Equals`: a struct's, or that of a heap
 /// object other than null and a string.
-fn own_type(interp: &Interpreter, v: &Value) -> Option<rustclr_core::types::TypeId> {
+fn own_type(interp: &mut Interpreter, v: &Value) -> Option<rustclr_core::types::TypeId> {
     match v {
         Value::Struct(s) => Some(s.type_id),
         Value::Obj(h) if !h.is_null() && interp.heap.with::<ClrString, _>(*h, |_| ()).is_none() => interp.type_of(*h),
@@ -67,7 +67,7 @@ fn own_type(interp: &Interpreter, v: &Value) -> Option<rustclr_core::types::Type
 /// `Equals(object)`. With `T` an interface or a base class (Avalonia's
 /// `EqualityComparer<IBrush>`) `y` may be another implementation, which a
 /// typed `Equals` must never receive.
-fn typed_or_object(interp: &Interpreter, own: rustclr_core::types::TypeId, y: &Value) -> Option<rustclr_core::MethodId> {
+fn typed_or_object(interp: &mut Interpreter, own: rustclr_core::types::TypeId, y: &Value) -> Option<rustclr_core::MethodId> {
     let method = find_equals(interp, own)?;
     let typed = !matches!(
         interp.loader.registry.method(method).signature.params[0].unwrap_modifiers(),
@@ -91,9 +91,68 @@ fn typed_or_object(interp: &Interpreter, own: rustclr_core::types::TypeId, y: &V
     }
 }
 
+/// The parts of a struct whose instances are objects here, a `KeyValuePair`
+/// or a `DictionaryEntry`: those are equal when their parts are.
+fn held_parts(interp: &mut Interpreter, v: &Value) -> Option<Vec<Value>> {
+    let h = v.as_handle().filter(|h| !h.is_null())?;
+    let own = interp.type_of(h)?;
+    if !interp.loader.registry.ty(own).is_struct_held_as_object() {
+        return None;
+    }
+    interp.heap.with::<ClrObject, _>(h, |o| o.fields.iter().take(2).cloned().collect())
+}
+
+/// Whether it is what `default` leaves in a variable.
+fn is_zero(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::Obj(h) => h.is_null(),
+        Value::F(f) => f.to_bits() == 0,
+        Value::Struct(s) => s.fields.iter().all(is_zero),
+        other => other.as_i64() == Some(0),
+    }
+}
+
+/// `x.Equals(y)` and the hash that goes with it, for two such objects: `None`
+/// when `x` is none.
+pub(crate) fn held_equal(interp: &mut Interpreter, x: &Value, y: &Value) -> ExecResult<Option<bool>> {
+    if x.is_null() {
+        // `default` against one with parts.
+        return Ok(held_parts(interp, y).map(|parts| parts.iter().all(is_zero)));
+    }
+    let Some(a) = held_parts(interp, x) else { return Ok(None) };
+    if y.is_null() {
+        return Ok(Some(a.iter().all(is_zero)));
+    }
+    let Some(b) = held_parts(interp, y) else { return Ok(Some(false)) };
+    for (p, q) in a.iter().zip(b.iter()) {
+        if !equal(interp, p, q)? {
+            return Ok(Some(false));
+        }
+    }
+    Ok(Some(true))
+}
+
+pub(crate) fn held_hash(interp: &mut Interpreter, x: &Value) -> ExecResult<Option<u64>> {
+    let Some(parts) = held_parts(interp, x) else { return Ok(None) };
+    if parts.iter().all(is_zero) {
+        return Ok(Some(value_hash(interp, &Value::Null)));
+    }
+    let mut all = 17u64;
+    for p in &parts {
+        all = all.rotate_left(5).wrapping_mul(0x100_0000_01B3) ^ hash(interp, p)?;
+    }
+    Ok(Some(all))
+}
+
 /// `EqualityComparer<T>.Default.Equals(x, y)`.
 pub(crate) fn equal(interp: &mut Interpreter, x: &Value, y: &Value) -> ExecResult<bool> {
     let (x, y) = (opened(interp, x), opened(interp, y));
+    if matches!(x, Value::Null | Value::Obj(_)) && matches!(y, Value::Null | Value::Obj(_)) && x != y {
+        if let Some(answer) = held_equal(interp, &x, &y)? {
+            return Ok(answer);
+        }
+    }
     let Some(own) = own_type(interp, &x) else { return Ok(values_equal(interp, &x, &y)) };
     if let Some(method) = typed_or_object(interp, own, &y) {
         if matches!(y, Value::Null) || y.as_handle().is_some_and(|h| h.is_null()) {
@@ -129,6 +188,9 @@ pub(crate) fn hash(interp: &mut Interpreter, x: &Value) -> ExecResult<u64> {
         let code = interp.invoke(method, vec![this])?.and_then(|v| v.as_i32()).unwrap_or(0);
         return Ok(value_hash(interp, &Value::I32(code)));
     }
+    if let Some(all) = held_hash(interp, &x)? {
+        return Ok(all);
+    }
     if let Value::Struct(s) = &x {
         if !crate::decimal::is_decimal(interp, &x) {
             // A struct with an `Equals` but no hash of its own could call two
@@ -156,7 +218,7 @@ pub(crate) enum Keying {
 
 impl Keying {
     /// Reads an `IEqualityComparer<T>` argument; null is the default one.
-    pub(crate) fn of(interp: &Interpreter, comparer: &Value) -> ExecResult<Keying> {
+    pub(crate) fn of(interp: &mut Interpreter, comparer: &Value) -> ExecResult<Keying> {
         let Some(h) = comparer.as_handle().filter(|h| !h.is_null()) else { return Ok(Keying::Natural) };
         if let Some(ignore) = crate::extras::string_comparer_ignores_case(interp, comparer) {
             return Ok(Keying::Text(ignore));

@@ -57,7 +57,7 @@ fn call(i: &mut Interpreter, delegate: &Value, state: &Value) -> ExecResult<()> 
     for target in targets {
         let mut args = Vec::with_capacity(2);
         if !target.receiver.is_null() {
-            args.push(Value::Obj(target.receiver));
+            args.push(i.delegate_receiver(&target));
         }
         if !i.loader.registry.method(target.method).signature.params.is_empty() {
             args.push(state.clone());
@@ -329,6 +329,8 @@ pub fn register(interp: &mut Interpreter) {
         let _ = source;
         Ok(None)
     });
+    // The one a class derived from it calls or overrides.
+    interp.register_native(key(SOURCE, "Dispose(bool)"), |_i, _a| Ok(None));
     interp.register_native(key(SOURCE, "TryReset()"), |i, a| {
         let s = source_of(i, a)?;
         Ok(Some(Value::I32(!is_canceled(i, s) as i32)))
@@ -412,6 +414,17 @@ pub fn register(interp: &mut Interpreter) {
     interp.register_native(key(TOKEN, "Register/1"), |i, a| register_callback(i, a, false));
     interp.register_native(key(TOKEN, "Register/2"), |i, a| register_callback(i, a, true));
     interp.register_native(key(TOKEN, "UnsafeRegister/2"), |i, a| register_callback(i, a, true));
+    // The same place in the same source.
+    interp.register_native("System.Threading.CancellationTokenRegistration::Equals/1", |i, a| {
+        let (x, y) = (arg(i, a, 0)?, arg(i, a, 1)?);
+        let place = |i: &mut Interpreter, v: &Value| {
+            let reg = v.as_handle().filter(|h| !h.is_null())?;
+            let parts = crate::collections::elements(i, reg);
+            Some((parts.first()?.as_handle()?, parts.get(1)?.as_i32()?))
+        };
+        let same = place(i, &x) == place(i, &y);
+        Ok(Some(Value::I32(same as i32)))
+    });
     interp.register_native("System.Threading.CancellationTokenRegistration::Dispose()", |i, a| {
         let registration = arg(i, a, 0)?;
         unregister(i, &registration);

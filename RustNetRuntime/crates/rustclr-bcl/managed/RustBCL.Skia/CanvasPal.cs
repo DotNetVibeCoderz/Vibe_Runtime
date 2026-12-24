@@ -68,6 +68,7 @@ namespace SkiaSharp
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern int[] FontTableTags(int font);
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern byte[] FontBytes(int font);
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern float[] GlyphsPath(int font, int[] glyphs, float[] positions, float size);
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern IntPtr Memory(int bytes);
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern bool PixelsToPtr(int[] px, int w, int h, IntPtr dst, int rowBytes, int bgra);
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern bool PtrToPixels(IntPtr src, int rowBytes, int[] px, int w, int h, int bgra);
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern bool BytesToPtr(byte[] src, int offset, int count, IntPtr dst);

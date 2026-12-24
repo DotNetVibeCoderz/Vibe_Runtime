@@ -63,6 +63,12 @@ pub trait Host: Send {
     fn exit(&mut self, code: i32) {
         let _ = code;
     }
+    /// Ends the process here and now, every thread with it: `Environment.Exit`
+    /// on a thread that is not the program's first. A host that shares its
+    /// process with something else leaves it alone.
+    fn exit_process(&mut self, code: i32) {
+        let _ = code;
+    }
 
     // File hooks, for `System.IO.File` / `Directory`. The defaults are
     // `std::fs` where there is `std` (every desktop host gets real files),
@@ -110,6 +116,15 @@ pub trait Host: Send {
             let _ = path;
             PathKind::Missing
         }
+    }
+
+    /// How many bytes a file has. The default reads it.
+    fn path_length(&mut self, path: &str) -> Option<u64> {
+        #[cfg(feature = "std")]
+        if let Ok(m) = std::fs::metadata(path) {
+            return m.is_file().then_some(m.len());
+        }
+        self.file_read(path).map(|bytes| bytes.len() as u64)
     }
 
     /// When a file or directory was last written, in milliseconds since 1970
@@ -372,8 +387,17 @@ impl Host for SystemHost {
             .unwrap_or(0)
     }
 
+    fn utc_offset_minutes(&mut self) -> i32 {
+        local_offset_minutes()
+    }
+
     fn args(&self) -> &[String] {
         &self.args
+    }
+
+    fn exit_process(&mut self, code: i32) {
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        std::process::exit(code);
     }
 
     fn exit(&mut self, code: i32) {
@@ -540,4 +564,67 @@ pub fn system_font(family: &str, bold: bool, italic: bool) -> Option<Vec<u8>> {
         }
     }
     None
+}
+
+/// Minutes the system's time zone is ahead of UTC now.
+#[cfg(all(feature = "std", windows))]
+fn local_offset_minutes() -> i32 {
+    #[repr(C)]
+    struct Zone {
+        bias: i32,
+        standard_name: [u16; 32],
+        standard_date: [u16; 8],
+        standard_bias: i32,
+        daylight_name: [u16; 32],
+        daylight_date: [u16; 8],
+        daylight_bias: i32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetTimeZoneInformation(zone: *mut Zone) -> u32;
+    }
+    let mut zone = Zone {
+        bias: 0,
+        standard_name: [0; 32],
+        standard_date: [0; 8],
+        standard_bias: 0,
+        daylight_name: [0; 32],
+        daylight_date: [0; 8],
+        daylight_bias: 0,
+    };
+    // SAFETY: the structure is the one it fills.
+    let which = unsafe { GetTimeZoneInformation(&mut zone) };
+    -(zone.bias
+        + match which {
+            1 => zone.standard_bias,
+            2 => zone.daylight_bias,
+            _ => 0,
+        })
+}
+
+#[cfg(all(feature = "std", unix))]
+fn local_offset_minutes() -> i32 {
+    /// `struct tm` of glibc, musl and macOS, with room to spare.
+    #[repr(C)]
+    struct Tm {
+        clock: [i32; 9],
+        gmtoff: core::ffi::c_long,
+        zone: *const core::ffi::c_char,
+        spare: [u64; 4],
+    }
+    unsafe extern "C" {
+        fn localtime_r(time: *const i64, tm: *mut Tm) -> *mut Tm;
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let mut tm = Tm { clock: [0; 9], gmtoff: 0, zone: core::ptr::null(), spare: [0; 4] };
+    // SAFETY: both are of the C library's types, on 64-bit systems.
+    if cfg!(target_pointer_width = "64") && !unsafe { localtime_r(&now, &mut tm) }.is_null() {
+        return (tm.gmtoff / 60) as i32;
+    }
+    0
+}
+
+#[cfg(all(feature = "std", not(any(windows, unix))))]
+fn local_offset_minutes() -> i32 {
+    0
 }

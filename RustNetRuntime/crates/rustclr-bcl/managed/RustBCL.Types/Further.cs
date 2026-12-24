@@ -154,6 +154,7 @@ namespace RustBCL.Further
 
     static class System_Boolean
     {
+        public static bool TryParse(ReadOnlySpan<char> value, out bool result) => bool.TryParse(value.ToString(), out result);
         public static bool Parse(string s, IFormatProvider provider) => bool.Parse(s);
         public static bool Parse(ReadOnlySpan<char> s, IFormatProvider provider) => bool.Parse(s);
         public static bool TryParse(string s, IFormatProvider provider, out bool result) => bool.TryParse(s, out result);
@@ -162,6 +163,16 @@ namespace RustBCL.Further
 
     static class System_String
     {
+        // In the system's own encoding, which is UTF-8 on all but Windows.
+        public static unsafe string New(sbyte* value) => value == null ? "" : System.Runtime.InteropServices.Marshal.PtrToStringUTF8((nint)value);
+        public static unsafe string New(sbyte* value, int startIndex, int length) => New(value, startIndex, length, null);
+        public static unsafe string New(sbyte* value, int startIndex, int length, System.Text.Encoding enc)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(length);
+            ArgumentOutOfRangeException.ThrowIfNegative(startIndex);
+            if (value == null) return length == 0 ? "" : throw new ArgumentNullException(nameof(value));
+            return (enc ?? System.Text.Encoding.UTF8).GetString((byte*)value + startIndex, length);
+        }
         public static string Parse(string s, IFormatProvider provider) => s ?? throw new ArgumentNullException("s");
         public static string Parse(ReadOnlySpan<char> s, IFormatProvider provider) => s.Length > 0x3FFFFFDF ? throw new FormatException("The input string was too long.") : s.ToString();
         public static bool TryParse(string s, IFormatProvider provider, out string result) { result = s; return s != null; }
@@ -255,6 +266,31 @@ namespace RustBCL.Further
 
     static class System_BitConverter
     {
+        public static bool TryWriteBytes(Span<byte> destination, bool value) => System.Runtime.InteropServices.MemoryMarshal.TryWrite(destination, in value);
+        public static bool TryWriteBytes(Span<byte> destination, char value) => System.Runtime.InteropServices.MemoryMarshal.TryWrite(destination, in value);
+        public static bool TryWriteBytes(Span<byte> destination, short value) => System.Runtime.InteropServices.MemoryMarshal.TryWrite(destination, in value);
+        public static bool TryWriteBytes(Span<byte> destination, int value) => System.Runtime.InteropServices.MemoryMarshal.TryWrite(destination, in value);
+        public static bool TryWriteBytes(Span<byte> destination, long value) => System.Runtime.InteropServices.MemoryMarshal.TryWrite(destination, in value);
+        public static bool TryWriteBytes(Span<byte> destination, ushort value) => System.Runtime.InteropServices.MemoryMarshal.TryWrite(destination, in value);
+        public static bool TryWriteBytes(Span<byte> destination, uint value) => System.Runtime.InteropServices.MemoryMarshal.TryWrite(destination, in value);
+        public static bool TryWriteBytes(Span<byte> destination, ulong value) => System.Runtime.InteropServices.MemoryMarshal.TryWrite(destination, in value);
+        public static bool TryWriteBytes(Span<byte> destination, float value) => System.Runtime.InteropServices.MemoryMarshal.TryWrite(destination, in value);
+        public static bool TryWriteBytes(Span<byte> destination, double value) => System.Runtime.InteropServices.MemoryMarshal.TryWrite(destination, in value);
+        public static bool TryWriteBytes(Span<byte> destination, Half value) => System.Runtime.InteropServices.MemoryMarshal.TryWrite(destination, in value);
+        public static bool TryWriteBytes(Span<byte> destination, Int128 value) => System.Runtime.InteropServices.MemoryMarshal.TryWrite(destination, in value);
+        public static bool TryWriteBytes(Span<byte> destination, UInt128 value) => System.Runtime.InteropServices.MemoryMarshal.TryWrite(destination, in value);
+        static T Of<T>(ReadOnlySpan<byte> value) where T : struct =>
+            value.Length < Unsafe.SizeOf<T>() ? throw new ArgumentOutOfRangeException(nameof(value)) : System.Runtime.InteropServices.MemoryMarshal.Read<T>(value);
+        public static bool ToBoolean(ReadOnlySpan<byte> value) => value.Length < 1 ? throw new ArgumentOutOfRangeException(nameof(value)) : value[0] != 0;
+        public static char ToChar(ReadOnlySpan<byte> value) => (char)Of<ushort>(value);
+        public static short ToInt16(ReadOnlySpan<byte> value) => Of<short>(value);
+        public static int ToInt32(ReadOnlySpan<byte> value) => Of<int>(value);
+        public static long ToInt64(ReadOnlySpan<byte> value) => Of<long>(value);
+        public static ushort ToUInt16(ReadOnlySpan<byte> value) => Of<ushort>(value);
+        public static uint ToUInt32(ReadOnlySpan<byte> value) => Of<uint>(value);
+        public static ulong ToUInt64(ReadOnlySpan<byte> value) => Of<ulong>(value);
+        public static float ToSingle(ReadOnlySpan<byte> value) => BitConverter.Int32BitsToSingle(Of<int>(value));
+        public static double ToDouble(ReadOnlySpan<byte> value) => BitConverter.Int64BitsToDouble(Of<long>(value));
         public static short HalfToInt16Bits(Half value) => (short)value.Bits;
         public static ushort HalfToUInt16Bits(Half value) => value.Bits;
         public static Half Int16BitsToHalf(short value) => new Half((ushort)value);
@@ -276,6 +312,40 @@ namespace RustBCL.Further
         public static Int128 ToInt128(ReadOnlySpan<byte> value) => (Int128)ToUInt128(value);
     }
 
+    static class System_Memory_1
+    {
+        // Nothing moves here: a pointer to the first is enough.
+        public static unsafe System.Buffers.MemoryHandle Pin<T>(Memory<T> memory) =>
+            memory.IsEmpty ? default : new(Unsafe.AsPointer(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(memory.Span)));
+    }
+
+    static class System_ReadOnlyMemory_1
+    {
+        public static unsafe System.Buffers.MemoryHandle Pin<T>(ReadOnlyMemory<T> memory) =>
+            memory.IsEmpty ? default : new(Unsafe.AsPointer(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(memory.Span)));
+    }
+
+    static class System_Runtime_InteropServices_MemoryMarshal
+    {
+        public static Memory<T> CreateFromPinnedArray<T>(T[] array, int start, int length) => array == null ? start == 0 && length == 0 ? default : throw new ArgumentOutOfRangeException() : new Memory<T>(array, start, length);
+    }
+
+    static class System_IO_File
+    {
+        static IOException NoLinks() => new IOException("Symbolic links are not supported here.");
+        public static FileSystemInfo CreateSymbolicLink(string path, string pathToTarget) => throw NoLinks();
+        public static FileSystemInfo ResolveLinkTarget(string linkPath, bool returnFinalTarget) => null;
+        public static UnixFileMode GetUnixFileMode(string path) => (UnixFileMode)0x1A4;
+        public static void SetUnixFileMode(string path, UnixFileMode mode) { }
+    }
+
+    static class System_IO_Directory
+    {
+        public static DirectoryInfo CreateDirectory(string path, UnixFileMode unixCreateMode) => Directory.CreateDirectory(path);
+        public static FileSystemInfo CreateSymbolicLink(string path, string pathToTarget) => throw new IOException("Symbolic links are not supported here.");
+        public static FileSystemInfo ResolveLinkTarget(string linkPath, bool returnFinalTarget) => null;
+    }
+
     static class System_Environment
     {
         internal static void FailFast(string message, Exception exception, string errorMessage) => Environment.FailFast(message, exception);
@@ -283,6 +353,7 @@ namespace RustBCL.Further
 
     static class System_Text_Encoding
     {
+        public static unsafe int GetBytes(Encoding e, char* chars, int charCount, byte* bytes, int byteCount) => e.GetBytes(new ReadOnlySpan<char>(chars, charCount), new Span<byte>(bytes, byteCount));
         public static void New(Encoding self) { }
         public static void New(Encoding self, int codePage) => Known.Page(self, codePage);
         public static void New(Encoding self, int codePage, EncoderFallback encoderFallback, DecoderFallback decoderFallback) { Known.Page(self, codePage); Known.Fallback(self, 2, encoderFallback); Known.Fallback(self, 3, decoderFallback); }
@@ -475,6 +546,9 @@ namespace RustBCL.Further
 
     static class System_Reflection_Module
     {
+        public static readonly TypeFilter FilterTypeName = (t, wanted) => System_Type.Named(t, wanted, false);
+        public static readonly TypeFilter FilterTypeNameIgnoreCase = (t, wanted) => System_Type.Named(t, wanted, true);
+
         public static string get_ScopeName(Module m) => m.Name;
         public static string get_FullyQualifiedName(Module m) => m.Assembly.Location is { Length: > 0 } at ? at : "<Unknown>";
         public static int get_MDStreamVersion(Module m) => 0x20000;
@@ -503,8 +577,121 @@ namespace RustBCL.Further
         }
     }
 
+    /// <summary>The program that runs, and what its runtimeconfig.json says.</summary>
+    static class Program
+    {
+        [MethodImpl((short)0x1000)] public static extern Assembly Entry();
+        [MethodImpl((short)0x1000)] public static extern string Folder();
+
+        public static Assembly Named;
+        static System.Collections.Generic.Dictionary<string, object> s_data;
+
+        public static System.Collections.Generic.Dictionary<string, object> Data()
+        {
+            if (Volatile.Read(ref s_data) is { } known) return known;
+            var data = new System.Collections.Generic.Dictionary<string, object> { ["APP_CONTEXT_BASE_DIRECTORY"] = Folder() };
+            try
+            {
+                if (Entry()?.Location is { Length: > 4 } file && file.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) && File.Exists(file = file.Substring(0, file.Length - 4) + ".runtimeconfig.json"))
+                    Properties(File.ReadAllText(file), data);
+            }
+            catch (IOException) { }
+            return Interlocked.CompareExchange(ref s_data, data, null) ?? data;
+        }
+
+        // "configProperties": { "NAME": value, ... }, every value as its text.
+        static void Properties(string json, System.Collections.Generic.Dictionary<string, object> data)
+        {
+            int at = json.IndexOf("\"configProperties\"", StringComparison.Ordinal);
+            if (at < 0 || (at = json.IndexOf('{', at)) < 0) return;
+            at++;
+            while (Skip(json, ref at) == '"')
+            {
+                string name = Text(json, ref at);
+                if (Skip(json, ref at) != ':') return;
+                at++;
+                if (Skip(json, ref at) == '"') data[name] = Text(json, ref at);
+                else
+                {
+                    int from = at;
+                    while (at < json.Length && json[at] is not (',' or '}' or '{' or '[')) at++;
+                    data[name] = json.Substring(from, at - from).Trim();
+                }
+                if (Skip(json, ref at) != ',') return;
+                at++;
+            }
+        }
+
+        static char Skip(string json, ref int at)
+        {
+            while (at < json.Length && char.IsWhiteSpace(json[at])) at++;
+            return at < json.Length ? json[at] : '\0';
+        }
+
+        static string Text(string json, ref int at)
+        {
+            var text = new System.Text.StringBuilder();
+            for (at++; at < json.Length && json[at] != '"'; at++)
+            {
+                char c = json[at];
+                if (c == '\\' && at + 1 < json.Length)
+                {
+                    c = json[++at];
+                    if (c == 'u' && at + 4 < json.Length) { c = (char)Convert.ToInt32(json.Substring(at + 1, 4), 16); at += 4; }
+                    else c = c switch { 'n' => '\n', 't' => '\t', 'r' => '\r', 'b' => '\b', 'f' => '\f', _ => c };
+                }
+                text.Append(c);
+            }
+            at++;
+            return text.ToString();
+        }
+    }
+
+    static class System_AppContext
+    {
+        static readonly System.Collections.Generic.Dictionary<string, bool> s_switches = new();
+
+        public static string get_BaseDirectory() => GetData("APP_CONTEXT_BASE_DIRECTORY") as string ?? Program.Folder();
+        public static string get_TargetFrameworkName() => ".NETCoreApp,Version=v10.0";
+
+        public static object GetData(string name)
+        {
+            ArgumentNullException.ThrowIfNull(name);
+            var data = Program.Data();
+            lock (data) return data.TryGetValue(name, out object value) ? value : null;
+        }
+
+        public static void SetData(string name, object data)
+        {
+            ArgumentNullException.ThrowIfNull(name);
+            var all = Program.Data();
+            lock (all) all[name] = data;
+        }
+
+        public static bool TryGetSwitch(string switchName, out bool isEnabled)
+        {
+            ArgumentException.ThrowIfNullOrEmpty(switchName);
+            lock (s_switches) if (s_switches.TryGetValue(switchName, out isEnabled)) return true;
+            isEnabled = false;
+            return GetData(switchName) is string text && bool.TryParse(text, out isEnabled);
+        }
+
+        public static void SetSwitch(string switchName, bool isEnabled)
+        {
+            ArgumentException.ThrowIfNullOrEmpty(switchName);
+            lock (s_switches) s_switches[switchName] = isEnabled;
+        }
+    }
+
     static class System_Reflection_Assembly
     {
+        public static Assembly GetEntryAssembly() => Program.Named ?? Program.Entry();
+        public static void SetEntryAssembly(Assembly assembly) => Program.Named = assembly;
+        public static Assembly Load(AssemblyName assemblyRef)
+        {
+            ArgumentNullException.ThrowIfNull(assemblyRef);
+            return string.IsNullOrEmpty(assemblyRef.Name) ? throw new ArgumentException("The requested assembly name was neither found in the cache nor resolved.") : Assembly.Load(assemblyRef.FullName);
+        }
         public static IEnumerable<Module> get_Modules(Assembly a) => GetModules(a);
         public static Module[] GetModules(Assembly a) => new[] { a.ManifestModule };
         public static Module[] GetModules(Assembly a, bool getResourceModules) => GetModules(a);
@@ -512,7 +699,25 @@ namespace RustBCL.Further
         public static Module[] GetLoadedModules(Assembly a, bool getResourceModules) => GetModules(a);
         public static Module GetModule(Assembly a, string name) => string.Equals(a.ManifestModule.Name, name, StringComparison.OrdinalIgnoreCase) ? a.ManifestModule : null;
         [MethodImpl((short)8)] public static Assembly GetCallingAssembly() => new StackTrace(2, false).GetFrame(0)?.GetMethod()?.Module.Assembly ?? Assembly.GetEntryAssembly();
-        public static Assembly GetSatelliteAssembly(Assembly a, CultureInfo culture) => throw new FileNotFoundException("Could not load file or assembly '" + a.GetName().Name + ".resources, Culture=" + culture.Name + "'. The system cannot find the file specified.");
+        static readonly System.Collections.Generic.Dictionary<string, Assembly> s_satellites = new();
+
+        // CULTURE/NAME.resources.dll beside the assembly; beside the program for one that came as bytes.
+        public static Assembly GetSatelliteAssembly(Assembly a, CultureInfo culture)
+        {
+            ArgumentNullException.ThrowIfNull(culture);
+            string name = a.GetName().Name + ".resources", home = a.Location is { Length: > 0 } at ? Path.GetDirectoryName(at) : null;
+            foreach (string folder in new[] { home, AppContext.BaseDirectory })
+            {
+                if (string.IsNullOrEmpty(folder)) continue;
+                string file = Path.Combine(folder, culture.Name, name + ".dll");
+                lock (s_satellites)
+                {
+                    if (s_satellites.TryGetValue(file, out Assembly known)) return known;
+                    if (File.Exists(file)) return s_satellites[file] = Assembly.LoadFrom(file);
+                }
+            }
+            throw new FileNotFoundException("Could not load file or assembly '" + name + ", Culture=" + culture.Name + "'. The system cannot find the file specified.");
+        }
         public static Assembly GetSatelliteAssembly(Assembly a, CultureInfo culture, Version version) => GetSatelliteAssembly(a, culture);
     }
 
@@ -537,6 +742,38 @@ namespace RustBCL.Further
 
     static class System_Type
     {
+        public static readonly char Delimiter = '.';
+        public static readonly MemberFilter FilterName = (m, wanted) => Named(m, wanted, false);
+        public static readonly MemberFilter FilterNameIgnoreCase = (m, wanted) => Named(m, wanted, true);
+        public static readonly MemberFilter FilterAttribute = (m, wanted) => wanted switch
+        {
+            null => throw new InvalidFilterCriteriaException("An Int32 must be provided for the filter criteria."),
+            int or MethodAttributes when m is MethodBase method => Has((int)method.Attributes, (int)wanted, 7, 0x10 | 0x20 | 0x40 | 0x400 | 0x800),
+            int or FieldAttributes when m is FieldInfo field => Has((int)field.Attributes, (int)wanted, 7, 0x10 | 0x20 | 0x40 | 0x80 | 0x2000),
+            _ => false,
+        };
+
+        /// <summary>The access is this one, if any is asked for, and every flag that is asked for is there.</summary>
+        static bool Has(int attributes, int wanted, int access, int flags) =>
+            ((wanted & access) == 0 || (attributes & access) == (wanted & access)) && (attributes & wanted & flags) == (wanted & flags);
+
+        internal static bool Named(MemberInfo m, object wanted, bool ignoreCase)
+        {
+            if (wanted is not string name) throw new InvalidFilterCriteriaException("A String must be provided for the filter criteria.");
+            var how = ignoreCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            name = name.Trim();
+            return name.EndsWith('*') ? m.Name.StartsWith(name.Substring(0, name.Length - 1), how) : m.Name.Equals(name, how);
+        }
+
+        // The parameters of this method stand for any method's.
+        static void Any<A, B, C, D, E, F, G, H>() { }
+        public static Type MakeGenericMethodParameter(int position)
+        {
+            if (position < 0) throw new ArgumentException("Generic parameter position must be non-negative.", nameof(position));
+            var all = typeof(System_Type).GetMethod(nameof(Any), BindingFlags.NonPublic | BindingFlags.Static).GetGenericArguments();
+            return position < all.Length ? all[position] : throw new PlatformNotSupportedException();
+        }
+
         public static MemberInfo GetMemberWithSameMetadataDefinitionAs(Type type, MemberInfo member)
         {
             ArgumentNullException.ThrowIfNull(member);
@@ -622,6 +859,7 @@ namespace RustBCL.Further
     {
         // The room offered is only to save an allocation.
         public static DefaultInterpolatedStringHandler New(int literalLength, int formattedCount, IFormatProvider provider, Span<char> initialBuffer) => new(literalLength, formattedCount, provider);
+        public static ReadOnlySpan<char> get_Text(DefaultInterpolatedStringHandler handler) => handler.ToString().AsSpan();
     }
 
     static class System_Collections_Generic_CollectionExtensions

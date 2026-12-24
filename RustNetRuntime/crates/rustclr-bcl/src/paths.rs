@@ -9,6 +9,9 @@ use rustclr_core::{ExecResult, Interpreter, Value};
 use crate::prelude::*;
 use crate::support::*;
 
+/// What is put between two parts.
+pub const SEPARATOR: char = if cfg!(windows) { '\\' } else { '/' };
+
 fn is_sep(c: char) -> bool {
     c == '/' || c == '\\'
 }
@@ -77,7 +80,7 @@ pub fn combine(parts: &[String]) -> String {
         if p.starts_with(is_sep) || p.chars().nth(1) == Some(':') {
             out.clear();
         } else if !out.is_empty() && !out.ends_with(is_sep) {
-            out.push('/');
+            out.push(SEPARATOR);
         }
         out.push_str(p);
     }
@@ -91,7 +94,7 @@ pub fn join(parts: &[String]) -> String {
             continue;
         }
         if !out.is_empty() && !out.ends_with(is_sep) && !p.starts_with(is_sep) {
-            out.push('/');
+            out.push(SEPARATOR);
         }
         out.push_str(p);
     }
@@ -104,12 +107,40 @@ pub fn is_rooted(path: &str) -> bool {
     path.starts_with(is_sep) || b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic()
 }
 
+/// Without an operating system to keep it: what the program last set.
+#[cfg(not(feature = "std"))]
+static CURRENT: crate::support::Locked<Option<String>> = crate::support::Locked::new(None);
+
 /// The current directory (the working directory with std; /disk on a device).
 pub fn current_dir() -> String {
     #[cfg(feature = "std")]
     return std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_else(|_| "/".to_string());
     #[cfg(not(feature = "std"))]
-    return "/disk".to_string();
+    return CURRENT.with(|c| c.clone()).unwrap_or_else(|| "/disk".to_string());
+}
+
+/// Makes `dir`, which exists, the current directory.
+pub fn set_current_dir(dir: &str) -> bool {
+    #[cfg(feature = "std")]
+    return std::env::set_current_dir(dir).is_ok();
+    #[cfg(not(feature = "std"))]
+    {
+        let full = full_path(dir, &current_dir());
+        CURRENT.with(|c| *c = Some(full));
+        true
+    }
+}
+
+/// `path` as the host is to be asked for it. An operating system knows the
+/// current directory itself; without one it is put in front here.
+pub fn for_host(path: String) -> String {
+    #[cfg(not(feature = "std"))]
+    if !is_rooted(&path) {
+        if let Some(dir) = CURRENT.with(|c| c.clone()) {
+            return full_path(&path, &dir);
+        }
+    }
+    path
 }
 
 /// `Path.GetFullPath`: `path` made absolute against `base`, "." and ".."
@@ -244,7 +275,7 @@ mod tests {
 
     #[test]
     fn full_paths() {
-        assert_eq!(full_path("a/../b/./c", "/disk"), "/disk/b/c");
+        assert_eq!(full_path("a/../b/./c", "/disk").replace(SEPARATOR, "/"), "/disk/b/c");
         assert_eq!(full_path("/x//y/..", "/disk"), "/x");
         assert_eq!(full_path(r"..\data", r"C:\app\bin"), r"C:\app\data");
         assert_eq!(full_path("/", "/disk"), "/");
@@ -254,7 +285,7 @@ mod tests {
     #[test]
     fn combining() {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        assert_eq!(combine(&s(&["data", "maps", "a.json"])), "data/maps/a.json");
+        assert_eq!(combine(&s(&["data", "maps", "a.json"])).replace(SEPARATOR, "/"), "data/maps/a.json");
         assert_eq!(combine(&s(&["data/", "a.json"])), "data/a.json");
         assert_eq!(combine(&s(&["data", "/abs/a.json"])), "/abs/a.json");
         assert_eq!(join(&s(&["data", "/abs/a.json"])), "data/abs/a.json");

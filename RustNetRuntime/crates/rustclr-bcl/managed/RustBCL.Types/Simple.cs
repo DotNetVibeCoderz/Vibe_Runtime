@@ -14,7 +14,6 @@ namespace System
         public AppDomainUnloadedException(string message) : base(message) { HResult = unchecked((int)0x80131014); }
         public AppDomainUnloadedException(string message, Exception inner) : base(message, inner) { HResult = unchecked((int)0x80131014); }
     }
-    public delegate void AssemblyLoadEventHandler(global::System.Object sender, global::System.AssemblyLoadEventArgs args);
     [Flags]
     public enum Base64FormattingOptions { None = 0, InsertLineBreaks = 1 }
     public class CannotUnloadAppDomainException : global::System.SystemException
@@ -77,7 +76,6 @@ namespace System
         public MulticastNotSupportedException(string message, Exception inner) : base(message, inner) { HResult = unchecked((int)0x80131514); }
     }
     public enum PlatformID { Win32S = 0, Win32Windows = 1, Win32NT = 2, WinCE = 3, Unix = 4, Xbox = 5, MacOSX = 6, Other = 7 }
-    public delegate global::System.Reflection.Assembly ResolveEventHandler(global::System.Object sender, global::System.ResolveEventArgs args);
     public class TypeAccessException : global::System.TypeLoadException
     {
         public TypeAccessException() : base("Attempt to access the type failed.") { HResult = unchecked((int)0x80131543); }
@@ -142,11 +140,6 @@ namespace System.Diagnostics.Contracts
     public enum ContractFailureKind { Precondition = 0, Postcondition = 1, PostconditionOnException = 2, Invariant = 3, Assert = 4, Assume = 5 }
 }
 
-namespace System.Diagnostics.Metrics
-{
-    public delegate void MeasurementCallback<T>(global::System.Diagnostics.Metrics.Instrument instrument, T measurement, global::System.ReadOnlySpan<global::System.Collections.Generic.KeyValuePair<global::System.String, global::System.Object>> tags, global::System.Object state);
-}
-
 namespace System.Globalization
 {
     public enum CalendarAlgorithmType { Unknown = 0, SolarCalendar = 1, LunarCalendar = 2, LunisolarCalendar = 3 }
@@ -168,8 +161,6 @@ namespace System.IO
         public DriveNotFoundException(string message, Exception inner) : base(message, inner) { HResult = unchecked((int)0x80070003); }
     }
     public enum DriveType { Unknown = 0, NoRootDirectory = 1, Removable = 2, Fixed = 3, Network = 4, CDRom = 5, Ram = 6 }
-    public delegate void ErrorEventHandler(global::System.Object sender, global::System.IO.ErrorEventArgs e);
-    public delegate void FileSystemEventHandler(global::System.Object sender, global::System.IO.FileSystemEventArgs e);
     public enum HandleInheritability { None = 0, Inheritable = 1 }
     public class InternalBufferOverflowException : global::System.SystemException
     {
@@ -187,14 +178,8 @@ namespace System.IO
         public PathTooLongException(string message) : base(message) { HResult = unchecked((int)0x800700CE); }
         public PathTooLongException(string message, Exception inner) : base(message, inner) { HResult = unchecked((int)0x800700CE); }
     }
-    public delegate void RenamedEventHandler(global::System.Object sender, global::System.IO.RenamedEventArgs e);
     [Flags]
     public enum WatcherChangeTypes { Created = 1, Deleted = 2, Changed = 4, Renamed = 8, All = 15 }
-}
-
-namespace System.IO.Compression
-{
-    public enum ZLibCompressionStrategy { Default = 0, Filtered = 1, HuffmanOnly = 2, RunLengthEncoding = 3, Fixed = 4 }
 }
 
 namespace System.IO.IsolatedStorage
@@ -535,9 +520,6 @@ namespace System.Runtime.Versioning
 
 namespace System.Security
 {
-    public enum PartialTrustVisibilityLevel { VisibleToAllHosts = 0, NotVisibleByDefault = 1 }
-    public enum SecurityCriticalScope { Explicit = 0, Everything = 1 }
-    public enum SecurityRuleSet : Byte { None = 0, Level1 = 1, Level2 = 2 }
     public class VerificationException : global::System.SystemException
     {
         public VerificationException() : base("Operation could destabilize the runtime.") { HResult = unchecked((int)0x8013150D); }

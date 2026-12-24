@@ -130,12 +130,56 @@ namespace System
             var list = new List<System.Reflection.Assembly>();
             var entry = System.Reflection.Assembly.GetEntryAssembly();
             if (entry != null) list.Add(entry);
+            foreach (var a in Loaded()) if (entry == null || a != entry) list.Add(a);
             return list.ToArray();
         }
+
+        /// <summary>The program's own assemblies: not the framework's parts.</summary>
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.InternalCall)]
+        static extern System.Reflection.Assembly[] Loaded();
+
+        /// <summary>Asked for an assembly nothing else has. An image out of memory
+        /// is bound whole when it is loaded, so what it refers to is asked for
+        /// then, not when a method first needs it.</summary>
+        public event ResolveEventHandler AssemblyResolve;
+        public event AssemblyLoadEventHandler AssemblyLoad;
+
+        internal static System.Reflection.Assembly Ask(string name)
+        {
+            var asked = s_current.AssemblyResolve;
+            if (asked == null) return null;
+            var args = new ResolveEventArgs(name);
+            foreach (ResolveEventHandler h in asked.GetInvocationList())
+                if (h(s_current, args) is System.Reflection.Assembly found) return found;
+            return null;
+        }
+
+        internal static void Told(System.Reflection.Assembly loaded) => s_current.AssemblyLoad?.Invoke(s_current, new AssemblyLoadEventArgs(loaded));
 #pragma warning disable CS0067
         public event UnhandledExceptionEventHandler UnhandledException;
         public event EventHandler ProcessExit;
+        public event EventHandler DomainUnload;
+        public event ResolveEventHandler TypeResolve;
+        public event ResolveEventHandler ResourceResolve;
+        public event ResolveEventHandler ReflectionOnlyAssemblyResolve;
 #pragma warning restore CS0067
+    }
+
+    public delegate System.Reflection.Assembly ResolveEventHandler(object sender, ResolveEventArgs args);
+    public delegate void AssemblyLoadEventHandler(object sender, AssemblyLoadEventArgs args);
+
+    public class ResolveEventArgs : EventArgs
+    {
+        public ResolveEventArgs(string name) : this(name, null) { }
+        public ResolveEventArgs(string name, System.Reflection.Assembly requestingAssembly) { Name = name; RequestingAssembly = requestingAssembly; }
+        public string Name { get; }
+        public System.Reflection.Assembly RequestingAssembly { get; }
+    }
+
+    public class AssemblyLoadEventArgs : EventArgs
+    {
+        public AssemblyLoadEventArgs(System.Reflection.Assembly loadedAssembly) => LoadedAssembly = loadedAssembly;
+        public System.Reflection.Assembly LoadedAssembly { get; }
     }
 
     public class UnhandledExceptionEventArgs : EventArgs
@@ -227,6 +271,54 @@ namespace System
             if (!string.IsNullOrEmpty(Fragment)) s += Fragment[0] == '#' ? Fragment : "#" + Fragment;
             return s;
         }
+    }
+}
+
+namespace System.Runtime
+{
+    /// <summary>An object and what is to live as long as it does. Both are
+    /// held until the handle is disposed of, like the target of a
+    /// <see cref="WeakReference"/>.</summary>
+    public struct DependentHandle : IDisposable
+    {
+        sealed class Pair
+        {
+            public object Target, Dependent;
+        }
+
+        Pair _pair;
+
+        public DependentHandle(object target, object dependent) => _pair = new Pair { Target = target, Dependent = target == null ? null : dependent };
+
+        public readonly bool IsAllocated => _pair != null;
+
+        public object Target
+        {
+            readonly get => Held().Target;
+            set
+            {
+                Pair pair = Held();
+                if (value != null) throw new InvalidOperationException("Operation is not valid due to the current state of the object.");
+                pair.Target = pair.Dependent = null;
+            }
+        }
+
+        public object Dependent
+        {
+            readonly get => Held().Dependent;
+            set
+            {
+                Pair pair = Held();
+                if (pair.Target == null) throw new InvalidOperationException("Operation is not valid due to the current state of the object.");
+                pair.Dependent = value;
+            }
+        }
+
+        public readonly (object Target, object Dependent) TargetAndDependent => (Held().Target, _pair.Dependent);
+
+        readonly Pair Held() => _pair ?? throw new InvalidOperationException("Handle is not initialized.");
+
+        public void Dispose() => _pair = null;
     }
 }
 
@@ -750,10 +842,22 @@ namespace System.Buffers
         }
     }
 
-    public abstract class MemoryManager<T> : IMemoryOwner<T>
+    public interface IPinnable
     {
-        public virtual Memory<T> Memory => new Memory<T>(GetSpan().ToArray());
+        MemoryHandle Pin(int elementIndex);
+        void Unpin();
+    }
+
+    public abstract class MemoryManager<T> : IMemoryOwner<T>, IPinnable
+    {
+        public virtual Memory<T> Memory => Window(GetSpan());
         public abstract Span<T> GetSpan();
+        protected Memory<T> CreateMemory(int length) => Window(GetSpan().Slice(0, length));
+        protected Memory<T> CreateMemory(int start, int length) => Window(GetSpan().Slice(start, length));
+        protected internal virtual bool TryGetArray(out ArraySegment<T> segment) { segment = default; return false; }
+        // Memory here holds what the span was over, not who gave it.
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.InternalCall)]
+        static extern Memory<T> Window(Span<T> span);
         public abstract MemoryHandle Pin(int elementIndex = 0);
         public abstract void Unpin();
         void IDisposable.Dispose() { Dispose(true); }
@@ -763,7 +867,7 @@ namespace System.Buffers
     public unsafe struct MemoryHandle : IDisposable
     {
         void* _pointer;
-        public MemoryHandle(void* pointer) { _pointer = pointer; }
+        public MemoryHandle(void* pointer, Runtime.InteropServices.GCHandle handle = default, IPinnable pinnable = null) { _pointer = pointer; }
         public void* Pointer => _pointer;
         public void Dispose() { _pointer = null; }
     }
@@ -814,10 +918,10 @@ namespace System.Threading
 
     public class SynchronizationContext
     {
-        [ThreadStatic] static SynchronizationContext t_current;
-
-        public static SynchronizationContext Current => t_current;
-        public static void SetSynchronizationContext(SynchronizationContext syncContext) { t_current = syncContext; }
+        // An await asks for it: the runtime keeps it.
+        public static extern SynchronizationContext Current { [Runtime.CompilerServices.MethodImpl(Runtime.CompilerServices.MethodImplOptions.InternalCall)] get; }
+        [Runtime.CompilerServices.MethodImpl(Runtime.CompilerServices.MethodImplOptions.InternalCall)]
+        public static extern void SetSynchronizationContext(SynchronizationContext syncContext);
 
         bool _waitNotification;
         protected void SetWaitNotificationRequired() { _waitNotification = true; }
@@ -835,25 +939,6 @@ namespace System.Threading
         public virtual SynchronizationContext CreateCopy() => new SynchronizationContext();
 
         public virtual int Wait(IntPtr[] waitHandles, bool waitAll, int millisecondsTimeout) => 0;
-    }
-
-    public sealed class ExecutionContext : IDisposable
-    {
-        static readonly ExecutionContext s_default = new ExecutionContext();
-        ExecutionContext() { }
-        public static ExecutionContext Capture() => s_default;
-        public static void Run(ExecutionContext executionContext, ContextCallback callback, object state) => callback(state);
-        public static bool IsFlowSuppressed() => false;
-        public static AsyncFlowControl SuppressFlow() => default;
-        public static void RestoreFlow() { }
-        public ExecutionContext CreateCopy() => this;
-        public void Dispose() { }
-    }
-
-    public struct AsyncFlowControl : IDisposable
-    {
-        public void Undo() { }
-        public void Dispose() { }
     }
 
     public abstract class WaitHandle : IDisposable
@@ -1127,10 +1212,11 @@ namespace System.Threading
         }
     }
 
-    public sealed class Timer : IDisposable
+    public sealed class Timer : ITimer
     {
         readonly TimerCallback _callback;
         readonly object _state;
+        readonly ExecutionContext _context = ExecutionContext.Capture();
         readonly object _gate = new object();
         long _due;
         long _period;
@@ -1167,7 +1253,7 @@ namespace System.Threading
             if (dueTime < 0) return true;
             Thread t = new Thread(() => Run(generation));
             t.IsBackground = true;
-            t.Start();
+            t.UnsafeStart();
             return true;
         }
 
@@ -1184,7 +1270,11 @@ namespace System.Threading
                     if (_disposed || _generation != generation) return;
                     period = _period;
                 }
-                try { _callback(_state); }
+                try
+                {
+                    if (_context == null) _callback(_state);
+                    else ExecutionContext.Run(_context, s => _callback(s), _state);
+                }
                 catch (Exception) { }
                 if (period <= 0) return;
                 wait = period;
@@ -1194,6 +1284,12 @@ namespace System.Threading
         public void Dispose()
         {
             lock (_gate) { _disposed = true; _generation++; }
+        }
+
+        public System.Threading.Tasks.ValueTask DisposeAsync()
+        {
+            Dispose();
+            return default;
         }
 
         public bool Dispose(WaitHandle notifyObject)
@@ -1337,15 +1433,25 @@ namespace System.Runtime.InteropServices
 
     public static class RuntimeInformation
     {
-        // The interpreter runs the same IL on every host: no platform is
-        // "the" one, so none is reported, which steers platform-specific code
-        // paths to their portable fallback.
-        public static bool IsOSPlatform(OSPlatform osPlatform) => false;
-        public static Architecture ProcessArchitecture => IntPtr.Size == 8 ? Architecture.X64 : Architecture.X86;
+        /// <summary>Windows 0, Linux 1, macOS 2; 3 is a device's own system, which is none of them.</summary>
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        internal static extern int System();
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        static extern int Machine();
+
+        public static bool IsOSPlatform(OSPlatform osPlatform) => System() switch
+        {
+            0 => osPlatform == OSPlatform.Windows,
+            1 => osPlatform == OSPlatform.Linux,
+            2 => osPlatform == OSPlatform.OSX,
+            _ => false,
+        };
+
+        public static Architecture ProcessArchitecture => (Architecture)Machine();
         public static Architecture OSArchitecture => ProcessArchitecture;
         public static string FrameworkDescription => "RustCLR";
         public static string OSDescription => "RustCLR";
-        public static string RuntimeIdentifier => "rustclr";
+        public static string RuntimeIdentifier => System() switch { 0 => "win-", 1 => "linux-", 2 => "osx-", _ => "buitenzorg-" } + ProcessArchitecture.ToString().ToLowerInvariant();
     }
 
     public static class NativeLibrary
@@ -1378,6 +1484,13 @@ namespace System.Runtime.ExceptionServices
             new ExceptionDispatchInfo(source ?? throw new ArgumentNullException(nameof(source)));
         [DoesNotReturn] public void Throw() => throw _source;
         [DoesNotReturn] public static void Throw(Exception source) => throw source;
+        // A trace belongs to the throw here: the exception is handed on as it is.
+        public static Exception SetCurrentStackTrace(Exception source) => source ?? throw new ArgumentNullException(nameof(source));
+        public static Exception SetRemoteStackTrace(Exception source, string stackTrace)
+        {
+            if (source == null) throw new ArgumentNullException(nameof(source));
+            return stackTrace == null ? throw new ArgumentNullException(nameof(stackTrace)) : source;
+        }
     }
 }
 
@@ -1452,81 +1565,6 @@ namespace System.ComponentModel
 
 // System.ComponentModel.DataAnnotations is RustBCL.Annotations: validation that
 // runs, rather than stubs here that would answer "valid" for everything.
-
-namespace System.Diagnostics
-{
-    public enum ActivityKind { Internal, Server, Client, Producer, Consumer }
-
-    // Tracing is off: no listener can be attached, so StartActivity returns
-    // null exactly as it does on .NET when nobody listens.
-    public sealed class ActivitySource : IDisposable
-    {
-        public ActivitySource(string name) { Name = name; }
-        public ActivitySource(string name, string version) { Name = name; Version = version; }
-        public string Name { get; }
-        public string Version { get; }
-        public bool HasListeners() => false;
-        public Activity StartActivity(string name = "", ActivityKind kind = ActivityKind.Internal) => null;
-        public void Dispose() { }
-    }
-
-    public class Activity : IDisposable
-    {
-        public Activity(string operationName) { OperationName = operationName; }
-        public string OperationName { get; }
-        public Activity AddTag(string key, string value) => this;
-        public Activity AddTag(string key, object value) => this;
-        public Activity SetTag(string key, object value) => this;
-        public static Activity Current { get; set; }
-        public ActivityTraceId TraceId { get; } = ActivityTraceId.CreateRandom();
-        public ActivitySpanId SpanId { get; } = ActivitySpanId.CreateRandom();
-        public void Dispose() { }
-    }
-}
-
-namespace System.Diagnostics.Metrics
-{
-    public class Meter : IDisposable
-    {
-        public Meter(string name) { Name = name; }
-        public Meter(string name, string version) { Name = name; Version = version; }
-        public string Name { get; }
-        public string Version { get; }
-        public Histogram<T> CreateHistogram<T>(string name, string unit = null, string description = null) where T : struct => new Histogram<T>(this, name);
-        public Counter<T> CreateCounter<T>(string name, string unit = null, string description = null) where T : struct => new Counter<T>(this, name);
-        public void Dispose() { }
-    }
-
-    public abstract class Instrument
-    {
-        protected Instrument(Meter meter, string name) { Meter = meter; Name = name; }
-        public Meter Meter { get; }
-        public string Name { get; }
-        public bool Enabled => false;
-    }
-
-    public abstract class Instrument<T> : Instrument where T : struct
-    {
-        protected Instrument(Meter meter, string name) : base(meter, name) { }
-    }
-
-    public sealed class Histogram<T> : Instrument<T> where T : struct
-    {
-        internal Histogram(Meter meter, string name) : base(meter, name) { }
-        public void Record(T value) { }
-        public void Record(T value, KeyValuePair<string, object> tag) { }
-        public void Record(T value, KeyValuePair<string, object> tag1, KeyValuePair<string, object> tag2) { }
-        public void Record(T value, params KeyValuePair<string, object>[] tags) { }
-    }
-
-    public sealed class Counter<T> : Instrument<T> where T : struct
-    {
-        internal Counter(Meter meter, string name) : base(meter, name) { }
-        public void Add(T delta) { }
-        public void Add(T delta, KeyValuePair<string, object> tag) { }
-        public void Add(T delta, params KeyValuePair<string, object>[] tags) { }
-    }
-}
 
 namespace System.Threading.Tasks
 {

@@ -5,26 +5,25 @@
 //! Two guarantees shape this crate:
 //!
 //! * **Unsupported shapes are refused, not guessed.** Calling a C function
-//!   whose signature is only known at runtime is inherently unsafe. Rather than
-//!   fabricate a calling sequence, [`PInvokeBridge`] dispatches through a table
-//!   of concrete function types and returns an error for anything outside it.
-//! * **`unsafe` is confined here.** It appears in exactly two places — the
-//!   platform loader and the call dispatcher — and nowhere else in the runtime.
+//!   whose signature is only known at runtime is inherently unsafe. What a
+//!   declaration says is turned into registers ([`call`]) by the rules of the
+//!   platform's C ABI ([`marshal`]); a type those do not cover is an error.
+//! * **`unsafe` is confined here.** It appears in the platform loader and in
+//!   the call itself.
 
+pub mod call;
 pub mod library;
 pub mod marshal;
 
+pub use call::{Call, Slot};
 pub use library::{LoadError, NativeLibrary, Symbol};
-pub use marshal::{marshal_argument, return_shape, AbiSlot, Marshalled, ReturnShape};
+pub use marshal::{bring_back, marshal_argument, Declared, Marshalled, Text};
 
+use rustclr_core::metadata::TypeSig;
 use rustclr_core::{ClrExceptionKind, ExecutionError, Interpreter, MethodKind, Value};
+use std::cell::Cell;
 use std::collections::HashMap;
-
-/// The maximum number of arguments a P/Invoke call may take.
-///
-/// Raising this means adding arms to [`call_native`]; it is a hard limit rather
-/// than a soft one precisely because each arity needs its own concrete type.
-pub const MAX_PINVOKE_ARGS: usize = 6;
+use std::sync::Mutex;
 
 /// Resolves and invokes native entry points on behalf of the runtime.
 #[derive(Default)]
@@ -64,163 +63,83 @@ impl PInvokeBridge {
     }
 
     /// Resolves `library!entry_point` to an address.
-    pub fn resolve(&mut self, library: &str, entry_point: &str) -> Result<Symbol, LoadError> {
-        self.library(library)?.symbol(entry_point)
+    pub fn resolve(&mut self, library: &str, entry_point: &str, wide: bool) -> Result<Symbol, LoadError> {
+        self.library(library)?.symbol(entry_point, wide)
     }
 }
 
-/// Calls a native function through a concrete function type.
-///
-/// # Safety
-///
-/// `symbol` must point at a function that really takes `args.len()` arguments
-/// in the classified ABI slots and returns a value matching `shape`. A mismatch
-/// is undefined behaviour — which is why this is `unsafe` and why the public
-/// entry point validates before reaching it.
-pub unsafe fn call_native(
-    symbol: Symbol,
-    args: &[Marshalled],
-    shape: ReturnShape,
-) -> Result<RawReturn, ExecutionError> {
-    if args.len() > MAX_PINVOKE_ARGS {
-        return Err(ExecutionError::Unsupported(format!(
-            "P/Invoke supports at most {MAX_PINVOKE_ARGS} arguments"
-        )));
-    }
-    // Mixed integer/float argument lists need per-position typing, which this
-    // table does not model. Refuse rather than mis-order the registers.
-    let all_integer = args.iter().all(|a| a.slot == AbiSlot::Integer);
-    let all_float = args.iter().all(|a| a.slot == AbiSlot::Float);
-    if !all_integer && !all_float {
-        return Err(ExecutionError::Unsupported(
-            "P/Invoke with mixed integer and floating-point arguments is not supported".into(),
-        ));
-    }
-
-    let ints: Vec<i64> = args.iter().map(|a| a.integer).collect();
-    let floats: Vec<f64> = args.iter().map(|a| a.float).collect();
-
-    // SAFETY: delegated to this function's contract.
-    unsafe {
-        Ok(if all_float && !args.is_empty() {
-            let raw = match floats.len() {
-                1 => {
-                    let f: extern "C" fn(f64) -> f64 = core::mem::transmute(symbol);
-                    f(floats[0])
-                }
-                2 => {
-                    let f: extern "C" fn(f64, f64) -> f64 = core::mem::transmute(symbol);
-                    f(floats[0], floats[1])
-                }
-                _ => {
-                    return Err(ExecutionError::Unsupported(
-                        "P/Invoke supports at most two floating-point arguments".into(),
-                    ))
-                }
-            };
-            RawReturn::Double(raw)
-        } else if shape == ReturnShape::Double {
-            let raw = match ints.len() {
-                0 => {
-                    let f: extern "C" fn() -> f64 = core::mem::transmute(symbol);
-                    f()
-                }
-                1 => {
-                    let f: extern "C" fn(i64) -> f64 = core::mem::transmute(symbol);
-                    f(ints[0])
-                }
-                _ => {
-                    let f: extern "C" fn(i64, i64) -> f64 = core::mem::transmute(symbol);
-                    f(ints[0], ints[1])
-                }
-            };
-            RawReturn::Double(raw)
-        } else {
-            let raw = match ints.len() {
-                0 => {
-                    let f: extern "C" fn() -> i64 = core::mem::transmute(symbol);
-                    f()
-                }
-                1 => {
-                    let f: extern "C" fn(i64) -> i64 = core::mem::transmute(symbol);
-                    f(ints[0])
-                }
-                2 => {
-                    let f: extern "C" fn(i64, i64) -> i64 = core::mem::transmute(symbol);
-                    f(ints[0], ints[1])
-                }
-                3 => {
-                    let f: extern "C" fn(i64, i64, i64) -> i64 = core::mem::transmute(symbol);
-                    f(ints[0], ints[1], ints[2])
-                }
-                4 => {
-                    let f: extern "C" fn(i64, i64, i64, i64) -> i64 = core::mem::transmute(symbol);
-                    f(ints[0], ints[1], ints[2], ints[3])
-                }
-                5 => {
-                    let f: extern "C" fn(i64, i64, i64, i64, i64) -> i64 =
-                        core::mem::transmute(symbol);
-                    f(ints[0], ints[1], ints[2], ints[3], ints[4])
-                }
-                _ => {
-                    let f: extern "C" fn(i64, i64, i64, i64, i64, i64) -> i64 =
-                        core::mem::transmute(symbol);
-                    f(ints[0], ints[1], ints[2], ints[3], ints[4], ints[5])
-                }
-            };
-            RawReturn::Integer(raw)
-        })
-    }
+/// Makes the native methods a program declares callable, whichever assembly
+/// declares them and whenever that is loaded. A host that answers one itself
+/// registers it as `pinvoke:<library>!<entry>`, and goes before.
+pub fn install(interp: &mut Interpreter) {
+    install_errors(interp);
+    interp.register_native("pinvoke:*", dispatch_pinvoke);
 }
 
-/// The untyped result of a native call.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum RawReturn {
-    Integer(i64),
-    Double(f64),
+/// The libraries of the process. They stay loaded, as in .NET: a pointer or a
+/// function of one may be anywhere.
+static BRIDGE: Mutex<Option<PInvokeBridge>> = Mutex::new(None);
+
+fn with_bridge<R>(f: impl FnOnce(&mut PInvokeBridge) -> R) -> R {
+    f(BRIDGE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(PInvokeBridge::new))
 }
 
-/// Installs a P/Invoke handler for every declared native method in an assembly.
-///
-/// The runtime looks up `pinvoke:<library>!<entry>` when it reaches a method
-/// marked `pinvokeimpl`, so registering under that key is what makes the
-/// declaration callable.
-pub fn install(interp: &mut Interpreter) -> usize {
-    let declarations: Vec<(String, String)> = interp
-        .loader
-        .registry
-        .iter_methods()
-        .filter_map(|m| match &m.kind {
-            MethodKind::PInvoke { library, entry_point, .. } => {
-                Some((library.clone(), entry_point.clone()))
-            }
-            _ => None,
-        })
-        .collect();
-
-    let mut installed = 0;
-    for (library, entry) in declarations {
-        let key = format!("pinvoke:{library}!{entry}");
-        if interp.has_native(&key) {
-            continue;
-        }
-        interp.register_native(key, dispatch_pinvoke);
-        installed += 1;
-    }
-    installed
-}
-
-// Thread-local bridge state. The native-method signature is a plain `fn`
-// pointer with no user data, so the loaded-library cache lives here rather than
-// being threaded through every call.
-thread_local! {
-    static BRIDGE: std::cell::RefCell<PInvokeBridge> =
-        std::cell::RefCell::new(PInvokeBridge::new());
-}
-
-/// Number of libraries this thread currently has open.
+/// Number of libraries that are open.
 pub fn loaded_library_count() -> usize {
-    BRIDGE.with(|b| b.borrow().loaded_count())
+    with_bridge(|b| b.loaded_count())
+}
+
+std::thread_local! {
+    /// `Marshal.GetLastSystemError` and `GetLastPInvokeError` of this thread.
+    static LAST_SYSTEM: Cell<i32> = const { Cell::new(0) };
+    static LAST_INVOKE: Cell<i32> = const { Cell::new(0) };
+}
+
+/// `Marshal`'s last errors: what the system says right after a call, before
+/// this runtime itself asks the system for anything.
+fn install_errors(interp: &mut Interpreter) {
+    const MARSHAL: &str = "System.Runtime.InteropServices.Marshal::";
+    for name in ["GetLastPInvokeError/0", "GetLastWin32Error/0"] {
+        interp.register_native(format!("{MARSHAL}{name}"), |_, _| Ok(Some(Value::I32(LAST_INVOKE.get()))));
+    }
+    interp.register_native(format!("{MARSHAL}GetLastSystemError/0"), |_, _| Ok(Some(Value::I32(LAST_SYSTEM.get()))));
+    interp.register_native(format!("{MARSHAL}SetLastPInvokeError/1"), |_, a| {
+        LAST_INVOKE.set(a.first().and_then(|v| v.as_i32()).unwrap_or(0));
+        Ok(None)
+    });
+    interp.register_native(format!("{MARSHAL}SetLastSystemError/1"), |_, a| {
+        LAST_SYSTEM.set(a.first().and_then(|v| v.as_i32()).unwrap_or(0));
+        Ok(None)
+    });
+}
+
+#[cfg(windows)]
+mod system_error {
+    unsafe extern "system" {
+        fn GetLastError() -> u32;
+        fn SetLastError(code: u32);
+    }
+    pub fn get() -> i32 {
+        unsafe { GetLastError() as i32 }
+    }
+    pub fn set(code: i32) {
+        unsafe { SetLastError(code as u32) }
+    }
+}
+
+#[cfg(not(windows))]
+mod system_error {
+    unsafe extern "C" {
+        #[cfg_attr(any(target_os = "macos", target_os = "ios"), link_name = "__error")]
+        #[cfg_attr(not(any(target_os = "macos", target_os = "ios")), link_name = "__errno_location")]
+        fn errno() -> *mut i32;
+    }
+    pub fn get() -> i32 {
+        unsafe { *errno() }
+    }
+    pub fn set(code: i32) {
+        unsafe { *errno() = code }
+    }
 }
 
 /// The handler registered for every P/Invoke declaration.
@@ -235,57 +154,55 @@ fn dispatch_pinvoke(
             "P/Invoke dispatch was reached outside a native declaration".into(),
         ));
     };
-    let info = interp.loader.registry.method(method);
-    let MethodKind::PInvoke { library, entry_point, .. } = &info.kind else {
+    let info = interp.loader.registry.method_shared(method);
+    let MethodKind::PInvoke { library, entry_point, flags, marshal } = &info.kind else {
         return Err(ExecutionError::Unsupported(
             "the dispatching method is not a P/Invoke declaration".into(),
         ));
     };
-    let (library, entry_point) = (library.clone(), entry_point.clone());
-    let shape = return_shape(&info.signature);
 
     // The library and entry point first, as .NET binds them before it looks
     // at the arguments: a missing library is DllNotFoundException whatever
     // the call passes. Code that falls back when a native library is absent
     // (`catch (DllNotFoundException)`) relies on that, and an argument this
     // bridge cannot marshal used to mask it as an "unsupported" error.
-    let symbol = BRIDGE
-        .with(|b| b.borrow_mut().resolve(&library, &entry_point))
-        .map_err(|e| match e {
-            LoadError::LibraryNotFound(l) => ExecutionError::exception(
-                ClrExceptionKind::DllNotFound,
-                format!("Unable to load DLL '{l}'."),
-            ),
-            other => ExecutionError::exception(
-                ClrExceptionKind::EntryPointNotFound,
-                other.to_string(),
-            ),
-        })?;
+    let symbol = with_bridge(|b| {
+        b.calls += 1;
+        b.resolve(library, entry_point, Text::of(*flags, 0) == Text::Utf16)
+    })
+    .map_err(|e| match e {
+        LoadError::LibraryNotFound(l) => ExecutionError::exception(ClrExceptionKind::DllNotFound, format!("Unable to load DLL '{l}'.")),
+        other => ExecutionError::exception(ClrExceptionKind::EntryPointNotFound, other.to_string()),
+    })?;
 
-    let mut marshalled = Vec::with_capacity(args.len());
-    for a in args {
-        marshalled.push(marshal_argument(interp, a)?);
+    rustclr_core::value::allow_native_memory();
+    let declared = |n: usize, sig| {
+        let marshal = marshal.get(n).copied().unwrap_or(0);
+        Declared { sig, assembly: info.assembly, text: Text::of(*flags, marshal), marshal }
+    };
+    let mut given = Vec::with_capacity(args.len());
+    for (n, a) in args.iter().enumerate() {
+        let sig = info.signature.params.get(n).unwrap_or(&TypeSig::Object);
+        given.push(marshal_argument(interp, &declared(n + 1, sig), a)?);
     }
 
-    BRIDGE.with(|b| b.borrow_mut().calls += 1);
+    let mut on_stack = Vec::new();
+    let slots: Vec<Slot> = given.iter().map(|m| m.slot).collect();
+    let mut call = Call::with(symbol, &slots, &mut on_stack);
+    system_error::set(LAST_SYSTEM.get());
+    // SAFETY: the registers were filled from the managed signature the
+    // developer declared. A wrong declaration is undefined behaviour in .NET
+    // too. The buffers whose addresses were handed out are held by `args`,
+    // which are roots, and by `given`.
+    unsafe { call.make() };
+    LAST_SYSTEM.set(system_error::get());
+    if flags & 0x40 != 0 {
+        LAST_INVOKE.set(LAST_SYSTEM.get());
+    }
 
-    // SAFETY: the shape was derived from the managed signature the developer
-    // declared. A wrong declaration is undefined behaviour in .NET too; this
-    // bridge narrows the blast radius by refusing shapes it cannot express.
-    let raw = unsafe { call_native(symbol, &marshalled, shape)? };
-
-    Ok(match (shape, raw) {
-        (ReturnShape::Void, _) => None,
-        (ReturnShape::Int32, RawReturn::Integer(v)) => Some(Value::I32(v as i32)),
-        (ReturnShape::Int64, RawReturn::Integer(v)) => Some(Value::I64(v)),
-        (ReturnShape::Pointer, RawReturn::Integer(v)) => Some(Value::NativeInt(v)),
-        // SAFETY: the declaration says the callee returns a C string.
-        (ReturnShape::CString, RawReturn::Integer(v)) => {
-            Some(unsafe { marshal::read_c_string(interp, v) })
-        }
-        (_, RawReturn::Double(v)) => Some(Value::F(v)),
-        (_, RawReturn::Integer(v)) => Some(Value::I64(v)),
-    })
+    bring_back(interp, given)?;
+    // SAFETY: the declaration says what comes back.
+    unsafe { marshal::result(interp, &declared(0, &info.signature.return_type), call.int_result, call.float_result) }
 }
 
 #[cfg(test)]
@@ -300,33 +217,15 @@ mod tests {
         assert_eq!(bridge.loaded_count(), 0);
     }
 
-    #[test]
-    fn too_many_arguments_are_refused() {
-        let args: Vec<Marshalled> = (0..MAX_PINVOKE_ARGS + 1)
-            .map(|_| {
-                let i = rustclr_core::Interpreter::with_host(Box::new(
-                    rustclr_core::CaptureHost::new(),
-                ));
-                marshal_argument(&i, &Value::I32(0)).unwrap()
-            })
-            .collect();
-        let result = unsafe { call_native(core::ptr::null(), &args, ReturnShape::Int32) };
-        assert!(result.is_err());
-    }
-
     #[cfg(windows)]
     #[test]
     fn a_real_native_function_can_be_called() {
         let mut bridge = PInvokeBridge::new();
         let symbol = bridge
-            .resolve("kernel32.dll", "GetCurrentProcessId")
+            .resolve("kernel32.dll", "GetCurrentProcessId", false)
             .expect("kernel32 export resolves");
-        let result = unsafe { call_native(symbol, &[], ReturnShape::Int32) }.unwrap();
-        match result {
-            RawReturn::Integer(pid) => {
-                assert_eq!(pid as u32, std::process::id(), "P/Invoke returned the real PID")
-            }
-            other => panic!("expected an integer return, got {other:?}"),
-        }
+        let mut call = Call::with(symbol, &[], &mut Vec::new());
+        unsafe { call.make() };
+        assert_eq!(call.int_result as u32, std::process::id(), "P/Invoke returned the real PID");
     }
 }

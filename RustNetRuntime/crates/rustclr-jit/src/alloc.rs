@@ -166,6 +166,11 @@ fn storage_extent(storage: &ArrayStorage) -> Option<(i64, i64, i64)> {
         ArrayStorage::F32(v) => of(v),
         ArrayStorage::F64(v) => of(v),
         ArrayStorage::Refs(v) => of(v),
+        ArrayStorage::Native(m) => Some((m.base as i64, m.len as i64, m.len as i64)),
+        ArrayStorage::Text(t) => {
+            let (base, units) = t.extent();
+            Some((base as i64, units as i64, units as i64 * 2))
+        }
         ArrayStorage::Values(_) => None,
     }
 }

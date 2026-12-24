@@ -139,10 +139,44 @@ mod std_impl {
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::Duration;
 
+    /// Is a socket ready? The one question std has no answer to: `poll`, or
+    /// Windows' `WSAPoll`. Switching the socket to non-blocking and peeking, as
+    /// this once did, makes a write another thread is at fail.
+    #[cfg(windows)]
+    fn ready(s: &impl std::os::windows::io::AsRawSocket, write: bool, timeout_ms: i32) -> bool {
+        #[repr(C)]
+        struct PollFd {
+            fd: usize,
+            events: i16,
+            revents: i16,
+        }
+        #[link(name = "ws2_32")]
+        unsafe extern "system" {
+            fn WSAPoll(fds: *mut PollFd, count: u32, timeout: i32) -> i32;
+        }
+        let mut one = PollFd { fd: s.as_raw_socket() as usize, events: if write { 0x0010 } else { 0x0300 }, revents: 0 };
+        // An error or a hang-up is an answer as well: the read then says which.
+        unsafe { WSAPoll(&mut one, 1, timeout_ms) != 0 }
+    }
+
+    #[cfg(unix)]
+    fn ready(s: &impl std::os::fd::AsRawFd, write: bool, timeout_ms: i32) -> bool {
+        #[repr(C)]
+        struct PollFd {
+            fd: i32,
+            events: i16,
+            revents: i16,
+        }
+        unsafe extern "C" {
+            fn poll(fds: *mut PollFd, count: usize, timeout: i32) -> i32;
+        }
+        let mut one = PollFd { fd: s.as_raw_fd(), events: if write { 4 } else { 1 }, revents: 0 };
+        unsafe { poll(&mut one, 1, timeout_ms) != 0 }
+    }
+
     enum Sock {
         Tcp(Arc<TcpStream>),
-        /// The listener and connections a `Poll` accepted early.
-        Listener(Arc<TcpListener>, Arc<Mutex<Vec<TcpStream>>>),
+        Listener(Arc<TcpListener>),
         Udp(Arc<UdpSocket>),
     }
 
@@ -150,7 +184,7 @@ mod std_impl {
         fn clone_ref(&self) -> Sock {
             match self {
                 Sock::Tcp(s) => Sock::Tcp(s.clone()),
-                Sock::Listener(s, q) => Sock::Listener(s.clone(), q.clone()),
+                Sock::Listener(s) => Sock::Listener(s.clone()),
                 Sock::Udp(s) => Sock::Udp(s.clone()),
             }
         }
@@ -268,29 +302,29 @@ mod std_impl {
             SocketOp::Listen { addr, port, backlog: _ } => {
                 let Some(ip) = ip(addr) else { return Error(error::ADDRESS_FAMILY_NOT_SUPPORTED) };
                 match TcpListener::bind(SocketAddr::new(ip, port)) {
-                    Ok(l) => add(Sock::Listener(Arc::new(l), Arc::new(Mutex::new(Vec::new())))),
+                    Ok(l) => add(Sock::Listener(Arc::new(l))),
                     Err(e) => Error(code(&e)),
                 }
             }
             SocketOp::Accept { h, timeout_ms } => {
-                let Some(Sock::Listener(l, early)) = get(h) else { return Error(error::INVALID_ARGUMENT) };
-                if let Some(s) = early.lock().unwrap().pop() {
-                    return add(Sock::Tcp(Arc::new(s)));
-                }
-                let r = if timeout_ms == FOREVER {
-                    let _ = l.set_nonblocking(false);
-                    l.accept()
-                } else {
-                    // std has no accept timeout: poll a non-blocking listener.
-                    let _ = l.set_nonblocking(true);
-                    let until = std::time::Instant::now() + Duration::from_millis(timeout_ms as u64);
-                    loop {
-                        match l.accept() {
-                            Err(e) if e.kind() == ErrorKind::WouldBlock && std::time::Instant::now() < until => {
-                                std::thread::sleep(Duration::from_millis(2));
+                let Some(Sock::Listener(l)) = get(h) else { return Error(error::INVALID_ARGUMENT) };
+                // Between the look and the accept another thread may take the
+                // connection: never block in the accept itself.
+                let _ = l.set_nonblocking(true);
+                let until = (timeout_ms != FOREVER).then(|| std::time::Instant::now() + Duration::from_millis(timeout_ms as u64));
+                let r = loop {
+                    match l.accept() {
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            let left = until.map_or(100, |u| u.saturating_duration_since(std::time::Instant::now()).as_millis().min(100) as i32);
+                            if left == 0 {
+                                break Err(e);
                             }
-                            other => break other,
+                            if get(h).is_none() {
+                                return Error(error::INTERRUPTED);
+                            }
+                            ready(&*l, false, left);
                         }
+                        other => break other,
                     }
                 };
                 match r {
@@ -310,9 +344,15 @@ mod std_impl {
                 }
             }
             SocketOp::Send { h, data } => match get(h) {
-                Some(Sock::Tcp(s)) => match (&*s).write(data) {
-                    Ok(n) => Count(n),
-                    Err(e) => Error(code(&e)),
+                Some(Sock::Tcp(s)) => loop {
+                    match (&*s).write(data) {
+                        Ok(n) => break Count(n),
+                        // `Available` looks with the socket non-blocking
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            ready(&*s, true, 50);
+                        }
+                        Err(e) => break Error(code(&e)),
+                    }
                 },
                 Some(Sock::Udp(u)) => match u.send(data) {
                     Ok(n) => Count(n),
@@ -386,55 +426,19 @@ mod std_impl {
                 }
             }
             SocketOp::Poll { h, write, timeout_ms } => {
-                if write {
-                    return Bool(matches!(get(h), Some(Sock::Tcp(_)) | Some(Sock::Udp(_))));
-                }
-                let until = std::time::Instant::now() + Duration::from_millis(if timeout_ms == FOREVER { u64::MAX / 4 } else { timeout_ms as u64 });
+                let until = (timeout_ms != FOREVER).then(|| std::time::Instant::now() + Duration::from_millis(timeout_ms as u64));
                 loop {
-                    let ready = match get(h) {
-                        Some(Sock::Tcp(s)) => {
-                            let _ = s.set_nonblocking(true);
-                            let mut b = [0u8; 1];
-                            let r = s.peek(&mut b);
-                            let _ = s.set_nonblocking(false);
-                            // Data, or a closed peer (0), or an error: all readable.
-                            !matches!(r, Err(ref e) if e.kind() == ErrorKind::WouldBlock)
-                        }
-                        Some(Sock::Udp(u)) => {
-                            let _ = u.set_nonblocking(true);
-                            let mut b = [0u8; 1];
-                            let r = u.peek(&mut b);
-                            let _ = u.set_nonblocking(false);
-                            r.is_ok()
-                        }
-                        Some(Sock::Listener(l, early)) => {
-                            // Accepting is the only way std can look; the
-                            // connection waits in `early` for the next Accept.
-                            if !early.lock().unwrap().is_empty() {
-                                true
-                            } else {
-                                let _ = l.set_nonblocking(true);
-                                let r = l.accept();
-                                let _ = l.set_nonblocking(false);
-                                match r {
-                                    Ok((s, _)) => {
-                                        let _ = s.set_nonblocking(false);
-                                        early.lock().unwrap().insert(0, s);
-                                        true
-                                    }
-                                    Err(_) => false,
-                                }
-                            }
-                        }
+                    // in pieces: closing the socket ends the wait
+                    let left = until.map_or(100, |u| u.saturating_duration_since(std::time::Instant::now()).as_millis().min(100) as i32);
+                    let is = match get(h) {
+                        Some(Sock::Tcp(s)) => ready(&*s, write, left),
+                        Some(Sock::Udp(u)) => ready(&*u, write, left),
+                        Some(Sock::Listener(l)) => !write && ready(&*l, false, left),
                         None => return Error(error::INVALID_ARGUMENT),
                     };
-                    if ready {
-                        return Bool(true);
+                    if is || left == 0 {
+                        return Bool(is);
                     }
-                    if std::time::Instant::now() >= until {
-                        return Bool(false);
-                    }
-                    std::thread::sleep(Duration::from_millis(1));
                 }
             }
             SocketOp::Shutdown { h, how } => {
@@ -457,7 +461,7 @@ mod std_impl {
             SocketOp::LocalEndPoint { h } => {
                 let a = match get(h) {
                     Some(Sock::Tcp(s)) => s.local_addr(),
-                    Some(Sock::Listener(l, _)) => l.local_addr(),
+                    Some(Sock::Listener(l)) => l.local_addr(),
                     Some(Sock::Udp(u)) => u.local_addr(),
                     None => return Error(error::INVALID_ARGUMENT),
                 };

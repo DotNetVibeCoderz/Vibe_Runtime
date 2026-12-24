@@ -114,6 +114,19 @@ pub enum Work {
         /// was taken.
         branches: bool,
     },
+    /// Call a method: what [`Work::Run`] does for a call of the frame's own.
+    Call {
+        method: MethodId,
+        /// Whether the receiver decides which method it is.
+        is_virtual: bool,
+        /// As for [`Work::Run`].
+        operands: Vec<i64>,
+        home: usize,
+        result: Option<i64>,
+        /// Whether `this` is a word of its own in front of the operands: the
+        /// object made for a constructor.
+        made: bool,
+    },
     /// Nothing, but have a frame.
     Enter,
     /// Read a variable as a word, or as a struct's words.
@@ -244,6 +257,42 @@ unsafe fn perform(
                 frame.locals[*to] = Value::Ref(pointer);
                 0
             }
+            Work::Call { method, is_virtual, operands, home, result, made } => {
+                let here = 0u8;
+                if (*sink).machine_stack_low(&here as *const u8 as i64, MARGIN) {
+                    return fail(sink, crate::eh::raised(alloc::TRAP_STACK, &mut *sink));
+                }
+                let mut taken = (*interp).argument_vec();
+                if *made {
+                    taken.push((*sink).leave_value(*words, alloc::KIND_REF));
+                }
+                for (i, kind) in operands.iter().enumerate() {
+                    taken.push(if *kind == KIND_OPAQUE {
+                        core::mem::replace(variable(Loc::Local(home + i)), Value::Null)
+                    } else {
+                        (*sink).leave_value(*words.add(*made as usize + i), *kind)
+                    });
+                }
+                let target = match taken.first() {
+                    Some(Value::Obj(receiver)) if *is_virtual && !receiver.is_null() => {
+                        (*interp).resolve_virtual_target(*receiver, *method)
+                    }
+                    _ => Ok(*method),
+                };
+                let ran = target.and_then(|method| (*interp).invoke(method, taken));
+                if !settle(sink) {
+                    return 0;
+                }
+                match (ran, result) {
+                    (Err(e), _) => fail(sink, e),
+                    (Ok(_), None) => 0,
+                    (Ok(value), Some(KIND_OPAQUE)) => {
+                        *variable(Loc::Local(*home)) = value.unwrap_or(Value::Null);
+                        0
+                    }
+                    (Ok(value), Some(kind)) => (*sink).enter_value(value, *kind, out),
+                }
+            }
             Work::Run { offset, constrained, operands, home, result, branches } => {
                 let here = 0u8;
                 if (*sink).machine_stack_low(&here as *const u8 as i64, MARGIN) {
@@ -313,7 +362,7 @@ pub(crate) unsafe fn settle(sink: *mut AllocSink) -> bool {
         // It may have allocated, and nothing in a compiled loop collects but
         // the loop's own safe point.
         (*sink).note_pressure();
-        let types = (*interp).loader.registry.type_count();
+        let types = (*interp).loader.registry.growth();
         if types != (*sink).types_seen {
             (*sink).types_seen = types;
             let (tier, recheck) = (*sink).tier;

@@ -414,6 +414,9 @@ pub struct Plan<'a> {
     pub live: &'a BTreeSet<usize>,
     /// Where an instruction is in the method as it was written.
     pub origin: &'a dyn Fn(u32) -> u32,
+    /// Whether it came from another method, and what calls that did call.
+    pub spliced: &'a dyn Fn(u32) -> bool,
+    pub named: &'a BTreeMap<u32, (rustclr_core::MethodId, bool)>,
     /// If methods were spliced into it, which place each instruction has.
     pub trail: Option<&'a (Vec<u32>, Vec<Spot>)>,
     pub constrained: &'a BTreeMap<u32, Token>,
@@ -1104,7 +1107,7 @@ impl<B: Backend> Walk<'_, B> {
     fn ask_unchecked(&mut self, work: Work, words: i32, out: Option<i32>) {
         let frame = self.b.frame().clone();
         // The rest runs nothing that could collect.
-        if matches!(work, Work::Run { .. }) {
+        if matches!(work, Work::Run { .. } | Work::Call { .. }) {
             self.keep_registers();
         }
         let passing = !self.plan.hosted;
@@ -1176,10 +1179,29 @@ impl<B: Backend> Walk<'_, B> {
     fn retry(&self, ins: &Instruction, depth: usize, first: usize, push: bool) -> Option<Retry> {
         let given = self.plan.kinds.calls.get(&ins.offset)?;
         let base = depth - given.operands.len();
+        let outgoing = self.b.frame().outgoing;
+        let out = self.area(ins);
+        if let Some(&(method, is_virtual)) = self.plan.named.get(&ins.offset) {
+            // The object is there already, and on the stack.
+            let made = push;
+            let work = Work::Call {
+                method,
+                is_virtual,
+                operands: given.operands.iter().map(|k| crossing(*k)).collect(),
+                home: self.home(base),
+                result: if made { None } else { given.push.map(crossing) },
+                made,
+            };
+            return Some(Retry { work, words: outgoing, out, push: None });
+        }
+        // A struct's constructor, which has to be compiled.
+        if (self.plan.spliced)(ins.offset) {
+            return None;
+        }
         Some(Retry {
             work: self.run(ins, given, base),
-            words: self.b.frame().outgoing + 8 * first as i32,
-            out: self.area(ins),
+            words: outgoing + 8 * first as i32,
+            out,
             push: push.then_some(base),
         })
     }

@@ -130,6 +130,8 @@ pub const FULL_BCL_BYTES: usize = 1_300_000;
 /// comparer. The 288 KiB boards (294,912 bytes) stay on this tier.
 /// Raised to 292,400 (measured 292,016): the interpreter gained the byte
 /// layouts of structs and the library offers, empty here but for their headers.
+/// Measured 283,027 since the names of the bindings are kept without the room a
+/// `format!` leaves: 12 KB less, and 12 KB below what the 288 KiB boards have.
 pub const MINIMAL_BCL_BYTES: usize = 292_400;
 
 /// What a board's memory budget allows.

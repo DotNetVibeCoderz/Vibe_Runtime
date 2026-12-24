@@ -40,7 +40,19 @@ fn path_arg(i: &mut Interpreter, a: &[Value], at: usize) -> ExecResult<String> {
     if path.is_empty() {
         return Err(ExecutionError::exception(ClrExceptionKind::Argument, "The value cannot be an empty string. (Parameter 'path')"));
     }
-    Ok(path)
+    Ok(crate::paths::for_host(path))
+}
+
+/// `Directory.SetCurrentDirectory`.
+pub(crate) fn set_current(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
+    let path = path_arg(i, a, 0)?;
+    if i.host.path_kind(&path) != PathKind::Directory || !crate::paths::set_current_dir(&path) {
+        return Err(match i.host.path_kind(&path) {
+            PathKind::Missing => dir_not_found(&path),
+            _ => io(format!("The directory name is invalid. : '{path}'")),
+        });
+    }
+    Ok(None)
 }
 
 fn read(i: &mut Interpreter, path: &str) -> ExecResult<Vec<u8>> {
@@ -240,6 +252,12 @@ pub fn register(interp: &mut Interpreter) {
             return Err(io(format!("Could not delete the file '{from}'.")));
         }
         Ok(None)
+    });
+
+    interp.register_native("System.IO.FilePal::Length(string)", |i, a| {
+        let path = path_arg(i, a, 0)?;
+        let length = i.host.path_length(&path);
+        Ok(Some(Value::I64(length.map_or(-1, |n| n as i64))))
     });
 
     // One time is kept, of the last write; where the host keeps none it is

@@ -19,6 +19,35 @@ PrimeSieve     IDENTICAL   (written by Jack from a prompt)
 SensorGateway  IDENTICAL   (edited by Jack from a prompt)
 ```
 
+## 2026-12-25 — ASP.NET Core, source generators, native calls
+
+- **ASP.NET Core 10 runs**: Kestrel, minimal APIs, MVC, Razor Pages and Blazor, from the
+  assemblies Microsoft ships. The pages of the four web templates are the same as on .NET.
+- **Roslyn 5.3 with source generators and the Razor compiler**, as they come in their packages.
+  Mediator and CommunityToolkit.Mvvm are checked as well.
+- **Native calls take what the C ABI takes** (`rustclr-interop/src/call.rs`): any number of
+  arguments, floats and integers mixed, UTF-16 strings, arrays and pointers without a copy,
+  `ref`/`out`, small structs by value, `SafeHandle`. x86-64, AArch64, RISC-V.
+- **New libraries in C#**: RustBCL.Machine (`Process`, `FileSystemWatcher`, signals, event
+  counters) and RustBCL.Secure (X.509, `Oid`, the shapes of `SslStream` and QUIC); asynchronous
+  sockets, `NetworkInterface`, Brotli, `.resources` files, `[UnsafeAccessor]`, `Hashing`,
+  processor intrinsics that say they are not supported.
+- **Generic interfaces implemented several times**, in every shape: `IMap<A>` and `IMap<B>` on
+  one class with overloads that differ in the result only, explicit implementations of open
+  constructions, `ldvirtftn` on one. The body is chosen by the exact arguments of the call.
+- **Arrays keep what they are arrays of**: `KeyValuePair<K, V>[]` is no `KeyValuePair<A, B>[]`
+  and no `object[]`; `List<KeyValuePair<K, V>>.ToArray()` included.
+- **Static fields the framework declares**: all but fourteen of the public ones of .NET's
+  reference assemblies answer; `bool.TrueString` was missing.
+- **One way to load a program** (`rustclr_core::files::ProgramFiles`): `.deps.json`, the
+  libraries beside it and `Assembly.Load("Name")` work for a host without `std` that has files.
+- **No two libraries on offer are shaped by each other** (`tests/offers.rs`); which of the two
+  came first used to decide which one had holes.
+- **The console subset costs 12 KB less** (283,027 bytes): the names of its bindings were kept
+  with the spare room `format!` leaves. It had grown past what the 288 KiB boards have.
+- Fixtures: Conformance 2,452 checks, Framework 1,573 (contexts, resources, what ASP.NET Core
+  and its templates found).
+
 ## 2026-12-24 — SkiaSharp on a GPU
 
 - **`SKSurface.Create(GRContext, ...)` draws with a GPU** where the host offers one

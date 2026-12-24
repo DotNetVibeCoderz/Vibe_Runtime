@@ -67,7 +67,7 @@ pub(crate) fn register(interp: &mut Interpreter) {
     });
 }
 
-fn range(i: &mut Interpreter, a: &[Value]) -> ExecResult<Vec<u8>> {
+pub(crate) fn range(i: &mut Interpreter, a: &[Value]) -> ExecResult<Vec<u8>> {
     let data = arg_bytes(i, a, 0)?;
     let off = arg_i32(i, a, 1)?;
     let count = arg_i32(i, a, 2)?;

@@ -401,6 +401,7 @@ impl TaskPool {
 
     fn run_worker_body(&self, interp: &mut Interpreter, index: usize) {
         interp.mark_as_pool_worker(self.clone(), index);
+        interp.set_stack(rustclr_thread::thread::DEFAULT_STACK);
         let inner = &self.inner;
         // Whether this worker was woken and has not yet found a job.
         let mut searching = false;

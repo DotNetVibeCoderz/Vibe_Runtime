@@ -90,6 +90,7 @@ use crate::prelude::*;
 
 pub mod debug;
 pub mod error;
+pub mod files;
 pub mod gpu;
 pub mod host;
 pub mod interp;
@@ -115,10 +116,10 @@ pub use host::{CaptureHost, Host, PathKind};
 pub use host::SystemHost;
 pub use interp::runtime_async::AsyncRuntime;
 pub use interp::{IntrinsicFn, NativeImage, 
-    CompiledMethod, DevicePoll, ExecutionStats, Frame, Interpreter, Limits, NativeFn, NativeActivation, NativeSite, NativeTier,
+    CompiledMethod, DevicePoll, ExecutionStats, Flow, Frame, Interpreter, Limits, NativeFn, NativeActivation, NativeSite, NativeTier,
 };
 pub use loader::{
-    CoreTypes, CustomAttribute, DynamicFieldSpec, DynamicMemberSpec, DynamicMethodSpec, DynamicToken, DynamicTypeSpec, FrameworkMember, FrameworkParameter, LoadedAssembly, Loader, ParameterOwner, DEFAULT_COMPARER_FIELD,
+    CoreTypes, CustomAttribute, DynamicFieldSpec, DynamicMemberSpec, DynamicMethodSpec, DynamicToken, DynamicTypeSpec, FrameworkMember, FrameworkParameter, LoadedAssembly, Loader, ParameterOwner, DEFAULT_COMPARER_FIELD, URI_CONSTANTS,
 };
 pub use objects::{
     ArrayStorage, ClrArray, ClrBox, ClrDelegate, ClrException, ClrObject, ClrString, DelegateTarget,

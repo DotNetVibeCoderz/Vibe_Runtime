@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Part of RustBCL, written in C# rather than Rust.
+
+    Certificates (System.Security.Cryptography.X509Certificates) and what a
+    secure connection is told and tells (System.Net.Security). An assembly of
+    its own because its collections derive from System.Collections.CollectionBase,
+    which .NET's own library supplies, and nothing in RustBCL or in the library
+    pack may derive from them.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>RustBCL.Secure</AssemblyName>
+    <RootNamespace>RustBCL.Secure</RootNamespace>
+    <LangVersion>latest</LangVersion>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <AssemblyVersion>0.1.0</AssemblyVersion>
+    <Version>0.1.0</Version>
+    <Authors>Gravicode Studios</Authors>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <NoWarn>$(NoWarn);CS0436;CS1591;CS1718;SYSLIB0050;SYSLIB0051;SYSLIB0003;SYSLIB0011;CS0618;CS0672;SYSLIB0026;SYSLIB0027;SYSLIB0028;SYSLIB0057;SYSLIB0058;CA2252;CA1416</NoWarn>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <Deterministic>true</Deterministic>
+  </PropertyGroup>
+
+</Project>

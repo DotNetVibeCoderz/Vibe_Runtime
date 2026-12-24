@@ -70,11 +70,6 @@ namespace System.Threading
         }
     }
 
-    public interface ITimer : IDisposable, IAsyncDisposable
-    {
-        bool Change(TimeSpan dueTime, TimeSpan period);
-    }
-
     public interface IThreadPoolWorkItem
     {
         void Execute();
@@ -396,6 +391,6 @@ namespace RustBCL.Further
         public static RegisteredWaitHandle RegisterWaitForSingleObject(WaitHandle waitObject, WaitOrTimerCallback callBack, object state, uint millisecondsTimeOutInterval, bool executeOnlyOnce) => Wait(waitObject, callBack, state, millisecondsTimeOutInterval == uint.MaxValue ? -1 : millisecondsTimeOutInterval, executeOnlyOnce);
         public static RegisteredWaitHandle RegisterWaitForSingleObject(WaitHandle waitObject, WaitOrTimerCallback callBack, object state, long millisecondsTimeOutInterval, bool executeOnlyOnce) => Wait(waitObject, callBack, state, millisecondsTimeOutInterval, executeOnlyOnce);
         public static RegisteredWaitHandle RegisterWaitForSingleObject(WaitHandle waitObject, WaitOrTimerCallback callBack, object state, TimeSpan timeout, bool executeOnlyOnce) => Wait(waitObject, callBack, state, (long)timeout.TotalMilliseconds, executeOnlyOnce);
-        public static bool UnsafeQueueUserWorkItem(IThreadPoolWorkItem callBack, bool preferLocal) => ThreadPool.QueueUserWorkItem(s => ((IThreadPoolWorkItem)s).Execute(), callBack);
+        public static bool UnsafeQueueUserWorkItem(IThreadPoolWorkItem callBack, bool preferLocal) => ThreadPool.UnsafeQueueUserWorkItem(static c => c.Execute(), callBack, preferLocal);
     }
 }

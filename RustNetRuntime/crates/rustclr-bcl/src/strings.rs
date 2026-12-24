@@ -1045,13 +1045,17 @@ fn span_ctor(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
     // element lives only in `T`, and a framework generic has no runtime type
     // per construction to ask. The *call site* spells it out, though, and the
     // loader now records it — see `Loader::member_ref_type_args`.
-    if matches!(a.get(1), Some(Value::Ptr(_))) {
+    if matches!(a.get(1), Some(Value::Ptr(_))) || (a.len() == 3 && matches!(a.get(1), Some(Value::NativeInt(_)))) {
         return crate::spans::raw_span(i, a);
     }
     // The same constructor over constant bytes in the image: `"text"u8`.
     if a.len() > 2 {
         if let Some(Value::Ref(rustclr_core::ByRef::Static { type_id, slot })) = a.get(1) {
             return crate::spans::literal_span(i, a, *type_id, *slot);
+        }
+        // `new Span<byte>(&local, 8)`.
+        if a.len() == 3 && matches!(a.get(1), Some(Value::Ref(_))) {
+            return crate::spans::raw_span(i, a);
         }
     }
     // `new ReadOnlySpan<T>(in x)`, which is how one item is passed for a

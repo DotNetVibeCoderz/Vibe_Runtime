@@ -286,7 +286,8 @@ dotnet bin/Release/net10.0/Conformance.dll                    # expect: checks=2
 ```
 
 `tests/fixtures/Framework` covers what is .NET's own IL or written in C# (XML, Data, JSON,
-tasks, cultures, numbers): 1,222 lines recorded on .NET, printed as `checks=1222 failures=0`.
+tasks, cultures, numbers) and what ASP.NET Core and its templates found: 1,573 lines recorded
+on .NET, printed as `checks=1573 failures=0`.
 Run both suites in every tier: `--no-jit`, `--jit-threshold 0`, `--no-inline`, and
 `--jit-arch arm64|riscv64|riscv64-soft`.
 

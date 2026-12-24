@@ -35,6 +35,8 @@ pub mod sync {
 #[cfg(feature = "std")]
 pub mod thread {
     pub use std::thread::*;
+    /// What `std` gives a thread that does not ask.
+    pub const DEFAULT_STACK: usize = 2 << 20;
 
     /// The CPUs to count on: `DOTNET_PROCESSOR_COUNT` if it is set, as on
     /// .NET, else what the system says.

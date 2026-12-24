@@ -52,6 +52,13 @@ namespace System.Security.Cryptography
             return a;
         }
 
+        /// <summary>Whether a result of that size has room.</summary>
+        internal static bool TryPut(int size, Span<byte> destination, out int bytesWritten)
+        {
+            bytesWritten = destination.Length < size ? 0 : size;
+            return bytesWritten > 0;
+        }
+
         internal static void Put(byte[] from, Span<byte> to)
         {
             if (to.Length < from.Length) throw new ArgumentException("Destination is too short.", "destination");
@@ -178,6 +185,13 @@ namespace System.Security.Cryptography
             return (byte[])HashValue.Clone();
         }
 
+        public bool TryComputeHash(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesWritten)
+        {
+            if (!CryptoPal.TryPut(HashSizeValue / 8, destination, out bytesWritten)) return false;
+            CryptoPal.Put(ComputeHash(CryptoPal.Copy(source)), destination);
+            return true;
+        }
+
         public byte[] ComputeHash(Stream inputStream)
         {
             if (_disposed) throw new ObjectDisposedException(null);
@@ -259,6 +273,8 @@ namespace System.Security.Cryptography
         public static byte[] HashData(ReadOnlySpan<byte> source) => HashData(CryptoPal.Copy(source));
         public static byte[] HashData(Stream source) => HashData(CryptoPal.ReadAll(source));
         public static int HashData(ReadOnlySpan<byte> source, Span<byte> destination) { var h = HashData(source); CryptoPal.Put(h, destination); return h.Length; }
+        public static int HashData(Stream source, Span<byte> destination) { var h = HashData(source); CryptoPal.Put(h, destination); return h.Length; }
+        public static bool TryHashData(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesWritten) => CryptoPal.TryPut(HashSizeInBytes, destination, out bytesWritten) && HashData(source, destination) > 0;
         private sealed class Impl : MD5 { }
     }
 
@@ -271,6 +287,8 @@ namespace System.Security.Cryptography
         public static byte[] HashData(ReadOnlySpan<byte> source) => HashData(CryptoPal.Copy(source));
         public static byte[] HashData(Stream source) => HashData(CryptoPal.ReadAll(source));
         public static int HashData(ReadOnlySpan<byte> source, Span<byte> destination) { var h = HashData(source); CryptoPal.Put(h, destination); return h.Length; }
+        public static int HashData(Stream source, Span<byte> destination) { var h = HashData(source); CryptoPal.Put(h, destination); return h.Length; }
+        public static bool TryHashData(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesWritten) => CryptoPal.TryPut(HashSizeInBytes, destination, out bytesWritten) && HashData(source, destination) > 0;
         private sealed class Impl : SHA1 { }
     }
 
@@ -283,6 +301,8 @@ namespace System.Security.Cryptography
         public static byte[] HashData(ReadOnlySpan<byte> source) => HashData(CryptoPal.Copy(source));
         public static byte[] HashData(Stream source) => HashData(CryptoPal.ReadAll(source));
         public static int HashData(ReadOnlySpan<byte> source, Span<byte> destination) { var h = HashData(source); CryptoPal.Put(h, destination); return h.Length; }
+        public static int HashData(Stream source, Span<byte> destination) { var h = HashData(source); CryptoPal.Put(h, destination); return h.Length; }
+        public static bool TryHashData(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesWritten) => CryptoPal.TryPut(HashSizeInBytes, destination, out bytesWritten) && HashData(source, destination) > 0;
         private sealed class Impl : SHA256 { }
     }
 
@@ -295,6 +315,8 @@ namespace System.Security.Cryptography
         public static byte[] HashData(ReadOnlySpan<byte> source) => HashData(CryptoPal.Copy(source));
         public static byte[] HashData(Stream source) => HashData(CryptoPal.ReadAll(source));
         public static int HashData(ReadOnlySpan<byte> source, Span<byte> destination) { var h = HashData(source); CryptoPal.Put(h, destination); return h.Length; }
+        public static int HashData(Stream source, Span<byte> destination) { var h = HashData(source); CryptoPal.Put(h, destination); return h.Length; }
+        public static bool TryHashData(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesWritten) => CryptoPal.TryPut(HashSizeInBytes, destination, out bytesWritten) && HashData(source, destination) > 0;
         private sealed class Impl : SHA384 { }
     }
 
@@ -307,6 +329,8 @@ namespace System.Security.Cryptography
         public static byte[] HashData(ReadOnlySpan<byte> source) => HashData(CryptoPal.Copy(source));
         public static byte[] HashData(Stream source) => HashData(CryptoPal.ReadAll(source));
         public static int HashData(ReadOnlySpan<byte> source, Span<byte> destination) { var h = HashData(source); CryptoPal.Put(h, destination); return h.Length; }
+        public static int HashData(Stream source, Span<byte> destination) { var h = HashData(source); CryptoPal.Put(h, destination); return h.Length; }
+        public static bool TryHashData(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesWritten) => CryptoPal.TryPut(HashSizeInBytes, destination, out bytesWritten) && HashData(source, destination) > 0;
         private sealed class Impl : SHA512 { }
     }
 
@@ -349,6 +373,11 @@ namespace System.Security.Cryptography
 
     public class HMACMD5 : HMAC
     {
+        public const int HashSizeInBits = 128, HashSizeInBytes = 16;
+        public static int HashData(ReadOnlySpan<byte> key, ReadOnlySpan<byte> source, Span<byte> destination) { var h = HashData(key, source); CryptoPal.Put(h, destination); return h.Length; }
+        public static bool TryHashData(ReadOnlySpan<byte> key, ReadOnlySpan<byte> source, Span<byte> destination, out int bytesWritten) => CryptoPal.TryPut(HashSizeInBytes, destination, out bytesWritten) && HashData(key, source, destination) > 0;
+        public static byte[] HashData(byte[] key, Stream source) => HashData(key, CryptoPal.ReadAll(source));
+        public static byte[] HashData(ReadOnlySpan<byte> key, Stream source) => HashData(CryptoPal.Copy(key), CryptoPal.ReadAll(source));
         public HMACMD5() : this(null) { }
         public HMACMD5(byte[] key) { Init(CryptoPal.Md5, key, "MD5"); }
         public static byte[] HashData(byte[] key, byte[] source) => Data(CryptoPal.Md5, key, source);
@@ -357,6 +386,11 @@ namespace System.Security.Cryptography
 
     public class HMACSHA1 : HMAC
     {
+        public const int HashSizeInBits = 160, HashSizeInBytes = 20;
+        public static int HashData(ReadOnlySpan<byte> key, ReadOnlySpan<byte> source, Span<byte> destination) { var h = HashData(key, source); CryptoPal.Put(h, destination); return h.Length; }
+        public static bool TryHashData(ReadOnlySpan<byte> key, ReadOnlySpan<byte> source, Span<byte> destination, out int bytesWritten) => CryptoPal.TryPut(HashSizeInBytes, destination, out bytesWritten) && HashData(key, source, destination) > 0;
+        public static byte[] HashData(byte[] key, Stream source) => HashData(key, CryptoPal.ReadAll(source));
+        public static byte[] HashData(ReadOnlySpan<byte> key, Stream source) => HashData(CryptoPal.Copy(key), CryptoPal.ReadAll(source));
         public HMACSHA1() : this(null) { }
         public HMACSHA1(byte[] key) { Init(CryptoPal.Sha1, key, "SHA1"); }
         public static byte[] HashData(byte[] key, byte[] source) => Data(CryptoPal.Sha1, key, source);
@@ -365,6 +399,11 @@ namespace System.Security.Cryptography
 
     public class HMACSHA256 : HMAC
     {
+        public const int HashSizeInBits = 256, HashSizeInBytes = 32;
+        public static int HashData(ReadOnlySpan<byte> key, ReadOnlySpan<byte> source, Span<byte> destination) { var h = HashData(key, source); CryptoPal.Put(h, destination); return h.Length; }
+        public static bool TryHashData(ReadOnlySpan<byte> key, ReadOnlySpan<byte> source, Span<byte> destination, out int bytesWritten) => CryptoPal.TryPut(HashSizeInBytes, destination, out bytesWritten) && HashData(key, source, destination) > 0;
+        public static byte[] HashData(byte[] key, Stream source) => HashData(key, CryptoPal.ReadAll(source));
+        public static byte[] HashData(ReadOnlySpan<byte> key, Stream source) => HashData(CryptoPal.Copy(key), CryptoPal.ReadAll(source));
         public HMACSHA256() : this(null) { }
         public HMACSHA256(byte[] key) { Init(CryptoPal.Sha256, key, "SHA256"); }
         public static byte[] HashData(byte[] key, byte[] source) => Data(CryptoPal.Sha256, key, source);
@@ -373,6 +412,11 @@ namespace System.Security.Cryptography
 
     public class HMACSHA384 : HMAC
     {
+        public const int HashSizeInBits = 384, HashSizeInBytes = 48;
+        public static int HashData(ReadOnlySpan<byte> key, ReadOnlySpan<byte> source, Span<byte> destination) { var h = HashData(key, source); CryptoPal.Put(h, destination); return h.Length; }
+        public static bool TryHashData(ReadOnlySpan<byte> key, ReadOnlySpan<byte> source, Span<byte> destination, out int bytesWritten) => CryptoPal.TryPut(HashSizeInBytes, destination, out bytesWritten) && HashData(key, source, destination) > 0;
+        public static byte[] HashData(byte[] key, Stream source) => HashData(key, CryptoPal.ReadAll(source));
+        public static byte[] HashData(ReadOnlySpan<byte> key, Stream source) => HashData(CryptoPal.Copy(key), CryptoPal.ReadAll(source));
         public HMACSHA384() : this(null) { }
         public HMACSHA384(byte[] key) { Init(CryptoPal.Sha384, key, "SHA384"); }
         public static byte[] HashData(byte[] key, byte[] source) => Data(CryptoPal.Sha384, key, source);
@@ -381,6 +425,11 @@ namespace System.Security.Cryptography
 
     public class HMACSHA512 : HMAC
     {
+        public const int HashSizeInBits = 512, HashSizeInBytes = 64;
+        public static int HashData(ReadOnlySpan<byte> key, ReadOnlySpan<byte> source, Span<byte> destination) { var h = HashData(key, source); CryptoPal.Put(h, destination); return h.Length; }
+        public static bool TryHashData(ReadOnlySpan<byte> key, ReadOnlySpan<byte> source, Span<byte> destination, out int bytesWritten) => CryptoPal.TryPut(HashSizeInBytes, destination, out bytesWritten) && HashData(key, source, destination) > 0;
+        public static byte[] HashData(byte[] key, Stream source) => HashData(key, CryptoPal.ReadAll(source));
+        public static byte[] HashData(ReadOnlySpan<byte> key, Stream source) => HashData(CryptoPal.Copy(key), CryptoPal.ReadAll(source));
         public HMACSHA512() : this(null) { }
         public HMACSHA512(byte[] key) { Init(CryptoPal.Sha512, key, "SHA512"); }
         public static byte[] HashData(byte[] key, byte[] source) => Data(CryptoPal.Sha512, key, source);
@@ -421,6 +470,11 @@ namespace System.Security.Cryptography
         }
 
         public byte[] GetCurrentHash() => CryptoPal.Finish(_state, _key != null);
+
+        public int GetCurrentHash(Span<byte> destination) { var h = GetCurrentHash(); CryptoPal.Put(h, destination); return h.Length; }
+        public bool TryGetCurrentHash(Span<byte> destination, out int bytesWritten) => CryptoPal.TryPut(HashLengthInBytes, destination, out bytesWritten) && GetCurrentHash(destination) > 0;
+        public bool TryGetHashAndReset(Span<byte> destination, out int bytesWritten) => CryptoPal.TryPut(HashLengthInBytes, destination, out bytesWritten) && GetHashAndReset(destination) > 0;
+        public IncrementalHash Duplicate() => new IncrementalHash(AlgorithmName, _key) { _state = (byte[])_state.Clone() };
 
         public byte[] GetHashAndReset()
         {
@@ -507,6 +561,33 @@ namespace System.Security.Cryptography
             } while (v > range);
             return (int)v + fromInclusive;
         }
+
+        public static void GetItems<T>(ReadOnlySpan<T> choices, Span<T> destination)
+        {
+            if (choices.IsEmpty) throw new ArgumentException("Span may not be empty.", "choices");
+            for (int i = 0; i < destination.Length; i++) destination[i] = choices[GetInt32(choices.Length)];
+        }
+
+        public static T[] GetItems<T>(ReadOnlySpan<T> choices, int length)
+        {
+            if (length < 0) throw new ArgumentOutOfRangeException("length", "Non-negative number required.");
+            var items = new T[length];
+            GetItems(choices, items.AsSpan());
+            return items;
+        }
+
+        public static string GetString(ReadOnlySpan<char> choices, int length) => new string(GetItems(choices, length));
+
+        public static void Shuffle<T>(Span<T> values)
+        {
+            for (int i = 0; i < values.Length - 1; i++)
+            {
+                int j = GetInt32(i, values.Length);
+                if (j != i) (values[i], values[j]) = (values[j], values[i]);
+            }
+        }
+
+        public static void GetHexString(Span<char> destination, bool lowercase = false) => GetHexString(destination.Length, lowercase).AsSpan().CopyTo(destination);
 
         public static string GetHexString(int stringLength, bool lowercase = false)
         {

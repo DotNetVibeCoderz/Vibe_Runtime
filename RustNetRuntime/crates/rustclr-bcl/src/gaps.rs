@@ -121,23 +121,15 @@ fn register_environment(interp: &mut Interpreter) {
             Ok(Some(string_value(i, &path)))
         });
     }
+    #[cfg(not(managed_types))]
     interp.register_native("System.AppContext::TryGetSwitch(string,bool&)", |i, a| {
         if let Some(Value::Ref(r)) = a.get(1) {
             i.store_indirect_public(r.clone(), Value::I32(0))?;
         }
         Ok(Some(Value::I32(0)))
     });
+    #[cfg(not(managed_types))]
     interp.register_native("System.AppContext::SetSwitch(string,bool)", |_i, _a| Ok(None));
-    for name in [
-        "IsAndroid()", "IsIOS()", "IsTvOS()", "IsMacCatalyst()", "IsFreeBSD()", "IsWatchOS()", "IsWasi()",
-        "IsOSPlatform(string)", "IsAndroidVersionAtLeast/1", "IsAndroidVersionAtLeast/2", "IsAndroidVersionAtLeast/3",
-        "IsAndroidVersionAtLeast/4", "IsIOSVersionAtLeast/1", "IsIOSVersionAtLeast/2", "IsIOSVersionAtLeast/3",
-        "IsWindowsVersionAtLeast/1", "IsWindowsVersionAtLeast/2", "IsWindowsVersionAtLeast/3", "IsWindowsVersionAtLeast/4",
-        "IsMacOSVersionAtLeast/1", "IsMacOSVersionAtLeast/2", "IsMacOSVersionAtLeast/3",
-        "IsOSPlatformVersionAtLeast/2", "IsOSPlatformVersionAtLeast/3", "IsOSPlatformVersionAtLeast/4", "IsOSPlatformVersionAtLeast/5",
-    ] {
-        interp.register_native(k(format!("System.OperatingSystem::{name}")), |_i, _a| Ok(Some(Value::I32(0))));
-    }
 }
 
 fn special_folder(folder: i32) -> String {
@@ -505,14 +497,17 @@ fn register_collections(interp: &mut Interpreter) {
         let length = arg_i32(i, a, 3)?;
         crate::extras::sort_keys_items(i, array, items, None, index as usize, length as usize)
     });
-    for member in ["System.Array::BinarySearch/4", "System.Array::BinarySearch/5"] {
+    // Two and three arguments are the whole array: (array, value[, comparer]).
+    for member in ["System.Array::BinarySearch/2", "System.Array::BinarySearch/3", "System.Array::BinarySearch/4", "System.Array::BinarySearch/5"] {
         interp.register_native(member, |i, a| {
             let array = crate::extras::array_handle(i, a, 0)?;
-            let index = arg_i32(i, a, 1)?;
-            let length = arg_i32(i, a, 2)?;
-            let value = arg(i, a, 3)?;
-            let comparer = if a.len() > 4 { arg(i, a, 4)? } else { Value::Null };
             let values = crate::collections::elements(i, array);
+            let (index, length, at) = match a.len() {
+                0..=3 => (0, values.len() as i32, 1),
+                _ => (arg_i32(i, a, 1)?, arg_i32(i, a, 2)?, 3),
+            };
+            let value = arg(i, a, at)?;
+            let comparer = a.get(at + 1).cloned().unwrap_or(Value::Null);
             let mut compare = crate::collections::comparison_from(i, comparer)?;
             let (mut lo, mut hi) = (index, index + length - 1);
             while lo <= hi {
@@ -641,30 +636,44 @@ fn register_spans(interp: &mut Interpreter) {
         Ok(None)
     });
     // Sort(keys, items): sorts both by the keys.
-    interp.register_native(k(format!("{EXT}::Sort/2")), |i, a| {
-        let (ks, kstart, klen) = crate::spans::window_of(i, a, 0)?;
-        let second = arg(i, a, 1)?;
-        let keys = crate::spans::contents(i, ks.clone(), kstart, klen)?;
-        let mut order: Vec<usize> = (0..keys.len()).collect();
-        let mut compare = crate::collections::comparison_from(i, Value::Null)?;
-        // Insertion sort through the comparer, stable as Array.Sort's merge sort.
-        for n in 1..order.len() {
-            let mut m = n;
-            while m > 0 && compare(i, &keys[order[m - 1]], &keys[order[m]])? == core::cmp::Ordering::Greater {
-                order.swap(m - 1, m);
-                m -= 1;
+    // Sort(span, comparison), Sort(span, comparer) and Sort(keys, items), the
+    // last one with a comparer or a comparison too.
+    for member in ["Sort/2", "Sort/3"] {
+        interp.register_native(k(format!("{EXT}::{member}")), |i, a| {
+            let (ks, kstart, klen) = crate::spans::window_of(i, a, 0)?;
+            let second = arg(i, a, 1)?;
+            let is_span = second.as_handle().filter(|h| !h.is_null()).and_then(|h| i.type_of(h)).is_some_and(|t| i.loader.registry.ty(t).name.starts_with("Span`1"));
+            let paired = a.len() > 2 || is_span;
+            let comparer = if a.len() > 2 { arg(i, a, 2)? } else if paired { Value::Null } else { second };
+            // `TComparer` may be a struct, which is not boxed here.
+            let kind = i.current_native_method().and_then(|m| i.loader.registry.method(m).generic_args.last().copied());
+            let comparer = match kind.filter(|t| i.loader.registry.ty(*t).kind.is_value_like() && comparer.as_handle().is_none_or(|h| h.is_null())) {
+                Some(t) if a.len() > 2 || !paired => Value::Obj(i.box_value(t, comparer)),
+                _ => comparer,
+            };
+            let keys = crate::spans::contents(i, ks.clone(), kstart, klen)?;
+            let mut compare = crate::collections::comparison_from(i, comparer)?;
+            if !paired {
+                let sorted = crate::collections::merge_sort_by(i, keys, &mut *compare)?;
+                crate::spans::write_window(i, &ks, kstart, &sorted)?;
+                return Ok(None);
             }
-        }
-        let sorted_keys: Vec<Value> = order.iter().map(|n| keys[*n].clone()).collect();
-        crate::spans::write_window(i, &ks, kstart, &sorted_keys)?;
-        if !second.is_null() {
             let (vs, vstart, vlen) = crate::spans::window_of(i, a, 1)?;
+            if vlen != klen {
+                return Err(ExecutionError::exception(ClrExceptionKind::Argument, "Length of items must be same as length of keys."));
+            }
             let values = crate::spans::contents(i, vs.clone(), vstart, vlen)?;
-            let sorted: Vec<Value> = order.iter().map(|n| values[*n].clone()).collect();
-            crate::spans::write_window(i, &vs, vstart, &sorted)?;
-        }
-        Ok(None)
-    });
+            let numbers = (0..keys.len()).map(|n| Value::I32(n as i32)).collect();
+            let order = crate::collections::merge_sort_by(i, numbers, &mut |i, x, y| {
+                let at = |v: &Value| v.as_i32().unwrap_or(0) as usize;
+                compare(i, &keys[at(x)], &keys[at(y)])
+            })?;
+            let by = |of: &[Value]| -> Vec<Value> { order.iter().map(|n| of[n.as_i32().unwrap_or(0) as usize].clone()).collect() };
+            crate::spans::write_window(i, &ks, kstart, &by(&keys))?;
+            crate::spans::write_window(i, &vs, vstart, &by(&values))?;
+            Ok(None)
+        });
+    }
     for member in ["BinarySearch/2", "BinarySearch/3"] {
         interp.register_native(k(format!("{EXT}::{member}")), |i, a| {
             let (source, start, length) = crate::spans::window_of(i, a, 0)?;
@@ -930,12 +939,9 @@ fn register_text(interp: &mut Interpreter) {
         });
     }
     interp.register_native("System.IO.Directory::GetCurrentDirectory()", |i, _a| {
-        #[cfg(feature = "std")]
-        let dir = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_else(|_| "/".to_string());
-        #[cfg(not(feature = "std"))]
-        let dir = "/disk".to_string();
-        Ok(Some(string_value(i, &dir)))
+        Ok(Some(string_value(i, &crate::paths::current_dir())))
     });
+    interp.register_native("System.IO.Directory::SetCurrentDirectory(string)", |i, a| crate::files::set_current(i, a));
     // Guid is a string here; these convert to and from the 16 bytes .NET
     // uses (the first three groups little-endian).
     fn guid_bytes(i: &mut Interpreter, a: &[Value]) -> ExecResult<[u8; 16]> {
@@ -1069,38 +1075,6 @@ fn register_reflection(interp: &mut Interpreter) {
                 Some(m) => crate::reflection::new_member(i, "MethodInfo", m.0, id),
                 None => Value::Null,
             }))
-        });
-    }
-    // GetConstructor(flags, binder, types, modifiers) / (flags, types).
-    for member in ["GetConstructor/2", "GetConstructor/4", "GetConstructor/5"] {
-        interp.register_native(k(format!("{TYPE}::{member}")), |i, a| {
-            let id = crate::reflection::described(i, a, 0)?;
-            let mut types = Vec::new();
-            for v in a.iter().skip(1) {
-                if let Some(h) = v.as_handle().filter(|h| !h.is_null()) {
-                    if i.heap.with::<ClrArray, _>(h, |_| ()).is_some() {
-                        let values = array_values(i, h);
-                        if values.iter().all(|e| e.as_handle().map(|h| i.type_from_object(h).is_some()).unwrap_or(false)) {
-                            types = values.iter().filter_map(|e| e.as_handle().and_then(|h| i.type_from_object(h))).collect();
-                            break;
-                        }
-                    }
-                }
-            }
-            let closed = i.loader.registry.ty(id).generic_args.clone();
-            crate::members::describe(i, id);
-            for m in crate::reflection::declared_methods(i, id, true) {
-                let info = i.loader.registry.method(m);
-                if info.is_static() || info.name != ".ctor" || info.signature.params.len() != types.len() {
-                    continue;
-                }
-                let (assembly, params) = (info.assembly, info.signature.params.clone());
-                let same = params.iter().zip(&types).all(|(sig, w)| i.loader.reflect_type_sig_in(assembly, sig, &closed) == Some(*w));
-                if same {
-                    return Ok(Some(crate::reflection::new_member(i, "ConstructorInfo", m.0, id)));
-                }
-            }
-            Ok(Some(Value::Null))
         });
     }
     // The type handle is the type itself; `Equals` on two of them is identity.
@@ -1367,6 +1341,7 @@ fn register_file_streams(interp: &mut Interpreter) {
     }
     interp.register_native("System.Text.Encoding::GetEncoder()", |i, a| forward_static(i, "System.Text.Coders", "Encoder", a.to_vec(), false));
     interp.register_native("System.Text.Encoding::GetDecoder()", |i, a| forward_static(i, "System.Text.Coders", "Decoder", a.to_vec(), false));
+    interp.register_native("System.Text.Encoding::CreateTranscodingStream/4", |i, a| forward_static(i, "System.IO.TranscodingStream", "Over", a.to_vec(), false));
     // System.IO.Directory with a pattern: the C# System.IO.Folders.
     macro_rules! folders {
         ($($name:literal $($n:literal)+),+) => {$($(
@@ -1659,10 +1634,10 @@ fn decode(i: &Interpreter, t: TypeId, bytes: &[u8], at: &mut usize) -> Option<Va
     Some(Value::Struct(rustclr_core::value::StructRef::new(rustclr_core::value::StructValue { type_id: t, fields })))
 }
 
-fn raw_pointer(v: &Value) -> Option<(Handle, usize)> {
+fn raw_pointer(i: &Interpreter, v: &Value) -> Option<(Handle, usize)> {
     match v {
         Value::Ptr(p) if !p.is_null() && p.offset >= 0 => Some((p.buffer, p.offset as usize)),
-        Value::NativeInt(n) | Value::I64(n) => rustclr_core::RawPtr::from_number(*n).map(|p| (p.buffer, p.offset as usize)),
+        Value::NativeInt(n) | Value::I64(n) => i.pointer_from(*n).map(|p| (p.buffer, p.offset as usize)),
         _ => None,
     }
 }
@@ -1689,10 +1664,11 @@ fn write_image(i: &mut Interpreter, target: Value, t: Option<TypeId>, value: Val
         let r = i.as_bytes(r.clone());
         return i.store_as(r, t, value);
     }
+    let target = i.as_pointer_value(target);
     if let (Value::Ptr(p), Some(t)) = (&target, t.filter(|t| i.image_size(*t).is_some())) {
         return i.store_image(*p, t, &value);
     }
-    let Some((buf, off)) = raw_pointer(&target) else {
+    let Some((buf, off)) = raw_pointer(i, &target) else {
         return Err(ExecutionError::null_reference());
     };
     let mut bytes = Vec::new();
@@ -1717,10 +1693,11 @@ fn read_image(i: &mut Interpreter, source: Value, t: Option<TypeId>) -> ExecResu
         let r = i.as_bytes(r.clone());
         return i.load_as(r, t);
     }
+    let source = i.as_pointer_value(source);
     if let (Value::Ptr(p), Some(t)) = (&source, t.filter(|t| i.image_size(*t).is_some())) {
         return i.load_image(*p, t);
     }
-    let Some((buf, off)) = raw_pointer(&source) else {
+    let Some((buf, off)) = raw_pointer(i, &source) else {
         return Err(ExecutionError::null_reference());
     };
     let t = t.ok_or_else(|| ExecutionError::Unsupported("Unsafe.ReadUnaligned without a type".into()))?;

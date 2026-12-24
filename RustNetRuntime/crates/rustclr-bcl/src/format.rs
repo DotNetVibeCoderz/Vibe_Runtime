@@ -864,8 +864,11 @@ fn with_offset(clock: i64, offset_minutes: i64, zone: Option<&str>, pattern: &st
 /// the offset in minutes, or `None` when the text names no offset.
 pub fn split_offset(text: &str) -> (&str, Option<i64>) {
     let text = text.trim();
-    if let Some(rest) = text.strip_suffix('Z') {
-        return (rest, Some(0));
+    for zero in ["Z", "z", "GMT", "UTC", "gmt", "utc"] {
+        // Not the end of some word.
+        if let Some(rest) = text.strip_suffix(zero).filter(|r| zero.len() == 1 || r.ends_with([' ', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9'])) {
+            return (rest.trim_end(), Some(0));
+        }
     }
     // An offset only follows a time, so look after the date/time separator.
     let Some(time_at) = text.find(|c| c == 'T' || c == ' ') else { return (text, None) };
@@ -894,13 +897,24 @@ fn pad(n: i64, width: usize) -> String {
 /// `TimeSpan.ToString()` and its custom formats.
 pub fn format_timespan(ticks: i64, format: &str) -> String {
     let negative = ticks < 0;
-    let t = ticks.unsigned_abs() as i64;
-    let days = t / TICKS_PER_DAY;
-    let hours = t % TICKS_PER_DAY / TICKS_PER_HOUR;
-    let minutes = t % TICKS_PER_HOUR / TICKS_PER_MINUTE;
-    let seconds = t % TICKS_PER_MINUTE / TICKS_PER_SECOND;
-    let fraction = t % TICKS_PER_SECOND;
-    if format.is_empty() || format == "c" || format == "t" || format == "T" || format == "g" || format == "G" {
+    // `TimeSpan.MinValue` has no positive counterpart as an `i64`.
+    let t = ticks.unsigned_abs();
+    let part = |whole: i64, unit: i64| (t % whole as u64 / unit as u64) as i64;
+    let days = (t / TICKS_PER_DAY as u64) as i64;
+    let hours = part(TICKS_PER_DAY, TICKS_PER_HOUR);
+    let minutes = part(TICKS_PER_HOUR, TICKS_PER_MINUTE);
+    let seconds = part(TICKS_PER_MINUTE, TICKS_PER_SECOND);
+    let fraction = part(TICKS_PER_SECOND, 1);
+    let sign = if negative { "-" } else { "" };
+    if format == "G" {
+        return format!("{sign}{days}:{hours:02}:{minutes:02}:{seconds:02}.{fraction:07}");
+    }
+    if format == "g" {
+        let days = if days > 0 { format!("{days}:") } else { String::new() };
+        let rest = if fraction > 0 { format!(".{fraction:07}") } else { String::new() };
+        return format!("{sign}{days}{hours}:{minutes:02}:{seconds:02}{}", rest.trim_end_matches('0'));
+    }
+    if format.is_empty() || format == "c" || format == "t" || format == "T" {
         let mut out = String::new();
         if negative {
             out.push('-');
@@ -978,7 +992,7 @@ fn parse_words(text: &str) -> Option<i64> {
         return found.map(|d| d.ticks);
     }
     found.filter(|d| d.has_date).map(|d| d.ticks).or_else(|| {
-        for day in ["d MMMM yyyy", "d MMM yyyy", "d-MMM-yyyy", "MMMM d, yyyy", "MMM d, yyyy", "MMMM d yyyy", "MMM d yyyy", "dddd, d MMMM yyyy", "ddd, d MMM yyyy", "dddd, MMMM d, yyyy", "MMMM yyyy", "MMM yyyy"] {
+        for day in ["d MMMM yyyy", "d MMM yyyy", "d-MMM-yyyy", "MMMM d, yyyy", "MMM d, yyyy", "MMMM d yyyy", "MMM d yyyy", "dddd, d MMMM yyyy", "ddd, d MMM yyyy", "dddd, d-MMM-yy", "dddd, MMMM d, yyyy", "MMMM yyyy", "MMM yyyy"] {
             for time in ["", " H:mm", " H:mm:ss", " h:mm tt", " h:mm:ss tt"] {
                 if let Some(d) = parse_exact(text, &format!("{day}{time}")) {
                     return Some(d.ticks);
@@ -1086,6 +1100,7 @@ pub fn parse_exact(text: &str, format: &str) -> Option<ExactDate> {
     let (mut hour, mut minute, mut second, mut fraction) = (0i64, 0i64, 0i64, 0i64);
     let (mut has_date, mut pm, mut twelve) = (false, None::<bool>, false);
     let mut offset = None;
+    let mut weekday = None;
 
     // Reads between `min` and `max` digits.
     let digits = |pos: &mut usize, min: usize, max: usize| -> Option<i64> {
@@ -1155,13 +1170,16 @@ pub fn parse_exact(text: &str, format: &str) -> Option<ExactDate> {
                     day = digits(&mut pos, run, 2)?;
                 } else if let Some(d) = &dates {
                     let names: Vec<&str> = (0..7).map(|n| d.day(n, run == 3)).collect();
-                    name(&mut pos, &names)?;
+                    weekday = name(&mut pos, &names);
                 } else if run == 3 {
                     let short: Vec<String> = DAYS.iter().map(|d| d[..3].to_string()).collect();
                     let refs: Vec<&str> = short.iter().map(|s| s.as_str()).collect();
-                    name(&mut pos, &refs)?;
+                    weekday = name(&mut pos, &refs);
                 } else {
-                    name(&mut pos, &DAYS)?;
+                    weekday = name(&mut pos, &DAYS);
+                }
+                if run > 2 && weekday.is_none() {
+                    return None;
                 }
             }
             'H' => hour = digits(&mut pos, run.min(2), 2)?,
@@ -1282,7 +1300,19 @@ pub fn parse_exact(text: &str, format: &str) -> Option<ExactDate> {
     if !(1..=9999).contains(&year) || !(1..=12).contains(&month) || day < 1 || day > days_in_month(year, month) || hour > 23 || minute > 59 || second > 59 {
         return None;
     }
-    Some(ExactDate { ticks: ticks_from(year, month, day, hour, minute, second, 0) + fraction, has_date, offset })
+    let ticks = ticks_from(year, month, day, hour, minute, second, 0) + fraction;
+    if has_date && weekday.is_some_and(|said| parts(ticks).day_of_week != said as i64) {
+        return None;
+    }
+    Some(ExactDate { ticks, has_date, offset })
+}
+
+/// What `FormatException` says of a text that is no date: that it names the
+/// wrong day of the week, when that is all.
+pub fn no_date(text: &str) -> String {
+    let rest = text.split_once(", ").map(|(_, rest)| split_offset(rest).0);
+    let why = if rest.is_some_and(|r| parse_date(r).is_some()) { " because the day of week was incorrect" } else { "" };
+    format!("String '{text}' was not recognized as a valid DateTime{why}.")
 }
 
 /// Parses `TimeSpan.ToString()` output and the shapes people type:
