@@ -63,7 +63,7 @@ static class LibraryChecks
         // file system and paths
         string dir = Path.Combine(Path.GetTempPath(), "gap" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(dir + "/a/b"); File.WriteAllText(dir + "/a/x.cs", "1"); File.WriteAllText(dir + "/a/b/y.txt", "2");
         T("full", () => Path.GetFullPath(dir + "/a/../a/./x.cs").Replace('\\', '/'), ("" + Path.GetFullPath(dir).Replace('\\', '/') + "/a/x.cs"));
-        T("files", () => string.Join(",", Directory.GetFiles(dir, "*.cs", SearchOption.AllDirectories).Select(Path.GetFileName)) + "|" + string.Join(",", Directory.EnumerateFiles(dir + "/a").Select(Path.GetFileName)) + "|" + string.Join(",", Directory.GetDirectories(dir, "a*").Select(Path.GetFileName)), "x.cs|x.cs|a");
+        T("files", () => (string.Join(",", Directory.GetFiles(dir, "*.cs", SearchOption.AllDirectories).Select(Path.GetFileName)) + "|" + string.Join(",", Directory.EnumerateFiles(dir + "/a").Select(Path.GetFileName)) + "|" + string.Join(",", Directory.GetDirectories(dir, "a*").Select(Path.GetFileName))).ToLowerInvariant(), "x.cs|x.cs|a"); // FAT shows an 8.3 name in upper case
         T("info", () => new FileInfo(dir + "/a/x.cs").Length + new DirectoryInfo(dir + "/a").Name, "1a");
         T("del", () => { Directory.Delete(dir, true); return Directory.Exists(dir); }, "False");
         T("ver", () => new Version("1.2.3").CompareTo(new Version(1, 10)) + "|" + Version.TryParse("1.x", out _) , "-1|False");
