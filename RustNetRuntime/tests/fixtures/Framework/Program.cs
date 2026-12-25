@@ -22,5 +22,6 @@ TaskEdgeChecks.Run();
 TextFormatChecks.Run();
 XmlChecks.Run();
 SecureChecks.Run();
+NativeChecks.Run();
 QueryChecks.Run();
 return Printed.Finish();

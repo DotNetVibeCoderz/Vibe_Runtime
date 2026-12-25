@@ -73,7 +73,7 @@ fn bad_format(what: &str) -> ExecutionError {
     ExecutionError::exception(ClrExceptionKind::Format, &format!("The input string '{what}' was not in a correct format."))
 }
 
-fn argument(message: &str) -> ExecutionError {
+pub(crate) fn argument(message: &str) -> ExecutionError {
     ExecutionError::exception(ClrExceptionKind::Argument, message)
 }
 
@@ -2855,9 +2855,13 @@ fn register_lists(interp: &mut Interpreter) {
 // ── arrays ───────────────────────────────────────────────────────────────────
 
 pub(crate) fn array_handle(i: &mut Interpreter, a: &[Value], index: usize) -> ExecResult<Handle> {
+    named_array(i, a, index, "array")
+}
+
+fn named_array(i: &mut Interpreter, a: &[Value], index: usize, name: &str) -> ExecResult<Handle> {
     let h = arg_handle(i, a, index)?;
     if h.is_null() {
-        return Err(ExecutionError::exception(ClrExceptionKind::ArgumentNull, "Value cannot be null. (Parameter 'array')"));
+        return Err(ExecutionError::exception(ClrExceptionKind::ArgumentNull, format!("Value cannot be null. (Parameter '{name}')")));
     }
     Ok(h)
 }
@@ -3177,98 +3181,32 @@ fn register_arrays(interp: &mut Interpreter) {
         let element = type_arg(i, 0).unwrap_or(i.loader.core().object);
         Ok(Some(Value::Obj(i.alloc_array(element, 0))))
     });
-    // Copy(source, destination, length) and Copy(source, si, destination, di, length).
-    interp.register_native("System.Array::Copy/3", |i, a| {
-        let (src, dst) = (array_handle(i, a, 0)?, array_handle(i, a, 1)?);
-        let len = arg_i32(i, a, 2)?.max(0) as usize;
-        if let Some(done) = copy_same_storage(i, src, 0, dst, 0, len) {
-            return done.map(|_| None);
-        }
-        let values = elements(i, src);
-        if len > values.len() {
-            return Err(argument("Source array was not long enough."));
-        }
-        write_array(i, dst, &values[..len]);
-        Ok(None)
-    });
-    interp.register_native("System.Array::Copy/5", |i, a| {
-        let (src, dst) = (array_handle(i, a, 0)?, array_handle(i, a, 2)?);
-        let (si, di, len) = (arg_i32(i, a, 1)?.max(0) as usize, arg_i32(i, a, 3)?.max(0) as usize, arg_i32(i, a, 4)?.max(0) as usize);
-        if let Some(done) = copy_same_storage(i, src, si, dst, di, len) {
-            return done.map(|_| None);
-        }
-        let values = elements(i, src);
-        if si + len > values.len() {
-            return Err(argument("Source array was not long enough."));
-        }
-        let piece: Vec<Value> = values[si..si + len].to_vec();
-        i.heap.with_mut::<ClrArray, _>(dst, |arr| {
-            for (n, v) in piece.iter().enumerate() {
-                arr.storage.set(di + n, v);
-            }
-        });
-        Ok(None)
-    });
-    // `array.CopyTo(destination, index)`: the whole array into `destination`
-    // from `index` (what `ICollection.CopyTo` reaches on an array).
-    interp.register_native("System.Array::CopyTo/2", |i, a| {
-        let (src, dst) = (array_handle(i, a, 0)?, array_handle(i, a, 1)?);
-        let di = arg_i32(i, a, 2)?;
-        if di < 0 {
-            return Err(out_of_range("index"));
-        }
-        let di = di as usize;
-        let values = elements(i, src);
-        let room = i.heap.with::<ClrArray, _>(dst, |arr| arr.storage.len()).unwrap_or(0);
-        if di + values.len() > room {
-            return Err(argument("Destination array was not long enough. Check the destination index, length, and the array's lower bounds."));
-        }
-        if let Some(done) = copy_same_storage(i, src, 0, dst, di, values.len()) {
-            return done.map(|_| None);
-        }
-        i.heap.with_mut::<ClrArray, _>(dst, |arr| {
-            for (n, v) in values.iter().enumerate() {
-                arr.storage.set(di + n, v);
-            }
-        });
-        Ok(None)
-    });
+    crate::array_copy::register(interp);
     // Buffer.BlockCopy: offsets and count in bytes, over arrays of primitives.
     interp.register_native("System.Buffer::BlockCopy/5", |i, a| {
-        let (src, dst) = (array_handle(i, a, 0)?, array_handle(i, a, 2)?);
+        let (src, dst) = (named_array(i, a, 0, "src")?, named_array(i, a, 2, "dst")?);
         let (so, dof, count) = (arg_i32(i, a, 1)?, arg_i32(i, a, 3)?, arg_i32(i, a, 4)?);
-        if so < 0 || dof < 0 || count < 0 {
-            return Err(out_range(if so < 0 { "srcOffset" } else if dof < 0 { "dstOffset" } else { "count" }));
+        for (n, name) in [(so, "srcOffset"), (dof, "dstOffset"), (count, "count")] {
+            if n < 0 {
+                return Err(out_range(&format!("{name} ('{n}') must be a non-negative value. (Parameter '{name}')\nActual value was {n}.")));
+            }
         }
         let (so, dof, count) = (so as usize, dof as usize, count as usize);
-        let source = i
-            .heap
-            .with::<ClrArray, _>(src, |arr| primitive_bytes(&arr.storage))
-            .flatten()
-            .ok_or_else(|| argument("Object must be an array of primitives. (Parameter 'src')"))?;
-        if so + count > source.len() {
-            return Err(argument("Offset and length were out of bounds for the array or count is greater than the number of elements from index to the end of the source collection."));
+        let short = || argument("Offset and length were out of bounds for the array or count is greater than the number of elements from index to the end of the source collection.");
+        let from = byte_length(i, src).ok_or_else(|| argument("Object must be an array of primitives. (Parameter 'src')"))?;
+        let to = byte_length(i, dst).ok_or_else(|| argument("Object must be an array of primitives. (Parameter 'dst')"))?;
+        if so + count > from || dof + count > to {
+            return Err(short());
         }
-        let piece = source[so..so + count].to_vec();
-        let mut target = i
-            .heap
-            .with::<ClrArray, _>(dst, |arr| primitive_bytes(&arr.storage))
-            .flatten()
-            .ok_or_else(|| argument("Object must be an array of primitives. (Parameter 'dst')"))?;
-        if dof + count > target.len() {
-            return Err(argument("Offset and length were out of bounds for the array or count is greater than the number of elements from index to the end of the source collection."));
-        }
-        target[dof..dof + count].copy_from_slice(&piece);
-        i.heap.with_mut::<ClrArray, _>(dst, |arr| store_primitive_bytes(&mut arr.storage, &target));
+        // Only the piece: another thread may be writing elsewhere in either.
+        let mut piece = vec![0; count];
+        i.heap.with::<ClrArray, _>(src, |arr| arr.storage.read_raw(so, &mut piece));
+        i.heap.with_mut::<ClrArray, _>(dst, |arr| arr.storage.write_raw(dof, &piece));
         Ok(None)
     });
     interp.register_native("System.Buffer::ByteLength/1", |i, a| {
         let array = array_handle(i, a, 0)?;
-        let len = i
-            .heap
-            .with::<ClrArray, _>(array, |arr| primitive_bytes(&arr.storage).map(|b| b.len()))
-            .flatten()
-            .ok_or_else(|| argument("Object must be an array of primitives. (Parameter 'array')"))?;
+        let len = byte_length(i, array).ok_or_else(|| argument("Object must be an array of primitives. (Parameter 'array')"))?;
         Ok(Some(Value::I32(len as i32)))
     });
     interp.register_native("System.Array::Clear/1", |i, a| {
@@ -3285,16 +3223,21 @@ fn register_arrays(interp: &mut Interpreter) {
     // Resize<T>(ref T[] array, int newSize).
     interp.register_native("System.Array::Resize/2", |i, a| {
         let old = arg_handle(i, a, 0)?;
-        let size = arg_i32(i, a, 1)?.max(0) as usize;
+        let size = arg_i32(i, a, 1)?;
+        if size < 0 {
+            return Err(out_range("Non-negative number required. (Parameter 'newSize')"));
+        }
+        let size = size as usize;
         let element = if old.is_null() {
             type_arg(i, 0).unwrap_or(i.loader.core().object)
         } else {
             i.heap.with::<ClrArray, _>(old, |x| x.element_type).unwrap_or(i.loader.core().object)
         };
-        let values = if old.is_null() { Vec::new() } else { elements(i, old) };
         let fresh = i.alloc_array(element, size);
-        let n = values.len().min(size);
-        write_array(i, fresh, &values[..n]);
+        let n = i.heap.with::<ClrArray, _>(old, |x| x.len()).unwrap_or(0).min(size);
+        if n > 0 {
+            crate::array_copy::copy(i, old, 0, fresh, 0, n)?;
+        }
         store_out(i, a, 0, Value::Obj(fresh))?;
         Ok(None)
     });
@@ -4078,12 +4021,11 @@ fn register_misc(interp: &mut Interpreter) {
         s
     }
     fn hex_range(i: &mut Interpreter, a: &[Value], lower: bool) -> ExecResult<Option<Value>> {
-        let bytes = arg_bytes(i, a, 0)?;
         let (at, len) = (arg_i32(i, a, 1)?, arg_i32(i, a, 2)?);
-        if at < 0 || len < 0 || at as usize + len as usize > bytes.len() {
+        if at < 0 || len < 0 || at as usize + len as usize > crate::support::arg_byte_count(i, a, 0)? {
             return Err(out_range(if at < 0 { "offset" } else { "length" }));
         }
-        let text = hex_of(&bytes[at as usize..(at + len) as usize], lower);
+        let text = hex_of(&crate::support::arg_byte_range(i, a, 0, at as usize, len as usize)?, lower);
         Ok(Some(string_value(i, &text)))
     }
     interp.register_native("System.Convert::ToHexString(byte[])", |i, a| {
@@ -4154,13 +4096,15 @@ fn register_misc(interp: &mut Interpreter) {
         Ok(Some(Value::Obj(byte_array(i, &bytes))))
     });
     fn slice<const N: usize>(i: &mut Interpreter, a: &[Value]) -> ExecResult<[u8; N]> {
-        let bytes = arg_bytes(i, a, 0)?;
-        let at = arg_i32(i, a, 1)?.max(0) as usize;
-        if at + N > bytes.len() {
-            return Err(out_range("startIndex"));
+        let array = named_array(i, a, 0, "value")?;
+        let (at, len) = (arg_i32(i, a, 1)? as u32 as usize, i.heap.with::<ClrArray, _>(array, |x| x.len()).unwrap_or(0));
+        if at >= len {
+            return Err(out_range("Index was out of range. Must be non-negative and less than the size of the collection. (Parameter 'startIndex')"));
         }
         let mut out = [0u8; N];
-        out.copy_from_slice(&bytes[at..at + N]);
+        if at + N > len || i.heap.with::<ClrArray, _>(array, |x| x.storage.read_raw(at, &mut out)) != Some(true) {
+            return Err(argument("Destination array is not long enough to copy all the items in the collection. Check array index and length. (Parameter 'value')"));
+        }
         Ok(out)
     }
     interp.register_native(k(format!("{BC}::ToInt32(byte[],int)")), |i, a| Ok(Some(Value::I32(i32::from_le_bytes(slice::<4>(i, a)?)))));
@@ -4907,117 +4851,36 @@ fn register_argument_guards(interp: &mut Interpreter) {
     interp.register_native("System.ArgumentException::ThrowIfNullOrWhiteSpace(string,string)", |i, a| guard_string(i, a, true));
 }
 
-/// The little-endian bytes of an array of primitives, as `Buffer` sees them.
-fn primitive_bytes(storage: &rustclr_core::ArrayStorage) -> Option<Vec<u8>> {
-    use rustclr_core::ArrayStorage as S;
-    let mut out = Vec::new();
-    macro_rules! le {
-        ($v:expr) => {
-            for x in $v.iter() {
-                out.extend_from_slice(&x.to_le_bytes());
-            }
-        };
-    }
-    match storage {
-        S::Bool(v) => out.extend(v.iter().map(|b| *b as u8)),
-        S::I8(v) => le!(v),
-        S::U8(v) => out.extend_from_slice(v),
-        S::I16(v) => le!(v),
-        S::U16(v) | S::Char(v) => le!(v),
-        S::I32(v) => le!(v),
-        S::U32(v) => le!(v),
-        S::I64(v) => le!(v),
-        S::U64(v) => le!(v),
-        S::F32(v) => le!(v),
-        S::F64(v) => le!(v),
-        S::Text(_) => {
-            out.resize(storage.len() * 2, 0);
-            storage.read_raw(0, &mut out);
-        }
-        S::Refs(_) | S::Values(_) | S::Native(_) => return None,
-    }
-    Some(out)
+/// How many bytes the elements take; `None` when they are not primitives.
+fn byte_length(i: &Interpreter, array: Handle) -> Option<usize> {
+    let of = |x: &ClrArray| match x.storage {
+        rustclr_core::ArrayStorage::Native(_) => None,
+        _ => x.storage.element_width().map(|w| w * x.storage.len()),
+    };
+    i.heap.with::<ClrArray, _>(array, of).flatten()
 }
 
-/// Writes bytes from [`primitive_bytes`] back into the array.
-fn store_primitive_bytes(storage: &mut rustclr_core::ArrayStorage, bytes: &[u8]) {
+/// Copies a range between two arrays with the same storage (int[] to int[],
+/// object[] to object[], a struct array to the same struct ...) as a slice;
+/// false when the storage differs. The caller has checked the ranges.
+/// Overlapping ranges of one array behave as memmove.
+pub(crate) fn copy_same_storage(i: &mut Interpreter, src: Handle, si: usize, dst: Handle, di: usize, len: usize) -> bool {
     use rustclr_core::ArrayStorage as S;
-    macro_rules! from_le {
-        ($v:expr, $t:ty) => {{
-            const W: usize = core::mem::size_of::<$t>();
-            for (slot, chunk) in $v.iter_mut().zip(bytes.chunks_exact(W)) {
-                let mut raw = [0u8; W];
-                raw.copy_from_slice(chunk);
-                *slot = <$t>::from_le_bytes(raw);
-            }
+    macro_rules! each {
+        ($($k:ident)*) => {{
+            let piece = i.heap.with::<ClrArray, _>(src, |x| match &x.storage {
+                $(S::$k(v) => v.get(si..si + len).map(|v| S::$k(v.to_vec())),)*
+                S::Native(_) | S::Text(_) => None,
+            });
+            let Some(piece) = piece.flatten() else { return false };
+            let done = i.heap.with_mut::<ClrArray, _>(dst, |arr| match (&mut arr.storage, &piece) {
+                $((S::$k(d), S::$k(p)) => d.get_mut(di..di + len).map(|d| d.clone_from_slice(p)).is_some(),)*
+                _ => false,
+            });
+            done == Some(true)
         }};
     }
-    match storage {
-        S::Bool(v) => {
-            for (slot, b) in v.iter_mut().zip(bytes) {
-                *slot = *b != 0;
-            }
-        }
-        S::I8(v) => from_le!(v, i8),
-        S::U8(v) => {
-            let n = v.len();
-            v.copy_from_slice(&bytes[..n]);
-        }
-        S::I16(v) => from_le!(v, i16),
-        S::U16(v) | S::Char(v) => from_le!(v, u16),
-        S::I32(v) => from_le!(v, i32),
-        S::U32(v) => from_le!(v, u32),
-        S::I64(v) => from_le!(v, i64),
-        S::U64(v) => from_le!(v, u64),
-        S::F32(v) => from_le!(v, f32),
-        S::F64(v) => from_le!(v, f64),
-        text @ S::Text(_) => {
-            text.write_raw(0, &bytes[..bytes.len().min(text.len() * 2)]);
-        }
-        S::Refs(_) | S::Values(_) | S::Native(_) => {}
-    }
-}
-
-/// `Array.Copy` between two arrays with the same storage (int[] to int[],
-/// object[] to object[], a struct array to the same struct ...): copies only
-/// the range, as a slice. The general path turns the *whole* source into a
-/// `Vec<Value>` and writes the range back element by element -- copying 16
-/// bytes out of a 4 MB buffer boxed four million values. `None` = the storage
-/// differs (a widening copy, `object[]` from `string[]` stored as values ...)
-/// and the general path decides. Overlapping ranges of one array behave as
-/// memmove, which is what .NET promises.
-fn copy_same_storage(i: &mut Interpreter, src: Handle, si: usize, dst: Handle, di: usize, len: usize) -> Option<ExecResult<()>> {
-    use rustclr_core::ArrayStorage as S;
-    macro_rules! piece {
-        ($st:expr, $($k:ident),*) => {
-            match $st {
-                $(S::$k(v) => S::$k(v[si..si + len].to_vec()),)*
-                S::Native(_) | S::Text(_) => return None,
-            }
-        };
-    }
-    let src_len = i.heap.with::<ClrArray, _>(src, |x| x.len())?;
-    if si.checked_add(len).map_or(true, |e| e > src_len) {
-        return Some(Err(argument("Source array was not long enough.")));
-    }
-    let piece = i.heap.with::<ClrArray, _>(src, |x| {
-        piece!(&x.storage, Bool, I8, U8, I16, U16, Char, I32, U32, I64, U64, F32, F64, Refs, Values).into()
-    })??;
-    let done = i.heap.with_mut::<ClrArray, _>(dst, |arr| {
-        if di.checked_add(len).map_or(true, |e| e > arr.len()) {
-            return Some(Err(argument("Destination array was not long enough.")));
-        }
-        macro_rules! put {
-            ($($k:ident),*) => {
-                match (&mut arr.storage, &piece) {
-                    $((S::$k(d), S::$k(p)) => { d[di..di + len].clone_from_slice(p); Some(Ok(())) })*
-                    _ => None,
-                }
-            };
-        }
-        put!(Bool, I8, U8, I16, U16, Char, I32, U32, I64, U64, F32, F64, Refs, Values)
-    })?;
-    done
+    each!(Bool I8 U8 I16 U16 Char I32 U32 I64 U64 F32 F64 Refs Values)
 }
 
 // ── .NET 11: ordinal casing, `char` with a comparison, `Rune` overloads ─────

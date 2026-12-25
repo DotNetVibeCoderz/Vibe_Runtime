@@ -61,6 +61,9 @@ namespace System.IO
         public bool IsReadOnly { get => false; set { } }
         public override void Delete() { if (Exists) File.Delete(FullPath); }
         public FileStream Create() => new FileStream(FullPath, FileMode.Create, FileAccess.ReadWrite);
+        public FileStream Open(FileMode mode) => new FileStream(FullPath, mode);
+        public FileStream Open(FileMode mode, FileAccess access) => new FileStream(FullPath, mode, access);
+        public FileStream Open(FileMode mode, FileAccess access, FileShare share) => new FileStream(FullPath, mode, access, share);
         public FileStream OpenRead() => new FileStream(FullPath, FileMode.Open, FileAccess.Read);
         public FileStream OpenWrite() => new FileStream(FullPath, FileMode.OpenOrCreate, FileAccess.Write);
         public StreamReader OpenText() => new StreamReader(FullPath);

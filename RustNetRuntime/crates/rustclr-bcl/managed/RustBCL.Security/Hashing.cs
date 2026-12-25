@@ -638,7 +638,66 @@ namespace System.Security.Cryptography
             CryptoPal.Hmac(CryptoPal.Of(hashAlgorithm), CryptoPal.Check(key, "key"), CryptoPal.Check(source, "source"), 0, source.Length);
     }
 
-    public class Rfc2898DeriveBytes : IDisposable
+    public abstract class DeriveBytes : IDisposable
+    {
+        public abstract byte[] GetBytes(int cb);
+        public abstract void Reset();
+        public void Dispose() { Dispose(true); }
+        protected virtual void Dispose(bool disposing) { }
+    }
+
+    /// <summary>RFC 5869.</summary>
+    public static class HKDF
+    {
+        static byte[] Expanded(HashAlgorithmName name, byte[] prk, int length, byte[] info)
+        {
+            int alg = CryptoPal.Of(name), size = CryptoPal.Length(alg);
+            if (prk.Length < size) throw new ArgumentException("The pseudo-random key length must be at least " + size + " bytes.", "prk");
+            if (length <= 0) throw new ArgumentOutOfRangeException("outputLength", length, "outputLength ('" + length + "') must be a non-negative and non-zero value.");
+            if (length > 255 * size) throw new ArgumentOutOfRangeException("outputLength", "Output keying material length can be at most " + 255 * size + " bytes (255 * hash length).");
+            var output = new byte[length];
+            var last = new byte[0];
+            for (int at = 0, n = 1; at < length; at += size, n++)
+            {
+                var text = new byte[last.Length + info.Length + 1];
+                last.CopyTo(text, 0);
+                info.CopyTo(text, last.Length);
+                text[text.Length - 1] = (byte)n;
+                last = CryptoPal.Hmac(alg, prk, text, 0, text.Length);
+                Array.Copy(last, 0, output, at, Math.Min(size, length - at));
+            }
+            return output;
+        }
+
+        public static byte[] Extract(HashAlgorithmName hashAlgorithmName, byte[] ikm, byte[] salt = null)
+        {
+            CryptoPal.Check(ikm, "ikm");
+            int alg = CryptoPal.Of(hashAlgorithmName);
+            return CryptoPal.Hmac(alg, salt == null || salt.Length == 0 ? new byte[CryptoPal.Length(alg)] : salt, ikm, 0, ikm.Length);
+        }
+
+        public static int Extract(HashAlgorithmName hashAlgorithmName, ReadOnlySpan<byte> ikm, ReadOnlySpan<byte> salt, Span<byte> prk)
+        {
+            var key = Extract(hashAlgorithmName, CryptoPal.Copy(ikm), CryptoPal.Copy(salt));
+            if (prk.Length < key.Length) throw new ArgumentException("Destination is too short.", "prk");
+            key.AsSpan().CopyTo(prk);
+            return key.Length;
+        }
+
+        public static byte[] Expand(HashAlgorithmName hashAlgorithmName, byte[] prk, int outputLength, byte[] info = null) =>
+            Expanded(hashAlgorithmName, CryptoPal.Check(prk, "prk"), outputLength, info ?? new byte[0]);
+
+        public static void Expand(HashAlgorithmName hashAlgorithmName, ReadOnlySpan<byte> prk, Span<byte> output, ReadOnlySpan<byte> info) =>
+            Expanded(hashAlgorithmName, CryptoPal.Copy(prk), output.Length, CryptoPal.Copy(info)).AsSpan().CopyTo(output);
+
+        public static byte[] DeriveKey(HashAlgorithmName hashAlgorithmName, byte[] ikm, int outputLength, byte[] salt = null, byte[] info = null) =>
+            Expanded(hashAlgorithmName, Extract(hashAlgorithmName, ikm, salt), outputLength, info ?? new byte[0]);
+
+        public static void DeriveKey(HashAlgorithmName hashAlgorithmName, ReadOnlySpan<byte> ikm, Span<byte> output, ReadOnlySpan<byte> salt, ReadOnlySpan<byte> info) =>
+            DeriveKey(hashAlgorithmName, CryptoPal.Copy(ikm), output.Length, CryptoPal.Copy(salt), CryptoPal.Copy(info)).AsSpan().CopyTo(output);
+    }
+
+    public class Rfc2898DeriveBytes : DeriveBytes
     {
         private readonly byte[] _password;
         private readonly byte[] _salt;
@@ -660,12 +719,22 @@ namespace System.Security.Cryptography
         [Obsolete]
         public Rfc2898DeriveBytes(string password, byte[] salt, int iterations) : this(password, salt, iterations, HashAlgorithmName.SHA1) { }
 
+        [Obsolete]
+        public Rfc2898DeriveBytes(string password, byte[] salt) : this(password, salt, 1000) { }
+        [Obsolete]
+        public Rfc2898DeriveBytes(string password, int saltSize) : this(password, saltSize, 1000) { }
+        [Obsolete]
+        public Rfc2898DeriveBytes(string password, int saltSize, int iterations) : this(password, saltSize, iterations, HashAlgorithmName.SHA1) { }
+        public Rfc2898DeriveBytes(string password, int saltSize, int iterations, HashAlgorithmName hashAlgorithm) : this(password, RandomNumberGenerator.GetBytes(saltSize), iterations, hashAlgorithm) { }
+        [Obsolete]
+        public Rfc2898DeriveBytes(byte[] password, byte[] salt, int iterations) : this(password, salt, iterations, HashAlgorithmName.SHA1) { }
+
         public int IterationCount { get; set; }
         public HashAlgorithmName HashAlgorithm { get; }
         public byte[] Salt => (byte[])_salt.Clone();
 
         /// <summary>The next bytes of the derived stream (successive calls continue it, as on .NET).</summary>
-        public byte[] GetBytes(int cb)
+        public override byte[] GetBytes(int cb)
         {
             if (cb <= 0) throw new ArgumentOutOfRangeException("cb");
             var all = CryptoPal.Pbkdf2(CryptoPal.Of(HashAlgorithm), _password, _salt, IterationCount, _taken + cb);
@@ -675,7 +744,7 @@ namespace System.Security.Cryptography
             return r;
         }
 
-        public void Reset() { _taken = 0; }
+        public override void Reset() { _taken = 0; }
 
         public static byte[] Pbkdf2(byte[] password, byte[] salt, int iterations, HashAlgorithmName hashAlgorithm, int outputLength)
         {
@@ -692,6 +761,6 @@ namespace System.Security.Cryptography
         public static byte[] Pbkdf2(ReadOnlySpan<byte> password, ReadOnlySpan<byte> salt, int iterations, HashAlgorithmName hashAlgorithm, int outputLength) =>
             Pbkdf2(CryptoPal.Copy(password), CryptoPal.Copy(salt), iterations, hashAlgorithm, outputLength);
 
-        public void Dispose() { Array.Clear(_password, 0, _password.Length); }
+        protected override void Dispose(bool disposing) { if (disposing) Array.Clear(_password, 0, _password.Length); }
     }
 }

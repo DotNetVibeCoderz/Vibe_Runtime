@@ -50,7 +50,12 @@ struct State {
     waiting: Vec<(ThreadId, TypeId)>,
     types: HashMap<TypeId, Handle>,
     strings: HashMap<StringKey, Handle>,
+    constants: HashMap<ConstantKey, Handle>,
 }
+
+/// Data in the image of an assembly: whose, which field's row, and as an array
+/// of what.
+type ConstantKey = (u32, u32, TypeId);
 
 /// The hash of a string, and how many others with that hash came before it.
 /// Not the text: the string that is kept has that already.
@@ -127,6 +132,18 @@ impl Process {
         self.with(|state| *state.types.entry(ty).or_insert(made))
     }
 
+    /// The one array with the constant data of a field, once there is one:
+    /// `"zstd"u8` stands at one address however often it is asked for, and
+    /// programs keep pointers to it.
+    pub fn constant(&self, key: ConstantKey) -> Option<Handle> {
+        self.with(|state| state.constants.get(&key).copied())
+    }
+
+    /// Offers `made` as that array; the answer is the one to use.
+    pub fn keep_constant(&self, key: ConstantKey, made: Handle) -> Handle {
+        self.with(|state| *state.constants.entry(key).or_insert(made))
+    }
+
     /// The one string with this text. `is` compares one with it, and `make`
     /// makes one or, if it answers `None`, leaves it at that. Neither is
     /// called with the state locked.
@@ -151,7 +168,7 @@ impl Process {
     /// Everything here that lives on the heap.
     pub fn roots(&self, out: &mut Vec<Handle>) {
         self.with(|state| {
-            out.extend(state.types.values().chain(state.strings.values()).copied());
+            out.extend(state.types.values().chain(state.strings.values()).chain(state.constants.values()).copied());
             out.extend(state.constructors.values().filter_map(|c| match c {
                 Constructor::Failed(with) if !with.is_null() => Some(*with),
                 _ => None,

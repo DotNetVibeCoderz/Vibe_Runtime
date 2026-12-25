@@ -204,6 +204,8 @@ pub struct LoadedAssembly {
     pub type_flags: RowMap<u32>,
     /// `ParamAttributes` other than the default, by method row and position.
     pub param_flags: HashMap<(u32, u16), u16>,
+    /// See [`NativeDeclarations`]; `None` when it has none.
+    pub native: Option<Arc<NativeDeclarations>>,
     /// What the author called the type parameters of a generic type or method,
     /// by its token.
     pub generic_param_names: HashMap<u32, Vec<String>>,
@@ -309,6 +311,24 @@ impl LoadedAssembly {
 /// [`LoadedAssembly::nullable`].
 const NULLABLE: [&str; 3] = ["NullableAttribute", "NullableContextAttribute", "NullablePublicOnlyAttribute"];
 
+/// What an assembly says to and about native code. Most say nothing.
+#[derive(Debug, Default, PartialEq)]
+pub struct NativeDeclarations {
+    /// `[MarshalAs]` as the metadata has it, by method row and position: 0 is
+    /// the result.
+    pub params: alloc::collections::BTreeMap<(u32, u16), Vec<u8>>,
+    /// The same by field row.
+    pub fields: alloc::collections::BTreeMap<u32, Vec<u8>>,
+    /// Methods with `[UnmanagedCallersOnly]`, by row.
+    pub callers: alloc::collections::BTreeSet<u32>,
+    /// Delegate types whose `[UnmanagedFunctionPointer]` says UTF-16.
+    pub wide_delegates: alloc::collections::BTreeSet<u32>,
+    /// `[DisableRuntimeMarshalling]`: values go as they are.
+    pub raw: bool,
+    /// The libraries it calls into.
+    pub libraries: Vec<String>,
+}
+
 /// One custom attribute applied to a type, method or field.
 #[derive(Debug, Clone)]
 pub struct CustomAttribute {
@@ -352,6 +372,11 @@ pub struct Loader {
     /// registry's entries; an assembly does not change once loaded.
     assemblies: Vec<Arc<LoadedAssembly>>,
     by_name: HashMap<String, AssemblyId>,
+    /// The libraries whose functions the host answers itself; `*` when
+    /// somebody calls into the others.
+    hosted_libraries: Vec<String>,
+    /// Memory of native libraries; the same for every thread's copy of this.
+    pub native_memory: Arc<crate::value::NativeMemory>,
     /// Assemblies a program's `.deps.json` says came from a *package*, not
     /// the framework: `Microsoft.Extensions.Hosting`,
     /// `System.Configuration.ConfigurationManager`. See
@@ -971,6 +996,8 @@ impl Loader {
             registry: TypeRegistry::new(),
             assemblies: Vec::new(),
             by_name: HashMap::new(),
+            hosted_libraries: Vec::new(),
+            native_memory: Arc::default(),
             package_assemblies: alloc::collections::BTreeSet::new(),
             program_name: None,
             has_deps_json: false,
@@ -1093,6 +1120,26 @@ impl Loader {
         Err(ExecutionError::MissingImplementation(format!(
             "assembly `{name}` was not found beside the loaded assemblies or on any search path"
         )))
+    }
+
+    /// The folders a program's native libraries may be in: that of `from`
+    /// first, then those of everything else that is loaded.
+    pub fn program_folders(&self, from: Option<AssemblyId>) -> Vec<String> {
+        let first = from.and_then(|a| self.assemblies.get(a.index()));
+        let mut folders: Vec<String> = Vec::new();
+        for assembly in first.into_iter().chain(&self.assemblies) {
+            if let Some((folder, _)) = assembly.location.as_deref().map(crate::files::split) {
+                if !folders.iter().any(|f| f == folder) {
+                    folders.push(folder.into());
+                }
+            }
+        }
+        folders
+    }
+
+    /// Whether the host has this file.
+    pub fn is_program_file(&self, path: &str) -> bool {
+        self.files.as_ref().is_some_and(|f| f.is_file(path))
     }
 
     pub fn assemblies(&self) -> impl Iterator<Item = &LoadedAssembly> + '_ {
@@ -1315,6 +1362,7 @@ impl Loader {
             param_rows: HashMap::new(),
             type_flags: RowMap::new(),
             param_flags: HashMap::new(),
+            native: None,
             generic_param_names: HashMap::new(),
             generic_param_flags: HashMap::new(),
             accessors: HashMap::new(),
@@ -2754,6 +2802,7 @@ impl Loader {
             param_rows: HashMap::new(),
             type_flags: RowMap::new(),
             param_flags: HashMap::new(),
+            native: None,
             generic_param_names: HashMap::new(),
             generic_param_flags: HashMap::new(),
             accessors: HashMap::new(),
@@ -3073,14 +3122,21 @@ impl Loader {
             }
         }
 
-        // `[MarshalAs]` on parameters.
-        let mut marshalled: HashMap<u32, u8> = HashMap::new();
-        if !pinvokes.is_empty() {
-            for row in 1..=md.row_count(TableId::FieldMarshal) {
-                let (parent, native) = md.field_marshal(row).map_err(ExecutionError::Metadata)?;
-                if let (Some(TableId::Param), Some(kind)) = (parent.table(), native.first()) {
-                    marshalled.insert(parent.row(), *kind);
-                }
+        // What it says about native code: `[MarshalAs]`, by parameter row
+        // until its method is reached.
+        let mut native = NativeDeclarations::default();
+        let mut marshalled: HashMap<u32, Vec<u8>> = HashMap::new();
+        for row in 1..=md.row_count(TableId::FieldMarshal) {
+            let (parent, blob) = md.field_marshal(row).map_err(ExecutionError::Metadata)?;
+            match parent.table() {
+                Some(TableId::Param) => drop(marshalled.insert(parent.row(), blob.to_vec())),
+                Some(TableId::Field) => drop(native.fields.insert(parent.row(), blob.to_vec())),
+                _ => {}
+            }
+        }
+        for (library, _, _) in pinvokes.values() {
+            if !library.is_empty() && !native.libraries.contains(library) {
+                native.libraries.push(library.clone());
             }
         }
 
@@ -3097,6 +3153,13 @@ impl Loader {
                 let sig = SignatureParser::new(m.signature)
                     .parse_method()
                     .map_err(ExecutionError::Metadata)?;
+                if !marshalled.is_empty() {
+                    for row in md.params_of(method_row).map_err(ExecutionError::Metadata)? {
+                        if let (Some(blob), Ok(param)) = (marshalled.remove(&row), md.param(row)) {
+                            native.params.insert((method_row, param.sequence), blob);
+                        }
+                    }
+                }
 
                 let kind = if m.is_pinvoke() {
                     match pinvokes.get(&method_row) {
@@ -3104,24 +3167,11 @@ impl Loader {
                             library: lib.clone(),
                             entry_point: if entry.is_empty() { m.name.to_string() } else { entry.clone() },
                             flags: *flags,
-                            marshal: {
-                                let mut all = Vec::new();
-                                if !marshalled.is_empty() {
-                                    for row in md.params_of(method_row).map_err(ExecutionError::Metadata)? {
-                                        let (Some(kind), Ok(param)) = (marshalled.get(&row), md.param(row)) else { continue };
-                                        let at = param.sequence as usize;
-                                        all.resize(all.len().max(at + 1), 0);
-                                        all[at] = *kind;
-                                    }
-                                }
-                                all
-                            },
                         },
                         None => MethodKind::PInvoke {
                             library: String::new(),
                             entry_point: m.name.to_string(),
                             flags: 0,
-                            marshal: Vec::new(),
                         },
                     }
                 } else if m.is_internal_call() {
@@ -3272,6 +3322,17 @@ impl Loader {
                     let element = field.and_then(|f| md.field(f).ok()).and_then(|f| SignatureParser::new(f.signature).parse_field().ok());
                     let size = element.map_or(0, |sig| fixed_element_size(&sig));
                     ty_inline(&mut self.registry, t, cl.class_size.checked_div(size));
+                } else if ty.kind == TypeKind::ValueType && cl.class_size > 1 && !ty.name.starts_with("__StaticArrayInitTypeSize=") {
+                    // `[StructLayout(LayoutKind.Explicit, Size = 104)] struct State { }`:
+                    // bytes only a native library knows the meaning of.
+                    let mut own = false;
+                    for f in md.fields_of(cl.parent.row()).map_err(ExecutionError::Metadata)? {
+                        own |= md.field(f).map_err(ExecutionError::Metadata)?.flags & 0x10 == 0;
+                    }
+                    if !own {
+                        let (_, size) = opaque_unit(cl.class_size);
+                        ty_inline(&mut self.registry, t, Some(cl.class_size / size));
+                    }
                 }
             }
         }
@@ -3583,6 +3644,21 @@ impl Loader {
             {
                 assembly.flags_enums.insert(ca.parent.row(), ());
             }
+            if ca.parent.table() == Some(TableId::Assembly)
+                && attribute_type_name(&md, ca.constructor).as_deref() == Some("System.Runtime.CompilerServices.DisableRuntimeMarshallingAttribute")
+            {
+                native.raw = true;
+            }
+            if ca.parent.table() == Some(TableId::TypeDef)
+                && attribute_type_name(&md, ca.constructor).as_deref() == Some("System.Runtime.InteropServices.UnmanagedFunctionPointerAttribute")
+            {
+                // `CharSet = CharSet.Unicode`: the name, then the number.
+                let at = ca.value.windows(8).position(|w| w == b"\x07CharSet");
+                let set = at.and_then(|at| ca.value.get(at + 8)).copied().unwrap_or(0);
+                if set == 3 || set == 4 && cfg!(windows) {
+                    native.wide_delegates.insert(ca.parent.row());
+                }
+            }
             // Which method a state machine was, for a stack trace to name. The
             // attribute's one argument is the class: after a two-byte prolog,
             // its length and its name.
@@ -3590,6 +3666,9 @@ impl Loader {
                 let name = attribute_type_name(&md, ca.constructor);
                 if name.as_deref() == Some("System.Runtime.CompilerServices.ExtensionAttribute") {
                     assembly.extension_methods.insert(ca.parent.row(), ());
+                }
+                if name.as_deref() == Some("System.Runtime.InteropServices.UnmanagedCallersOnlyAttribute") {
+                    native.callers.insert(ca.parent.row());
                 }
                 let iterator = match name.as_deref() {
                     Some("System.Runtime.CompilerServices.AsyncStateMachineAttribute")
@@ -3644,6 +3723,10 @@ impl Loader {
                 .push(CustomAttribute { constructor, value: ca.value.to_vec(), row });
         }
 
+        if native != NativeDeclarations::default() {
+            self.meet_native_code(&native);
+            assembly.native = Some(Arc::new(native));
+        }
         assembly.from_memory = from_memory;
         if !from_memory || known.is_none_or(|k| self.assembly(k).from_memory) {
             self.by_name.insert(name, id);
@@ -6001,9 +6084,10 @@ impl Loader {
             TypeSig::TypedByRef => self.core.object,
             TypeSig::ValueType(t) | TypeSig::Class(t) => self.resolve_type_token(assembly, *t)?,
             TypeSig::SzArray(_) | TypeSig::Array { .. } => self.core.array,
-            TypeSig::ByRef(inner) | TypeSig::Ptr(inner) => {
-                self.resolve_type_sig(assembly, inner)?
-            }
+            TypeSig::ByRef(inner) => self.resolve_type_sig(assembly, inner)?,
+            // What a `byte**` steps by, and what a `byte*[]` holds: `sizeof`
+            // the pointer, not what it points to.
+            TypeSig::Ptr(_) => self.primitives[&Primitive::IntPtr],
             TypeSig::GenericInst { definition, .. } => {
                 self.resolve_type_token(assembly, *definition)?
             }
@@ -6410,6 +6494,39 @@ impl Loader {
     /// Names of the offered framework assemblies that have been loaded.
     pub fn loaded_framework_offers(&self) -> usize {
         self.framework_offers.iter().filter(|o| !o.open()).count()
+    }
+
+    /// A native method was bound to a function of the host, or to whoever
+    /// calls into libraries.
+    pub(crate) fn note_native_binding(&mut self, key: &str) {
+        let Some(key) = key.strip_prefix("pinvoke:") else { return };
+        let library = key.split('!').next().unwrap_or(key);
+        if !self.hosted_libraries.iter().any(|l| l == library) {
+            self.hosted_libraries.push(library.to_string());
+        }
+        if library == "*" {
+            for a in self.assemblies.clone() {
+                a.native.as_deref().inspect(|n| self.meet_native_code(n));
+            }
+        }
+    }
+
+    /// Addresses become real once there is a library that is not the host's.
+    fn meet_native_code(&self, native: &NativeDeclarations) {
+        let hosted = |library: &String| self.hosted_libraries.contains(library);
+        if hosted(&String::from("*")) && !native.libraries.iter().all(hosted) {
+            self.native_memory.allow();
+        }
+    }
+
+    /// Whether a method is `[UnmanagedCallersOnly]`.
+    pub fn is_for_native_callers(&self, method: MethodId) -> bool {
+        let info = self.registry.method(method);
+        self.native_declarations(info.assembly).is_some_and(|n| n.callers.contains(&info.token.row()))
+    }
+
+    pub fn native_declarations(&self, assembly: AssemblyId) -> Option<&NativeDeclarations> {
+        self.assemblies.get(assembly.index()).and_then(|a| a.native.as_deref())
     }
 
     /// Loads what defines the attributes on a token that still wait for it:
@@ -6955,7 +7072,9 @@ impl Loader {
                 fields.push(self.zero_of_field(*f, depth + 1));
             }
         }
-        if let (Some(n), Some(f)) = (runtime.inline_length, runtime.instance_fields.first()) {
+        if runtime.opaque().is_some() {
+            return self.zero_opaque(ty);
+        } else if let (Some(n), Some(f)) = (runtime.inline_length, runtime.instance_fields.first()) {
             let element = match self.registry.field(*f).signature.unwrap_modifiers() {
                 TypeSig::Var(n) => runtime.generic_args.get(*n as usize).copied(),
                 _ => None,
@@ -6968,6 +7087,13 @@ impl Loader {
             return Value::I32(0);
         }
         Value::Struct(crate::value::StructRef::new(crate::value::StructValue { type_id: ty, fields }))
+    }
+
+    /// The zero of a struct that is only bytes: see [`RuntimeType::opaque`].
+    pub(crate) fn zero_opaque(&self, t: TypeId) -> Value {
+        let Some((unit, n)) = self.registry.ty(t).opaque() else { return Value::I32(0) };
+        let zero = if unit == Primitive::UInt64 { Value::I64(0) } else { Value::I32(0) };
+        Value::Struct(crate::value::StructRef::new(crate::value::StructValue { type_id: t, fields: vec![zero; n as usize] }))
     }
 
     /// What an element of type `t` starts as.
@@ -7425,6 +7551,15 @@ fn fixed_element_size(sig: &TypeSig) -> u32 {
 }
 
 /// Notes that `t` is a buffer of `length` elements.
+/// What the bytes of a struct without fields are kept as.
+pub(crate) fn opaque_unit(size: u32) -> (Primitive, u32) {
+    match size {
+        n if n % 8 == 0 => (Primitive::UInt64, 8),
+        n if n % 4 == 0 => (Primitive::UInt32, 4),
+        _ => (Primitive::Byte, 1),
+    }
+}
+
 fn ty_inline(registry: &mut TypeRegistry, t: TypeId, length: Option<u32>) {
     registry.ty_mut(t).inline_length = length.filter(|n| *n > 0);
 }
@@ -8415,6 +8550,7 @@ fn emit_assembly(id: AssemblyId) -> LoadedAssembly {
         param_rows: HashMap::new(),
         type_flags: RowMap::new(),
         param_flags: HashMap::new(),
+        native: None,
         generic_param_names: HashMap::new(),
         generic_param_flags: HashMap::new(),
         accessors: HashMap::new(),

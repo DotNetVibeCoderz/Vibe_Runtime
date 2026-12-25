@@ -1547,6 +1547,7 @@ static partial class Program
         Printed.SmallChecks.Run();
         Printed.DynamicChecks.Run();
         Printed.DriverChecks.Run();
+        Printed.NativeFormChecks.Run();
         UiToolkitChecks();
         AvaloniaChecks();
         StructReceiverChecks();

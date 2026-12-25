@@ -738,11 +738,9 @@ pub(crate) fn comparison_from(
     let Some(ty) = interp.type_of(handle) else {
         return Err(invalid_operation("Sort was given a comparer with no type."));
     };
-    // By name and arity rather than by signature: the parameter types are the
-    // erased `!0`, so matching a signature would mean matching against nothing
-    // useful.
-    let method = crate::equality::comparer_method(interp, ty, "Compare", 2, &|_| None);
-    let Some(method) = method else {
+    // By name and arity rather than by signature: nothing here says what `T`
+    // is, so with several of them the values compared decide.
+    let Some(methods) = crate::equality::ComparerMethods::of(interp, ty, "Compare", 2) else {
         // `Comparer<T>.Default` is a framework object with no IL `Compare`:
         // the natural ordering is what it means.
         let framework = interp.loader.registry.base_chain(ty).into_iter().any(|t| {
@@ -767,6 +765,7 @@ pub(crate) fn comparison_from(
         Value::Obj(handle)
     };
     Ok(Box::new(move |i: &mut Interpreter, a: &Value, b: &Value| {
+        let method = methods.for_values(i, a, b);
         let result = i.invoke(method, vec![receiver.clone(), a.clone(), b.clone()])?;
         Ok(ordering_from(result.and_then(|v| v.as_i32()).unwrap_or(0)))
     }))

@@ -60,7 +60,10 @@ impl Interpreter {
             // meaningful inside one buffer. A program comparing pointers into
             // different buffers has already left what it can rely on.
             (Value::Ptr(x), Value::Ptr(y)) if op == Op::Sub => {
-                Ok(Some(Value::NativeInt(x.offset - y.offset)))
+                Ok(Some(Value::NativeInt(match x.buffer == y.buffer {
+                    true => x.offset - y.offset,
+                    false => self.number_of(*x).wrapping_sub(self.number_of(*y)),
+                })))
             }
             (Value::Ptr(p), other) if matches!(op, Op::Add | Op::Sub) => {
                 let step = other.as_i64().unwrap_or(0);
@@ -152,6 +155,8 @@ impl Interpreter {
             return Ok(());
         }
 
+        // Any other sum with one is about the number it is.
+        let (a, b) = (self.in_an_integer(a), self.in_an_integer(b));
         let result = match self.promote(&a, &b)? {
             Promoted::Float => {
                 let x = as_f(&a);
@@ -430,6 +435,10 @@ impl Interpreter {
             }
         }
 
+        if let Value::Ptr(_) | Value::FnPtr(..) = v {
+            let v = self.in_an_integer(v.clone());
+            return self.convert(op, &v);
+        }
         Ok(match op {
             // From floating point these saturate, as .NET has done everywhere
             // since .NET 9; the narrow ones go through `int`.
@@ -528,11 +537,14 @@ impl Interpreter {
             (Ref(x), Ref(y)) => x == y,
             (Ref(_), I32(_) | I64(_) | NativeInt(_) | Null) | (I32(_) | I64(_) | NativeInt(_) | Null, Ref(_)) => false,
             (FnPtr(x, c), FnPtr(y, d)) => x == y && c == d,
-            // Same buffer, same offset. Two pointers into different buffers
-            // are never equal, which is what .NET guarantees for pointers into
-            // different objects.
-            (Ptr(x), Ptr(y)) => x == y,
+            // Same buffer, same offset; or memory of a native library, which
+            // may be seen as part of two.
+            (Ptr(x), Ptr(y)) => x == y || (x.buffer != y.buffer && self.number_of(*x) == self.number_of(*y)),
             (Ptr(x), Null) | (Null, Ptr(x)) => x.is_null(),
+            (Ptr(_) | FnPtr(..), other) | (other, Ptr(_) | FnPtr(..)) => {
+                let one = if let Ptr(_) | FnPtr(..) = a { a } else { b };
+                to_i64(&self.in_an_integer(one.clone())) == to_i64(other)
+            }
             _ => to_i64(a) == to_i64(b),
         }
     }
@@ -554,14 +566,16 @@ impl Interpreter {
             // Two pointers order by offset. `for (int* p = start; p < start +
             // n; p++)` is the whole reason this exists, and without it `to_i64`
             // reads both as zero and the loop never runs.
-            (Ptr(x), Ptr(y)) => Some(x.offset.cmp(&y.offset)),
+            (Ptr(x), Ptr(y)) if x.buffer == y.buffer => Some(x.offset.cmp(&y.offset)),
+            (Ptr(x), Ptr(y)) => Some(self.number_of(*x).cmp(&self.number_of(*y))),
             (Ref(ByRef::Bytes { offset: x, .. }), Ref(ByRef::Bytes { offset: y, .. })) => Some(x.cmp(y)),
             // Against a number a pointer is compared with null.
             (Ref(_), I32(_) | I64(_) | NativeInt(_) | Null) => Some(1.cmp(&to_i64(b))),
             (I32(_) | I64(_) | NativeInt(_) | Null, Ref(_)) => Some(to_i64(a).cmp(&1)),
-            // A pointer against anything else is a null check.
-            (Ptr(x), other) => Some((!x.is_null() as i64).cmp(&to_i64(other))),
-            (other, Ptr(y)) => Some(to_i64(other).cmp(&(!y.is_null() as i64))),
+            // A pointer against anything else is a null check, or an address.
+            (Ptr(x), other) => Some((self.number_of(*x) as u64).cmp(&to_u64(other))),
+            (other, Ptr(y)) => Some(to_u64(other).cmp(&(self.number_of(*y) as u64))),
+            (FnPtr(..), _) | (_, FnPtr(..)) => return self.compare_ordered(&self.in_an_integer(a.clone()), &self.in_an_integer(b.clone()), unsigned),
             _ => {
                 if unsigned {
                     Some(to_u64(a).cmp(&to_u64(b)))
@@ -570,6 +584,42 @@ impl Interpreter {
                 }
             }
         })
+    }
+
+    /// A pointer as a number (`(long)p`): its address, or the stand-in of
+    /// [`RawPtr::to_number`] as long as the program has nothing to do with
+    /// native code. [`Self::pointer_from`] turns both back.
+    pub fn number_of(&self, p: RawPtr) -> i64 {
+        if !p.is_null() && self.loader.native_memory.is_allowed() {
+            let at = self.heap.with_mut::<ClrArray, _>(p.buffer, |a| a.storage.address()).flatten();
+            if let Some(at) = at {
+                return (at as i64).wrapping_add(p.offset);
+            }
+        }
+        p.to_number()
+    }
+
+    /// `v` as a place for a native int keeps it: a pointer as a number, and
+    /// everything else as it is.
+    #[inline]
+    pub fn in_an_integer(&self, v: Value) -> Value {
+        match v {
+            Value::Ptr(p) => Value::NativeInt(self.number_of(p)),
+            Value::FnPtr(method, of) => Value::NativeInt(1 << 62 | (of.0 as i64 & OF_NONE) << 32 | method.0 as i64),
+            v => v,
+        }
+    }
+
+    /// The managed function pointer this number was made of.
+    pub fn function_from(&self, v: &Value) -> Option<(MethodId, TypeId)> {
+        let n = match v {
+            Value::FnPtr(method, of) => return Some((*method, *of)),
+            Value::NativeInt(n) | Value::I64(n) if n >> 61 == 0b010 => *n,
+            _ => return None,
+        };
+        let of = n >> 32 & OF_NONE;
+        let method = MethodId(n as u32);
+        (method.index() < self.loader.registry.method_count()).then_some((method, if of == OF_NONE { TypeId::INVALID } else { TypeId(of as u32) }))
     }
 
     /// Whether a two-operand conditional branch is taken.
@@ -657,6 +707,9 @@ impl Interpreter {
         ExecutionError::InvalidProgram(format!("`{}` used in an arithmetic position", op.name()))
     }
 }
+
+/// In the number of a function pointer: of no construction in particular.
+const OF_NONE: i64 = 0x1FFF_FFFF;
 
 fn as_f(v: &Value) -> f64 {
     match v {

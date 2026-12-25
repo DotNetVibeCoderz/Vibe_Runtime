@@ -9,11 +9,12 @@
 //   because the collector has no weak handles. A program sees every target
 //   alive for as long as the reference is reachable.
 // * a GCHandle pins only arrays of primitives and strings: AddrOfPinnedObject
-//   is the pointer `fixed` would give, not a machine address.
+//   is the pointer `fixed` would give.
 
 using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -1370,6 +1371,9 @@ namespace System.Runtime.InteropServices
                 case int[] n: if (n.Length == 0) return IntPtr.Zero; fixed (int* p = n) return (IntPtr)p;
                 case long[] l: if (l.Length == 0) return IntPtr.Zero; fixed (long* p = l) return (IntPtr)p;
                 case string s: fixed (char* p = s) return (IntPtr)p;
+                case Array { Length: 0 }: return IntPtr.Zero;
+                case bool[] or ushort[] or uint[] or ulong[] or float[] or double[] or nint[] or nuint[]:
+                    return Marshal.UnsafeAddrOfPinnedArrayElement((Array)Target, 0);
             }
             throw new NotSupportedException("Only arrays of primitives and strings can be pinned under RustCLR.");
         }
@@ -1388,25 +1392,58 @@ namespace System.Runtime.InteropServices
     public abstract class SafeHandle : System.Runtime.ConstrainedExecution.CriticalFinalizerObject, IDisposable
     {
         protected IntPtr handle;
-        bool _closed;
+        // The uses, by four, one of them its own until it is disposed of; 1 is
+        // closed and 2 disposed. A call into a library counts as one
+        // (`rustclr-interop` changes this field too).
+        int _state;
         readonly bool _owns;
 
-        protected SafeHandle(IntPtr invalidHandleValue, bool ownsHandle) { handle = invalidHandleValue; _owns = ownsHandle; }
+        protected SafeHandle(IntPtr invalidHandleValue, bool ownsHandle) { handle = invalidHandleValue; _owns = ownsHandle; _state = 4; }
         public abstract bool IsInvalid { get; }
-        public bool IsClosed => _closed;
+        public bool IsClosed => (_state & 1) != 0;
         public IntPtr DangerousGetHandle() => handle;
         protected void SetHandle(IntPtr value) { handle = value; }
-        public void SetHandleAsInvalid() { _closed = true; }
-        public void DangerousAddRef(ref bool success) { success = true; }
-        public void DangerousRelease() { }
+        public void SetHandleAsInvalid() { Interlocked.Or(ref _state, 1); }
         public void Close() => Dispose();
         public void Dispose() { Dispose(true); }
+        protected virtual void Dispose(bool disposing) => Release(true);
+        public void DangerousRelease() => Release(false);
 
-        protected virtual void Dispose(bool disposing)
+        Exception Closed() => new ObjectDisposedException(GetType().FullName);
+        // For a call into a library that is given a closed one.
+        void ThrowClosed() => throw Closed();
+
+        public void DangerousAddRef(ref bool success)
         {
-            if (_closed) return;
-            _closed = true;
-            if (_owns && !IsInvalid) ReleaseHandle();
+            int was;
+            do
+            {
+                was = Volatile.Read(ref _state);
+                if ((was & 1) != 0) throw Closed();
+            }
+            while (Interlocked.CompareExchange(ref _state, was + 4, was) != was);
+            success = true;
+        }
+
+        void Release(bool dispose)
+        {
+            int was, now;
+            bool last;
+            do
+            {
+                was = Volatile.Read(ref _state);
+                if (dispose && (was & 2) != 0) return;
+                if (was >> 2 == 0) throw Closed();
+                last = was >> 2 == 1 && (was & 1) == 0 && _owns && !IsInvalid;
+                now = was - 4;
+                if (was >> 2 == 1) now |= 1;
+                if (dispose) now |= 2;
+            }
+            while (Interlocked.CompareExchange(ref _state, now, was) != was);
+            if (!last) return;
+            int error = Marshal.GetLastPInvokeError();
+            ReleaseHandle();
+            Marshal.SetLastPInvokeError(error);
         }
 
         protected abstract bool ReleaseHandle();
@@ -1456,11 +1493,68 @@ namespace System.Runtime.InteropServices
 
     public static class NativeLibrary
     {
-        public static IntPtr Load(string libraryPath) => throw new DllNotFoundException("Unable to load native library '" + libraryPath + "' under RustCLR.");
-        public static bool TryLoad(string libraryPath, out IntPtr handle) { handle = IntPtr.Zero; return false; }
-        public static IntPtr GetExport(IntPtr handle, string name) => throw new EntryPointNotFoundException(name);
-        public static bool TryGetExport(IntPtr handle, string name, out IntPtr address) { address = IntPtr.Zero; return false; }
-        public static void Free(IntPtr handle) { }
+        [MethodImpl(MethodImplOptions.InternalCall)] static extern IntPtr Open(string name, int assembly);
+        [MethodImpl(MethodImplOptions.InternalCall)] static extern IntPtr Symbol(IntPtr library, string name);
+        [MethodImpl(MethodImplOptions.InternalCall)] static extern void Close(IntPtr library);
+        [MethodImpl(MethodImplOptions.InternalCall)] static extern void Resolves();
+        [MethodImpl(MethodImplOptions.InternalCall)] static extern string Missing(string name);
+        [MethodImpl(MethodImplOptions.InternalCall)] static extern int Index(Assembly assembly);
+
+        static Dictionary<int, (Assembly, DllImportResolver)> s_resolvers;
+
+        public static IntPtr Load(string libraryPath) => TryLoad(libraryPath, out IntPtr handle) ? handle : throw new DllNotFoundException(Missing(libraryPath));
+
+        public static IntPtr Load(string libraryName, Assembly assembly, DllImportSearchPath? searchPath) =>
+            TryLoad(libraryName, assembly, searchPath, out IntPtr handle) ? handle : throw new DllNotFoundException(Missing(libraryName));
+
+        public static bool TryLoad(string libraryPath, out IntPtr handle)
+        {
+            ArgumentNullException.ThrowIfNull(libraryPath);
+            return (handle = Open(libraryPath, -1)) != IntPtr.Zero;
+        }
+
+        public static bool TryLoad(string libraryName, Assembly assembly, DllImportSearchPath? searchPath, out IntPtr handle)
+        {
+            ArgumentNullException.ThrowIfNull(libraryName);
+            ArgumentNullException.ThrowIfNull(assembly);
+            return (handle = Open(libraryName, Index(assembly))) != IntPtr.Zero;
+        }
+
+        public static IntPtr GetExport(IntPtr handle, string name) =>
+            TryGetExport(handle, name, out IntPtr address) ? address : throw new EntryPointNotFoundException("Unable to find an entry point named '" + name + "' in DLL.");
+
+        public static bool TryGetExport(IntPtr handle, string name, out IntPtr address)
+        {
+            if (handle == IntPtr.Zero) throw new ArgumentNullException(nameof(handle));
+            ArgumentNullException.ThrowIfNull(name);
+            return (address = Symbol(handle, name)) != IntPtr.Zero;
+        }
+
+        public static void Free(IntPtr handle) { if (handle != IntPtr.Zero) Close(handle); }
+        public static IntPtr GetMainProgramHandle() => throw new PlatformNotSupportedException();
+
+        public static void SetDllImportResolver(Assembly assembly, DllImportResolver resolver)
+        {
+            ArgumentNullException.ThrowIfNull(assembly);
+            ArgumentNullException.ThrowIfNull(resolver);
+            s_resolvers ??= new Dictionary<int, (Assembly, DllImportResolver)>();
+            lock (s_resolvers)
+            {
+                if (!s_resolvers.TryAdd(Index(assembly), (assembly, resolver))) throw new InvalidOperationException("A resolver is already set for the assembly.");
+            }
+            Resolves();
+        }
+
+        /// <summary>What a program's own resolver says; the runtime asks before it looks itself.</summary>
+        static IntPtr Resolve(string library, int assembly)
+        {
+            (Assembly, DllImportResolver) found;
+            lock (s_resolvers)
+            {
+                if (!s_resolvers.TryGetValue(assembly, out found)) return IntPtr.Zero;
+            }
+            return found.Item2(library, found.Item1, null);
+        }
     }
 }
 

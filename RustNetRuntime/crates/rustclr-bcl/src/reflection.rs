@@ -673,8 +673,24 @@ fn type_spelled(interp: &mut Interpreter, name: &str) -> Option<TypeId> {
     if let Some(found) = interp.loader.type_or_offer(name.trim()).ok().flatten() {
         return Some(found);
     }
-    let (found, _) = parse_type(interp, name.trim())?;
-    Some(found)
+    if let Some((found, _)) = parse_type(interp, name.trim()) {
+        return Some(found);
+    }
+    // `Type, Assembly`: one that is not loaded yet, now that it is asked for.
+    let before = interp.loader.assemblies().count();
+    let names: Vec<&str> = name.split(',').skip(1).map(|n| n.split(']').next().unwrap_or(n).trim()).filter(|n| !n.is_empty() && !n.contains(['=', '['])).collect();
+    for assembly in names {
+        let known = FRAMEWORK_ASSEMBLIES.lines().any(|n| n.eq_ignore_ascii_case(assembly));
+        if !known && interp.loader.load_by_name(assembly).is_err() {
+            if let Some(bytes) = interp.host.assembly_bytes(assembly) {
+                let _ = interp.loader.load_image_bytes(bytes, false);
+            }
+        }
+    }
+    if interp.loader.assemblies().count() == before {
+        return None;
+    }
+    parse_type(interp, name.trim()).map(|(found, _)| found)
 }
 
 /// One type at the start of `text`, and what follows it.
@@ -3561,6 +3577,11 @@ pub(crate) fn new_assembly(interp: &mut Interpreter, type_name: &str, id: Assemb
 }
 
 /// The assembly an `Assembly`-shaped handle refers to.
+/// Which assembly `NativeLibrary` was given.
+pub(crate) fn assembly_index(interp: &mut Interpreter, args: &[Value]) -> ExecResult<Option<Value>> {
+    Ok(Some(Value::I32(assembly_of(interp, args)?.index() as i32)))
+}
+
 fn assembly_of(interp: &mut Interpreter, args: &[Value]) -> ExecResult<AssemblyId> {
     let handle = arg(interp, args, 0)?
         .as_handle()

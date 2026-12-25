@@ -380,6 +380,12 @@ mod sharded {
             self.shard_of(handle).is_some_and(|s| self.lock(s).space.is_valid(handle))
         }
 
+        /// The handle of what is now in the place `place`.
+        pub fn now_at(&self, place: u32) -> Option<Handle> {
+            let any = Handle::in_place(place);
+            self.shard_of(any).and_then(|s| self.lock(s).space.now_at(any))
+        }
+
         pub fn pin(&self, handle: Handle) -> bool {
             self.shard_of(handle).is_some_and(|s| self.lock(s).space.pin(handle))
         }
@@ -640,6 +646,11 @@ mod single {
 
         pub fn is_valid(&self, handle: Handle) -> bool {
             self.locked(|h| h.is_valid(handle))
+        }
+
+        /// The handle of what is now in the place `place`.
+        pub fn now_at(&self, place: u32) -> Option<Handle> {
+            self.locked(|h| h.now_at(place))
         }
 
         pub fn pin(&self, handle: Handle) -> bool {

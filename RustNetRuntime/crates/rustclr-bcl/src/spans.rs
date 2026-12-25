@@ -1242,9 +1242,15 @@ fn blob_size(
     // are not loaded as runtime types, so that stays `INVALID`. The signature
     // still names the `TypeDef`, which resolves on its own.
     let signature = interp.loader.registry.field(field).signature.clone();
-    let rustclr_core::metadata::TypeSig::ValueType(type_token) = signature.unwrap_modifiers()
-    else {
-        return None;
+    use rustclr_core::metadata::TypeSig;
+    let type_token = match signature.unwrap_modifiers() {
+        TypeSig::ValueType(token) => token,
+        // Of 1, 2, 4 and 8 bytes there are structs already.
+        TypeSig::Boolean | TypeSig::I1 | TypeSig::U1 => return Some(1),
+        TypeSig::Char | TypeSig::I2 | TypeSig::U2 => return Some(2),
+        TypeSig::I4 | TypeSig::U4 | TypeSig::R4 => return Some(4),
+        TypeSig::I8 | TypeSig::U8 | TypeSig::R8 => return Some(8),
+        _ => return None,
     };
     let type_id = interp
         .loader
@@ -1265,18 +1271,6 @@ fn create_span(interp: &mut Interpreter, args: &[Value]) -> ExecResult<Option<Va
     let Some(assembly) = interp.current_assembly() else {
         return Ok(Some(Value::Null));
     };
-    let Some(data) = interp.loader.field_initial_data(assembly, token).map(|d| d.to_vec()) else {
-        return Ok(Some(Value::Null));
-    };
-
-    // The blob runs to the end of its section, because metadata does not record
-    // an RVA field's length — `InitializeArray` gets away with that because the
-    // array it fills bounds the copy, and a span has nothing to bound it. The
-    // size comes from the field's *type*: Roslyn emits one synthetic struct per
-    // distinct size and puts the size in its name.
-    let size = blob_size(interp, assembly, token).unwrap_or(data.len());
-    let data = &data[..size.min(data.len())];
-
     // The element width is not in the field handle either: it is `T`, the
     // method's type argument. `[1, 2, 3]` as a `ReadOnlySpan<int>` is this
     // call with `T = int`, and reading it at `char`'s two bytes made six
@@ -1287,13 +1281,15 @@ fn create_span(interp: &mut Interpreter, args: &[Value]) -> ExecResult<Option<Va
             "RuntimeHelpers.CreateSpan<T> was called without its type argument",
         )));
     };
-    let window = constant_window(interp, element, data)?;
-    Ok(Some(Value::Obj(window)))
+    Ok(Some(match constant_window(interp, element, assembly, token, None)? {
+        Some(window) => Value::Obj(window),
+        None => Value::Null,
+    }))
 }
 
 /// `"text"u8` and constant byte spans: `ldsflda` of a field whose data lies in
 /// the image, its length, and `new ReadOnlySpan<T>(void*, int)`. Such a field
-/// is never written, so a copy of the bytes reads the same.
+/// is never written, so one copy of the bytes, kept, reads the same.
 pub(crate) fn literal_span(
     interp: &mut Interpreter,
     args: &[Value],
@@ -1304,12 +1300,15 @@ pub(crate) fn literal_span(
     // A static reference carries the field's id as its slot.
     let registry = &interp.loader.registry;
     let token = registry.field(rustclr_core::types::FieldId(slot)).token;
-    let data = interp.loader.field_initial_data(registry.ty(type_id).assembly, token).map(|d| d.to_vec());
-    let (Some(data), Some(element)) = (data, interp.current_type_arguments().first().copied()) else {
+    let assembly = registry.ty(type_id).assembly;
+    let element = interp.current_type_arguments().first().copied();
+    let window = match element {
+        Some(element) => constant_window(interp, element, assembly, token, Some(length))?,
+        None => None,
+    };
+    let Some(window) = window else {
         return Err(ExecutionError::Unsupported("a span over a static field that is not constant data".into()));
     };
-    let bytes = (length * element_width(interp, element)?).min(data.len());
-    let window = constant_window(interp, element, &data[..bytes])?;
     write_this(interp, args, window)
 }
 
@@ -1325,9 +1324,45 @@ pub(crate) fn single_span(interp: &mut Interpreter, args: &[Value]) -> ExecResul
     Ok(Some(write_this(interp, args, window)?))
 }
 
-/// A window over an array of `element` holding the constant `data`.
-fn constant_window(interp: &mut Interpreter, element: rustclr_core::types::TypeId, data: &[u8]) -> ExecResult<Handle> {
-    let width = element_width(interp, element)?;
+/// A window over the array of `element` with the constant data of a field, of
+/// `length` elements or all it has; `None` if the field has none.
+///
+/// The array is made once. In .NET the data stands in the image, at one
+/// address: `static byte* Empty => (byte*)Unsafe.AsPointer(ref
+/// MemoryMarshal.GetReference(" "u8))` must be the same pointer every time.
+fn constant_window(
+    interp: &mut Interpreter,
+    element: rustclr_core::types::TypeId,
+    assembly: rustclr_core::AssemblyId,
+    token: rustclr_core::metadata::Token,
+    length: Option<usize>,
+) -> ExecResult<Option<Handle>> {
+    let key = (assembly.index() as u32, token.row(), element);
+    let array = match interp.process.constant(key) {
+        Some(array) => array,
+        None => {
+            let Some(data) = interp.loader.field_initial_data(assembly, token).map(|d| d.to_vec()) else { return Ok(None) };
+            let width = element_width(interp, element)?;
+            // The blob runs to the end of its section, because metadata does not
+            // record an RVA field's length — `InitializeArray` gets away with
+            // that because the array it fills bounds the copy, and a span has
+            // nothing to bound it. The size comes from the field's *type*:
+            // Roslyn emits one synthetic struct per distinct size and puts the
+            // size in its name.
+            let size = blob_size(interp, assembly, token);
+            let bytes = size.or(length.map(|n| n * width)).unwrap_or(data.len()).min(data.len());
+            let made = constant_array(interp, element, width, &data[..bytes]);
+            match size {
+                Some(_) => interp.process.keep_constant(key, made),
+                None => made,
+            }
+        }
+    };
+    let whole = interp.heap.with::<ClrArray, _>(array, |a| a.len()).unwrap_or(0);
+    new_window(interp, array, 0, length.unwrap_or(whole).min(whole) as i32).map(Some)
+}
+
+fn constant_array(interp: &mut Interpreter, element: rustclr_core::types::TypeId, width: usize, data: &[u8]) -> Handle {
     let count = data.len() / width;
     let array = interp.alloc_array(element, count);
     let underlying = crate::runtime::enum_underlying(interp, element)
@@ -1337,7 +1372,7 @@ fn constant_window(interp: &mut Interpreter, element: rustclr_core::types::TypeI
         (rustclr_core::ArrayStorage::Values(values), Some(p)) => crate::runtime::copy_enum_data(values, p, blob),
         (storage, _) => crate::runtime::copy_initial_data(storage, blob),
     });
-    new_window(interp, array, 0, count as i32)
+    array
 }
 
 /// Bytes per element of a constant span: a primitive's size, or an enum's

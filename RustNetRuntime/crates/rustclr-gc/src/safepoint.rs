@@ -92,7 +92,7 @@ struct State {
     /// a blocked thread as *stopped* and sweeps everything only its frames
     /// reach — which is most of what a thread sitting in `Thread.Join` is
     /// holding. That bug swept an array out from under a live local.
-    blocked_roots: Vec<(u64, Vec<Handle>)>,
+    blocked_roots: Vec<(u64, Held)>,
     /// Hands out the ids `blocked_roots` is keyed by.
     next_blocked_id: u64,
     /// Set while a collection is requested or running.
@@ -102,6 +102,22 @@ struct State {
     /// Bumped every time a collection finishes, so a waking mutator can tell
     /// "the collection I parked for is over" from "another has already begun".
     epoch: u64,
+}
+
+/// The roots of a thread that is away.
+enum Held {
+    List(Vec<Handle>),
+    /// Who can tell them, asked only when a collection wants to know.
+    Asked(fn(usize) -> Vec<Handle>, usize),
+}
+
+impl Held {
+    fn extend(&self, out: &mut Vec<Handle>) {
+        match self {
+            Held::List(roots) => out.extend_from_slice(roots),
+            Held::Asked(of, whom) => out.extend(of(*whom)),
+        }
+    }
 }
 
 /// The registry every mutator thread joins.
@@ -265,8 +281,8 @@ impl Mutators {
         state.roots.extend(own_roots);
         // A thread away in a blocking call cannot hand its roots over now, so
         // it left them here on the way out.
-        let blocked: Vec<Handle> =
-            state.blocked_roots.iter().flat_map(|(_, r)| r.iter().copied()).collect();
+        let mut blocked = Vec::new();
+        state.blocked_roots.iter().for_each(|(_, r)| r.extend(&mut blocked));
         state.roots.extend(blocked);
 
         // Every registered mutator except this one has to be stopped — either
@@ -314,6 +330,22 @@ impl Mutators {
     /// are accurate at the moment they are taken and cannot change until it
     /// returns.
     pub fn blocked_with(&self, roots: Vec<Handle>) -> Blocked {
+        self.away(Held::List(roots))
+    }
+
+    /// [`Self::blocked_with`] for a stretch that is usually too short for a
+    /// collection to fall into, a call into a native library: the roots are
+    /// asked for only if one does.
+    ///
+    /// # Safety
+    ///
+    /// Until the guard drops, `of(whom)` must be answerable from any thread,
+    /// always with the same roots: this thread leaves alone what it reads.
+    pub unsafe fn blocked_by(&self, of: fn(usize) -> Vec<Handle>, whom: usize) -> Blocked {
+        self.away(Held::Asked(of, whom))
+    }
+
+    fn away(&self, roots: Held) -> Blocked {
         let mut state = self.inner.state.lock().expect("mutator registry poisoned");
         state.blocked += 1;
         state.next_blocked_id = state.next_blocked_id.wrapping_add(1).max(1);
@@ -325,7 +357,7 @@ impl Mutators {
         // machine, the string a caller had on its stack. So they are
         // published to the running collection too.
         if state.stopping {
-            state.roots.extend(roots.iter().copied());
+            roots.extend(&mut state.roots);
         }
         state.blocked_roots.push((id, roots));
         // A collector may already be waiting for this thread. It will not park
@@ -400,6 +432,38 @@ mod tests {
             out.len()
         });
         assert_eq!(seen, 1, "its own roots and no one else's");
+    }
+
+    #[test]
+    fn the_roots_of_a_thread_that_is_away_are_asked_for() {
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        fn answer(n: usize) -> Vec<Handle> {
+            ASKED.fetch_add(1, Ordering::Relaxed);
+            vec![Handle::NULL; n]
+        }
+        let mutators = Mutators::new();
+        let _me = mutators.register();
+        let other = mutators.clone();
+        let (ready, go) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
+        thread::scope(|s| {
+            s.spawn(|| {
+                let _registration = other.register();
+                drop(unsafe { other.blocked_by(answer, 5) });
+                let away = unsafe { other.blocked_by(answer, 3) };
+                ready.wait();
+                go.wait();
+                drop(away);
+            });
+            ready.wait();
+            assert_eq!(ASKED.load(Ordering::Relaxed), 0, "nobody collected yet");
+            let seen = mutators.stop_the_world(vec![Handle::NULL], |roots| {
+                let mut out = Vec::new();
+                roots.collect_roots(&mut out);
+                out.len()
+            });
+            assert_eq!((seen, ASKED.load(Ordering::Relaxed)), (4, 1));
+            go.wait();
+        });
     }
 
     #[test]
@@ -767,6 +831,13 @@ impl Mutators {
     /// One thread, so there is nothing to publish roots *to*: the collector is
     /// this thread, and it already has them.
     pub fn blocked_with(&self, _roots: alloc::vec::Vec<Handle>) -> Blocked {
+        Blocked
+    }
+
+    /// # Safety
+    ///
+    /// None is needed: nothing is ever asked.
+    pub unsafe fn blocked_by(&self, _of: fn(usize) -> alloc::vec::Vec<Handle>, _whom: usize) -> Blocked {
         Blocked
     }
 

@@ -216,7 +216,7 @@ fn a_spawned_thread_writes_to_the_console_the_embedder_chose() {
         worker.host.write_out("from the worker");
         Ok(())
     });
-    main.join(id).expect("the worker finished");
+    main.join(id.expect("the worker started")).expect("the worker finished");
 
     let lines = written.lock().unwrap();
     assert!(

@@ -8,6 +8,16 @@ authors.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+default = ["std"]
+# The system of the process: its loader and its allocator. Without it the
+# embedder hands both over (`platform::set`).
+std = ["threads", "rustclr-core/std", "rustclr-gc/std", "rustclr-thread/std"]
+threads = ["rustclr-core/threads", "rustclr-gc/threads"]
+
 [dependencies]
-rustclr-core.workspace = true
-rustclr-gc.workspace = true
+# By path, so that they can be built without their default features.
+rustclr-core = { path = "../rustclr-core", version = "0.1.0", default-features = false }
+rustclr-gc = { path = "../rustclr-gc", version = "0.1.0", default-features = false }
+rustclr-metadata = { path = "../rustclr-metadata", version = "0.1.0", default-features = false }
+rustclr-thread = { path = "../rustclr-thread", version = "0.1.0", default-features = false }

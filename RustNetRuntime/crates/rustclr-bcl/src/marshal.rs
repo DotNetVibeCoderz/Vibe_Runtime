@@ -1,38 +1,26 @@
-//! `System.Runtime.InteropServices.Marshal`, for blittable structs.
+//! `System.Runtime.InteropServices.Marshal`.
 //!
-//! Marshalling is turning a managed value into bytes and back. Both halves
-//! became possible at once: a raw pointer here is a buffer plus a byte offset
-//! (see [`rustclr_core::RawPtr`]), so there is somewhere to put the bytes, and
-//! a generic method knows its type arguments, so `SizeOf<T>()` can ask what
-//! `T` is rather than guess.
+//! Marshalling is turning a managed value into bytes and back. A raw pointer
+//! here is a buffer plus a byte offset (see [`rustclr_core::RawPtr`]), so
+//! there is somewhere to put the bytes, and a generic method knows its type
+//! arguments, so `SizeOf<T>()` can ask what `T` is rather than guess. What the
+//! bytes are is [`rustclr_core::nativeform`]'s to say.
 //!
-//! # What is marshalled
+//! # `AllocHGlobal`
 //!
-//! A **blittable** struct: one whose fields are primitives, laid out in
-//! declaration order at their natural widths, which is what
-//! `[StructLayout(LayoutKind.Sequential)]` means and what C# structs default
-//! to. `Point { int X; int Y; }` is eight bytes with `Y` at offset four.
-//!
-//! Anything else is refused. A struct holding a reference has no byte image —
-//! the field is a handle into the GC's table, and writing the handle's bits
-//! would produce a number that looks like a pointer and is not one.
-//!
-//! # `AllocHGlobal` does not allocate unmanaged memory
-//!
-//! It allocates a byte buffer on the managed heap and hands back a pointer to
-//! it. `FreeHGlobal` therefore does nothing: the collector owns the buffer and
-//! reclaims it when the last pointer to it is gone. A program that frees
-//! correctly sees no difference; one that uses memory after freeing it sees it
-//! still valid here and a crash on .NET, which is the safe direction to differ
-//! in. What a program cannot do is hand the pointer to native code — that
-//! needs a real address, and `docs/limitations.md` says so.
+//! In a program that has nothing to do with native code it allocates a byte
+//! buffer on the managed heap and hands back a pointer to it, which works
+//! where there is no other allocator. In one that calls native libraries it is
+//! the system's own memory: a library may free what it is given, and a program
+//! frees what a library returns.
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use rustclr_core::nativeform::unmanaged;
 use rustclr_core::{
-    ExecResult, ExecutionError, Interpreter, TypeId, Value,
+    ExecResult, ExecutionError, Form, Interpreter, Lent, TypeId, Value,
 };
 
 use crate::support::arg;
@@ -44,7 +32,7 @@ pub fn register(interp: &mut Interpreter) {
     // one: `T` comes from the instantiation the call site recorded.
     interp.register_native(key("SizeOf()"), |i, _a| {
         let type_id = generic_argument(i)?;
-        Ok(Some(Value::I32(i.size_of_public(type_id) as i32)))
+        Ok(Some(Value::I32(native_size(i, type_id) as i32)))
     });
     interp.register_native(key("SizeOf/1"), |i, a| {
         // The non-generic overload takes a `Type`, or a boxed instance.
@@ -58,42 +46,82 @@ pub fn register(interp: &mut Interpreter) {
                 "SizeOf was given something that does not name a type",
             )
         })?;
-        Ok(Some(Value::I32(i.size_of_public(type_id) as i32)))
+        Ok(Some(Value::I32(native_size(i, type_id) as i32)))
     });
 
-    // Held until it is freed: the program may keep only a number, and native
-    // code only an address. Freed, it goes with the next collection.
     for member in ["AllocHGlobal/1", "AllocCoTaskMem/1"] {
         interp.register_native(key(member), |i, a| {
             let size = arg(i, a, 0)?.as_i64().unwrap_or(0).max(0) as usize;
-            let p = i.alloc_pointer(size);
-            i.heap.pin(p.buffer);
-            Ok(Some(Value::Ptr(p)))
+            allocate(i, size).map(Some)
         });
     }
-    for member in ["FreeHGlobal/1", "FreeCoTaskMem/1"] {
+    interp.register_native(key("AllocHGlobal/0"), |i, _| allocate(i, 1).map(Some));
+    // Lives as long as the type, which is for good.
+    interp.register_native("System.Runtime.CompilerServices.RuntimeHelpers::AllocateTypeAssociatedMemory/2", |i, a| {
+        let size = arg(i, a, 1)?.as_i32().unwrap_or(0);
+        if size < 0 {
+            return Err(ExecutionError::exception(rustclr_core::ClrExceptionKind::ArgumentOutOfRange, "Specified argument was out of the range of valid values. (Parameter 'size')"));
+        }
+        let p = i.alloc_pointer(size as usize);
+        i.heap.pin(p.buffer);
+        Ok(Some(Value::Ptr(p)))
+    });
+    for member in ["FreeHGlobal/1", "FreeCoTaskMem/1", "FreeBSTR/1", "ZeroFreeGlobalAllocAnsi/1", "ZeroFreeGlobalAllocUnicode/1", "ZeroFreeCoTaskMemAnsi/1", "ZeroFreeCoTaskMemUTF8/1", "ZeroFreeCoTaskMemUnicode/1"] {
         interp.register_native(key(member), |i, a| {
             let given = arg(i, a, 0)?;
-            if let Some(p) = i.as_raw_pointer(&given).filter(|p| !p.is_null()) {
-                i.heap.unpin(p.buffer);
-            }
+            free(i, given);
             Ok(None)
         });
     }
     for member in ["ReAllocHGlobal/2", "ReAllocCoTaskMem/2"] {
         interp.register_native(key(member), |i, a| {
             let (given, size) = (arg(i, a, 0)?, arg(i, a, 1)?.as_i64().unwrap_or(0).max(0) as usize);
-            let p = i.alloc_pointer(size);
-            i.heap.pin(p.buffer);
-            if let Some(old) = i.as_raw_pointer(&given).filter(|p| !p.is_null()) {
+            let old = i.as_raw_pointer(&given).filter(|p| !p.is_null());
+            if let (Some(at), Some(bridge)) = (native_address(i, &given), i.bridge) {
+                return match (bridge.resize)(at, size.max(1)) {
+                    0 => Err(out_of_memory()),
+                    at => Ok(Some(Value::NativeInt(at))),
+                };
+            }
+            let made = allocate(i, size)?;
+            if let Some(old) = old {
                 let held = i.heap.with::<rustclr_core::ClrArray, _>(old.buffer, |a| a.storage.byte_size()).unwrap_or(0);
                 let kept = bytes_from(i, old.buffer, old.offset as usize, size.min(held.saturating_sub(old.offset as usize)))?;
-                bytes_to(i, p.buffer, 0, &kept)?;
-                i.heap.unpin(old.buffer);
+                let (to, at) = raw_at(i, &made)?;
+                bytes_to(i, to, at, &kept)?;
+                free(i, given);
             }
-            Ok(Some(Value::Ptr(p)))
+            Ok(Some(made))
         });
     }
+
+    interp.register_native(key("InitHandle/2"), |i, a| {
+        let handle = arg(i, a, 0)?.as_handle().filter(|h| !h.is_null()).ok_or_else(|| null("safeHandle"))?;
+        let raw = arg(i, a, 1)?;
+        let raw = i.in_an_integer(raw).as_i64().unwrap_or(0);
+        i.fill_handle(handle, raw)?;
+        Ok(None)
+    });
+
+    interp.register_native("System.Runtime.InteropServices.NativeLibrary::Index/1", crate::reflection::assembly_index);
+
+    // Functions of the program for native code, and the other way round.
+    interp.register_native(key("GetFunctionPointerForDelegate/1"), |i, a| {
+        let delegate = arg(i, a, 0)?.as_handle().filter(|h| !h.is_null()).ok_or_else(|| null("d"))?;
+        if let Some(t) = i.type_of(delegate) {
+            not_generic(i, t, "delegate")?;
+        }
+        let bridge = bridge(i)?;
+        (bridge.function_of)(i, delegate).map(|at| Some(Value::NativeInt(at)))
+    });
+    interp.register_native(key("GetDelegateForFunctionPointer/1"), |i, a| {
+        let t = generic_argument(i)?;
+        delegate_for(i, a, t)
+    });
+    interp.register_native(key("GetDelegateForFunctionPointer/2"), |i, a| {
+        let t = arg(i, a, 1)?.as_handle().and_then(|h| i.type_from_object(h)).ok_or_else(|| null("t"))?;
+        delegate_for(i, a, t)
+    });
 
     // Copy between raw memory and a managed array, and single reads/writes:
     // little-endian byte images of the element width.
@@ -122,28 +150,72 @@ pub fn register(interp: &mut Interpreter) {
     interp.register_native(key("WriteIntPtr/3"), |i, a| write_raw(i, a, 8));
 
     interp.register_native(key("StructureToPtr/3"), |i, a| {
-        let (value, given) = (arg(i, a, 0)?, arg(i, a, 1)?);
-        let value = match value.as_handle().and_then(|h| i.heap.with::<rustclr_core::ClrBox, _>(h, |b| b.value.clone())) {
-            Some(inner) => inner,
-            None => value,
+        let (mut value, given, old) = (arg(i, a, 0)?, arg(i, a, 1)?, arg(i, a, 2)?.as_i32().unwrap_or(0) != 0);
+        let boxed = value.as_handle().and_then(|h| i.heap.with::<rustclr_core::ClrBox, _>(h, |b| b.value.clone()));
+        let of = match (&boxed, &value) {
+            (Some(Value::Struct(s)), _) | (None, Value::Struct(s)) => Some(s.type_id),
+            (_, Value::Obj(h)) => i.type_of(*h),
+            _ => None,
         };
-        let Some(target) = i.as_raw_pointer(&given) else { return Err(not_a_pointer("StructureToPtr")) };
-        let Value::Struct(s) = &value else { return Err(not_blittable(None)) };
-        i.store_image(target, s.type_id, &value).map_err(|_| not_blittable(Some(i.loader.registry.ty(s.type_id).full_name())))?;
+        let of = of.ok_or_else(|| not_blittable(None))?;
+        value = boxed.unwrap_or(value);
+        let form = form_of(i, of)?;
+        if i.as_raw_pointer(&given).is_none() {
+            return Err(not_a_pointer("StructureToPtr"));
+        }
+        let (to, at) = raw_at(i, &given)?;
+        if old && !form.is_same() {
+            i.free_native(&form, &bytes_from(i, to, at, form.size())?);
+        }
+        let mut bytes = alloc::vec![0u8; form.size()];
+        if !form.is_same() {
+            // What it points to has to have an address.
+            i.loader.native_memory.allow();
+        }
+        i.encode_native(&form, &value, &mut bytes, &mut Lent::for_good())?;
+        bytes_to(i, to, at, &bytes)?;
         Ok(None)
     });
     interp.register_native(key("PtrToStructure/1"), |i, a| {
         let t = generic_argument(i)?;
         structure_at(i, a, t).map(Some)
     });
-    // Into an object of a class with a layout is not there.
+    // Of a type, or into an object of a class with a layout.
     interp.register_native(key("PtrToStructure/2"), |i, a| {
-        let Some(t) = arg(i, a, 1)?.as_handle().and_then(|h| i.type_from_object(h)) else { return Err(not_blittable(None)) };
+        let into = arg(i, a, 1)?.as_handle().filter(|h| !h.is_null()).ok_or_else(|| not_blittable(None))?;
+        let Some(t) = i.type_from_object(into) else {
+            let t = i.type_of(into).ok_or_else(|| not_blittable(None))?;
+            if let Form::Struct(shape) = form_of(i, t)? {
+                let given = arg(i, a, 0)?;
+                let (from, at) = raw_at(i, &given)?;
+                let bytes = bytes_from(i, from, at, shape.size)?;
+                // SAFETY: the program says that this is such a struct.
+                unsafe { i.decode_object(&shape, &bytes, into) }?;
+            }
+            return Ok(None);
+        };
         let value = structure_at(i, a, t)?;
-        Ok(Some(Value::Obj(i.box_value(t, value))))
+        Ok(Some(match value {
+            Value::Obj(_) | Value::Null => value,
+            value => Value::Obj(i.box_value(t, value)),
+        }))
     });
     for member in ["DestroyStructure/1", "DestroyStructure/2"] {
-        interp.register_native(key(member), |_, _| Ok(None));
+        interp.register_native(key(member), |i, a| {
+            let t = match a.len() {
+                1 => generic_argument(i)?,
+                _ => arg(i, a, 1)?.as_handle().and_then(|h| i.type_from_object(h)).ok_or_else(|| not_blittable(None))?,
+            };
+            let form = form_of(i, t)?;
+            if !form.is_same() {
+                let given = arg(i, a, 0)?;
+                let (from, at) = raw_at(i, &given)?;
+                let bytes = bytes_from(i, from, at, form.size())?;
+                i.free_native(&form, &bytes);
+                bytes_to(i, from, at, &alloc::vec![0; form.size()])?;
+            }
+            Ok(None)
+        });
     }
     for member in ["OffsetOf/1", "OffsetOf/2"] {
         interp.register_native(key(member), |i, a| {
@@ -152,7 +224,14 @@ pub fn register(interp: &mut Interpreter) {
                 _ => (arg(i, a, 0)?.as_handle().and_then(|h| i.type_from_object(h)).ok_or_else(|| not_blittable(None))?, arg(i, a, 1)?),
             };
             let name = name.as_handle().and_then(|h| i.string_value(h)).unwrap_or_default();
-            match i.field_place(t, &name) {
+            let place = match form_of(i, t)? {
+                Form::Struct(shape) => {
+                    let slot = i.instance_fields(t).into_iter().position(|f| i.loader.registry.field(f).name == name);
+                    shape.fields.iter().find(|f| Some(f.0) == slot).map(|f| f.1)
+                }
+                _ => i.field_place(t, &name),
+            };
+            match place {
                 Some(at) => Ok(Some(Value::NativeInt(at as i64))),
                 None => Err(ExecutionError::exception(rustclr_core::ClrExceptionKind::Argument, "Field passed in is not a marshaled member of the type.")),
             }
@@ -182,10 +261,107 @@ fn not_blittable(name: Option<String>) -> ExecutionError {
     ExecutionError::exception(rustclr_core::ClrExceptionKind::Argument, message)
 }
 
+fn null(name: &str) -> ExecutionError {
+    ExecutionError::exception(rustclr_core::ClrExceptionKind::ArgumentNull, format!("Value cannot be null. (Parameter '{name}')"))
+}
+
+fn out_of_memory() -> ExecutionError {
+    ExecutionError::exception(rustclr_core::ClrExceptionKind::OutOfMemory, "Insufficient memory to continue the execution of the program.")
+}
+
+fn bridge(i: &Interpreter) -> ExecResult<rustclr_core::NativeBridge> {
+    // Whoever gets an address will want to follow it.
+    i.loader.native_memory.allow();
+    i.bridge.ok_or_else(|| ExecutionError::exception(rustclr_core::ClrExceptionKind::Managed("System.PlatformNotSupportedException".into()), "Native code cannot be called on this platform."))
+}
+
+/// Native code has no signature for a `Func<int>`: .NET takes no generic
+/// delegate either.
+fn not_generic(i: &Interpreter, t: TypeId, name: &str) -> ExecResult<()> {
+    let ty = i.loader.registry.ty(t);
+    if ty.generic_args.is_empty() && ty.generic_param_count == 0 {
+        return Ok(());
+    }
+    Err(ExecutionError::exception(rustclr_core::ClrExceptionKind::Argument, format!("The specified Type must not be a generic type. (Parameter '{name}')")))
+}
+
+fn delegate_for(i: &mut Interpreter, a: &[Value], t: TypeId) -> ExecResult<Option<Value>> {
+    not_generic(i, t, "t")?;
+    let given = arg(i, a, 0)?;
+    match i.in_an_integer(given).as_i64().unwrap_or(0) {
+        0 => Err(null("ptr")),
+        at => {
+            let bridge = bridge(i)?;
+            (bridge.delegate_of)(i, at, t).map(Some)
+        }
+    }
+}
+
+/// Memory that stays until it is freed: the program may keep only a number,
+/// and native code only an address.
+fn allocate(i: &mut Interpreter, size: usize) -> ExecResult<Value> {
+    if let Some(bridge) = i.bridge.filter(|_| i.loader.native_memory.is_allowed()) {
+        return match (bridge.allocate)(size.max(1)) {
+            0 => Err(out_of_memory()),
+            at => Ok(Value::NativeInt(at)),
+        };
+    }
+    let p = i.alloc_pointer(size);
+    i.heap.pin(p.buffer);
+    Ok(Value::Ptr(p))
+}
+
+/// The address a pointer to the system's memory has; `None` for one into a
+/// buffer of the managed heap.
+fn native_address(i: &Interpreter, given: &Value) -> Option<i64> {
+    let p = i.as_raw_pointer(given).filter(|p| !p.is_null())?;
+    let native = i.heap.with::<rustclr_core::ClrArray, _>(p.buffer, |a| matches!(a.storage, rustclr_core::ArrayStorage::Native(_))).unwrap_or(false);
+    native.then(|| i.number_of(p))
+}
+
+fn free(i: &mut Interpreter, given: Value) {
+    match (native_address(i, &given), i.bridge) {
+        (Some(at), Some(bridge)) => (bridge.release)(at),
+        // It goes with the next collection.
+        _ => {
+            if let Some(p) = i.as_raw_pointer(&given).filter(|p| !p.is_null()) {
+                i.heap.unpin(p.buffer);
+            }
+        }
+    }
+}
+
+/// What a struct, or an object of a class with a layout, is in memory.
+fn form_of(i: &Interpreter, t: TypeId) -> ExecResult<Form> {
+    i.native_form(t, &[unmanaged::STRUCT], false)
+        .filter(|f| matches!(f, Form::Same { .. } | Form::Struct(_) | Form::Bool { .. } | Form::Narrow))
+        .ok_or_else(|| not_blittable(Some(i.loader.registry.ty(t).full_name())))
+}
+
+/// `Marshal.SizeOf`, which is not `sizeof`: a `bool` is four bytes there.
+fn native_size(i: &Interpreter, t: TypeId) -> usize {
+    form_of(i, t).map_or_else(|_| i.size_of_public(t), |form| form.size())
+}
+
 fn structure_at(i: &mut Interpreter, a: &[Value], t: TypeId) -> ExecResult<Value> {
     let given = arg(i, a, 0)?;
-    let Some(source) = i.as_raw_pointer(&given) else { return Err(rustclr_core::ExecutionError::null_reference()) };
-    i.load_image(source, t).map_err(|_| not_blittable(Some(i.loader.registry.ty(t).full_name())))
+    let Some(source) = i.as_raw_pointer(&given).filter(|p| !p.is_null()) else { return Err(ExecutionError::null_reference()) };
+    let form = form_of(i, t)?;
+    let class = !i.loader.registry.ty(t).kind.is_value_like();
+    let shape = match &form {
+        Form::Struct(shape) => shape.clone(),
+        _ => return i.load_image(source, t).map_err(|_| not_blittable(Some(i.loader.registry.ty(t).full_name()))),
+    };
+    let (from, at) = raw_at(i, &given)?;
+    let bytes = bytes_from(i, from, at, shape.size)?;
+    if class {
+        let made = i.alloc_object(t);
+        // SAFETY: the program says that this is such a struct.
+        unsafe { i.decode_object(&shape, &bytes, made) }?;
+        return Ok(Value::Obj(made));
+    }
+    // SAFETY: as above.
+    unsafe { i.decode_native(&form, &bytes) }
 }
 
 /// The text at a pointer, of a given length or up to its null.
@@ -225,10 +401,10 @@ fn text_to(i: &mut Interpreter, a: &[Value], wide: bool) -> ExecResult<Option<Va
     let Some(h) = arg(i, a, 0)?.as_handle().filter(|h| !h.is_null()) else { return Ok(Some(Value::NativeInt(0))) };
     let text = i.string_value(h).unwrap_or_default();
     let bytes: Vec<u8> = if wide { text.encode_utf16().chain([0]).flat_map(|u| u.to_le_bytes()).collect() } else { text.into_bytes().into_iter().chain([0]).collect() };
-    let p = i.alloc_pointer(bytes.len());
-    i.heap.pin(p.buffer);
-    bytes_to(i, p.buffer, 0, &bytes)?;
-    Ok(Some(Value::Ptr(p)))
+    let made = allocate(i, bytes.len())?;
+    let (to, at) = raw_at(i, &made)?;
+    bytes_to(i, to, at, &bytes)?;
+    Ok(Some(made))
 }
 
 fn key(member: &str) -> &'static str {

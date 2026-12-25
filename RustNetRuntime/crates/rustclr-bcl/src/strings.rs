@@ -650,6 +650,8 @@ fn register_string_builder(interp: &mut Interpreter) {
     });
     interp.register_native("System.Text.StringBuilder::.ctor(int)", |i, a| {
         set_builder(i, a, String::new())?;
+        let capacity = arg_i32(i, a, 1)?;
+        set_room(i, a, capacity)?;
         Ok(None)
     });
 
@@ -727,6 +729,35 @@ fn set_builder(interp: &mut Interpreter, args: &[Value], text: String) -> ExecRe
         }
     });
     Ok(())
+}
+
+/// What a program said the builder should have room for: its second field.
+/// The text itself grows by its own rules; native code is given as much.
+pub(crate) fn set_room(interp: &mut Interpreter, args: &[Value], capacity: i32) -> ExecResult<()> {
+    let this = builder_handle(interp, args)?;
+    let capacity = if capacity == 0 { 16 } else { capacity };
+    interp.heap.with_mut::<ClrObject, _>(this, |o| {
+        if o.fields.is_empty() {
+            o.fields.push(Value::Null);
+        }
+        o.fields.truncate(1);
+        o.fields.push(Value::I32(capacity));
+    });
+    Ok(())
+}
+
+/// `Capacity`: what was asked for, and once the text is longer, as much as
+/// .NET adds at a time.
+pub(crate) fn room(interp: &mut Interpreter, args: &[Value]) -> ExecResult<i32> {
+    let this = builder_handle(interp, args)?;
+    let asked = interp.heap.with::<ClrObject, _>(this, |o| o.fields.get(1).and_then(|v| v.as_i32())).flatten().unwrap_or(16);
+    let length = builder_len(interp, this) as i32;
+    if length <= asked {
+        return Ok(asked);
+    }
+    let now = asked + (length - asked).max(asked.min(8000));
+    set_room(interp, args, now)?;
+    Ok(now)
 }
 
 fn append_builder(
@@ -1228,16 +1259,15 @@ fn register_encoding(interp: &mut Interpreter) {
     });
     // A slice of a buffer: what a protocol reader decodes a field with.
     interp.register_native("System.Text.Encoding::GetString(byte[],int,int)", |i, a| {
-        let bytes = arg_bytes(i, a, 1)?;
         let (start, count) = (arg_i32(i, a, 2)?, arg_i32(i, a, 3)?);
-        if start < 0 || count < 0 || start as usize + count as usize > bytes.len() {
+        if start < 0 || count < 0 || start as usize + count as usize > crate::support::arg_byte_count(i, a, 1)? {
             return Err(ExecutionError::exception(
                 rustclr_core::ClrExceptionKind::ArgumentOutOfRange,
                 "Index and count must refer to a location within the buffer.",
             ));
         }
-        let slice = &bytes[start as usize..start as usize + count as usize];
-        Ok(Some(decode(i, a, slice)))
+        let slice = crate::support::arg_byte_range(i, a, 1, start as usize, count as usize)?;
+        Ok(Some(decode(i, a, &slice)))
     });
 
     interp.register_native("System.Text.Encoding::GetByteCount(string)", |i, a| {

@@ -254,6 +254,11 @@ impl Heap {
         self.space.is_valid(handle)
     }
 
+    /// The handle of what is now in the place `place`.
+    pub fn now_at(&self, place: u32) -> Option<Handle> {
+        self.space.now_at(Handle::in_place(place))
+    }
+
     pub fn pin(&mut self, handle: Handle) -> bool {
         self.space.pin(handle)
     }

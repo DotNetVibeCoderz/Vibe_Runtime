@@ -46,6 +46,19 @@ impl Handle {
         self.0 == 0
     }
 
+    /// Which place of the heap this is, never 0 but for null. A place is given
+    /// to another object once this one is gone.
+    #[inline]
+    pub const fn place(self) -> u32 {
+        (self.0 >> 32) as u32
+    }
+
+    /// Some handle of that place; see `now_at` of the heap.
+    #[inline]
+    pub const fn in_place(place: u32) -> Handle {
+        Handle(if place == 0 { 0 } else { (place as u64) << 32 | 1 })
+    }
+
     #[inline]
     pub(crate) const fn index(self) -> usize {
         ((self.0 >> 32) as usize).wrapping_sub(1)

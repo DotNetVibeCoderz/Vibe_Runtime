@@ -241,8 +241,8 @@ namespace System.Security.Cryptography
 
     /// <summary>
     /// CBC/ECB as an ICryptoTransform. Whole blocks pass through as they come;
-    /// a decryptor holds the last block back until the final call, where the
-    /// padding is checked, as .NET's does.
+    /// a decryptor that takes a padding off holds the last block back until the
+    /// final call, where the padding is checked, as .NET's does.
     /// </summary>
     internal sealed class AesTransform : ICryptoTransform
     {
@@ -254,7 +254,7 @@ namespace System.Security.Cryptography
         private readonly int _mode;
         private readonly PaddingMode _padding;
         private readonly bool _encrypt;
-        private readonly MemoryStream _pending = new MemoryStream();
+        private byte[] _held;
 
         internal AesTransform(SymmetricAlgorithm of, byte[] key, byte[] iv, bool encrypt)
         {
@@ -291,27 +291,40 @@ namespace System.Security.Cryptography
             return r;
         }
 
+        private bool Holds => !_encrypt && _padding != PaddingMode.None && _padding != PaddingMode.Zeros;
+
+        // What was held back, then the input.
+        private byte[] Joined(byte[] input, int offset, int count)
+        {
+            int held = _held == null ? 0 : _held.Length;
+            var all = new byte[held + count];
+            if (held > 0) Array.Copy(_held, all, held);
+            if (count > 0) Array.Copy(input, offset, all, held, count);
+            _held = null;
+            return all;
+        }
+
         public int TransformBlock(byte[] inputBuffer, int inputOffset, int inputCount, byte[] outputBuffer, int outputOffset)
         {
-            _pending.Write(inputBuffer, inputOffset, inputCount);
-            byte[] all = _pending.ToArray();
-            int whole = all.Length / _block * _block;
-            if (!_encrypt && whole == all.Length && whole > 0) whole -= _block;
-            if (whole == 0) return 0;
-            var chunk = new byte[whole];
-            Array.Copy(all, chunk, whole);
-            byte[] r = Blocks(chunk);
+            CryptoPal.Check(inputBuffer, "inputBuffer"); CryptoPal.Check(outputBuffer, "outputBuffer");
+            if (inputCount <= 0) throw new ArgumentOutOfRangeException("inputCount");
+            if (inputCount % _block != 0) throw new ArgumentOutOfRangeException("inputCount", "TransformBlock may only process bytes in block sized increments.");
+            byte[] all = Joined(inputBuffer, inputOffset, inputCount);
+            if (Holds)
+            {
+                _held = new byte[_block];
+                Array.Copy(all, all.Length - _block, _held, 0, _block);
+                Array.Resize(ref all, all.Length - _block);
+            }
+            byte[] r = Blocks(all);
             Array.Copy(r, 0, outputBuffer, outputOffset, r.Length);
-            _pending.SetLength(0);
-            _pending.Write(all, whole, all.Length - whole);
             return r.Length;
         }
 
         public byte[] TransformFinalBlock(byte[] inputBuffer, int inputOffset, int inputCount)
         {
-            _pending.Write(inputBuffer, inputOffset, inputCount);
-            byte[] rest = _pending.ToArray();
-            _pending.SetLength(0);
+            CryptoPal.Check(inputBuffer, "inputBuffer");
+            byte[] rest = Joined(inputBuffer, inputOffset, inputCount);
             byte[] r;
             if (_encrypt) r = Blocks(AesCore.Pad(rest, _padding, _block));
             else
@@ -326,82 +339,280 @@ namespace System.Security.Cryptography
         public void Dispose() { Array.Clear(_key, 0, _key.Length); }
     }
 
+    /// <summary>
+    /// Transforms block by block as it is read or written, and never takes more
+    /// from the stream below than the blocks it was asked for: programs move
+    /// that stream's position between reads.
+    /// </summary>
     public class CryptoStream : Stream
     {
-        private readonly Stream _inner;
+        private readonly Stream _stream;
         private readonly ICryptoTransform _transform;
-        private readonly CryptoStreamMode _mode;
         private readonly bool _leaveOpen;
-        private bool _finalDone, _disposed;
-        private byte[] _readOut;
-        private int _readAt;
+        private readonly byte[] _input;
+        private int _inputLength;
+        private byte[] _output;
+        private int _outputLength;
+        private bool _finalDone, _canRead, _canWrite;
 
         public CryptoStream(Stream stream, ICryptoTransform transform, CryptoStreamMode mode) : this(stream, transform, mode, false) { }
 
         public CryptoStream(Stream stream, ICryptoTransform transform, CryptoStreamMode mode, bool leaveOpen)
         {
-            _inner = stream ?? throw new ArgumentNullException("stream");
+            _stream = stream ?? throw new ArgumentNullException("stream");
             _transform = transform ?? throw new ArgumentNullException("transform");
-            _mode = mode;
             _leaveOpen = leaveOpen;
+            switch (mode)
+            {
+                case CryptoStreamMode.Read:
+                    if (!stream.CanRead) throw new ArgumentException("Stream was not readable.", "stream");
+                    _canRead = true;
+                    break;
+                case CryptoStreamMode.Write:
+                    if (!stream.CanWrite) throw new ArgumentException("Stream was not writable.", "stream");
+                    _canWrite = true;
+                    break;
+                default:
+                    throw new ArgumentException("Value was invalid.", "mode");
+            }
+            _input = new byte[transform.InputBlockSize];
+            _output = new byte[transform.OutputBlockSize];
         }
 
         public bool HasFlushedFinalBlock => _finalDone;
-        public override bool CanRead => _mode == CryptoStreamMode.Read;
-        public override bool CanWrite => _mode == CryptoStreamMode.Write;
+        public override bool CanRead => _canRead;
+        public override bool CanWrite => _canWrite;
         public override bool CanSeek => false;
         public override long Length => throw new NotSupportedException("Stream does not support seeking.");
         public override long Position { get => throw new NotSupportedException("Stream does not support seeking."); set => throw new NotSupportedException("Stream does not support seeking."); }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException("Stream does not support seeking.");
+        public override void SetLength(long value) => throw new NotSupportedException("Stream does not support seeking.");
+
+        public override void Flush()
+        {
+            if (_canWrite) _stream.Flush();
+        }
+
+        private static void Range(byte[] buffer, int offset, int count)
+        {
+            CryptoPal.Check(buffer, "buffer");
+            if (offset < 0) throw new ArgumentOutOfRangeException("offset", "Non-negative number required.");
+            if ((uint)count > (uint)(buffer.Length - offset)) throw new ArgumentOutOfRangeException("count", "Offset and length were out of bounds for the array or count is greater than the number of elements from index to the end of the source collection.");
+        }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            Range(buffer, offset, count);
+            if (!_canRead) throw new NotSupportedException("Stream does not support reading.");
+            int inSize = _input.Length;
+            while (true)
+            {
+                if (_outputLength != 0)
+                {
+                    int n = Math.Min(_outputLength, count);
+                    Buffer.BlockCopy(_output, 0, buffer, offset, n);
+                    _outputLength -= n;
+                    if (_outputLength != 0) Buffer.BlockCopy(_output, n, _output, 0, _outputLength);
+                    return n;
+                }
+                if (_finalDone || count == 0) return 0;
+
+                // Several blocks at once, straight into the caller's buffer.
+                int blocks = count / _transform.OutputBlockSize;
+                if (blocks > 1 && _transform.CanTransformMultipleBlocks)
+                {
+                    var some = new byte[blocks * inSize];
+                    int total = _inputLength + _stream.Read(some, _inputLength, some.Length - _inputLength);
+                    if (total < inSize) Buffer.BlockCopy(some, _inputLength, _input, _inputLength, total - _inputLength);
+                    else
+                    {
+                        Buffer.BlockCopy(_input, 0, some, 0, _inputLength);
+                        int whole = total / inSize * inSize;
+                        Buffer.BlockCopy(some, whole, _input, 0, total - whole);
+                        _inputLength = total - whole;
+                        int made = _transform.TransformBlock(some, 0, whole, buffer, offset);
+                        if (made != 0) return made;
+                        continue;
+                    }
+                    _inputLength = total;
+                }
+
+                while (_inputLength < inSize)
+                {
+                    int read = _stream.Read(_input, _inputLength, inSize - _inputLength);
+                    if (read <= 0) break;
+                    _inputLength += read;
+                }
+                if (_inputLength < inSize)
+                {
+                    _output = _transform.TransformFinalBlock(_input, 0, _inputLength);
+                    _outputLength = _output.Length;
+                    _finalDone = true;
+                }
+                else _outputLength = _transform.TransformBlock(_input, 0, inSize, _output, 0);
+                _inputLength = 0;
+            }
+        }
 
         public override void Write(byte[] buffer, int offset, int count)
         {
-            if (_mode != CryptoStreamMode.Write) throw new NotSupportedException("Stream does not support writing.");
-            var output = new byte[count + 32];
-            int n = _transform.TransformBlock(buffer, offset, count, output, 0);
-            if (n > 0) _inner.Write(output, 0, n);
+            Range(buffer, offset, count);
+            if (!_canWrite) throw new NotSupportedException("Stream does not support writing.");
+            int inSize = _input.Length;
+            if (_inputLength > 0)
+            {
+                int n = Math.Min(count, inSize - _inputLength);
+                Buffer.BlockCopy(buffer, offset, _input, _inputLength, n);
+                (_inputLength, offset, count) = (_inputLength + n, offset + n, count - n);
+                if (_inputLength < inSize) return;
+                int made = _transform.TransformBlock(_input, 0, inSize, _output, 0);
+                _stream.Write(_output, 0, made);
+                _inputLength = 0;
+            }
+            while (count >= inSize)
+            {
+                int blocks = _transform.CanTransformMultipleBlocks ? count / inSize : 1;
+                var output = blocks > 1 ? new byte[blocks * _transform.OutputBlockSize] : _output;
+                int made = _transform.TransformBlock(buffer, offset, blocks * inSize, output, 0);
+                _stream.Write(output, 0, made);
+                (offset, count) = (offset + blocks * inSize, count - blocks * inSize);
+            }
+            if (count > 0) Buffer.BlockCopy(buffer, offset, _input, 0, count);
+            _inputLength = count;
         }
 
         public void FlushFinalBlock()
         {
             if (_finalDone) throw new NotSupportedException("FlushFinalBlock() method was called twice on a CryptoStream. It can only be called once.");
             _finalDone = true;
-            if (_mode == CryptoStreamMode.Write)
+            if (_canWrite)
             {
-                byte[] last = _transform.TransformFinalBlock(new byte[0], 0, 0);
-                _inner.Write(last, 0, last.Length);
-                _inner.Flush();
+                byte[] last = _transform.TransformFinalBlock(_input, 0, _inputLength);
+                _stream.Write(last, 0, last.Length);
             }
+            if (_stream is CryptoStream inner)
+            {
+                if (!inner.HasFlushedFinalBlock) inner.FlushFinalBlock();
+            }
+            else _stream.Flush();
+            Array.Clear(_input, 0, _input.Length);
         }
 
-        public override int Read(byte[] buffer, int offset, int count)
+        public ValueTask FlushFinalBlockAsync(CancellationToken cancellationToken = default)
         {
-            if (_mode != CryptoStreamMode.Read) throw new NotSupportedException("Stream does not support reading.");
-            if (_readOut == null)
-            {
-                // The whole input, transformed once: simple, and the padding
-                // check happens before the first byte is handed out.
-                byte[] all = CryptoPal.ReadAll(_inner);
-                _readOut = _transform.TransformFinalBlock(all, 0, all.Length);
-                _finalDone = true;
-            }
-            int n = Math.Min(count, _readOut.Length - _readAt);
-            Array.Copy(_readOut, _readAt, buffer, offset, n);
-            _readAt += n;
-            return n;
+            if (cancellationToken.IsCancellationRequested) return new ValueTask(Task.FromCanceled(cancellationToken));
+            FlushFinalBlock();
+            return default;
         }
 
-        public override void Flush() { }
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException("Stream does not support seeking.");
-        public override void SetLength(long value) => throw new NotSupportedException("Stream does not support seeking.");
+        public void Clear() => Close();
 
         protected override void Dispose(bool disposing)
         {
-            if (_disposed) return;
-            _disposed = true;
-            if (!_finalDone && _mode == CryptoStreamMode.Write) FlushFinalBlock();
-            if (!_leaveOpen) _inner.Dispose();
-            base.Dispose(disposing);
+            try
+            {
+                if (disposing && (_canRead || _canWrite))
+                {
+                    if (!_finalDone) FlushFinalBlock();
+                    if (!_leaveOpen) _stream.Dispose();
+                }
+            }
+            finally
+            {
+                _canRead = _canWrite = false;
+                base.Dispose(disposing);
+            }
         }
+    }
+
+    public enum FromBase64TransformMode
+    {
+        IgnoreWhiteSpaces = 0,
+        DoNotIgnoreWhiteSpaces = 1,
+    }
+
+    public class ToBase64Transform : ICryptoTransform
+    {
+        public int InputBlockSize => 3;
+        public int OutputBlockSize => 4;
+        public bool CanTransformMultipleBlocks => true;
+        public virtual bool CanReuseTransform => true;
+
+        private static byte[] Text(byte[] input, int offset, int count)
+        {
+            string text = Convert.ToBase64String(input, offset, count);
+            var bytes = new byte[text.Length];
+            for (int n = 0; n < bytes.Length; n++) bytes[n] = (byte)text[n];
+            return bytes;
+        }
+
+        public int TransformBlock(byte[] inputBuffer, int inputOffset, int inputCount, byte[] outputBuffer, int outputOffset)
+        {
+            CryptoPal.Check(inputBuffer, "inputBuffer"); CryptoPal.Check(outputBuffer, "outputBuffer");
+            if (inputCount <= 0 || inputCount % 3 != 0) throw new CryptographicException("The length of the data to transform is invalid.");
+            byte[] text = Text(inputBuffer, inputOffset, inputCount);
+            Buffer.BlockCopy(text, 0, outputBuffer, outputOffset, text.Length);
+            return text.Length;
+        }
+
+        public byte[] TransformFinalBlock(byte[] inputBuffer, int inputOffset, int inputCount) => Text(CryptoPal.Check(inputBuffer, "inputBuffer"), inputOffset, inputCount);
+
+        public void Clear() => Dispose();
+        public void Dispose() { Dispose(true); GC.SuppressFinalize(this); }
+        protected virtual void Dispose(bool disposing) { }
+    }
+
+    public class FromBase64Transform : ICryptoTransform
+    {
+        private readonly bool _skipSpace;
+        // Up to three characters of a group that is not whole yet.
+        private readonly char[] _held = new char[4];
+        private int _count;
+
+        public FromBase64Transform() : this(FromBase64TransformMode.IgnoreWhiteSpaces) { }
+        public FromBase64Transform(FromBase64TransformMode whitespaces) => _skipSpace = whitespaces == FromBase64TransformMode.IgnoreWhiteSpaces;
+
+        public int InputBlockSize => 4;
+        public int OutputBlockSize => 3;
+        public bool CanTransformMultipleBlocks => true;
+        public virtual bool CanReuseTransform => true;
+
+        private byte[] Decoded(byte[] input, int offset, int count)
+        {
+            var text = new char[_count + count];
+            Array.Copy(_held, text, _count);
+            int length = _count;
+            for (int n = offset; n < offset + count; n++)
+            {
+                char c = (char)input[n];
+                bool space = c == ' ' || c == '\t' || c == '\r' || c == '\n';
+                if (space && !_skipSpace) throw new FormatException();
+                if (!space) text[length++] = c;
+            }
+            _count = length & 3;
+            length -= _count;
+            Array.Copy(text, length, _held, 0, _count);
+            return Convert.FromBase64CharArray(text, 0, length);
+        }
+
+        public int TransformBlock(byte[] inputBuffer, int inputOffset, int inputCount, byte[] outputBuffer, int outputOffset)
+        {
+            CryptoPal.Check(inputBuffer, "inputBuffer"); CryptoPal.Check(outputBuffer, "outputBuffer");
+            byte[] bytes = Decoded(inputBuffer, inputOffset, inputCount);
+            Buffer.BlockCopy(bytes, 0, outputBuffer, outputOffset, bytes.Length);
+            return bytes.Length;
+        }
+
+        public byte[] TransformFinalBlock(byte[] inputBuffer, int inputOffset, int inputCount)
+        {
+            byte[] bytes = Decoded(CryptoPal.Check(inputBuffer, "inputBuffer"), inputOffset, inputCount);
+            _count = 0;
+            return bytes;
+        }
+
+        public void Clear() => Dispose();
+        public void Dispose() { Dispose(true); GC.SuppressFinalize(this); }
+        protected virtual void Dispose(bool disposing) => _count = 0;
     }
 
     public sealed class AesGcm : IDisposable

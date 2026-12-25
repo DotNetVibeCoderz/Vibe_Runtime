@@ -800,7 +800,7 @@ fn register_numbers(interp: &mut Interpreter) {
             Some(v) => v.clone(),
             None => Value::Null,
         };
-        Ok(v.as_i64().unwrap_or(0))
+        Ok(i.in_an_integer(v).as_i64().unwrap_or(0))
     }
     interp.register_native("System.IntPtr::ToInt32()", |i, a| Ok(Some(Value::I32(this_int(i, a)? as i32))));
     interp.register_native("System.IntPtr::ToInt64()", |i, a| Ok(Some(Value::I64(this_int(i, a)?))));
@@ -816,6 +816,51 @@ fn register_numbers(interp: &mut Interpreter) {
             Ok(Some(match v {
                 Value::Ptr(p) => Value::Ptr(p),
                 other => Value::NativeInt(other.as_i64().unwrap_or(0)),
+            }))
+        });
+    }
+    // The operators of code compiled before C# had `nint`: they are calls.
+    fn whole(i: &mut Interpreter, a: &[Value], n: usize) -> ExecResult<i64> {
+        let v = arg(i, a, n)?;
+        Ok(i.in_an_integer(v).as_i64().unwrap_or(0))
+    }
+    fn moved(i: &mut Interpreter, a: &[Value], back: bool) -> ExecResult<Option<Value>> {
+        let by = whole(i, a, 1)?;
+        let by = if back { by.wrapping_neg() } else { by };
+        Ok(Some(match arg(i, a, 0)? {
+            Value::Ptr(p) if !p.is_null() => Value::Ptr(p.offset_by(by)),
+            v => Value::NativeInt(i.in_an_integer(v).as_i64().unwrap_or(0).wrapping_add(by)),
+        }))
+    }
+    for of in ["System.IntPtr", "System.UIntPtr"] {
+        let mut member = |name: &str, f: rustclr_core::NativeFn| interp.register_native(format!("{of}::{name}"), f);
+        member(".ctor(void*)", |i, a| {
+            let v = arg(i, a, 1)?;
+            if let Some(Value::Ref(r)) = a.first() {
+                i.store_indirect_public(r.clone(), v)?;
+                return Ok(None);
+            }
+            Ok(Some(v))
+        });
+        member("op_Equality/2", |i, a| Ok(Some(Value::I32((whole(i, a, 0)? == whole(i, a, 1)?) as i32))));
+        member("op_Inequality/2", |i, a| Ok(Some(Value::I32((whole(i, a, 0)? != whole(i, a, 1)?) as i32))));
+        for name in ["op_Addition/2", "Add/2"] {
+            member(name, |i, a| moved(i, a, false));
+        }
+        for name in ["op_Subtraction/2", "Subtract/2"] {
+            member(name, |i, a| moved(i, a, true));
+        }
+        // To or from a number or a pointer: which one, the result's type says.
+        member("op_Explicit/1", |i, a| {
+            let v = arg(i, a, 0)?;
+            let to = i.current_native_method().map(|m| i.loader.registry.method_shared(m)).map(|m| m.signature.return_type.clone());
+            Ok(Some(match to {
+                Some(TypeSig::I4 | TypeSig::U4) => Value::I32(i.in_an_integer(v).as_i64().unwrap_or(0) as i32),
+                Some(TypeSig::I8 | TypeSig::U8) => Value::I64(i.in_an_integer(v).as_i64().unwrap_or(0)),
+                _ => match v {
+                    Value::Ptr(_) => v,
+                    v => Value::NativeInt(i.in_an_integer(v).as_i64().unwrap_or(0)),
+                },
             }))
         });
     }
@@ -900,13 +945,22 @@ fn register_text(interp: &mut Interpreter) {
         let n = arg_i32(i, a, 1)? as usize;
         Ok(Some(Value::I32(units.get(n).map(|u| (0xD800..0xE000).contains(u)).unwrap_or(false) as i32)))
     });
-    interp.register_native("System.Text.StringBuilder::get_Capacity()", |i, a| {
-        let this = arg(i, a, 0)?;
-        let text = display(i, &this);
-        Ok(Some(Value::I32((text.encode_utf16().count() as i32).max(16))))
+    interp.register_native("System.Text.StringBuilder::get_Capacity()", |i, a| Ok(Some(Value::I32(crate::strings::room(i, a)?))));
+    interp.register_native("System.Text.StringBuilder::set_Capacity(int)", |i, a| {
+        let (this, capacity) = (arg_handle(i, a, 0)?, arg_i32(i, a, 1)?);
+        if capacity < crate::strings::builder_len(i, this) as i32 {
+            return Err(ExecutionError::exception(ClrExceptionKind::ArgumentOutOfRange, "capacity was less than the current size. (Parameter 'value')"));
+        }
+        crate::strings::set_room(i, a, capacity)?;
+        Ok(None)
     });
-    interp.register_native("System.Text.StringBuilder::set_Capacity(int)", |_i, _a| Ok(None));
-    interp.register_native("System.Text.StringBuilder::EnsureCapacity(int)", |i, a| Ok(Some(Value::I32(arg_i32(i, a, 1)?))));
+    interp.register_native("System.Text.StringBuilder::EnsureCapacity(int)", |i, a| {
+        let (now, wanted) = (crate::strings::room(i, a)?, arg_i32(i, a, 1)?);
+        if wanted > now {
+            crate::strings::set_room(i, a, wanted)?;
+        }
+        Ok(Some(Value::I32(now.max(wanted))))
+    });
     interp.register_native("System.IO.Path::GetPathRoot(string)", |i, a| {
         let path = arg_string_or_empty(i, a, 0)?;
         let root = if path.starts_with('/') || path.starts_with('\\') {

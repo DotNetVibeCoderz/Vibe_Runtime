@@ -213,40 +213,77 @@ pub(crate) enum Keying {
     Natural,
     /// A `StringComparer`; true when it ignores case.
     Text(bool),
-    Managed { comparer: Handle, equals: MethodId, hash: MethodId },
+    Managed { comparer: Handle, equals: ComparerMethods, hash: ComparerMethods },
 }
 
-/// The method of a comparer that compares `item`s: a class with
+/// The methods of a comparer that go by one name. A class with
 /// `GetHashCode(T)` for `IEqualityComparer<T>` often has `GetHashCode(object)`
-/// for `IEqualityComparer` as well, and the two are given different values.
-pub(crate) fn comparer_method(interp: &mut Interpreter, t: TypeId, name: &str, count: usize, item: &dyn Fn(&mut Interpreter) -> Option<TypeId>) -> Option<MethodId> {
-    let registry = &interp.loader.registry;
-    let fits = |m: &MethodId| {
-        let info = registry.method(*m);
-        let named = info.name == name || info.name.rsplit_once('.').is_some_and(|(_, n)| n == name);
-        named && !info.is_static() && info.signature.params.len() == count && matches!(info.kind, MethodKind::Il(_))
-    };
-    let found: Vec<(TypeId, MethodId)> = registry.base_chain(t).into_iter().flat_map(|t| registry.ty(t).methods.iter().map(move |m| (t, *m))).filter(|(_, m)| fits(m)).collect();
-    if found.len() < 2 {
-        return found.first().map(|(_, m)| *m);
-    }
-    let item = item(interp);
-    let taken: Vec<Option<TypeId>> = found
-        .iter()
-        .map(|(t, m)| {
+/// for `IEqualityComparer` as well, and one class may be the comparer of
+/// several types (LiteDB's of strings and of its own values): which method is
+/// meant depends on what is compared.
+#[derive(Clone)]
+pub(crate) struct ComparerMethods(Vec<(MethodId, Option<TypeId>)>);
+
+impl ComparerMethods {
+    pub(crate) fn of(interp: &mut Interpreter, t: TypeId, name: &str, count: usize) -> Option<ComparerMethods> {
+        let registry = &interp.loader.registry;
+        let fits = |m: &MethodId| {
+            let info = registry.method(*m);
+            let named = info.name == name || info.name.rsplit_once('.').is_some_and(|(_, n)| n == name);
+            named && !info.is_static() && info.signature.params.len() == count && matches!(info.kind, MethodKind::Il(_))
+        };
+        let found: Vec<(TypeId, MethodId)> = registry.base_chain(t).into_iter().flat_map(|t| registry.ty(t).methods.iter().map(move |m| (t, *m))).filter(|(_, m)| fits(m)).collect();
+        if found.len() < 2 {
+            return found.first().map(|(_, m)| ComparerMethods(vec![(*m, None)]));
+        }
+        let taken = found.iter().map(|(t, m)| {
             let info = interp.loader.registry.method(*m);
             let (from, sig) = (info.assembly, info.signature.params[0].clone());
             let class = interp.loader.registry.ty(*t).generic_args.clone();
-            interp.loader.reflect_type_sig_with(from, &sig, &class, &[])
-        })
-        .collect();
-    let object = interp.loader.core().object;
-    let exactly = item.and_then(|item| taken.iter().position(|t| *t == Some(item)));
-    let as_base = match item {
-        Some(item) => (0..found.len()).find(|n| taken[*n].is_some_and(|t| t != object && interp.loader.reflect_assignable(t, item))),
-        None => taken.iter().position(|t| *t != Some(object)),
-    };
-    exactly.or(as_base).or_else(|| taken.iter().position(|t| *t == Some(object))).or(Some(0)).map(|n| found[n].1)
+            (*m, interp.loader.reflect_type_sig_with(from, &sig, &class, &[]))
+        });
+        Some(ComparerMethods(taken.collect()))
+    }
+
+    /// The one for `item`s; without one, the first that does not take `object`.
+    pub(crate) fn for_type(&self, interp: &mut Interpreter, item: Option<TypeId>) -> MethodId {
+        let object = interp.loader.core().object;
+        let place = |test: &dyn Fn(TypeId) -> bool| self.0.iter().position(|(_, t)| t.is_some_and(test));
+        let exactly = item.and_then(|item| place(&|t| t == item));
+        let as_base = match item {
+            Some(item) => self.0.iter().position(|(_, t)| t.is_some_and(|t| t != object && interp.loader.reflect_assignable(t, item))),
+            None => self.0.iter().position(|(_, t)| *t != Some(object)),
+        };
+        let n = exactly.or(as_base).or_else(|| self.0.iter().position(|(_, t)| *t == Some(object))).unwrap_or(0);
+        self.0[n].0
+    }
+
+    /// The one for these values (two, or the same one twice).
+    pub(crate) fn for_values(&self, interp: &mut Interpreter, x: &Value, y: &Value) -> MethodId {
+        if self.0.len() == 1 {
+            return self.0[0].0;
+        }
+        let x = if matches!(x, Value::Null) || x.as_handle().is_some_and(|h| h.is_null()) { y } else { x };
+        let item = match x {
+            Value::Obj(h) if !h.is_null() && interp.heap.with::<ClrString, _>(*h, |_| ()).is_some() => Some(interp.loader.core().string),
+            // A number says how wide it is and not what it is.
+            Value::I32(_) | Value::I64(_) | Value::F(_) => {
+                let registry = &interp.loader.registry;
+                let number = self.0.iter().find(|(_, t)| t.is_some_and(|t| registry.ty(t).kind.is_value_like()));
+                return number.map_or_else(|| self.0[0].0, |(m, _)| *m);
+            }
+            _ => own_type(interp, x),
+        };
+        self.for_type(interp, item)
+    }
+
+    /// Only the one for `item`s, when they are known.
+    fn only(self, interp: &mut Interpreter, item: Option<TypeId>) -> ComparerMethods {
+        match item {
+            Some(_) if self.0.len() > 1 => ComparerMethods(vec![(self.for_type(interp, item), None)]),
+            _ => self,
+        }
+    }
 }
 
 impl Keying {
@@ -262,11 +299,14 @@ impl Keying {
             return Ok(Keying::Text(ignore));
         }
         let Some(t) = interp.type_of(h) else { return Ok(Keying::Natural) };
-        let equals = comparer_method(interp, t, "Equals", 2, &item);
-        let hash = comparer_method(interp, t, "GetHashCode", 1, &item);
+        let equals = ComparerMethods::of(interp, t, "Equals", 2);
+        let hash = ComparerMethods::of(interp, t, "GetHashCode", 1);
         let registry = &interp.loader.registry;
         match (equals, hash) {
-            (Some(equals), Some(hash)) => Ok(Keying::Managed { comparer: h, equals, hash }),
+            (Some(equals), Some(hash)) => {
+                let item = if equals.0.len() + hash.0.len() > 2 { item(interp) } else { None };
+                Ok(Keying::Managed { comparer: h, equals: equals.only(interp, item), hash: hash.only(interp, item) })
+            }
             _ if registry.base_chain(t).into_iter().any(|t| registry.ty(t).name == "EqualityComparer`1") => Ok(Keying::Natural),
             _ => Err(invalid_operation("The comparer has no Equals(T, T) and GetHashCode(T).")),
         }
@@ -277,7 +317,8 @@ impl Keying {
             Keying::Natural => equal(interp, x, y),
             Keying::Text(ignore) => Ok(crate::extras::text_equal(interp, x, y, *ignore)),
             Keying::Managed { comparer, equals, .. } => {
-                let answer = interp.invoke(*equals, vec![Value::Obj(*comparer), x.clone(), y.clone()])?;
+                let equals = equals.for_values(interp, x, y);
+                let answer = interp.invoke(equals, vec![Value::Obj(*comparer), x.clone(), y.clone()])?;
                 Ok(answer.and_then(|v| v.as_i32()).unwrap_or(0) != 0)
             }
         }
@@ -288,7 +329,8 @@ impl Keying {
             Keying::Natural => hash(interp, x),
             Keying::Text(ignore) => Ok(crate::extras::text_hash(interp, x, *ignore) as u32 as u64),
             Keying::Managed { comparer, hash, .. } => {
-                let code = interp.invoke(*hash, vec![Value::Obj(*comparer), x.clone()])?.and_then(|v| v.as_i32());
+                let hash = hash.for_values(interp, x, x);
+                let code = interp.invoke(hash, vec![Value::Obj(*comparer), x.clone()])?.and_then(|v| v.as_i32());
                 Ok(value_hash(interp, &Value::I32(code.unwrap_or(0))))
             }
         }

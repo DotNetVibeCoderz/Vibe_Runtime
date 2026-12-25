@@ -50,6 +50,19 @@ pub(crate) struct Overlaps {
 }
 
 impl Layout {
+    pub(super) fn size(&self) -> usize {
+        self.size
+    }
+
+    pub(super) fn align(&self) -> usize {
+        self.align
+    }
+
+    /// `None` for what the runtime writes its own way.
+    pub(super) fn fields(&self) -> Option<&[(usize, TypeId)]> {
+        self.native.is_none().then_some(&self.fields)
+    }
+
     fn plain(size: usize, align: usize) -> Self {
         Layout { size, align, fields: Vec::new(), union: false, native: None }
     }
@@ -96,6 +109,9 @@ impl Interpreter {
     pub fn inline_element(&self, t: TypeId) -> Option<TypeId> {
         let ty = self.loader.registry.ty(t);
         ty.inline_length?;
+        if let Some((unit, _)) = ty.opaque() {
+            return Some(self.loader.primitive_type(unit));
+        }
         let f = *ty.instance_fields.first()?;
         match self.loader.registry.field(f).signature.unwrap_modifiers() {
             crate::metadata::TypeSig::Var(n) => ty.generic_args.get(*n as usize).copied(),
@@ -205,7 +221,7 @@ impl Interpreter {
 
     /// The type of field `f`, the `slot`th of a `t`, which may be one of the
     /// type arguments of `t`.
-    fn slot_type(&self, t: TypeId, slot: usize, f: FieldId) -> Option<TypeId> {
+    pub(super) fn slot_type(&self, t: TypeId, slot: usize, f: FieldId) -> Option<TypeId> {
         let ty = self.loader.registry.ty(t);
         let info = self.loader.registry.field(f);
         if !ty.generic_args.is_empty() {
@@ -508,7 +524,8 @@ impl Interpreter {
         }
         if let (Some(n), Some(of)) = (ty.inline_length, self.inline_element(t)) {
             let one = self.lay_out(of, depth + 1)?;
-            return Some(Layout::plain(n as usize * one.size, one.align));
+            let align = if ty.opaque().is_some() { 1 } else { one.align };
+            return Some(Layout::plain(n as usize * one.size, align));
         }
         let pack = ty.packing_size.filter(|p| *p > 0).map_or(32, |p| p as usize);
         let fields = self.instance_fields(t);
@@ -558,6 +575,10 @@ impl Interpreter {
     }
 
     pub(super) fn member_at(&self, owner: TypeId, slot: usize) -> Option<(usize, TypeId)> {
+        // The one field a buffer inside a struct declares is its first element.
+        if let (0, Some(of)) = (slot, self.inline_element(owner)) {
+            return Some((0, of));
+        }
         self.layout_of(owner)?.fields.get(slot).copied()
     }
 
@@ -664,7 +685,10 @@ impl Interpreter {
             let raw: u64 = match (p, v) {
                 (Primitive::Single, _) => (v.as_f64().unwrap_or(0.0) as f32).to_bits() as u64,
                 (Primitive::Double, _) => v.as_f64().unwrap_or(0.0).to_bits(),
-                (_, Value::Struct(s)) => s.fields.first().and_then(|f| f.as_i64()).unwrap_or(0) as u64,
+                (_, Value::Struct(s)) => s.fields.first().and_then(|f| self.in_an_integer(f.clone()).as_i64()).unwrap_or(0) as u64,
+                (_, Value::Ptr(_) | Value::FnPtr(..)) => self.in_an_integer(v.clone()).as_i64().unwrap_or(0) as u64,
+                // The address of a variable: there is no number for it.
+                (_, Value::Ref(_)) => return None,
                 _ => v.as_i64().unwrap_or(0) as u64,
             };
             for b in 0..p.size() {

@@ -139,6 +139,7 @@ pub(crate) mod fmath {
     }
 }
 
+mod array_copy;
 mod attribute_data;
 mod codes;
 mod parsing;

@@ -776,6 +776,7 @@ dependencies = [
  "rustclr-gfx",
  "rustclr-hal",
  "rustclr-hal-host",
+ "rustclr-interop",
  "rustclr-net",
  "rustclr-thread",
  "rustls",
@@ -916,6 +917,8 @@ version = "0.1.3"
 dependencies = [
  "rustclr-core",
  "rustclr-gc",
+ "rustclr-metadata",
+ "rustclr-thread",
 ]
 
 [[package]]

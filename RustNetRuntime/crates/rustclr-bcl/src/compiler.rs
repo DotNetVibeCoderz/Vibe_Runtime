@@ -126,14 +126,6 @@ pub(crate) fn ptr_bytes(i: &mut Interpreter, v: &Value, len: usize) -> ExecResul
         .ok_or_else(|| ExecutionError::Unsupported("a byte pointer into something other than bytes".into()))
 }
 
-/// Runs the native bound to `key` (one of `Type`'s, from a `TypeInfo` call).
-fn forward(i: &mut Interpreter, key: &str, a: &[Value]) -> ExecResult<Option<Value>> {
-    match i.native(key) {
-        Some(f) => f(i, a),
-        None => Err(rustclr_core::ExecutionError::MissingImplementation(alloc::format!("{key}"))),
-    }
-}
-
 /// The characters of a `ReadOnlySpan<char>` / `ReadOnlyMemory<char>` argument.
 pub(crate) fn span_text(i: &mut Interpreter, a: &[Value], n: usize) -> ExecResult<alloc::string::String> {
     let units = crate::spans::char_units(i, a, n)?;

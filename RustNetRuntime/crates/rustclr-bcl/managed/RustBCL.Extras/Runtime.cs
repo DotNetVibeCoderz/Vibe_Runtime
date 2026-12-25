@@ -360,6 +360,15 @@ namespace System.Reflection
 namespace System.Runtime.CompilerServices
 {
     public static class IsVolatile { }
+
+    // How the native code behind `delegate* unmanaged[...]` is called.
+    public class CallConvCdecl { }
+    public class CallConvFastcall { }
+    public class CallConvMemberFunction { }
+    public class CallConvStdcall { }
+    public class CallConvSuppressGCTransition { }
+    public class CallConvSwift { }
+    public class CallConvThiscall { }
 }
 
 namespace System.Diagnostics.Tracing

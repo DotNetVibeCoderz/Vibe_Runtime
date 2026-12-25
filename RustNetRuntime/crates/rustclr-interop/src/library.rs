@@ -1,202 +1,111 @@
-//! Dynamic library loading.
+//! Which file a library's name means, and where its functions are.
 //!
-//! Deliberately dependency-free: the platform loaders are declared directly so
-//! the toolchain can be cross-compiled without pulling in a crate that assumes
-//! a hosted OS.
+//! A declaration says `e_sqlite3`; the file is `e_sqlite3.dll`,
+//! `libe_sqlite3.so`, beside the program or in one of a package's folders for
+//! this system. The rules are .NET's.
 
-use std::collections::HashMap;
-use std::ffi::CString;
-use std::fmt;
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 
-/// An opaque address in the loaded module.
-pub type Symbol = *const core::ffi::c_void;
+use crate::platform::Platform;
+use rustclr_core::{AssemblyId, Interpreter};
+use rustclr_thread::sync::Mutex;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LoadError {
-    LibraryNotFound(String),
-    SymbolNotFound { library: String, symbol: String },
-    InvalidName(String),
-    Unsupported,
+/// The address of a function.
+pub type Symbol = usize;
+
+/// The libraries of the process by what they were opened as. They stay open,
+/// as in .NET: a pointer or a function of one may be anywhere.
+static OPEN: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
+
+/// Why a file that is there did not open, by the name the program used.
+static REFUSED: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+
+/// What there is to say about a library that was not found.
+pub fn why(name: &str) -> Option<String> {
+    REFUSED.lock().unwrap_or_else(|e| e.into_inner()).get(name).cloned()
 }
 
-impl fmt::Display for LoadError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::LibraryNotFound(l) => write!(f, "unable to load native library '{l}'"),
-            Self::SymbolNotFound { library, symbol } => {
-                write!(f, "unable to find entry point '{symbol}' in '{library}'")
-            }
-            Self::InvalidName(n) => write!(f, "'{n}' is not a valid library or symbol name"),
-            Self::Unsupported => write!(f, "native library loading is unavailable on this target"),
-        }
-    }
+/// The names to try for `name`, in this order.
+pub fn spellings(name: &str, (prefix, suffix): (&str, &str)) -> Vec<String> {
+    let whole = |p: &str, s: &str| match name.rfind(['/', '\\']) {
+        Some(at) => format!("{}{p}{}{s}", &name[..=at], &name[at + 1..]),
+        None => format!("{p}{name}{s}"),
+    };
+    let has_suffix = match suffix {
+        ".dll" => [".dll", ".exe"].iter().any(|s| name.to_ascii_lowercase().ends_with(s)),
+        // `libz.so.1` too.
+        suffix => name.ends_with(suffix) || name.contains(&format!("{suffix}.")),
+    };
+    let mut all = if has_suffix {
+        [whole("", ""), whole(prefix, ""), whole("", suffix), whole(prefix, suffix)].to_vec()
+    } else {
+        [whole("", suffix), whole(prefix, suffix), whole("", ""), whole(prefix, "")].to_vec()
+    };
+    all.dedup();
+    all
 }
 
-impl std::error::Error for LoadError {}
-
-#[cfg(windows)]
-mod platform {
-    use super::{LoadError, Symbol};
-    use std::ffi::CString;
-
-    pub type Handle = *mut core::ffi::c_void;
-
-    unsafe extern "system" {
-        fn LoadLibraryA(name: *const core::ffi::c_char) -> Handle;
-        fn GetProcAddress(module: Handle, name: *const core::ffi::c_char) -> Symbol;
-        fn FreeLibrary(module: Handle) -> i32;
+fn opened(platform: &Platform, name: &str) -> usize {
+    if let Some(library) = OPEN.lock().unwrap_or_else(|e| e.into_inner()).get(name) {
+        return *library;
     }
-
-    pub fn open(name: &str) -> Result<Handle, LoadError> {
-        // Windows resolves a bare name against the standard search path, and
-        // adds the `.dll` suffix itself when absent.
-        let c = CString::new(name).map_err(|_| LoadError::InvalidName(name.into()))?;
-        let handle = unsafe { LoadLibraryA(c.as_ptr()) };
-        if handle.is_null() {
-            Err(LoadError::LibraryNotFound(name.into()))
-        } else {
-            Ok(handle)
-        }
+    // Not under the lock: a library may do anything while it is loaded.
+    let library = (platform.open)(name);
+    if library != 0 {
+        OPEN.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string(), library);
     }
-
-    pub fn symbol(module: Handle, name: &str) -> Option<Symbol> {
-        let c = CString::new(name).ok()?;
-        let s = unsafe { GetProcAddress(module, c.as_ptr()) };
-        (!s.is_null()).then_some(s)
-    }
-
-    pub fn close(module: Handle) {
-        unsafe {
-            FreeLibrary(module);
-        }
-    }
+    library
 }
 
-#[cfg(unix)]
-mod platform {
-    use super::{LoadError, Symbol};
-    use std::ffi::CString;
+/// Number of libraries that are open.
+pub fn open_count() -> usize {
+    OPEN.lock().unwrap_or_else(|e| e.into_inner()).len()
+}
 
-    pub type Handle = *mut core::ffi::c_void;
-
-    const RTLD_NOW: i32 = 2;
-
-    unsafe extern "C" {
-        fn dlopen(name: *const core::ffi::c_char, flags: i32) -> Handle;
-        fn dlsym(handle: Handle, name: *const core::ffi::c_char) -> Symbol;
-        fn dlclose(handle: Handle) -> i32;
-    }
-
-    pub fn open(name: &str) -> Result<Handle, LoadError> {
-        // Try the name as given, then the conventional `lib<name>.so` (`.dylib`
-        // on macOS) forms, because P/Invoke declarations are usually written for
-        // Windows.
-        let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
-        for candidate in [name.to_string(), format!("lib{name}.{ext}"), format!("{name}.{ext}")] {
-            let Ok(c) = CString::new(candidate.as_str()) else { continue };
-            let handle = unsafe { dlopen(c.as_ptr(), RTLD_NOW) };
-            if !handle.is_null() {
-                return Ok(handle);
+/// The library an assembly means by `name`: beside it, beside the program,
+/// in a package's folder for this system, or one of the system's.
+pub fn find(interp: &Interpreter, platform: &Platform, from: Option<AssemblyId>, name: &str) -> usize {
+    let names = spellings(name, platform.around);
+    let absolute = name.starts_with(['/', '\\']) || name.as_bytes().get(1) == Some(&b':');
+    if !absolute {
+        let mut folders = Vec::new();
+        for folder in interp.loader.program_folders(from) {
+            folders.push(folder.clone());
+            folders.extend(platform.identifiers.iter().map(|i| format!("{folder}/runtimes/{i}/native")));
+        }
+        for file in names.iter().flat_map(|n| folders.iter().map(move |f| format!("{f}/{n}"))) {
+            if interp.loader.is_program_file(&file) {
+                match opened(platform, &file) {
+                    0 => {
+                        let why = (platform.why)();
+                        if !why.is_empty() {
+                            REFUSED.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string(), why);
+                        }
+                    }
+                    library => return library,
+                }
             }
         }
-        Err(LoadError::LibraryNotFound(name.into()))
     }
-
-    pub fn symbol(module: Handle, name: &str) -> Option<Symbol> {
-        let c = CString::new(name).ok()?;
-        let s = unsafe { dlsym(module, c.as_ptr()) };
-        (!s.is_null()).then_some(s)
-    }
-
-    pub fn close(module: Handle) {
-        unsafe {
-            dlclose(module);
-        }
-    }
+    names.iter().map(|n| opened(platform, n)).find(|library| *library != 0).unwrap_or(0)
 }
 
-#[cfg(not(any(windows, unix)))]
-mod platform {
-    use super::{LoadError, Symbol};
-    pub type Handle = *mut core::ffi::c_void;
-
-    pub fn open(_name: &str) -> Result<Handle, LoadError> {
-        Err(LoadError::Unsupported)
+/// A function of a library, 0 if it has none of this name. `exact`: the
+/// declaration says `ExactSpelling`; otherwise Windows has two of many,
+/// `...A` and `...W`, and `wide` is which of them.
+pub fn function(platform: &Platform, library: usize, name: &str, wide: bool, exact: bool) -> Symbol {
+    let plain = (platform.symbol)(library, name);
+    if plain != 0 || exact || platform.around.1 != ".dll" {
+        return plain;
     }
-    pub fn symbol(_module: Handle, _name: &str) -> Option<Symbol> {
-        None
+    let (first, second) = if wide { ("W", "A") } else { ("A", "W") };
+    match (platform.symbol)(library, &format!("{name}{first}")) {
+        0 => (platform.symbol)(library, &format!("{name}{second}")),
+        found => found,
     }
-    pub fn close(_module: Handle) {}
-}
-
-/// A loaded native library.
-pub struct NativeLibrary {
-    name: String,
-    handle: platform::Handle,
-    symbols: HashMap<String, Symbol>,
-}
-
-// The handle is just an OS module address; it is valid on any thread.
-unsafe impl Send for NativeLibrary {}
-unsafe impl Sync for NativeLibrary {}
-
-impl NativeLibrary {
-    pub fn open(name: &str) -> Result<Self, LoadError> {
-        let handle = platform::open(name)?;
-        Ok(Self {
-            name: name.to_string(),
-            handle,
-            symbols: HashMap::new(),
-        })
-    }
-
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    /// Resolves and caches an exported symbol. `wide`: the declaration has
-    /// `CharSet.Unicode`, so of two variants the one for UTF-16 is meant.
-    pub fn symbol(&mut self, name: &str, wide: bool) -> Result<Symbol, LoadError> {
-        if let Some(s) = self.symbols.get(name) {
-            return Ok(*s);
-        }
-        // Windows exports both ANSI and wide variants.
-        let (first, second) = if wide { ("W", "A") } else { ("A", "W") };
-        for candidate in [name.to_string(), format!("{name}{first}"), format!("{name}{second}")] {
-            if let Some(s) = platform::symbol(self.handle, &candidate) {
-                self.symbols.insert(name.to_string(), s);
-                return Ok(s);
-            }
-        }
-        Err(LoadError::SymbolNotFound {
-            library: self.name.clone(),
-            symbol: name.to_string(),
-        })
-    }
-
-    pub fn cached_symbol_count(&self) -> usize {
-        self.symbols.len()
-    }
-}
-
-impl Drop for NativeLibrary {
-    fn drop(&mut self) {
-        platform::close(self.handle);
-    }
-}
-
-impl fmt::Debug for NativeLibrary {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("NativeLibrary")
-            .field("name", &self.name)
-            .field("cached_symbols", &self.symbols.len())
-            .finish()
-    }
-}
-
-/// Ensures a C string round-trips without an interior NUL.
-pub fn to_c_string(s: &str) -> Result<CString, LoadError> {
-    CString::new(s).map_err(|_| LoadError::InvalidName(s.to_string()))
 }
 
 #[cfg(test)]
@@ -204,22 +113,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_missing_library_reports_an_error_rather_than_aborting() {
-        let result = NativeLibrary::open("definitely-not-a-real-library-xyz");
-        assert!(matches!(result, Err(LoadError::LibraryNotFound(_))));
-    }
-
-    #[test]
-    fn interior_nul_is_rejected() {
-        assert!(to_c_string("bad\0name").is_err());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn the_platform_c_runtime_loads_and_exports_known_symbols() {
-        let mut lib = NativeLibrary::open("kernel32.dll").expect("kernel32 is always present");
-        assert!(lib.symbol("GetTickCount", false).is_ok());
-        assert!(lib.symbol("NoSuchExport", false).is_err());
-        assert_eq!(lib.cached_symbol_count(), 1);
+    fn names_are_spelled_as_the_system_does() {
+        let linux = ("lib", ".so");
+        assert_eq!(spellings("sodium", linux), ["sodium.so", "libsodium.so", "sodium", "libsodium"]);
+        assert_eq!(spellings("libz.so.1", linux), ["libz.so.1", "liblibz.so.1", "libz.so.1.so", "liblibz.so.1.so"]);
+        assert_eq!(spellings("/a/b/sodium", linux)[..2], ["/a/b/sodium.so", "/a/b/libsodium.so"]);
+        assert_eq!(spellings("sodium", ("", ".dll")), ["sodium.dll", "sodium"]);
+        assert_eq!(spellings("Kernel32.DLL", ("", ".dll")), ["Kernel32.DLL", "Kernel32.DLL.dll"]);
     }
 }

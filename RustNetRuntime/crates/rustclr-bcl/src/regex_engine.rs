@@ -447,7 +447,7 @@ fn single(n: &Node, u: u16) -> bool {
     match n {
         Node::Lit(ch, ci) => u == *ch || (*ci && fold(u) == fold(*ch)),
         Node::Any(singleline) => *singleline || u != b'\n' as u16,
-        Node::Set(set, ci) => set.contains(u) || (*ci && (set.contains(fold(u)) || set.contains(upper(u)))),
+        Node::Set(set, ci) => set.contains(u, *ci),
         _ => false,
     }
 }
@@ -670,9 +670,14 @@ fn category(name: &str) -> Option<Cat> {
 }
 
 impl Set {
-    fn contains(&self, u: u16) -> bool {
+    /// Ignoring case, a range has the other cases of its characters too, and
+    /// that before `^` turns the whole around: `[^a-z]` then has no `A`.
+    fn contains(&self, u: u16, ignore_case: bool) -> bool {
         let mut hit = self.items.iter().any(|item| match item {
-            Item::Range(lo, hi) => (*lo..=*hi).contains(&(u as u32)),
+            Item::Range(lo, hi) => {
+                let has = |u: u16| (*lo..=*hi).contains(&(u as u32));
+                has(u) || (ignore_case && (has(fold(u)) || has(upper(u))))
+            }
             Item::Digit(neg) => is_digit(u, self.ecma) != *neg,
             Item::Word(neg) => is_word(u, self.ecma) != *neg,
             Item::Space(neg) => is_space(u, self.ecma) != *neg,
@@ -683,7 +688,7 @@ impl Set {
         }
         if hit {
             if let Some(sub) = &self.subtract {
-                if sub.contains(u) {
+                if sub.contains(u, ignore_case) {
                     return false;
                 }
             }

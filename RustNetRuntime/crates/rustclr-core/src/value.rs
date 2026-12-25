@@ -105,135 +105,114 @@ pub struct RawPtr {
     pub offset: i64,
 }
 
-/// Buffers whose pointers have been turned into numbers, so the number can
-/// come back as a pointer: `(nint)p`, `IntPtr` fields, `p + (long)n` --
-/// System.Reflection.Metadata keeps every metadata block's start this way.
-/// A slot holds the buffer's handle bits; the number is
-/// `1 << 61 | slot << 40 | offset`. A full table starts over at slot 1 (the
-/// oldest conversions then stop mapping back -- a far-off corner: 4095
-/// distinct buffers seen as numbers).
-#[cfg(target_has_atomic = "64")]
-mod pointer_numbers {
-    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-    pub(super) const SLOTS: usize = 4096;
-    #[allow(clippy::declare_interior_mutable_const)]
-    const EMPTY: AtomicU64 = AtomicU64::new(0);
-    pub(super) static TABLE: [AtomicU64; SLOTS] = [EMPTY; SLOTS];
-    pub(super) static USED: AtomicUsize = AtomicUsize::new(1);
+/// The number of a pointer that has no address: `1 << 61 | place << 34 |
+/// MIDDLE + offset`, where `place` is the buffer's in the heap
+/// ([`Handle::place`]), so that the number can come back as a pointer for as
+/// long as the buffer lives. System.Reflection.Metadata keeps every metadata
+/// block's start this way, `(nint)p` does, and memory holds pointers so. A
+/// pointer may stand before its buffer (`base = start - 2`, which every codec
+/// keeps), and its number must not be one of the buffer in the place below.
+mod stand_in {
+    pub(super) const BITS: u32 = 34;
+    /// The number of offset 0 in its place.
+    pub(super) const MIDDLE: i64 = 1 << (BITS - 1);
+    pub(super) const PLACES: u32 = 1 << (61 - BITS);
+}
 
-    /// Stretches of memory that are not ours, which pointers of native
-    /// libraries point into: where each starts, and the array that stands for
-    /// it. Never given up; [`REGION`] bytes apart at least.
-    pub(super) static NATIVE: [(AtomicU64, AtomicU64); 128] = [const { (AtomicU64::new(0), AtomicU64::new(0)) }; 128];
-    pub(super) static NATIVE_USED: AtomicUsize = AtomicUsize::new(0);
+/// What a program knows of memory that is not ours. One for all its threads,
+/// and its own: the arrays it names are in that program's heap.
+pub struct NativeMemory {
+    allowed: core::sync::atomic::AtomicBool,
+    /// Stretches of memory that pointers of native libraries point into:
+    /// where each starts, and the array that stands for it. Never given up;
+    /// [`REGION`] bytes apart at least.
+    #[cfg(target_has_atomic = "64")]
+    regions: [(core::sync::atomic::AtomicU64, core::sync::atomic::AtomicU64); 128],
+    #[cfg(target_has_atomic = "64")]
+    used: core::sync::atomic::AtomicUsize,
+}
 
-    pub(super) fn native_of(n: u64) -> Option<(u64, u64)> {
-        let base = n & !(super::REGION as u64 - 1);
-        NATIVE.iter().take(NATIVE_USED.load(Ordering::Acquire).min(NATIVE.len())).find_map(|(at, bits)| {
-            (at.load(Ordering::Relaxed) == base).then(|| (base, bits.load(Ordering::Acquire))).filter(|(_, bits)| *bits != 0)
-        })
-    }
-
-    pub(super) fn native_base(bits: u64) -> Option<u64> {
-        NATIVE.iter().take(NATIVE_USED.load(Ordering::Acquire).min(NATIVE.len())).find_map(|(at, of)| (of.load(Ordering::Relaxed) == bits).then(|| at.load(Ordering::Relaxed)))
-    }
-
-    pub(super) fn slot_of(bits: u64) -> usize {
-        let used = USED.load(Ordering::Acquire).min(SLOTS);
-        for (k, t) in TABLE.iter().enumerate().take(used).skip(1) {
-            if t.load(Ordering::Relaxed) == bits {
-                return k;
-            }
+impl Default for NativeMemory {
+    fn default() -> Self {
+        NativeMemory {
+            allowed: core::sync::atomic::AtomicBool::new(false),
+            #[cfg(target_has_atomic = "64")]
+            regions: [const { (core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0)) }; 128],
+            #[cfg(target_has_atomic = "64")]
+            used: core::sync::atomic::AtomicUsize::new(0),
         }
-        let mut k = USED.fetch_add(1, Ordering::AcqRel);
-        if k >= SLOTS {
-            k = 1 + k % (SLOTS - 1);
-        }
-        TABLE[k].store(bits, Ordering::Release);
-        k
     }
 }
 
-/// Set once the program has called into a native library.
-static NATIVE_MEMORY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+impl NativeMemory {
+    /// From now on a pointer that becomes a number is its address, and a
+    /// number that is an address may be followed: native libraries hand
+    /// addresses out, and follow those they find in memory the program filled.
+    /// Until then such a number is a mistake, and is refused rather than read.
+    pub fn allow(&self) {
+        self.allowed.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
 
-/// Numbers that are addresses may be followed from now on: a native library
-/// is about to hand some out. Until then such a number is a mistake, and is
-/// refused rather than read.
-pub fn allow_native_memory() {
-    NATIVE_MEMORY.store(true, core::sync::atomic::Ordering::Relaxed);
-}
+    pub fn is_allowed(&self) -> bool {
+        self.allowed.load(core::sync::atomic::Ordering::Relaxed)
+    }
 
-pub(crate) fn native_memory_allowed() -> bool {
-    NATIVE_MEMORY.load(core::sync::atomic::Ordering::Relaxed)
-}
-
-/// How much memory of others one array stands for ([`RawPtr::adopt`]): it
-/// starts at a multiple of this, and goes on for as much again, for what lies
-/// across the end.
-pub const REGION: usize = 1 << 30;
-
-impl RawPtr {
     /// Makes `array`, which stands for the memory from `base` on, what
     /// pointers with an address there point into. False when there is no room
     /// for another.
     #[cfg(target_has_atomic = "64")]
-    pub fn adopt(base: usize, array: Handle) -> bool {
+    pub(crate) fn adopt(&self, base: usize, array: Handle) -> bool {
         use core::sync::atomic::Ordering;
-        let n = pointer_numbers::NATIVE_USED.fetch_add(1, Ordering::AcqRel);
-        let Some((at, bits)) = pointer_numbers::NATIVE.get(n) else { return false };
+        let n = self.used.fetch_add(1, Ordering::AcqRel);
+        let Some((at, bits)) = self.regions.get(n) else { return false };
         at.store(base as u64, Ordering::Relaxed);
         bits.store(array.to_bits(), Ordering::Release);
         true
     }
 
+    /// The pointer with the address `n`, when its stretch is known.
+    #[cfg(target_has_atomic = "64")]
+    pub(crate) fn pointer_at(&self, n: i64) -> Option<RawPtr> {
+        use core::sync::atomic::Ordering;
+        let base = n as u64 & !(REGION as u64 - 1);
+        self.regions.iter().take(self.used.load(Ordering::Acquire).min(self.regions.len())).find_map(|(at, bits)| {
+            let bits = bits.load(Ordering::Acquire);
+            (bits != 0 && at.load(Ordering::Relaxed) == base).then(|| RawPtr { buffer: Handle::from_bits(bits), offset: n - base as i64 })
+        })
+    }
+}
+
+/// How much memory of others one array stands for ([`NativeMemory`]): it
+/// starts at a multiple of this, and goes on for as much again, for what lies
+/// across the end.
+pub const REGION: usize = 1 << 30;
+
+impl RawPtr {
     pub const NULL: RawPtr = RawPtr { buffer: Handle::NULL, offset: 0 };
 
-    /// This pointer as a number (`(long)p`): its offset when null, else a
-    /// stand-in address that is never 0, keeps the distance between two
-    /// pointers into one buffer, and [`RawPtr::from_number`] turns back.
+    /// This pointer as a number where no address will do; see
+    /// `Interpreter::number_of`. Its offset when null, else a stand-in that is
+    /// never 0 and keeps the distance between two pointers into one buffer.
+    /// [`RawPtr::from_number`] turns it back.
     pub fn to_number(&self) -> i64 {
         if self.is_null() {
             return self.offset;
         }
-        #[cfg(target_has_atomic = "64")]
-        {
-            if let Some(base) = pointer_numbers::native_base(self.buffer.to_bits()) {
-                return (base as i64).wrapping_add(self.offset);
-            }
-            let slot = pointer_numbers::slot_of(self.buffer.to_bits()) as i64;
-            (1i64 << 61 | slot << 40).wrapping_add(self.offset)
-        }
-        #[cfg(not(target_has_atomic = "64"))]
-        {
-            let base = ((self.buffer.to_bits() as i64) & 0xFF_FFFF_FFFF) << 20 | 1 << 61;
-            base.wrapping_add(self.offset)
-        }
+        // Place 0 is nobody's: a heap too large for a number does not give
+        // one that leads elsewhere.
+        let place = Some(self.buffer.place()).filter(|p| *p < stand_in::PLACES).unwrap_or(0);
+        (1i64 << 61 | (place as i64) << stand_in::BITS | stand_in::MIDDLE).wrapping_add(self.offset)
     }
 
-    /// The pointer a number from [`RawPtr::to_number`] stands for.
-    pub fn from_number(n: i64) -> Option<RawPtr> {
-        #[cfg(target_has_atomic = "64")]
-        {
-            if (n >> 61) & 0b111 != 1 {
-                let (base, bits) = pointer_numbers::native_of(n as u64)?;
-                return Some(RawPtr { buffer: Handle::from_bits(bits), offset: n - base as i64 });
-            }
-            let slot = ((n >> 40) & 0x1F_FFFF) as usize;
-            if slot == 0 || slot >= pointer_numbers::SLOTS {
-                return None;
-            }
-            let bits = pointer_numbers::TABLE[slot].load(core::sync::atomic::Ordering::Acquire);
-            if bits == 0 {
-                return None;
-            }
-            Some(RawPtr { buffer: Handle::from_bits(bits), offset: n & 0xFF_FFFF_FFFF })
+    /// The pointer a number from [`RawPtr::to_number`] stands for; `now_at`
+    /// says what the heap has in a place.
+    pub fn from_number(n: i64, now_at: impl FnOnce(u32) -> Option<Handle>) -> Option<RawPtr> {
+        if (n >> 61) & 0b111 != 1 {
+            return None;
         }
-        #[cfg(not(target_has_atomic = "64"))]
-        {
-            let _ = n;
-            None
-        }
+        let place = (n >> stand_in::BITS) as u32 & (stand_in::PLACES - 1);
+        let buffer = now_at(place).filter(|_| place != 0)?;
+        Some(RawPtr { buffer, offset: (n & ((1 << stand_in::BITS) - 1)) - stand_in::MIDDLE })
     }
 
     pub fn is_null(&self) -> bool {

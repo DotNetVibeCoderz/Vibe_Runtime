@@ -114,6 +114,7 @@ pub use error::{ClrExceptionKind, ExecResult, ExecutionError};
 pub use host::{CaptureHost, Host, PathKind};
 #[cfg(feature = "std")]
 pub use host::SystemHost;
+pub use interp::nativeform::{self, Form, Lent, NativeBridge, Shape};
 pub use interp::runtime_async::AsyncRuntime;
 pub use interp::{IntrinsicFn, NativeImage, 
     CompiledMethod, DevicePoll, ExecutionStats, Flow, Frame, Interpreter, Limits, NativeFn, NativeActivation, NativeSite, NativeTier,

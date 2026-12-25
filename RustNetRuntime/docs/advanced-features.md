@@ -68,8 +68,8 @@ this number.
 
 | Feature | RustCLR | Why |
 | --- | --- | --- |
-| P/Invoke | ✅ | Real dynamic loading; the probe reads its own process id |
-| Type marshalling | ✅ | Blittable structs round-trip. `AllocHGlobal` uses the managed heap, so the pointer cannot go to native code |
+| P/Invoke | ✅ | Any fixed signature the C ABI has, structs by value, callbacks, `NativeLibrary`; SQLite, libsodium and libgit2 run from their NuGet packages |
+| Type marshalling | ✅ | Structs with strings, arrays and nested structs, `StringBuilder`, `ICustomMarshaler`, generated marshallers |
 | Unsafe code, pointers | ✅ | `stackalloc`, `fixed`, arithmetic, comparison and dereference all run. A pointer is a buffer plus a byte offset, not an address |
 
 ### High-level abstractions

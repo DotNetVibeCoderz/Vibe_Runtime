@@ -584,6 +584,8 @@ pub struct Interpreter {
     /// See `overlaps_of`: by type, and whether there is any.
     overlaps: core::cell::RefCell<HashMap<TypeId, Option<Arc<rawimage::Overlaps>>>>,
     overlaps_seen: core::cell::Cell<bool>,
+    /// Who calls into native libraries, if anybody does.
+    pub bridge: Option<nativeform::NativeBridge>,
     /// How a thread this program starts gets its console.
     ///
     /// `None` means real stdio, which is right for `rustnet run` and wrong for
@@ -740,7 +742,7 @@ pub struct Interpreter {
     /// The monitors of this runtime — what `lock (x)` takes.
     monitors: crate::monitor::Monitors,
     /// Class constructors and identities, of all threads.
-    process: crate::process::Process,
+    pub process: crate::process::Process,
     /// The class constructors this thread is running.
     constructing: Vec<TypeId>,
     /// The calls in progress when a member nobody has was asked for: the
@@ -882,6 +884,7 @@ impl Interpreter {
             #[cfg(feature = "std")]
             mqtt: None,
             profiler: None,
+            bridge: None,
             #[cfg(feature = "threads")]
             host_factory: None,
             debugger: None,
@@ -932,8 +935,10 @@ impl Interpreter {
 
     /// Registers a native implementation under a binding key.
     pub fn register_native(&mut self, key: impl Into<String>, f: NativeFn) {
+        let key: String = key.into();
+        self.loader.note_native_binding(&key);
         // Boxed: a board pays for every byte a `format!` left spare.
-        Arc::make_mut(&mut self.natives).insert(key.into().into_boxed_str(), f);
+        Arc::make_mut(&mut self.natives).insert(key.into_boxed_str(), f);
         // A binding added later can satisfy a method an earlier lookup missed.
         self.native_cache.clear();
     }
@@ -1749,6 +1754,7 @@ impl Interpreter {
         // was its reference on every thread but the first.
         worker.native_images = self.native_images.clone();
         worker.async_runtime = self.async_runtime;
+        worker.bridge = self.bridge;
         worker.intrinsics = self.intrinsics.clone();
         worker.intrinsics_enabled = self.intrinsics_enabled;
         worker.fused_enabled = self.fused_enabled;
@@ -2203,6 +2209,24 @@ impl Interpreter {
         out
     }
 
+    /// This thread goes into native code, and may be there for long: until the
+    /// guard drops a collection goes on without it. Its roots are looked for
+    /// here only if there is one, so that a short call costs next to nothing.
+    ///
+    /// # Safety
+    ///
+    /// Until then nothing may use this interpreter, and it may not move. A
+    /// call back into managed code drops the guard first and takes another
+    /// one after.
+    pub unsafe fn leave(&self) -> rustclr_gc::safepoint::Blocked {
+        fn roots(whom: usize) -> Vec<Handle> {
+            // SAFETY: see above; the collector holds the registry's lock, so
+            // the thread cannot come back while it looks.
+            unsafe { &*(whom as *const Interpreter) }.roots()
+        }
+        unsafe { self.mutators.blocked_by(roots, self as *const Self as usize) }
+    }
+
     /// Gives up the core for a moment, for a loop waiting on another thread.
     ///
     /// Not [`blocking`](Self::blocking): that publishes this thread's roots —
@@ -2442,6 +2466,12 @@ impl Interpreter {
         if self.native_depth > 0 {
             self.native_roots.push(v);
         }
+    }
+
+    /// The same whether or not a native is running, for whoever releases it
+    /// for certain.
+    pub fn hold(&mut self, v: Value) {
+        self.native_roots.push(v);
     }
 
     /// How many values are kept now.
@@ -4144,6 +4174,7 @@ mod eh;
 pub mod runtime_async;
 mod exec;
 mod fused;
+pub mod nativeform;
 mod rawimage;
 pub use rawimage::NativeImage;
 

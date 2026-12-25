@@ -24,6 +24,7 @@ fn every_passage_prints_what_dotnet_prints() {
     host.today = Some(today);
     let mut interp = Interpreter::with_host(Box::new(host));
     rustclr_bcl::install(&mut interp);
+    rustclr_interop::install(&mut interp);
     let assembly = interp.loader.load_from_file(FIXTURE).expect("fixture loads");
     let ended = interp.run_entry_point(assembly).map(|_| ()).map_err(|e| e.to_string());
     let output = interp.captured_output().unwrap_or_default();

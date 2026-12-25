@@ -1064,7 +1064,8 @@ transactions. Pools, prepared statements, bulk copies and TLS to the server work
 `NegotiateAuthentication` says it is not supported). MariaDB on Windows offers
 its `root` that second login after a wrong password, so the message then is about
 that and not "Access denied". **Not tried:** `Microsoft.Data.SqlClient`, Oracle's
-clients. SQLite's client is a native library.
+clients. SQLite's client brings a native library; see
+[Interop constraints](#interop-constraints).
 
 **What it costs.** The first query compiles a large library as it goes: a program
 with Entity Framework answers after some ten seconds on a PC, where .NET takes
@@ -1307,7 +1308,7 @@ skipped:
 instructions they stand for.
 
 **A pointer here is not an address.** It is a buffer on the managed heap plus a
-byte offset. That is enough because C# only ever gets one from `stackalloc`,
+byte offset (native code gets the address of that byte when it is called). That is enough because C# only ever gets one from `stackalloc`,
 which asks for a byte range, or from `fixed`, which pins an array — both name
 memory this runtime already owns. Arithmetic moves the offset, so nothing can
 be made to point at memory the runtime does not own, and the pointer *roots*
@@ -1340,39 +1341,54 @@ an array of references (its elements are handles, not bytes).
 
 ## Interop constraints
 
-**Arguments are put where the C ABI wants them** (`crates/rustclr-interop/src/call.rs`):
-x86-64 (Windows and System V), AArch64 and RISC-V, any number of them, whole numbers and
-floating-point ones mixed. There is no table of signatures any more.
+**Arguments are put where the C ABI wants them** (`crates/rustclr-interop/src/abi.rs`):
+x86-64 (Windows and System V), AArch64 and RISC-V, any number of them, whole numbers,
+floating-point ones and structs of any size mixed. There is no table of signatures.
 
 | Crosses the boundary | How |
 |---|---|
 | Whole numbers, `float`, `double`, `bool`, `char`, enums | By value; `[MarshalAs]` of a `bool` is honoured |
-| `string` | UTF-8 or UTF-16, as `CharSet`, `StringMarshalling` or `[MarshalAs]` says |
+| `string`, `StringBuilder` | UTF-8, ANSI or UTF-16, as `CharSet`, `StringMarshalling` or `[MarshalAs]` says |
 | Arrays of numbers, `fixed`, `Span` through `GetPinnableReference` | The address of the elements themselves; nothing is copied |
 | `ref`, `out`, `in`, `&local`, `&field` | The address of a copy, written back after the call |
-| Structs without references | Behind a pointer always; by value up to 8 bytes without floating-point fields, on Windows of any size |
-| `SafeHandle`, `HandleRef` | The handle in it; a returned one is made with its own constructor |
-| `[LibraryImport]` and its generated marshallers | Run as generated |
+| Structs, by value or behind a pointer | As the C layout of what they hold, with `ByValTStr`, `ByValArray`, nested structs and strings |
+| Delegates, `[UnmanagedCallersOnly]`, `delegate* unmanaged` | Native code calls back, on the thread it was called on or on one it started itself |
+| `SafeHandle`, `HandleRef`, `ref`/`out SafeHandle` | The handle in it, kept alive for the call; a returned one is made with its own constructor |
+| `ICustomMarshaler`, `[LibraryImport]` and its generated marshallers | Run as written |
 
-**Refused, with a message:** function pointers and delegates (no callbacks from native
-code yet), arrays of references, structs with references, structs over 8 bytes by value
-outside Windows, `ref SafeHandle`. `NativeLibrary` loads nothing yet.
+**A library is looked for as .NET looks**: beside the assembly and the program, in the
+`runtimes/<rid>/native` folders a `.deps.json` names, then where the system looks;
+`NativeLibrary` and its `DllImportResolver` work; `[DefaultDllImportSearchPaths]` changes
+nothing. An embedder without `std` says how to open one (`rustclr_interop::platform::set`).
+
+**Packages whose output was compared with .NET's**, on Windows x64, interpreted, compiled
+and compiled from the first call: SQLite (`Microsoft.Data.Sqlite` 10), libsodium
+(`NSec.Cryptography` 25), libgit2 (`LibGit2Sharp` 0.31: commits, merges, diffs, a clone from
+a folder); and, managed code that lives on pointers, `ZstdSharp.Port` 0.8,
+`K4os.Compression.LZ4` 1.3 and `LiteDB` 5. The rules of the other systems' ABIs are
+implemented and unit-tested, not tried with packages there.
+
+**Not there:** functions with a variable number of arguments (`__arglist`): such a call ends
+the program with "could not resolve token".
+
+**Refused, with a message:** an array of structs pinned with `GCHandle` (pass it as an
+argument instead), COM objects. A **pointer to a local variable, parameter or field** (`&x`)
+works for as long as it is a pointer; written *into memory* as a number (`*(int**)p = &x`) it
+has no address to give and throws `NotSupportedException`. Pointers into arrays, `stackalloc`
+and native memory have one.
+
+**Not the same:** a `SafeHandle` nobody disposes is not released, because nothing here is
+finalised.
 
 ### `Marshal` works
 
-`Marshal.SizeOf<T>()`, `StructureToPtr`, `PtrToStructure<T>`, the string and `Read*` /
-`Write*` members run for a **blittable** struct -- one whose fields are primitives at
-their natural widths, which is what a C# struct is by default -- and through a pointer a
-native function returned as well.
+`SizeOf`, `StructureToPtr`, `PtrToStructure`, `DestroyStructure`, `OffsetOf`, the string,
+`Copy`, `Read*` and `Write*` members, `GetDelegateForFunctionPointer` and its opposite.
 
-**`AllocHGlobal` gives a buffer of the managed heap.** Its address is real and native code
-may use it; what it does not do is die at `FreeHGlobal`: the collector takes it when the
-last pointer to it is gone. A program that uses memory *after* freeing it finds it still
-valid here and crashes on .NET, which is the safe direction to differ in.
-
-**A struct with a reference field is refused**, by name, rather than
-marshalled. The field is a handle into the GC's table, and writing its bits
-would produce a number that looks like a pointer and is not one.
+**`AllocHGlobal` is the system's memory once a program calls native code**, and `FreeHGlobal`
+gives it back. A program that never does gets a buffer of the managed heap: its address is a
+stand-in that only this runtime can turn back, and memory used *after* freeing it is still
+valid here, where it crashes on .NET.
 
 ---
 

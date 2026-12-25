@@ -109,6 +109,8 @@ pub(crate) fn register(interp: &mut Interpreter) {
         let s = arg(i, a, 1)?;
         let units = string_units(i, &s);
         append(i, a, &units)?;
+        let room = arg_i32(i, a, 2)?;
+        crate::strings::set_room(i, a, room.max(units.len() as i32))?;
         Ok(None)
     });
     native!(".ctor(string,int,int,int)", |i, a| {
@@ -116,10 +118,14 @@ pub(crate) fn register(interp: &mut Interpreter) {
         let units = string_units(i, &s);
         let r = range(arg_i32(i, a, 2)?, arg_i32(i, a, 3)?, units.len(), ("startIndex", "length"))?;
         append(i, a, &units[r])?;
+        let room = arg_i32(i, a, 4)?;
+        crate::strings::set_room(i, a, room)?;
         Ok(None)
     });
     native!(".ctor(int,int)", |i, a| {
         append(i, a, &[])?;
+        let room = arg_i32(i, a, 1)?;
+        crate::strings::set_room(i, a, room)?;
         Ok(None)
     });
     native!("set_Chars(int,char)", |i, a| {

@@ -168,16 +168,21 @@ mirroring how .NET surfaces a faulted `Task`.
 ## rustclr-interop
 
 Calling a C function whose signature is only known at run time normally needs
-libffi. This bridge takes a different route: it classifies each argument into an
-ABI slot (integer/pointer or floating point) and dispatches through a table of
-concrete function types.
+libffi. This bridge does what libffi does: it lays the arguments out by the rules
+of the platform's C ABI (`abi.rs`: Windows and System V x86-64, AArch64, RISC-V)
+into an image of the registers and the stack, and a few instructions of assembly
+load that image and call (`call.rs`). Calls *from* native code go the other way
+through small stubs, one per delegate (`callback.rs`). `marshal.rs` turns a
+declaration into a plan once and runs it at every call; what values look like in
+native memory is `rustclr-core`'s `interp/nativeform.rs`, which `Marshal` uses
+as well.
 
-Shapes outside that table are **refused, not guessed**. A mismatched calling
+Shapes the rules do not cover are **refused, not guessed**. A mismatched calling
 sequence is undefined behaviour, and an error message is strictly better.
 
-`unsafe` appears in exactly two places in the whole runtime — the platform
-loader and the call dispatcher — and both are documented with their safety
-contracts.
+`platform.rs` is the table of what a system offers: opening a library, finding a
+function in it, the last error, memory. With `std` it is the process's own; an
+operating system that hosts RustCLR without `std` hands over its table.
 
 ---
 

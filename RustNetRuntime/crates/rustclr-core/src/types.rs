@@ -223,7 +223,7 @@ pub enum MethodKind {
     /// Forwarded to a native library through the interop bridge.
     /// `marshal` is the `[MarshalAs]` of the result and of each parameter, 0
     /// for none; empty when nothing has one.
-    PInvoke { library: String, entry_point: String, flags: u16, marshal: Vec<u8> },
+    PInvoke { library: String, entry_point: String, flags: u16 },
     /// Supplied by the runtime itself (delegate `Invoke`, array accessors).
     RuntimeProvided,
     /// Declared but not implemented here.
@@ -389,6 +389,13 @@ impl RuntimeType {
     /// instruction (`box`, `unbox.any`).
     pub fn is_named(&self, namespace: &str, name: &str) -> bool {
         self.namespace == namespace && self.name == name
+    }
+
+    /// A struct with a size and no fields, whose bytes only a native library
+    /// knows the meaning of: what a value keeps them as, and how many.
+    pub fn opaque(&self) -> Option<(Primitive, u32)> {
+        let n = self.inline_length?;
+        self.instance_fields.is_empty().then(|| (crate::loader::opaque_unit(self.explicit_size.unwrap_or(1)).0, n))
     }
 
     pub fn full_name(&self) -> String {

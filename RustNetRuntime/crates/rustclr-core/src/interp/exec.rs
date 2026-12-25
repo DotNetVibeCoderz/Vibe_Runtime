@@ -327,7 +327,13 @@ impl Interpreter {
                     true => self.frame_construction(token).or_else(|| self.constructed_owner(token)),
                     false => None,
                 };
-                self.push(Value::FnPtr(m, of.unwrap_or(TypeId::INVALID)));
+                let made = Value::FnPtr(m, of.unwrap_or(TypeId::INVALID));
+                let made = match self.bridge {
+                    // `[UnmanagedCallersOnly]`: what is wanted is an address.
+                    Some(bridge) if self.loader.is_for_native_callers(m) => (bridge.entry)(self, m)?,
+                    _ => made,
+                };
+                self.push(made);
             }
             Op::Ldvirtftn => {
                 let token = ins.operand.as_token().ok_or_else(|| self.bad_operand(ins))?;
@@ -354,7 +360,7 @@ impl Interpreter {
                 // byte image at the pointer.
                 if let Some(p) = self.pointed(&obj) {
                     let field = self.resolve_field(token)?;
-                    let (at, of) = self.member_of(token, field).ok_or_else(unlaid)?;
+                    let (at, of) = self.laid_member(token, field)?;
                     let v = self.load_image(p.offset_by(at as i64), of)?;
                     self.push(v);
                     return Ok(StepOutcome::Continue);
@@ -363,7 +369,7 @@ impl Interpreter {
                     let owner = self.field_owner(token, field);
                     match self.settled(r.clone(), owner) {
                         ByRef::Bytes { base, offset } if self.member_of(token, field).is_some() => {
-                            let (at, of) = self.member_of(token, field).ok_or_else(unlaid)?;
+                            let (at, of) = self.laid_member(token, field)?;
                             let v = self.load_as(ByRef::Bytes { base, offset: offset + at as i32 }, of)?;
                             self.push(v);
                             return Ok(StepOutcome::Continue);
@@ -380,7 +386,7 @@ impl Interpreter {
                 let mut obj = self.pop()?;
                 if let Some(p) = self.pointed(&obj) {
                     let field = self.resolve_field(token)?;
-                    let (at, of) = self.member_of(token, field).ok_or_else(unlaid)?;
+                    let (at, of) = self.laid_member(token, field)?;
                     self.store_image(p.offset_by(at as i64), of, &value)?;
                     return Ok(StepOutcome::Continue);
                 }
@@ -419,7 +425,7 @@ impl Interpreter {
                     // `&ptr[i].X`: the field's place in the struct's image.
                     v if self.pointed(v).is_some() => {
                         let p = self.pointed(v).unwrap_or(RawPtr::NULL);
-                        let (at, _) = self.member_of(token, field).ok_or_else(unlaid)?;
+                        let (at, _) = self.laid_member(token, field)?;
                         self.push(Value::Ptr(p.offset_by(at as i64)));
                         return Ok(StepOutcome::Continue);
                     }
@@ -1272,6 +1278,20 @@ impl Interpreter {
         }
     }
 
+    /// [`Self::member_of`], or why there is no such place.
+    fn laid_member(&mut self, token: Token, field: FieldId) -> ExecResult<(usize, TypeId)> {
+        if let Some(found) = self.member_of(token, field) {
+            return Ok(found);
+        }
+        let owner = self.field_owner(token, field);
+        let names = &self.loader.registry;
+        Err(ExecutionError::Unsupported(format!(
+            "the field {} of {} through a pointer: the layout of that struct is not known",
+            names.field(field).name,
+            names.ty(owner).full_name()
+        )))
+    }
+
     /// The place and the type of a field in the bytes of its struct.
     fn member_of(&mut self, token: Token, field: FieldId) -> Option<(usize, TypeId)> {
         let owner = self.field_owner(token, field);
@@ -1414,7 +1434,7 @@ impl Interpreter {
     /// it (array covariance, ECMA-335 I.8.7.1). A natively built array whose
     /// elements were erased to `object` is accepted, since what it holds is
     /// whatever the program put there.
-    fn is_instance(&self, h: Handle, actual: TypeId, target: TypeId) -> bool {
+    pub fn is_instance(&self, h: Handle, actual: TypeId, target: TypeId) -> bool {
         let wanted = {
             let t = self.loader.registry.ty(target);
             (t.kind == TypeKind::SzArray).then_some(t.element_type).flatten()
@@ -1926,20 +1946,34 @@ impl Interpreter {
         let arg_count = site.params.len() + usize::from(site.has_this);
 
         let pointer = self.pop()?;
-        let Value::FnPtr(method, of) = pointer else {
-            // A function pointer here names a *method*, not an address, which
-            // is what makes `calli` possible at all without a code map. The
-            // cost is that it does not survive being stored somewhere shaped
-            // like an integer: an element of a `delegate*<...>[]` is an
-            // `IntPtr` slot, and putting a method identity into one loses it.
-            // Saying so beats "not a function pointer", which invites the
-            // reader to go looking at the call site.
-            return Err(ExecutionError::exception(
-                ClrExceptionKind::InvalidOperation,
-                format!(
-                    "calli received {pointer:?} rather than a function pointer. A function pointer in this runtime names a method rather than an address, so it does not survive a round trip through integer-shaped storage such as an array element or an `nint`."
-                ),
-            ));
+        // One to a managed method names it, also as a number. Any other is
+        // the address of native code.
+        let Some((method, of)) = self.function_from(&pointer) else {
+            let target = match pointer {
+                Value::Ptr(p) => self.number_of(p),
+                Value::NativeInt(n) | Value::I64(n) => n,
+                _ => 0,
+            };
+            let mut args = Vec::with_capacity(arg_count);
+            for _ in 0..arg_count {
+                args.push(self.pop()?);
+            }
+            args.reverse();
+            if target == 0 {
+                return Err(ExecutionError::null_reference());
+            }
+            let Some(bridge) = self.bridge else {
+                return Err(ExecutionError::Unsupported("`calli` on an address, without native calls".into()));
+            };
+            let assembly = self.frame_ref().assembly;
+            let mark = self.native_roots.len();
+            self.native_roots.extend(args.iter().cloned());
+            let result = (bridge.call)(self, assembly, &site, target, &args);
+            self.native_roots.truncate(mark);
+            if let Some(v) = result?.filter(|_| !matches!(site.return_type.unwrap_modifiers(), TypeSig::Void)) {
+                self.push(v);
+            }
+            return Ok(StepOutcome::Continue);
         };
 
         let expected = self.loader.registry.method(method).arg_count();
@@ -2920,8 +2954,8 @@ impl Interpreter {
 
         // Delegates are constructed by the runtime from (target, method).
         if kind == TypeKind::Delegate {
-            let (method, of) = match args.get(1) {
-                Some(Value::FnPtr(m, of)) => (*m, *of),
+            let (method, of) = match args.get(1).and_then(|v| self.function_from(v)) {
+                Some(found) => found,
                 _ => {
                     return Err(ExecutionError::InvalidProgram(
                         "delegate constructor expects a method pointer".into(),
@@ -3380,6 +3414,10 @@ impl Interpreter {
     ) -> ExecResult<()> {
         let (buffer, element) = self.pointer_buffer(p)?;
         let (width, _) = Self::access_width(op).unwrap_or((element, true));
+        let value = self.in_an_integer(value);
+        if matches!(value, Value::Ref(_)) {
+            return Err(no_number());
+        }
 
         if element == width && p.offset % element as i64 == 0 {
             let index = (p.offset / element as i64) as usize;
@@ -3425,11 +3463,14 @@ impl Interpreter {
     /// The pointer the number `n` is: one of ours, or -- once the program has
     /// called into a native library -- an address.
     pub fn pointer_from(&self, n: i64) -> Option<RawPtr> {
-        if let Some(p) = RawPtr::from_number(n) {
+        if let Some(p) = RawPtr::from_number(n, |place| self.heap.now_at(place)) {
             return Some(p);
         }
         #[cfg(target_has_atomic = "64")]
-        if crate::value::native_memory_allowed() && (0x1_0000..1 << 47).contains(&n) {
+        if self.loader.native_memory.is_allowed() && (0x1_0000..1 << 47).contains(&n) {
+            if let Some(p) = self.loader.native_memory.pointer_at(n) {
+                return Some(p);
+            }
             let base = n as usize & !(crate::value::REGION - 1);
             let byte = self.loader.primitive_type(Primitive::Byte);
             let array = self.heap.alloc(ClrArray {
@@ -3439,8 +3480,8 @@ impl Interpreter {
                 dimensions: vec![2 * crate::value::REGION as u32],
             });
             self.heap.pin(array);
-            if RawPtr::adopt(base, array) {
-                return RawPtr::from_number(n);
+            if self.loader.native_memory.adopt(base, array) {
+                return self.loader.native_memory.pointer_at(n);
             }
         }
         None
@@ -3806,8 +3847,16 @@ impl Interpreter {
         if i < 0 || i as usize >= len {
             return Err(ExecutionError::index_out_of_range(i, len));
         }
-        self.heap.with_mut::<ClrArray, _>(h, |a| a.storage.set(i as usize, &value));
-        Ok(())
+        let value = self.in_an_integer(value);
+        let homeless = matches!(value, Value::Ref(_));
+        let stored = self.heap.with_mut::<ClrArray, _>(h, |a| {
+            if homeless && a.storage.element_width().is_some() {
+                return false;
+            }
+            a.storage.set(i as usize, &value);
+            true
+        });
+        if stored == Some(false) { Err(no_number()) } else { Ok(()) }
     }
 
     // -- boxing --------------------------------------------------------------------
@@ -3965,6 +4014,9 @@ impl Interpreter {
             let fields = vec![Value::I32(0), self.zero_of(*of)];
             return Value::Struct(crate::value::StructRef::new(StructValue { type_id, fields }));
         }
+        if ty.opaque().is_some() {
+            return self.loader.zero_opaque(type_id);
+        }
         let fields = self.instance_fields(type_id);
         if fields.is_empty() {
             Value::I32(0)
@@ -4041,13 +4093,18 @@ fn raw_place(p: RawPtr) -> ByRef {
     ByRef::Bytes { base: Box::new(ByRef::ArrayElement { array: p.buffer, index: 0 }), offset: p.offset as i32 }
 }
 
-fn unlaid() -> ExecutionError {
-    ExecutionError::Unsupported("a field through a pointer to a struct of unknown layout".into())
-}
-
 /// Bytes in the middle of a variable, asked for without saying as what.
 fn untyped() -> ExecutionError {
     ExecutionError::Unsupported("a pointer into the middle of a variable, used as a reference".into())
+}
+
+/// `array[n] = &local`: an array of pointers and memory hold numbers, and a
+/// variable of a method has no address that a number could say.
+fn no_number() -> ExecutionError {
+    ExecutionError::exception(
+        ClrExceptionKind::NotSupported,
+        "The address of a local variable, a parameter or a field cannot be stored in memory or in an array of pointers: only what lies in a pinned array, in a stackalloc block or in native memory has an address there.",
+    )
 }
 
 fn past_the_end(what: &str) -> ExecutionError {

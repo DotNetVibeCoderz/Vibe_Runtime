@@ -218,6 +218,16 @@ impl ObjectSpace {
         self.slot(handle).is_some()
     }
 
+    /// The handle now in the place `handle` says, whatever its generation:
+    /// what finds an object again by [`Handle::place`] alone.
+    pub fn now_at(&self, handle: Handle) -> Option<Handle> {
+        if handle.is_null() {
+            return None;
+        }
+        let slot = self.slots.get(self.local(handle)?)?;
+        slot.object.is_some().then(|| Handle::new(handle.index() as u32, slot.generation))
+    }
+
     /// Borrows an object.
     pub fn get(&self, handle: Handle) -> Option<&dyn GcObject> {
         self.slot(handle)?.object.as_deref()

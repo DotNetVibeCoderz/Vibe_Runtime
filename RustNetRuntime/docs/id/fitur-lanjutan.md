@@ -59,7 +59,7 @@ bash probe.sh
 
 | Fitur | RustCLR | Alasan |
 | --- | --- | --- |
-| P/Invoke | ✅ | Pemuatan dinamis sungguhan; probe-nya membaca process id sendiri |
+| P/Invoke | ✅ | Semua tanda tangan tetap yang ada di ABI C, struct per nilai, callback, `NativeLibrary`; SQLite, libsodium dan libgit2 jalan dari paket NuGet-nya |
 | Type Marshalling | ✅ | Struct blittable, dengan tata letak yang sama seperti .NET (`Explicit`, `Pack`, `Size`) |
 | Unsafe Code, pointer | ✅ | `stackalloc`, `fixed`, aritmetika, `&x`, buffer `fixed`, dan `[InlineArray]`. Pointer di sini bukan alamat mesin |
 

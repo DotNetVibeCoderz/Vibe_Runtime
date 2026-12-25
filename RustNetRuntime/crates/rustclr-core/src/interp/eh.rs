@@ -48,11 +48,12 @@ impl Interpreter {
             self.extend_trace(object);
             return object;
         }
-        let type_name = kind.type_name().to_string();
+        // One of the rarer exceptions may be in an assembly nothing needed yet.
         let type_id = self
             .loader
-            .registry
-            .find_type_by_name(&type_name)
+            .type_or_offer(kind.type_name())
+            .ok()
+            .flatten()
             .unwrap_or_else(|| self.loader.core().exception);
         let handle = self.alloc_counted(type_id, ClrException {
             type_id,

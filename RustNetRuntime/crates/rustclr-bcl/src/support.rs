@@ -99,8 +99,7 @@ pub fn display(interp: &mut Interpreter, v: &Value) -> String {
         Value::I64(i) => i.to_string(),
         Value::NativeInt(i) => i.to_string(),
         Value::F(f) => crate::culture::plain(format_double(*f)),
-        Value::FnPtr(..) => "System.IntPtr".into(),
-        Value::Ptr(p) => p.to_number().to_string(),
+        Value::FnPtr(..) | Value::Ptr(_) => interp.in_an_integer(v.clone()).as_i64().unwrap_or(0).to_string(),
         Value::Ref(r) => match interp.load_indirect_public(r.clone()) {
             Ok(inner) => display(interp, &inner),
             Err(_) => String::new(),
@@ -529,6 +528,22 @@ pub fn byte_array(interp: &mut Interpreter, bytes: &[u8]) -> Handle {
         }
     });
     array
+}
+
+/// How long the `byte[]` in argument `i` is.
+pub fn arg_byte_count(interp: &mut Interpreter, args: &[Value], i: usize) -> ExecResult<usize> {
+    let handle = arg_handle(interp, args, i)?;
+    Ok(interp.heap.with::<ClrArray, _>(handle, |a| a.len()).unwrap_or(0))
+}
+
+/// `count` bytes from `at` on of the `byte[]` in argument `i`; the caller has
+/// checked that they are there. A reader takes four bytes at a time out of a
+/// buffer of megabytes: [`arg_bytes`] would copy it whole each time.
+pub fn arg_byte_range(interp: &mut Interpreter, args: &[Value], i: usize, at: usize, count: usize) -> ExecResult<Vec<u8>> {
+    let handle = arg_handle(interp, args, i)?;
+    let mut out = vec![0; count];
+    interp.heap.with::<ClrArray, _>(handle, |a| a.storage.read_raw(at, &mut out));
+    Ok(out)
 }
 
 /// Reads argument `i` as a `byte[]`. A `null` array reads as empty, which is
