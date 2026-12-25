@@ -1803,9 +1803,9 @@ impl Interpreter {
         &mut self,
         host: Box<dyn Host>,
         body: impl FnOnce(&mut Interpreter) -> ExecResult<()> + Send + 'static,
-    ) -> u64 {
+    ) -> ExecResult<u64> {
         let mut worker = self.worker(host);
-        let handle = rustclr_thread::thread::spawn(move || {
+        let started = rustclr_thread::thread::Builder::new().spawn(move || {
             worker.set_stack(rustclr_thread::thread::DEFAULT_STACK);
             let result = body(&mut worker);
             // The worker's loader is dropped here, and with it its registration
@@ -1813,10 +1813,18 @@ impl Interpreter {
             // thread that has gone.
             (result, worker.diverged())
         });
+        // The system has no room for one more: an exception, as on .NET, which
+        // the program may answer by waiting for some of those it has.
+        let handle = started.map_err(|_| {
+            ExecutionError::exception(
+                ClrExceptionKind::OutOfMemory,
+                "Insufficient memory to continue the execution of the program.",
+            )
+        })?;
         self.next_thread_id = self.next_thread_id.wrapping_add(1).max(1);
         let id = self.next_thread_id;
         self.threads.insert(id, handle);
-        id
+        Ok(id)
     }
 
     /// How many other mutators are registered.

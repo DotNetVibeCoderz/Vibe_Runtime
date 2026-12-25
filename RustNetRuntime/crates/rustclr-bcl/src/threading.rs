@@ -266,7 +266,7 @@ fn start_thread(interp: &mut Interpreter, args: &[Value]) -> ExecResult<Option<V
     if !context.is_null() {
         interp.heap.pin(context);
     }
-    let id = interp.spawn(interp.new_host(), move |worker| {
+    let started = interp.spawn(interp.new_host(), move |worker| {
         worker.flow = rustclr_core::Flow { context, ..Default::default() };
         if !context.is_null() {
             worker.heap.unpin(context);
@@ -275,6 +275,10 @@ fn start_thread(interp: &mut Interpreter, args: &[Value]) -> ExecResult<Option<V
         adopt_thread(worker, this);
         invoke_delegate(worker, body, parameter).map(|_| ())
     });
+    if started.is_err() && !context.is_null() {
+        interp.heap.unpin(context);
+    }
+    let id = started?;
 
     // The id goes on the instance so `Join` can find the thread again. The
     // delegate is slot zero, so this is slot one.
