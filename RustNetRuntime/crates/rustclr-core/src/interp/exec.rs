@@ -2205,10 +2205,7 @@ impl Interpreter {
                     assert_eq!(c, fresh, "cached call site {token:?} at {method_index}:{site} disagrees with a fresh resolution");
                 } else if call_site_args.is_empty() && self.site_is_fixed(token) {
                     let len = self.frame_ref().code.instructions.len();
-                    if method_index >= self.site_cache.len() {
-                        self.site_cache.resize_with(method_index + 1, Vec::new);
-                    }
-                    let sites = &mut self.site_cache[method_index];
+                    let sites = self.site_cache.entry(method_index, Vec::new);
                     if sites.len() < len {
                         sites.resize(len, None);
                     }
@@ -2890,11 +2887,11 @@ impl Interpreter {
     /// The answer cannot change: it is a property of the IL, which is fixed
     /// once loaded.
     fn constructor_is_a_formality(&mut self, ctor: MethodId) -> bool {
-        if let Some(&known) = self.trivial_ctors.get(&(ctor.index() as u32)) {
+        if let Some(&known) = self.trivial_ctors.get(ctor.index()) {
             return known;
         }
         let answer = self.loader.constructor_does_nothing(ctor);
-        self.trivial_ctors.insert(ctor.index() as u32, answer);
+        self.trivial_ctors.insert(ctor.index(), answer);
         answer
     }
 
@@ -3984,15 +3981,11 @@ impl Interpreter {
             Some(_) => Value::I32(0),
             None if ty.kind.is_value_like() => {
                 let at = type_id.index();
-                if let Some(Some(z)) = self.zero_cache.borrow().get(at) {
+                if let Some(z) = self.zero_cache.borrow().get(at) {
                     return z.clone();
                 }
                 let zero = self.compute_zero(type_id);
-                let mut cache = self.zero_cache.borrow_mut();
-                if cache.len() <= at {
-                    cache.resize(at + 1, None);
-                }
-                cache[at] = Some(zero.clone());
+                self.zero_cache.borrow_mut().insert(at, zero.clone());
                 zero
             }
             None => Value::Null,

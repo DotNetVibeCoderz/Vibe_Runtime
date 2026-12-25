@@ -44,6 +44,7 @@ use crate::Compiler;
 use core::cell::{Cell, RefCell};
 use rustclr_core::gc::Handle;
 use rustclr_core::opcode::Op;
+use rustclr_core::rowmap::Sparse;
 use rustclr_core::{
     ByRef, CctorState, ExecResult, Interpreter, Loader, MethodId, MethodKind, NativeActivation, NativeTier, TypeId,
     Value,
@@ -119,7 +120,7 @@ pub struct NativeCodeTier<A> {
 
 struct Inner<A> {
     backend: Jit<A>,
-    states: Vec<State>,
+    states: Sparse<State>,
     /// Boxed, because calls under way point at them. A place is emptied when
     /// its method is replaced.
     #[allow(clippy::vec_box)]
@@ -158,7 +159,7 @@ impl<A: Arch> NativeCodeTier<A> {
             threshold,
             inner: RefCell::new(Inner {
                 backend: Jit::new(),
-                states: Vec::new(),
+                states: Sparse::new(),
                 natives: Vec::new(),
                 by_unit: HashMap::new(),
                 declined_loops: HashSet::new(),
@@ -181,7 +182,7 @@ impl<A: Arch> NativeCodeTier<A> {
     }
 
     pub fn declined_count(&self) -> usize {
-        self.inner.borrow().states.iter().filter(|s| **s == State::Declined).count()
+        self.inner.borrow().states.values().filter(|s| **s == State::Declined).count()
     }
 
     /// Compiles `method`, whatever its call count, if it was not yet, and says
@@ -219,10 +220,7 @@ impl<A: Arch> NativeCodeTier<A> {
 
 impl<A: Arch> Inner<A> {
     fn state(&mut self, method: MethodId) -> &mut State {
-        if self.states.len() <= method.index() {
-            self.states.resize(method.index() + 1, State::Cold(0));
-        }
-        &mut self.states[method.index()]
+        self.states.entry(method.index(), || State::Cold(0))
     }
 
     fn native(&self, unit: Unit) -> Option<&Native> {
@@ -606,7 +604,9 @@ impl<A: Arch> NativeTier for NativeCodeTier<A> {
 
     fn fork(&self) -> Option<Box<dyn NativeTier>> {
         let mut tier = Self::with_threshold(self.threshold);
-        tier.set_inline(self.inner.borrow().backend.inline);
+        let mine = self.inner.borrow();
+        tier.set_inline(mine.backend.inline);
+        tier.inner.get_mut().backend.hierarchy = mine.backend.hierarchy.fork();
         Some(Box::new(tier))
     }
 

@@ -493,18 +493,18 @@ pub struct Interpreter {
     natives: Arc<HashMap<Box<str>, NativeFn>>,
     /// The native bound to each method, by method index, once looked up:
     /// `Some(None)` records a method with no native.
-    native_cache: Vec<Option<Option<NativeFn>>>,
+    native_cache: crate::rowmap::Sparse<Option<NativeFn>>,
     /// Per method: whether its body is a trivial field accessor that `enter`
     /// runs without a frame (see `Trivial`). Filled on first call.
-    trivial_cache: Vec<Option<Trivial>>,
+    trivial_cache: crate::rowmap::Sparse<Trivial>,
     /// The zero value of each value type, by type index (`zero_of` is called
     /// for every `initobj` and struct `newobj`; a type's layout never changes
     /// once loaded). Interior mutability because `zero_of` takes `&self`.
-    pub(crate) zero_cache: core::cell::RefCell<Vec<Option<Value>>>,
+    pub(crate) zero_cache: core::cell::RefCell<crate::rowmap::Sparse<Value>>,
     /// Natives substituted for methods that have an IL body; see [`IntrinsicFn`].
     intrinsics: HashMap<String, IntrinsicFn>,
     /// [`Self::intrinsics`] by method index, as `native_cache` is.
-    intrinsic_cache: Vec<Option<Option<IntrinsicFn>>>,
+    intrinsic_cache: crate::rowmap::Sparse<Option<IntrinsicFn>>,
     /// Instance-field slots by type and name, for natives that read a managed
     /// object's own fields; see [`Self::field_slot_named`].
     field_slot_cache: HashMap<(TypeId, &'static str), Option<usize>>,
@@ -550,7 +550,7 @@ pub struct Interpreter {
     /// raised while a native method calls back into managed code.
     frame_floor: usize,
     /// Decoded methods by method index.
-    code_cache: Vec<Option<Arc<CompiledMethod>>>,
+    code_cache: crate::rowmap::Sparse<Arc<CompiledMethod>>,
     /// The starting field values for each type, remembered per type.
     ///
     /// Every instance of a type begins identically, and working that out means
@@ -558,7 +558,7 @@ pub struct Interpreter {
     /// field. Doing it per *allocation* made `alloc` the slowest row in the
     /// benchmark table by a distance; doing it per type makes an allocation one
     /// vector clone.
-    field_defaults: crate::rowmap::RowMap<Vec<Value>>,
+    field_defaults: crate::rowmap::Sparse<Vec<Value>>,
     /// The flattened instance-field list for each type, remembered per type.
     ///
     /// The registry stores each type's *own* fields; this is that list
@@ -576,7 +576,7 @@ pub struct Interpreter {
     /// this cacheable by field alone, and what lets a field access skip
     /// reading the object's type at all. That read was a second trip through
     /// the heap's lock for every `ldfld` and `stfld` in the program.
-    field_slots: crate::rowmap::RowMap<usize>,
+    field_slots: crate::rowmap::Sparse<usize>,
     /// Byte images of the runtime's own structs, by type name.
     native_images: Vec<(&'static str, rawimage::NativeImage)>,
     /// How the structs whose bytes were asked for are laid out.
@@ -701,7 +701,7 @@ pub struct Interpreter {
     /// than on the loader because a loader is finished before the first
     /// instruction runs and every thread holds its own copy of it; this is
     /// per-interpreter state and belongs with the other per-interpreter caches.
-    trivial_ctors: crate::rowmap::RowMap<bool>,
+    trivial_ctors: crate::rowmap::Sparse<bool>,
     /// What answers a static interface member for a type, once asked.
     static_answers: HashMap<(TypeId, MethodId), StaticAnswer>,
     /// The construction of a generic interface a type implements.
@@ -798,7 +798,7 @@ pub struct Interpreter {
     /// Resolved call sites, by method index and then instruction index: the
     /// target and construction of a `call` / `callvirt` whose token means the
     /// same thing every time (see `do_call`).
-    pub(crate) site_cache: Vec<Vec<Option<CallSite>>>,
+    pub(crate) site_cache: crate::rowmap::Sparse<Vec<Option<CallSite>>>,
     /// Check every cached call site against a fresh resolution
     /// (`RUSTCLR_SITECHECK=1`; tests).
     site_check: bool,
@@ -839,11 +839,11 @@ impl Interpreter {
             limits: Limits::default(),
             stats: ExecutionStats::default(),
             natives: Arc::new(HashMap::new()),
-            native_cache: Vec::new(),
-            trivial_cache: Vec::new(),
-            zero_cache: core::cell::RefCell::new(Vec::new()),
+            native_cache: crate::rowmap::Sparse::new(),
+            trivial_cache: crate::rowmap::Sparse::new(),
+            zero_cache: core::cell::RefCell::new(crate::rowmap::Sparse::new()),
             intrinsics: HashMap::new(),
-            intrinsic_cache: Vec::new(),
+            intrinsic_cache: crate::rowmap::Sparse::new(),
             field_slot_cache: HashMap::new(),
             intrinsics_enabled: intrinsics_from_environment(),
             fused_enabled: fuse_from_environment(),
@@ -858,8 +858,8 @@ impl Interpreter {
             stack_floor: 0,
             async_runtime: None,
             frame_floor: 0,
-            code_cache: Vec::new(),
-            trivial_ctors: crate::rowmap::RowMap::new(),
+            code_cache: crate::rowmap::Sparse::new(),
+            trivial_ctors: crate::rowmap::Sparse::new(),
             static_answers: HashMap::new(),
             implemented: HashMap::new(),
             made_constructions: HashMap::new(),
@@ -868,8 +868,8 @@ impl Interpreter {
             dispatch_cache: HashMap::new(),
             overload_candidates: HashMap::new(),
             interface_choices: HashMap::new(),
-            field_defaults: crate::rowmap::RowMap::new(),
-            field_slots: crate::rowmap::RowMap::new(),
+            field_defaults: crate::rowmap::Sparse::new(),
+            field_slots: crate::rowmap::Sparse::new(),
             native_images: Vec::new(),
             layouts: core::cell::RefCell::new(HashMap::new()),
             overlaps: core::cell::RefCell::new(HashMap::new()),
@@ -928,7 +928,7 @@ impl Interpreter {
             open_method_args: None,
             pending_type_args: Vec::new(),
             type_args_pool: Vec::new(),
-            site_cache: Vec::new(),
+            site_cache: crate::rowmap::Sparse::new(),
             site_check: site_check_from_environment(),
         }
     }
@@ -982,14 +982,11 @@ impl Interpreter {
             return None;
         }
         let slot = method.index();
-        if let Some(found) = self.intrinsic_cache.get(slot).copied().flatten() {
+        if let Some(found) = self.intrinsic_cache.get(slot).copied() {
             return found;
         }
         let found = self.loader.native_keys(method).into_iter().find_map(|key| self.intrinsics.get(&key).copied());
-        if slot >= self.intrinsic_cache.len() {
-            self.intrinsic_cache.resize(slot + 1, None);
-        }
-        self.intrinsic_cache[slot] = Some(found);
+        self.intrinsic_cache.insert(slot, found);
         found
     }
 
@@ -1177,7 +1174,7 @@ impl Interpreter {
 
     /// The value each instance field of `type_id` starts at.
     fn field_defaults(&mut self, type_id: TypeId) -> &[Value] {
-        if !self.field_defaults.contains_key(&(type_id.index() as u32)) {
+        if self.field_defaults.get(type_id.index()).is_none() {
             let fields = self.instance_fields(type_id);
             let mut defaults = Vec::with_capacity(fields.len());
             for field in fields.iter() {
@@ -1207,9 +1204,9 @@ impl Interpreter {
                 // placeholder: it is read through before anything assigns it.
                 defaults.push(self.loader.zero_of_field(*field, 0));
             }
-            self.field_defaults.insert(type_id.index() as u32, defaults);
+            self.field_defaults.insert(type_id.index(), defaults);
         }
-        &self.field_defaults[&(type_id.index() as u32)]
+        self.field_defaults.get(type_id.index()).map_or(&[], |d| &d[..])
     }
 
     /// The construction a field of a closed generic user value type names,
@@ -1286,7 +1283,7 @@ impl Interpreter {
     /// `type_id` is the receiver's type when the caller knows it and is only
     /// consulted on a miss — the answer is a property of the field.
     fn field_slot(&mut self, type_id: TypeId, field: FieldId) -> Option<usize> {
-        if let Some(&slot) = self.field_slots.get(&(field.index() as u32)) {
+        if let Some(&slot) = self.field_slots.get(field.index()) {
             return Some(slot);
         }
         // Resolve against the field's own declaring type rather than the
@@ -1304,7 +1301,7 @@ impl Interpreter {
             slot = self.slot_within(type_id, field);
         }
         let slot = slot?;
-        self.field_slots.insert(field.index() as u32, slot);
+        self.field_slots.insert(field.index(), slot);
         Some(slot)
     }
 
@@ -2255,7 +2252,7 @@ impl Interpreter {
     // -- compilation ---------------------------------------------------------
 
     pub fn compile(&mut self, method: MethodId) -> ExecResult<Arc<CompiledMethod>> {
-        if let Some(Some(c)) = self.code_cache.get(method.index()) {
+        if let Some(c) = self.code_cache.get(method.index()) {
             return Ok(c.clone());
         }
         self.loader.bind_before_running(method)?;
@@ -2316,10 +2313,7 @@ impl Interpreter {
             init_locals: body.init_locals,
             arg_count: info.arg_count(),
         });
-        if method.index() >= self.code_cache.len() {
-            self.code_cache.resize(method.index() + 1, None);
-        }
-        self.code_cache[method.index()] = Some(compiled.clone());
+        self.code_cache.insert(method.index(), compiled.clone());
         Ok(compiled)
     }
 
@@ -2691,7 +2685,7 @@ impl Interpreter {
         }
 
         let code = match self.code_cache.get(method.index()) {
-            Some(Some(c)) => CodeRef(Arc::as_ptr(c)),
+            Some(c) => CodeRef(Arc::as_ptr(c)),
             _ => CodeRef(Arc::as_ptr(&self.compile(method)?)),
         };
         let info = self.loader.registry.method(method);
@@ -2805,7 +2799,7 @@ impl Interpreter {
             return Err(self.too_deep());
         }
         let code = match self.code_cache.get(method.index()) {
-            Some(Some(c)) => CodeRef(Arc::as_ptr(c)),
+            Some(c) => CodeRef(Arc::as_ptr(c)),
             _ => CodeRef(Arc::as_ptr(&self.compile(method)?)),
         };
         self.push_frame(method, code, args);
@@ -3166,14 +3160,11 @@ impl Interpreter {
                 // strings and searching a string-keyed table on every call
                 // cost more than most of the natives themselves.
                 let slot = method.index();
-                let cached = match self.native_cache.get(slot).copied().flatten() {
+                let cached = match self.native_cache.get(slot).copied() {
                     Some(found) => found,
                     None => {
                         let found = self.bound_native(method);
-                        if slot >= self.native_cache.len() {
-                            self.native_cache.resize(slot + 1, None);
-                        }
-                        self.native_cache[slot] = Some(found);
+                        self.native_cache.insert(slot, found);
                         found
                     }
                 };
@@ -3522,14 +3513,11 @@ impl Interpreter {
     /// Runs `method` as a trivial accessor when its body is one, else `None`.
     fn try_trivial(&mut self, method: MethodId, code: &CompiledMethod, assembly: crate::AssemblyId, args: &[Value]) -> Option<Option<Value>> {
         let slot = method.index();
-        let kind = match self.trivial_cache.get(slot).copied().flatten() {
+        let kind = match self.trivial_cache.get(slot).copied() {
             Some(k) => k,
             None => {
                 let k = self.classify_trivial(code, assembly);
-                if slot >= self.trivial_cache.len() {
-                    self.trivial_cache.resize(slot + 1, None);
-                }
-                self.trivial_cache[slot] = Some(k);
+                self.trivial_cache.insert(slot, k);
                 k
             }
         };
@@ -3894,7 +3882,7 @@ impl Interpreter {
         // (entries are never removed or replaced), so the instruction outlives
         // this step even when `execute` pops the frame (`ret`, an exception)
         // or grows `frames`. Nothing mutates a compiled method after `compile`.
-        debug_assert!(self.code_cache.get(self.frames[top].method.index()).is_some_and(|c| c.as_ref().is_some_and(|c| Arc::as_ptr(c) == code)));
+        debug_assert!(self.code_cache.get(self.frames[top].method.index()).is_some_and(|c| Arc::as_ptr(c) == code));
         let Some(instruction) = (unsafe { &*code }).instructions.get(pc) else {
             // Falling off the end without `ret` is invalid IL; return void
             // rather than spinning.

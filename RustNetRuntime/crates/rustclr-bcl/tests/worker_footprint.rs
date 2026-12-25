@@ -5,7 +5,8 @@
 //! assemblies are shared between the copies (copy on write); when they were
 //! owned, a worker cost ~8 MiB at load for Conformance -- ~25 MiB once the
 //! program had run -- and its sixteen pool workers ran Buitenzorg's 512 MiB
-//! test machines out of memory.
+//! test machines out of memory. The lists of those entries are shared too, a
+//! page at a time (`rowmap::Entries`), which leaves about 100 KiB.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -47,5 +48,5 @@ fn a_worker_shares_the_registry_and_the_assemblies() {
     let workers: Vec<Interpreter> = (0..4).map(|_| interp.worker(Box::new(CaptureHost::new()))).collect();
     let each = (LIVE.load(Ordering::Relaxed) - before) / workers.len() as isize;
     eprintln!("a worker costs {} KiB", each / 1024);
-    assert!(each < 2 * 1024 * 1024, "a worker costs {} KiB: the loader copy is deep again", each / 1024);
+    assert!(each < 512 * 1024, "a worker costs {} KiB: the loader copy is deep again", each / 1024);
 }

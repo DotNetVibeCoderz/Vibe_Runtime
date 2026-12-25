@@ -247,6 +247,11 @@ a string being built — and those never touch another thread's lock. Objects
 that are shared, a task another thread completes or a channel's queue, still
 contend, but only on the shard they live in.
 
+A thread costs about 0.1 MB when it starts and half a megabyte once it has
+worked for a while in a large program: what is known about types and methods is
+shared, and what a thread remembers for itself covers the methods it ran. (It
+was 9 MB, in tables as long as the program has methods.)
+
 A program that never starts a second thread takes no lock at all: the heap
 starts *alone*, and becomes shared the moment something clones the handle to it
 — a thread, a timer, a pool worker — which only the thread that owns it can do.

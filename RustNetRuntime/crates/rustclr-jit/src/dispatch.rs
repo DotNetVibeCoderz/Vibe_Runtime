@@ -16,6 +16,8 @@
 
 #[allow(unused_imports)]
 use crate::prelude::*;
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, Ordering};
 use rustclr_core::{Loader, MethodId, MethodKind, TypeId, TypeKind};
 use rustclr_metadata::method_attributes;
 
@@ -41,14 +43,53 @@ pub struct Assumption {
     pub entry: Option<usize>,
 }
 
-/// The loaded concrete types, by everything they can be used as.
-#[derive(Debug, Default)]
-pub struct Hierarchy {
-    /// Types the index covers, counted from the start of the registry.
+/// The concrete types up to some point in the registry, by the program's own
+/// classes and interfaces they can be used as.
+#[derive(Debug, Default, Clone)]
+struct Index {
+    /// Types it covers, counted from the start of the registry.
     seen: usize,
     /// Those of them that were only a name then and are more by now.
     seen_later: usize,
     concrete: HashMap<TypeId, Vec<TypeId>>,
+}
+
+/// The newest [`Index`] a thread of the program made for all of them. Whoever
+/// finds it in use does without: it saves work, and nothing depends on it.
+#[derive(Debug, Default)]
+struct Newest {
+    busy: AtomicBool,
+    index: UnsafeCell<Arc<Index>>,
+}
+
+// SAFETY: `index` is touched by whoever set `busy`, one at a time.
+unsafe impl Sync for Newest {}
+
+impl Newest {
+    fn with<R>(&self, f: impl FnOnce(&mut Arc<Index>) -> R) -> Option<R> {
+        if self.busy.swap(true, Ordering::Acquire) {
+            return None;
+        }
+        // SAFETY: `busy` was free, and is ours until the store below.
+        let r = f(unsafe { &mut *self.index.get() });
+        self.busy.store(false, Ordering::Release);
+        Some(r)
+    }
+}
+
+/// How many types a thread indexes for itself before it does so for all.
+const FOR_ALL: usize = 256;
+
+/// The loaded concrete types, by everything they can be used as.
+///
+/// Threads have equal registries (the same growth in the same order), so what
+/// one worked out about the first so many types serves the others: `base`. What
+/// came since, each has in `since`.
+#[derive(Debug, Default)]
+pub struct Hierarchy {
+    base: Arc<Index>,
+    since: Index,
+    newest: Arc<Newest>,
     /// What each virtual method resolved to, or why it did not.
     known: HashMap<MethodId, Result<Targets, String>>,
 }
@@ -66,34 +107,68 @@ pub fn is_plain_class(loader: &Loader, ty: TypeId) -> bool {
 }
 
 impl Hierarchy {
-    /// Brings the index up to date, and forgets what new types may have
-    /// changed. Answers whether there was any of that.
+    /// The one of another thread of the same program.
+    pub fn fork(&self) -> Self {
+        Self { newest: self.newest.clone(), ..Self::default() }
+    }
+
+    /// Forgets what types loaded since may have changed. Answers whether there
+    /// was any of that.
     pub fn refresh(&mut self, loader: &Loader) -> bool {
+        // Most threads never ask what a virtual call reaches.
+        !self.known.is_empty() && self.bring_up_to_date(loader)
+    }
+
+    fn bring_up_to_date(&mut self, loader: &Loader) -> bool {
         let count = loader.registry.type_count();
         let later = loader.registry.defined_later();
-        if self.seen == count && self.seen_later == later.len() {
+        if self.since.seen == count && self.since.seen_later == later.len() {
             return false;
         }
+        let before = self.known.len();
+        if let Some(newest) = self.newest.with(|n| n.clone()) {
+            if newest.seen > self.since.seen && newest.seen <= count && newest.seen_later <= later.len() {
+                self.since = Index { seen: newest.seen, seen_later: newest.seen_later, concrete: HashMap::new() };
+                self.base = newest;
+                self.known.clear();
+            }
+        }
+        let since = &mut self.since;
         let mut touched: HashSet<TypeId> = HashSet::new();
-        let became = later[self.seen_later..].iter().filter(|t| t.index() < self.seen).map(|t| loader.registry.ty(*t));
-        for ty in became.chain(loader.registry.iter_types().skip(self.seen)) {
+        let became = later[since.seen_later..].iter().filter(|t| t.index() < since.seen).map(|t| loader.registry.ty(*t));
+        for ty in became.chain(loader.registry.iter_types().skip(since.seen)) {
             if ty.is_abstract || ty.kind == TypeKind::Interface || ty.is_array() {
                 continue;
             }
             for usable_as in supertypes(loader, ty.id) {
-                self.concrete.entry(usable_as).or_default().push(ty.id);
-                touched.insert(usable_as);
+                // See `resolve`, which has no use for the others.
+                if !loader.is_framework_type(usable_as) {
+                    since.concrete.entry(usable_as).or_default().push(ty.id);
+                    touched.insert(usable_as);
+                }
             }
         }
-        (self.seen, self.seen_later) = (count, later.len());
-        let before = self.known.len();
+        (since.seen, since.seen_later) = (count, later.len());
+        if count - self.base.seen >= FOR_ALL {
+            let all = Arc::make_mut(&mut self.base);
+            for (usable_as, types) in core::mem::take(&mut since.concrete) {
+                all.concrete.entry(usable_as).or_default().extend(types);
+            }
+            (all.seen, all.seen_later) = (since.seen, since.seen_later);
+            let base = &self.base;
+            self.newest.with(|n| {
+                if n.seen < base.seen {
+                    *n = base.clone();
+                }
+            });
+        }
         self.known.retain(|declared, _| !touched.contains(&loader.registry.method(*declared).declaring_type));
         self.known.len() != before
     }
 
     /// Everything a `callvirt` of `declared` can reach.
     pub fn targets(&mut self, loader: &Loader, declared: MethodId) -> Result<Targets, String> {
-        self.refresh(loader);
+        self.bring_up_to_date(loader);
         if let Some(known) = self.known.get(&declared) {
             return known.clone();
         }
@@ -119,7 +194,8 @@ impl Hierarchy {
         if declaring.generic_param_count != 0 || !declaring.generic_args.is_empty() {
             return Err(format!("a virtual call to {}, on a generic type", named()));
         }
-        let receivers = self.concrete.get(&info.declaring_type).map(Vec::as_slice).unwrap_or_default();
+        let of = |index: &Index| index.concrete.get(&info.declaring_type).cloned().unwrap_or_default();
+        let receivers = [of(&self.base), of(&self.since)].concat();
         if receivers.is_empty() {
             return Err(format!("a virtual call to {}, which nothing loaded implements", named()));
         }
@@ -127,7 +203,7 @@ impl Hierarchy {
             return Err(format!("a virtual call to {}, which too many types implement", named()));
         }
         let mut targets = Targets::new();
-        for receiver in receivers {
+        for receiver in &receivers {
             if !is_plain_class(loader, *receiver) {
                 return Err(format!(
                     "a virtual call to {}, which `{}` implements",

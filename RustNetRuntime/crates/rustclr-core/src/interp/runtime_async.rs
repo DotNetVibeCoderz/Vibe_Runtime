@@ -227,7 +227,7 @@ impl Interpreter {
         // The frame may have been parked by another thread, whose compiled
         // code this one does not share, and whose frame ids are its own.
         frame.code = match self.code_cache.get(frame.method.index()) {
-            Some(Some(c)) => CodeRef(Arc::as_ptr(c)),
+            Some(c) => CodeRef(Arc::as_ptr(c)),
             _ => CodeRef(Arc::as_ptr(&self.compile(frame.method)?)),
         };
         frame.id = self.next_frame_id;

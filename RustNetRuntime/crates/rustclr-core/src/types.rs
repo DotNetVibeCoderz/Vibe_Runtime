@@ -9,6 +9,7 @@ use rustclr_metadata::{MethodSig, Token, TypeSig};
 
 #[allow(unused_imports)]
 use crate::prelude::*;
+use crate::rowmap::Entries;
 
 
 macro_rules! newtype_id {
@@ -432,15 +433,15 @@ impl RuntimeType {
 #[derive(Clone)]
 pub struct TypeRegistry {
     // Each entry is shared between the registry copies of a program's threads
-    // (`Interpreter::worker` clones the loader): a clone copies pointers, and
-    // a copy that changes an entry gets its own (`make_mut`). Owning the
+    // (`Interpreter::worker` clones the loader): a clone copies pointers to
+    // pages of them, and a copy that changes an entry gets its own. Owning the
     // entries cost every pool worker a full copy -- ~8 MiB at load for
     // Conformance, ~25 MiB once it ran, sixteen workers on a 512 MiB machine.
-    types: Vec<Arc<RuntimeType>>,
-    methods: Vec<Arc<MethodInfo>>,
-    fields: Vec<Arc<FieldInfo>>,
-    properties: Vec<Arc<PropertyInfo>>,
-    events: Vec<Arc<EventInfo>>,
+    types: Entries<RuntimeType>,
+    methods: Entries<MethodInfo>,
+    fields: Entries<FieldInfo>,
+    properties: Entries<PropertyInfo>,
+    events: Entries<EventInfo>,
     /// The events a type declares, for the types that do.
     declared_events: HashMap<TypeId, Vec<u32>>,
     // The look-up tables are shared the same way: 60,000 methods' tokens were
@@ -461,17 +462,9 @@ pub struct TypeRegistry {
     defined_later: Vec<TypeId>,
 }
 
-/// Room for the types the loader registers natively before any assembly
-/// (263 today), plus one. Reserved up front: a `Vec` that grows past a
-/// power of two doubles, and at 288 bytes a type, crossing 256 cost a board
-/// 73 KB of peak heap for three new exception types.
-const NATIVE_TYPES_RESERVED: usize = 264;
-
 impl TypeRegistry {
     pub fn new() -> Self {
-        let mut registry = Self::default();
-        registry.types.reserve_exact(NATIVE_TYPES_RESERVED);
-        registry
+        Self::default()
     }
 
     pub fn type_count(&self) -> usize {
@@ -504,14 +497,14 @@ impl TypeRegistry {
         setter: Option<MethodId>,
     ) -> PropertyId {
         let id = PropertyId(self.properties.len() as u32);
-        self.properties.push(Arc::new(PropertyInfo { id, name, declaring_type, getter, setter }));
-        Arc::make_mut(&mut self.types[declaring_type.index()]).properties.push(id);
+        self.properties.push(PropertyInfo { id, name, declaring_type, getter, setter });
+        self.types.change(declaring_type.index()).properties.push(id);
         id
     }
 
     pub fn add_event(&mut self, event: EventInfo) {
         self.declared_events.entry(event.declaring_type).or_default().push(self.events.len() as u32);
-        self.events.push(Arc::new(event));
+        self.events.push(event);
     }
 
     pub fn event(&self, id: u32) -> &EventInfo {
@@ -590,7 +583,7 @@ impl TypeRegistry {
         ty.id = id;
         let full = ty.full_name();
         let key = (ty.assembly, ty.token.raw());
-        self.types.push(Arc::new(ty));
+        self.types.push(ty);
         self.add_type_alias(full, id);
         Arc::make_mut(&mut self.by_token).insert(key, id);
         id
@@ -603,7 +596,7 @@ impl TypeRegistry {
         ty.id = id;
         let full = ty.full_name();
         Arc::make_mut(&mut self.by_token).insert((ty.assembly, ty.token.raw()), id);
-        self.types[id.index()] = Arc::new(ty);
+        self.types.replace(id.index(), ty);
         self.add_type_alias(full, id);
     }
 
@@ -621,7 +614,7 @@ impl TypeRegistry {
     pub fn add_constructed_type(&mut self, mut ty: RuntimeType) -> TypeId {
         let id = TypeId(self.types.len() as u32);
         ty.id = id;
-        self.types.push(Arc::new(ty));
+        self.types.push(ty);
         id
     }
 
@@ -629,7 +622,7 @@ impl TypeRegistry {
         let id = MethodId(self.methods.len() as u32);
         m.id = id;
         let key = (m.assembly, m.token.raw());
-        self.methods.push(Arc::new(m));
+        self.methods.push(m);
         Arc::make_mut(&mut self.method_by_token).insert(key, id);
         id
     }
@@ -638,7 +631,7 @@ impl TypeRegistry {
         let id = FieldId(self.fields.len() as u32);
         f.id = id;
         let key = (assembly, f.token.raw());
-        self.fields.push(Arc::new(f));
+        self.fields.push(f);
         Arc::make_mut(&mut self.field_by_token).insert(key, id);
         id
     }
@@ -651,7 +644,7 @@ impl TypeRegistry {
     pub fn add_constructed_field(&mut self, mut f: FieldInfo) -> FieldId {
         let id = FieldId(self.fields.len() as u32);
         f.id = id;
-        self.fields.push(Arc::new(f));
+        self.fields.push(f);
         id
     }
 
@@ -662,7 +655,7 @@ impl TypeRegistry {
 
     #[inline]
     pub fn ty_mut(&mut self, id: TypeId) -> &mut RuntimeType {
-        Arc::make_mut(&mut self.types[id.index()])
+        self.types.change(id.index())
     }
 
     #[inline]
@@ -672,12 +665,12 @@ impl TypeRegistry {
 
     /// A method to look at while the interpreter goes on.
     pub fn method_shared(&self, id: MethodId) -> Arc<MethodInfo> {
-        self.methods[id.index()].clone()
+        self.methods.share(id.index())
     }
 
     #[inline]
     pub fn method_mut(&mut self, id: MethodId) -> &mut MethodInfo {
-        Arc::make_mut(&mut self.methods[id.index()])
+        self.methods.change(id.index())
     }
 
     #[inline]
@@ -687,7 +680,7 @@ impl TypeRegistry {
 
     #[inline]
     pub fn field_mut(&mut self, id: FieldId) -> &mut FieldInfo {
-        Arc::make_mut(&mut self.fields[id.index()])
+        self.fields.change(id.index())
     }
 
     /// Registers a second name for a type already added, without displacing
@@ -778,11 +771,11 @@ impl TypeRegistry {
     }
 
     pub fn iter_types(&self) -> impl Iterator<Item = &RuntimeType> {
-        self.types.iter().map(|t| &**t)
+        self.types.iter()
     }
 
     pub fn iter_methods(&self) -> impl Iterator<Item = &MethodInfo> {
-        self.methods.iter().map(|m| &**m)
+        self.methods.iter()
     }
 
     /// The open definition of a closed *framework* generic such as `List<int>`.
