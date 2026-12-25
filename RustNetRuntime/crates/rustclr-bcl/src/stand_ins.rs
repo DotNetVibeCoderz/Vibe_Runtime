@@ -16,6 +16,16 @@ fn same(a: &str, b: &str) -> bool {
     if cfg!(windows) { a.eq_ignore_ascii_case(b) } else { a == b }
 }
 
+/// Sets an environment variable of this process before the program runs: a
+/// host without an operating system's environment says so what its terminal
+/// is (`TERM`, `COLORTERM`).
+pub fn set_variable(name: &str, value: &str) {
+    SET.with(|all| {
+        all.retain(|(n, _)| !same(n, name));
+        all.push((name.into(), Some(value.into())));
+    });
+}
+
 /// An environment variable, as this process sees it.
 pub(crate) fn variable(name: &str) -> Option<String> {
     if let Some(set) = SET.with(|all| all.iter().find(|(n, _)| same(n, name)).map(|(_, v)| v.clone())) {

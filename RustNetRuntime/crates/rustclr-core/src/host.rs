@@ -347,6 +347,14 @@ pub trait Host: Send {
         crate::sockets::unsupported(op)
     }
 
+    /// One question for the terminal behind the console
+    /// ([`crate::terminal`]): its size, the keys typed, Ctrl+C.
+    /// [`crate::terminal::NONE`], the default, is "there is no terminal".
+    fn terminal(&mut self, op: crate::terminal::TerminalOp<'_>) -> i64 {
+        let _ = op;
+        crate::terminal::NONE
+    }
+
     /// Fills `buf` from a cryptographically secure source, for
     /// `RandomNumberGenerator`. Returns false when the host has none (a
     /// board without a generator): the caller then throws rather than hand
@@ -465,6 +473,10 @@ impl Host for SystemHost {
     /// program does with a `GRContext` can then be tried without a GPU.
     fn gpu(&mut self) -> Option<&mut dyn crate::gpu::Gpu> {
         crate::gpu::Reference::asked().then_some(&mut self.gpu)
+    }
+
+    fn terminal(&mut self, op: crate::terminal::TerminalOp<'_>) -> i64 {
+        crate::terminal::std_terminal(op)
     }
 
     fn write_out(&mut self, text: &str) {

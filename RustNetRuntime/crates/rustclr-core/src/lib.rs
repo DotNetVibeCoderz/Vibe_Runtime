@@ -102,6 +102,7 @@ pub mod process;
 pub mod profile;
 pub mod rowmap;
 pub mod sockets;
+pub mod terminal;
 pub mod statics;
 pub mod naming;
 pub mod objects;

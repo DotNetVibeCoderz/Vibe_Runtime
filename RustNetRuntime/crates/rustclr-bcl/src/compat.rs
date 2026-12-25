@@ -250,8 +250,20 @@ pub(crate) fn register(interp: &mut Interpreter) {
         }
         Ok(None)
     });
-    // There is no terminal to ask: a program that colours its text only on
-    // one gets plain text.
+    if !cfg!(managed_members) {
+        without_a_terminal(interp);
+    }
+
+    register_types(interp);
+    register_members(interp);
+    register_conversions(interp);
+    register_values(interp);
+    register_tasks(interp);
+}
+
+/// A runtime that carries no `RustBCL.Members` has no terminal to ask: a
+/// program that colours its text only on one gets plain text.
+fn without_a_terminal(interp: &mut Interpreter) {
     for name in ["get_IsOutputRedirected()", "get_IsErrorRedirected()", "get_IsInputRedirected()"] {
         interp.register_native(format!("System.Console::{name}"), |_i, _a| Ok(Some(Value::I32(1))));
     }
@@ -260,12 +272,6 @@ pub(crate) fn register(interp: &mut Interpreter) {
     }
     interp.register_native("System.Console::get_ForegroundColor()", |_i, _a| Ok(Some(Value::I32(7))));
     interp.register_native("System.Console::get_BackgroundColor()", |_i, _a| Ok(Some(Value::I32(0))));
-
-    register_types(interp);
-    register_members(interp);
-    register_conversions(interp);
-    register_values(interp);
-    register_tasks(interp);
 }
 
 /// `Task.Factory.StartNew(delegate[, state][, token][, options][, scheduler])`.

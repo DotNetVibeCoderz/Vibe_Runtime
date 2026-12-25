@@ -3964,9 +3964,12 @@ fn register_misc(interp: &mut Interpreter) {
         Ok(Some(string_value(i, &text)))
     });
 
-    // Text goes out as UTF-8 whatever encoding is asked for.
-    for name in ["System.Console::set_OutputEncoding/1", "System.Console::set_InputEncoding/1"] {
-        interp.register_native(name, |_, _| Ok(None));
+    // Text goes out as UTF-8 whatever encoding is asked for (Console.cs
+    // remembers which it was).
+    if !cfg!(managed_members) {
+        for name in ["System.Console::set_OutputEncoding/1", "System.Console::set_InputEncoding/1"] {
+            interp.register_native(name, |_, _| Ok(None));
+        }
     }
     crate::culture::register(interp);
 

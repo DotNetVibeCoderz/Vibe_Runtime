@@ -180,14 +180,68 @@ namespace System.Runtime.InteropServices
         public bool Cancel { get; set; }
     }
 
-    /// <summary>The host passes on no signals; a registration is kept and
-    /// nobody calls it.</summary>
+    /// <summary>Signals of the terminal: Ctrl+C, Ctrl+Break, a request to end and
+    /// a new size. A thread waits for them while somebody is registered; the
+    /// others have no source, and their handlers are kept and never called.</summary>
     public sealed class PosixSignalRegistration : IDisposable
     {
-        PosixSignalRegistration() { }
-        public static PosixSignalRegistration Create(PosixSignal signal, Action<PosixSignalContext> handler) =>
-            handler == null ? throw new ArgumentNullException(nameof(handler)) : new PosixSignalRegistration();
-        public void Dispose() { }
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.InternalCall)] static extern bool Catch(bool on);
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.InternalCall)] static extern int Wait(int millis);
+
+        static readonly System.Collections.Generic.List<PosixSignalRegistration> s_all = new System.Collections.Generic.List<PosixSignalRegistration>();
+        static bool s_waits;
+
+        readonly PosixSignal _signal;
+        readonly Action<PosixSignalContext> _handler;
+
+        PosixSignalRegistration(PosixSignal signal, Action<PosixSignalContext> handler) { _signal = signal; _handler = handler; }
+
+        public static PosixSignalRegistration Create(PosixSignal signal, Action<PosixSignalContext> handler)
+        {
+            if (handler == null) throw new ArgumentNullException(nameof(handler));
+            var made = new PosixSignalRegistration(signal, handler);
+            if (signal is not (PosixSignal.SIGINT or PosixSignal.SIGQUIT or PosixSignal.SIGTERM or PosixSignal.SIGWINCH)) return made;
+            lock (s_all)
+            {
+                s_all.Add(made);
+                if (!s_waits && Catch(true))
+                {
+                    s_waits = true;
+                    new System.Threading.Thread(Watch) { IsBackground = true, Name = ".NET SigHandler" }.Start();
+                }
+            }
+            return made;
+        }
+
+        public void Dispose()
+        {
+            lock (s_all) s_all.Remove(this);
+        }
+
+        static void Watch()
+        {
+            while (true)
+            {
+                int came = Wait(250);
+                PosixSignalRegistration[] asked;
+                lock (s_all)
+                {
+                    if (s_all.Count == 0)
+                    {
+                        // The system looks after them again.
+                        s_waits = false;
+                        Catch(false);
+                        return;
+                    }
+                    asked = s_all.ToArray();
+                }
+                if (came is < 1 or > 4) continue;
+                PosixSignal signal = came switch { 1 => PosixSignal.SIGINT, 2 => PosixSignal.SIGQUIT, 3 => PosixSignal.SIGTERM, _ => PosixSignal.SIGWINCH };
+                var context = new PosixSignalContext(signal);
+                foreach (var one in asked) if (one._signal == signal) one._handler(context);
+                if (!context.Cancel && came != 4) Environment.Exit(came switch { 1 => 130, 2 => 131, _ => 143 });
+            }
+        }
     }
 }
 

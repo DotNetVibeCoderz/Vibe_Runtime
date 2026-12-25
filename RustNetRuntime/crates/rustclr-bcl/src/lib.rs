@@ -162,6 +162,7 @@ pub mod extras;
 #[doc(hidden)]
 pub mod members;
 mod stand_ins;
+pub use stand_ins::set_variable;
 #[cfg(feature = "managed")]
 pub mod library;
 pub mod graphics;
@@ -171,6 +172,7 @@ pub mod hal;
 pub mod security;
 #[cfg(feature = "sockets")]
 pub mod sockets;
+pub mod terminal;
 #[cfg(feature = "crypto")]
 mod cryptography;
 #[cfg(feature = "managed")]
@@ -276,6 +278,7 @@ pub fn install(interp: &mut Interpreter) {
     attribute_data::register(interp);
     events::register(interp);
     stand_ins::register(interp);
+    terminal::register(interp);
     #[cfg(managed_types)]
     types::register(interp);
     compiler::register(interp);

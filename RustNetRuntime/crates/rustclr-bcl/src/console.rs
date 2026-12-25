@@ -126,6 +126,10 @@ pub fn register(interp: &mut Interpreter) {
         Ok(None)
     });
 
+    // Keys, colours and the cursor are `Console.cs`' (RustBCL.Members).
+    if cfg!(managed_members) {
+        return;
+    }
     interp.register_native("System.Console::ReadLine()", |i, _a| {
         Ok(Some(match i.host.read_line() {
             Some(line) => {

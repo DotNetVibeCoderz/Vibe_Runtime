@@ -1157,6 +1157,26 @@ its family are types whose operations throw.
 
 ---
 
+## The console
+
+`System.Console` is a terminal's, not only a stream: colours, the cursor,
+`ReadKey`, `KeyAvailable`, window size, title, `CancelKeyPress`,
+`TreatControlCAsInput`, `Beep`, the standard streams with their encodings and
+`IsOutputRedirected`. Spectre.Console 0.57, PrettyConsole 6 and
+RazorConsole 0.7 run unchanged and print what they print on .NET.
+
+- What a program writes and what is typed are both a terminal's own language
+  (escape sequences). The C# half (`RustBCL.Members/Console.cs`) turns keys
+  into `ConsoleKeyInfo` with Shift, Alt and Ctrl.
+- What belongs to Windows' own console does nothing here: `SetWindowSize`,
+  `SetBufferSize`, `WindowLeft`/`WindowTop`, the pitch and length of `Beep`.
+  `MoveBufferArea` is not there.
+- **On an embedder** (`Host::terminal`, `rustclr-core/src/terminal.rs`): the
+  host answers eight questions -- which streams are a terminal, its size, the
+  cursor, how keys arrive, what was typed, and the signals. The default answer
+  is "there is no terminal", which a program sees as redirected streams. A host
+  says what its terminal is with `rustclr_bcl::set_variable("TERM", ..)`.
+
 ## Smaller differences
 
 - An `AsyncLocal<T>` with a change handler tells it of changes the program makes, and of
