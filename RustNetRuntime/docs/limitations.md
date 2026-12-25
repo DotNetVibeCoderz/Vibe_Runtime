@@ -1177,6 +1177,26 @@ lists what is still missing of .NET's reference assemblies.
 
 ---
 
+## Files
+
+A `FileStream` reads and writes in parts, through the host's `file_read_at`,
+`file_write_at` and `file_set_length`; a host without them reads and writes the whole file
+each time. Its buffer starts at the size asked for (4 KiB) and doubles while a file is read
+(to 128 KiB) or written (to 64 KiB) from front to back, so what one stream has not flushed
+another does not see, up to that size. Nobody is kept out: `FileShare` and `Lock` are
+accepted and not enforced, and a file that is open may be deleted, moved or written by
+someone else. A length is asked again before each read past what is buffered unless the file
+was opened for reading without `FileShare.Write`. `File.ReadAllBytes`, `WriteAllText` and
+their family still move the whole file at once.
+
+`File.OpenHandle`, `RandomAccess` and `FileStream.SafeFileHandle` are there; a
+`SafeFileHandle` holds a stream, not a number of the system's, so one made from an `IntPtr`
+opens nothing, and a `FileStream` is not made from a handle. The host keeps one time of a
+file, that of the last write: the creation and access times read as it, and setting them
+does nothing. `File.Encrypt` and `Decrypt` are missing.
+
+---
+
 ## `System.IO.Compression` and `System.Formats.Tar` work in memory
 
 `DeflateStream`, `GZipStream` (several members too), `ZLibStream`,

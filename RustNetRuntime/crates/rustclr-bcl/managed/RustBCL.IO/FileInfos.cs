@@ -16,6 +16,17 @@ namespace System.IO
         /// <summary>How long a file is, -1 when it is not there.</summary>
         [Runtime.CompilerServices.MethodImpl(Runtime.CompilerServices.MethodImplOptions.InternalCall)]
         internal static extern long Length(string path);
+
+        // Parts of a file. The caller has checked the range of the array.
+        [Runtime.CompilerServices.MethodImpl(Runtime.CompilerServices.MethodImplOptions.InternalCall)]
+        internal static extern int ReadAt(string path, long at, byte[] buffer, int offset, int count);
+        [Runtime.CompilerServices.MethodImpl(Runtime.CompilerServices.MethodImplOptions.InternalCall)]
+        internal static extern bool WriteAt(string path, long at, byte[] buffer, int offset, int count);
+        [Runtime.CompilerServices.MethodImpl(Runtime.CompilerServices.MethodImplOptions.InternalCall)]
+        internal static extern bool SetLength(string path, long length);
+        /// <summary>Nobody reads or writes it in parts any more.</summary>
+        [Runtime.CompilerServices.MethodImpl(Runtime.CompilerServices.MethodImplOptions.InternalCall)]
+        internal static extern void Close(string path);
     }
 
     public abstract class FileSystemInfo : MarshalByRefObject

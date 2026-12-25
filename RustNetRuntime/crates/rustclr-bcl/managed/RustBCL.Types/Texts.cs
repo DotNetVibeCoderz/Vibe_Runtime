@@ -78,10 +78,10 @@ namespace System.Text
     public sealed class EncoderExceptionFallbackBuffer : EncoderFallbackBuffer
     {
         public override bool Fallback(char charUnknown, int index)
-            => throw new EncoderFallbackException("Unable to translate Unicode character \\u" + ((int)charUnknown).ToString("X4") + " at index " + index + " to specified code page.", charUnknown, index);
+            => throw new EncoderFallbackException("Unable to translate Unicode character \\\\u" + ((int)charUnknown).ToString("X4") + " at index " + index + " to specified code page.", charUnknown, index);
 
         public override bool Fallback(char charUnknownHigh, char charUnknownLow, int index)
-            => throw new EncoderFallbackException("Unable to translate Unicode character \\u" + char.ConvertToUtf32(charUnknownHigh, charUnknownLow).ToString("X4") + " at index " + index + " to specified code page.", charUnknownHigh, charUnknownLow, index);
+            => throw new EncoderFallbackException("Unable to translate Unicode character \\\\u" + char.ConvertToUtf32(charUnknownHigh, charUnknownLow).ToString("X4") + " at index " + index + " to specified code page.", charUnknownHigh, charUnknownLow, index);
 
         public override char GetNextChar() => '\0';
         public override bool MovePrevious() => false;

@@ -330,7 +330,7 @@ namespace RustBCL.Further
         public static Memory<T> CreateFromPinnedArray<T>(T[] array, int start, int length) => array == null ? start == 0 && length == 0 ? default : throw new ArgumentOutOfRangeException() : new Memory<T>(array, start, length);
     }
 
-    static class System_IO_File
+    static partial class System_IO_File
     {
         static IOException NoLinks() => new IOException("Symbolic links are not supported here.");
         public static FileSystemInfo CreateSymbolicLink(string path, string pathToTarget) => throw NoLinks();

@@ -97,11 +97,8 @@ fn encode(code_page: i32, units: &[u16]) -> Vec<u8> {
         UTF16_BE => wide(u16::to_be_bytes),
         UTF32 => points(u32::to_le_bytes),
         UTF32_BE => points(u32::to_be_bytes),
-        // One `?` for each character that has no place, a pair counting once.
-        ASCII | LATIN1 => char::decode_utf16(units.iter().copied())
-            .map(|c| c.map(|c| c as u32).unwrap_or(u32::MAX))
-            .map(|c| if c < limit(code_page) { c as u8 } else { b'?' })
-            .collect(),
+        // A `?` for each unit that has no place: two for a pair.
+        ASCII | LATIN1 => units.iter().map(|u| if (*u as u32) < limit(code_page) { *u as u8 } else { b'?' }).collect(),
         _ => String::from_utf16_lossy(units).into_bytes(),
     }
 }

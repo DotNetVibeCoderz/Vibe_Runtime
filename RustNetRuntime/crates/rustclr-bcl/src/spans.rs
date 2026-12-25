@@ -492,8 +492,110 @@ fn search_scalar(i: &mut Interpreter, a: &[Value], what: Search) -> ExecResult<O
     Ok(found)
 }
 
+/// Where in the span of argument 0 the first (or last) element is that `test`
+/// takes, read where it stands: a reader asks for the end of the next line once
+/// for every line, with the rest of its buffer in the span. `None` when the
+/// elements are no whole numbers of up to four bytes.
+pub(crate) fn find_number(i: &mut Interpreter, a: &[Value], last: bool, test: impl Fn(i32) -> bool) -> ExecResult<Option<Option<usize>>> {
+    use rustclr_core::ArrayStorage as S;
+    fn at<T: Copy>(items: &[T], last: bool, test: impl Fn(T) -> bool) -> Option<usize> {
+        if last { items.iter().rposition(|x| test(*x)) } else { items.iter().position(|x| test(*x)) }
+    }
+    let (source, start, length) = window_of(i, a, 0)?;
+    let (s, n) = (start.max(0) as usize, length.max(0) as usize);
+    let units = |b: Vec<u8>| at(&b.chunks_exact(2).map(|u| u16::from_le_bytes([u[0], u[1]])).collect::<Vec<_>>(), last, |x| test(x as i32));
+    Ok(match source {
+        Source::Text(text) => {
+            let end = (s + n).min(text.len());
+            Some(at(&text[s.min(end)..end], last, |x| test(x as i32)))
+        }
+        Source::Raw { buffer, width: 2, of } if of == i.loader.primitive_type(rustclr_core::Primitive::Char) => raw_bytes(i, buffer, start, length * 2).map(units),
+        Source::Raw { buffer, width: 1, of } if of == i.loader.primitive_type(rustclr_core::Primitive::Byte) => {
+            raw_bytes(i, buffer, start, length).map(|b| at(&b, last, |x| test(x as i32)))
+        }
+        Source::Array(h) if !h.is_null() => i
+            .heap
+            .with::<ClrArray, _>(h, |arr| {
+                let r = |len: usize| s.min(len)..(s + n).min(len);
+                match &arr.storage {
+                    S::U8(v) => Some(at(&v[r(v.len())], last, |x| test(x as i32))),
+                    S::I8(v) => Some(at(&v[r(v.len())], last, |x| test(x as i32))),
+                    S::I16(v) => Some(at(&v[r(v.len())], last, |x| test(x as i32))),
+                    S::Char(v) | S::U16(v) => Some(at(&v[r(v.len())], last, |x| test(x as i32))),
+                    S::I32(v) => Some(at(&v[r(v.len())], last, &test)),
+                    _ => None,
+                }
+            })
+            .flatten(),
+        _ => None,
+    })
+}
+
+/// `count` elements from the `from`th on of the span in argument `n` as they
+/// lie in memory, and how wide one is; whole numbers only, where two are the
+/// same when their bytes are.
+fn image(i: &mut Interpreter, a: &[Value], n: usize, from: usize, count: usize) -> ExecResult<Option<(Vec<u8>, usize)>> {
+    use rustclr_core::ArrayStorage as S;
+    let (source, start, _) = window_of(i, a, n)?;
+    if let Source::Text(text) = &source {
+        let units = &text[start as usize + from..][..count];
+        return Ok(Some((units.iter().flat_map(|u| u.to_le_bytes()).collect(), 2)));
+    }
+    if let Source::Raw { of, .. } = &source {
+        if !i.image_primitive(*of).is_some_and(|p| !matches!(p, rustclr_core::Primitive::Single | rustclr_core::Primitive::Double)) {
+            return Ok(None);
+        }
+    }
+    let Some((buffer, at, width)) = laid_out(i, &source, start) else { return Ok(None) };
+    let whole = i.heap.with::<ClrArray, _>(buffer, |x| matches!(x.storage, S::Bool(_) | S::I8(_) | S::U8(_) | S::I16(_) | S::U16(_) | S::Char(_) | S::I32(_) | S::U32(_) | S::I64(_) | S::U64(_)));
+    if whole != Some(true) {
+        return Ok(None);
+    }
+    let bytes = raw_bytes(i, buffer, at + (from as i32) * width, count as i32 * width);
+    Ok(bytes.map(|b| (b, width as usize)))
+}
+
+/// `StartsWith`, `EndsWith`, `SequenceEqual`, and `IndexOf` / `LastIndexOf` of
+/// a run of whole numbers, by their bytes.
+fn search_run(i: &mut Interpreter, a: &[Value], what: Search) -> ExecResult<Option<i32>> {
+    if a.len() != 2 || matches!(what, Search::Contains | Search::Count) {
+        return Ok(None);
+    }
+    // An element is looked for as itself, not as a run -- a string among
+    // strings, say, which would read as a span of characters.
+    let needle = arg(i, a, 1)?;
+    if needle.as_handle().is_none() || image(i, a, 0, 0, 0)?.is_none() || image(i, a, 1, 0, 0)?.is_none() {
+        return Ok(None);
+    }
+    let (n, m) = (window_of(i, a, 0)?.2 as usize, window_of(i, a, 1)?.2 as usize);
+    let none = if matches!(what, Search::First | Search::Last) { -1 } else { 0 };
+    let Some(last) = n.checked_sub(m) else { return Ok(Some(none)) };
+    if m == 0 || (what == Search::Same && last > 0) {
+        return Ok(None);
+    }
+    let Some((run, width)) = image(i, a, 1, 0, m)? else { return Ok(None) };
+    let (from, count) = match what {
+        Search::Start | Search::Same => (0, m),
+        Search::End => (last, m),
+        _ => (0, n),
+    };
+    let Some((all, of)) = image(i, a, 0, from, count)? else { return Ok(None) };
+    if of != width {
+        return Ok(None);
+    }
+    let here = |k: &usize| all[k * width] == run[0] && all[k * width..].starts_with(&run);
+    Ok(Some(match what {
+        Search::First => (0..=last).find(here).map_or(-1, |k| k as i32),
+        Search::Last => (0..=last).rev().find(here).map_or(-1, |k| k as i32),
+        _ => (all == run) as i32,
+    }))
+}
+
 fn search(i: &mut Interpreter, a: &[Value], what: Search) -> ExecResult<Option<Value>> {
     if let Some(found) = search_scalar(i, a, what)? {
+        return Ok(Some(Value::I32(found)));
+    }
+    if let Some(found) = search_run(i, a, what)? {
         return Ok(Some(Value::I32(found)));
     }
     let (subject, needle) = (arg(i, a, 0)?, arg(i, a, 1)?);
@@ -800,7 +902,11 @@ pub(crate) fn write_raw(interp: &mut Interpreter, buffer: Handle, start: i32, by
 /// The elements a span shows.
 pub(crate) fn contents(interp: &mut Interpreter, source: Source, start: i32, length: i32) -> ExecResult<Vec<Value>> {
     match source {
-        Source::Array(array) => Ok((0..length).map(|n| element(interp, array, start + n)).collect()),
+        Source::Array(array) => {
+            let slot = |a: &ClrArray, n: i32| a.storage.get((start + n) as usize).unwrap_or(Value::Null);
+            let items = interp.heap.with::<ClrArray, _>(array, |a| (0..length).map(|n| slot(a, n)).collect());
+            Ok(items.unwrap_or_else(|| vec![Value::Null; length.max(0) as usize]))
+        }
         Source::Text(units) => {
             Ok(units.iter().skip(start as usize).take(length as usize).map(|u| Value::I32(*u as i32)).collect())
         }
@@ -899,6 +1005,15 @@ pub(crate) fn char_units(interp: &mut Interpreter, args: &[Value], index: usize)
     if let Source::Raw { buffer, width: 2, .. } = source {
         let bytes = raw_bytes(interp, buffer, start, length * 2).ok_or_else(out_of_range)?;
         return Ok(bytes.chunks_exact(2).map(|u| u16::from_le_bytes([u[0], u[1]])).collect());
+    }
+    if let Source::Array(array) = source {
+        let units = interp.heap.with::<ClrArray, _>(array, |a| match &a.storage {
+            rustclr_core::ArrayStorage::Char(v) => v.get(start as usize..(start + length) as usize).map(<[u16]>::to_vec),
+            _ => None,
+        });
+        if let Some(units) = units.flatten() {
+            return Ok(units);
+        }
     }
     Ok(contents(interp, source, start, length)?.iter().map(|v| v.as_i32().unwrap_or(0) as u16).collect())
 }

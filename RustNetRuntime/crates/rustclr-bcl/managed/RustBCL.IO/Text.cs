@@ -969,6 +969,12 @@ namespace System.IO
         {
             IoErrors.CheckRange(buffer, index, count);
             EnsureOpen();
+            Put(buffer, index, count);
+            if (_autoFlush) Out(true, false);
+        }
+
+        private void Put(char[] buffer, int index, int count)
+        {
             while (count > 0)
             {
                 if (_pos == _chars.Length) Out(false, false);
@@ -978,7 +984,20 @@ namespace System.IO
                 index += n;
                 count -= n;
             }
-            if (_autoFlush) Out(true, false);
+        }
+
+        private void Put(string text)
+        {
+            int at = 0, count = text.Length;
+            while (count > 0)
+            {
+                if (_pos == _chars.Length) Out(false, false);
+                int n = Math.Min(_chars.Length - _pos, count);
+                text.CopyTo(at, _chars, _pos, n);
+                _pos += n;
+                at += n;
+                count -= n;
+            }
         }
 
         public override void Write(ReadOnlySpan<char> buffer)
@@ -1012,7 +1031,7 @@ namespace System.IO
         {
             EnsureOpen();
             if (value != null) Put(value);
-            Put(CoreNewLine);
+            Put(CoreNewLine, 0, CoreNewLine.Length);
             if (_autoFlush) Out(true, false);
         }
 

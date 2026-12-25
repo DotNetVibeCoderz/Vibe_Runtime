@@ -772,7 +772,7 @@ fn register_values(interp: &mut Interpreter) {
             let window = crate::spans::new_window(i, array, 0, length)?;
             crate::tasks::invoke_delegate(i, &Value::Obj(action), &[Value::Obj(window), state])
         })?;
-        let units: Vec<u16> = array_values(i, array).iter().map(|v| v.as_i32().unwrap_or(0) as u16).collect();
+        let units = chars_of(i, array);
         Ok(Some(Value::Obj(i.alloc_clr_string(ClrString { units }))))
     });
 
@@ -954,17 +954,29 @@ fn register_values(interp: &mut Interpreter) {
 
 fn any_of(i: &mut Interpreter, a: &[Value], last: bool, except: bool, contains: bool) -> ExecResult<Option<Value>> {
     let subject = arg(i, a, 0)?;
-    let items = match subject.as_handle() {
-        // `stackalloc char[]` keeps bytes.
-        Some(_) if matches!(crate::spans::window_of(i, a, 0)?.0, crate::spans::Source::Raw { width: 2, .. }) => {
-            crate::spans::char_units(i, a, 0)?.into_iter().map(|u| Value::I32(u as i32)).collect()
-        }
-        _ => crate::spans::searched(i, &subject).unwrap_or_default(),
-    };
     let first = arg(i, a, 1)?;
     let wanted = match crate::spans::searched(i, &first).filter(|_| a.len() == 2) {
         Some(set) => set,
         None => (1..a.len()).map(|n| arg(i, a, n)).collect::<ExecResult<Vec<_>>>()?,
+    };
+    let answer = |found: Option<usize>| Ok(Some(Value::I32(if contains { found.is_some() as i32 } else { found.map_or(-1, |n| n as i32) })));
+    let numbers: Option<Vec<i32>> = wanted.iter().map(|w| if let Value::I32(n) = w { Some(*n) } else { None }).collect();
+    if let Some(numbers) = numbers {
+        let mut low = [false; 256];
+        for n in numbers.iter().filter(|n| (0..256).contains(*n)) {
+            low[*n as usize] = true;
+        }
+        let is = |x: i32| if (0..256).contains(&x) { low[x as usize] } else { numbers.contains(&x) };
+        if let Some(found) = crate::spans::find_number(i, a, last, |x| is(x) != except)? {
+            return answer(found);
+        }
+    }
+    let items = match subject.as_handle() {
+        // `stackalloc char[]` keeps bytes, and may not say what they are.
+        Some(_) if matches!(crate::spans::window_of(i, a, 0)?.0, crate::spans::Source::Raw { width: 2, of, .. } if !of.is_valid()) => {
+            crate::spans::char_units(i, a, 0)?.into_iter().map(|u| Value::I32(u as i32)).collect()
+        }
+        _ => crate::spans::searched(i, &subject).unwrap_or_default(),
     };
     let mut found = None;
     for (n, item) in items.iter().enumerate() {
@@ -976,7 +988,7 @@ fn any_of(i: &mut Interpreter, a: &[Value], last: bool, except: bool, contains: 
             }
         }
     }
-    Ok(Some(Value::I32(if contains { found.is_some() as i32 } else { found.map_or(-1, |n| n as i32) })))
+    answer(found)
 }
 
 fn char_at(i: &mut Interpreter, a: &[Value], test: fn(char) -> bool) -> ExecResult<Option<Value>> {

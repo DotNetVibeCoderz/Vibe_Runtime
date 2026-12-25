@@ -162,6 +162,14 @@ fn key_not_found(interp: &mut Interpreter, k: &Value) -> ExecutionError {
 
 // -- value equality and hashing ----------------------------------------------
 
+/// Whether these are boxes of two types: a boxed `1` is no boxed `1L`, and an
+/// enum member not its number.
+pub(crate) fn boxed_apart(interp: &Interpreter, a: &Value, b: &Value) -> bool {
+    let of = |v: &Value| v.as_handle().filter(|h| !h.is_null()).and_then(|h| interp.heap.with::<ClrBox, _>(h, |b| b.type_id));
+    let Some(x) = of(a) else { return false };
+    of(b).is_some_and(|y| !interp.loader.registry.same_type(x, y))
+}
+
 /// Structural equality for collection elements and dictionary keys.
 ///
 /// Numbers compare by value across the widths the evaluation stack collapses,
@@ -170,6 +178,9 @@ fn key_not_found(interp: &mut Interpreter, k: &Value) -> ExecutionError {
 /// that overrides `Equals` is asked by [`crate::equality::equal`], which is
 /// what collections use and which falls back to this.
 pub fn values_equal(interp: &Interpreter, a: &Value, b: &Value) -> bool {
+    if boxed_apart(interp, a, b) {
+        return false;
+    }
     let a = unbox(interp, a);
     let b = unbox(interp, b);
     if crate::decimal::is_decimal(interp, &a) || crate::decimal::is_decimal(interp, &b) {
@@ -180,7 +191,8 @@ pub fn values_equal(interp: &Interpreter, a: &Value, b: &Value) -> bool {
     match (&a, &b) {
         (Value::Null, Value::Null) => true,
         (Value::Null, _) | (_, Value::Null) => false,
-        (Value::F(x), Value::F(y)) => x == y,
+        // `Equals`, not `==`: no number is equal to itself.
+        (Value::F(x), Value::F(y)) => x == y || (x.is_nan() && y.is_nan()),
         (Value::F(x), other) | (other, Value::F(x)) => {
             as_number(other).map(|y| *x == y).unwrap_or(false)
         }

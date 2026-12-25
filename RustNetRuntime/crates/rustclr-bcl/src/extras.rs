@@ -244,7 +244,7 @@ fn char_set(interp: &mut Interpreter, args: &[Value], index: usize) -> ExecResul
         Value::Obj(h) if !h.is_null() => h,
         _ => return Err(ExecutionError::null_reference()),
     };
-    Ok(array_values(interp, h).iter().map(|v| v.as_i32().unwrap_or(0) as u16).collect())
+    Ok(chars_of(interp, h))
 }
 
 /// `IndexOfAny(set, startIndex, count)` with .NET's range checks.
@@ -1446,7 +1446,7 @@ fn register_strings(interp: &mut Interpreter) {
     });
     interp.register_native(key("IndexOfAny(char[])"), |i, a| {
         let s = units(i, a, 0)?;
-        let set: Vec<u16> = { let h__ = arg_handle(i, a, 1)?; array_values(i, h__) }.iter().map(|v| v.as_i32().unwrap_or(0) as u16).collect();
+        let set = char_set(i, a, 1)?;
         Ok(Some(Value::I32(s.iter().position(|u| set.contains(u)).map(|p| p as i32).unwrap_or(-1))))
     });
     interp.register_native(key("LastIndexOf(char)"), |i, a| {
@@ -1699,7 +1699,8 @@ fn register_strings(interp: &mut Interpreter) {
     });
     // `new string(chars)`, `new string('*', 4)`, `new string(chars, start, length)`.
     interp.register_native(key(".ctor(char[])"), |i, a| {
-        let chars: Vec<u16> = { let h__ = arg_handle(i, a, 1)?; array_values(i, h__) }.iter().map(|v| v.as_i32().unwrap_or(0) as u16).collect();
+        let h = arg_handle(i, a, 1)?;
+        let chars = chars_of(i, h);
         Ok(Some(string_from_units(i, chars)))
     });
     interp.register_native(key(".ctor(char,int)"), |i, a| {
@@ -1742,10 +1743,13 @@ fn register_strings(interp: &mut Interpreter) {
         Ok(Some(Value::Obj(crate::strings::units_array(i, &s[at as usize..(at + len) as usize]))))
     });
     interp.register_native(key(".ctor(char[],int,int)"), |i, a| {
-        let chars: Vec<u16> = { let h__ = arg_handle(i, a, 1)?; array_values(i, h__) }.iter().map(|v| v.as_i32().unwrap_or(0) as u16).collect();
-        let (at, len) = (arg_i32(i, a, 2)?.max(0) as usize, arg_i32(i, a, 3)?.max(0) as usize);
-        let end = (at + len).min(chars.len());
-        Ok(Some(string_from_units(i, chars[at.min(end)..end].to_vec())))
+        let h = arg_handle(i, a, 1)?;
+        if h.is_null() {
+            return Err(crate::linq::argument_null("value"));
+        }
+        let (at, len) = (arg_i32(i, a, 2)?, arg_i32(i, a, 3)?);
+        let chars = char_range(i, h, at, len).ok_or_else(|| crate::support::out_of_range(if at < 0 { "startIndex" } else if len < 0 { "length" } else { "startIndex" }))?;
+        Ok(Some(string_from_units(i, chars)))
     });
     interp.register_native(key("Replace/3"), |i, a| {
         let s = arg_string(i, a, 0)?;
@@ -1871,7 +1875,7 @@ fn trim_chars(i: &mut Interpreter, a: &[Value], front: bool, back: bool) -> Exec
     let s = units(i, a, 0)?;
     let set: Vec<u16> = match arg(i, a, 1)? {
         Value::I32(c) => vec![c as u16],
-        Value::Obj(h) if !h.is_null() => array_values(i, h).iter().map(|v| v.as_i32().unwrap_or(0) as u16).collect(),
+        Value::Obj(h) if !h.is_null() => chars_of(i, h),
         _ => Vec::new(),
     };
     let is_trimmed = |u: &u16| {
@@ -2061,6 +2065,14 @@ fn sb_append(i: &mut Interpreter, a: &[Value], text: &str) -> ExecResult<Option<
     Ok(Some(Value::Obj(this)))
 }
 
+/// Half a character may come at the end of one piece and the other half at the
+/// start of the next, so characters are never told as text on the way.
+fn sb_append_units(i: &mut Interpreter, a: &[Value], chars: &[u16]) -> ExecResult<Option<Value>> {
+    let this = arg_handle(i, a, 0)?;
+    crate::strings::builder_append_units(i, this, chars);
+    Ok(Some(Value::Obj(this)))
+}
+
 fn register_string_builder(interp: &mut Interpreter) {
     const SB: &str = "System.Text.StringBuilder";
     let key = |m: &str| k(format!("{SB}::{m}"));
@@ -2081,9 +2093,11 @@ fn register_string_builder(interp: &mut Interpreter) {
         sb_append(i, a, &crate::support::format_single(v as f32))
     });
     interp.register_native(key("Append(char,int)"), |i, a| {
-        let c = char::from_u32(arg_i32(i, a, 1)? as u32).unwrap_or(' ');
-        let n = arg_i32(i, a, 2)?.max(0) as usize;
-        sb_append(i, a, &c.to_string().repeat(n))
+        let (c, n) = (arg_i32(i, a, 1)? as u16, arg_i32(i, a, 2)?);
+        if n < 0 {
+            return Err(crate::support::out_of_range("repeatCount"));
+        }
+        sb_append_units(i, a, &vec![c; n as usize])
     });
     interp.register_native(key("Append(string,int,int)"), |i, a| {
         let s = units(i, a, 1)?;
@@ -2091,20 +2105,22 @@ fn register_string_builder(interp: &mut Interpreter) {
         if at + len > s.len() {
             return Err(out_range("count"));
         }
-        let piece = String::from_utf16_lossy(&s[at..at + len]);
-        sb_append(i, a, &piece)
+        sb_append_units(i, a, &s[at..at + len])
     });
     interp.register_native(key("Append(char[])"), |i, a| {
-        let chars: Vec<u16> = { let h__ = arg_handle(i, a, 1)?; array_values(i, h__) }.iter().map(|v| v.as_i32().unwrap_or(0) as u16).collect();
-        sb_append(i, a, &String::from_utf16_lossy(&chars))
+        let h = arg_handle(i, a, 1)?;
+        let chars = chars_of(i, h);
+        sb_append_units(i, a, &chars)
     });
     interp.register_native(key("Append(char[],int,int)"), |i, a| {
-        let chars: Vec<u16> = { let h__ = arg_handle(i, a, 1)?; array_values(i, h__) }.iter().map(|v| v.as_i32().unwrap_or(0) as u16).collect();
+        let h = arg_handle(i, a, 1)?;
         let (at, len) = (arg_i32(i, a, 2)?, arg_i32(i, a, 3)?);
-        if at < 0 || len < 0 || at as usize + len as usize > chars.len() {
-            return Err(out_range(if at < 0 { "startIndex" } else { "charCount" }));
+        if h.is_null() {
+            // Nothing of nothing is fine.
+            return if at == 0 && len == 0 { arg(i, a, 0).map(Some) } else { Err(crate::linq::argument_null("value")) };
         }
-        sb_append(i, a, &String::from_utf16_lossy(&chars[at as usize..(at + len) as usize]))
+        let chars = char_range(i, h, at, len).ok_or_else(|| crate::support::out_of_range(if at < 0 { "startIndex" } else { "charCount" }))?;
+        sb_append_units(i, a, &chars)
     });
     for name in ["AppendFormat/2", "AppendFormat/3", "AppendFormat/4", "AppendFormat/5"] {
         interp.register_native(key(name), |i, a| {

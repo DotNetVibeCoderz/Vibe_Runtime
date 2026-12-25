@@ -1535,6 +1535,9 @@ static partial class Program
         HexChecks();
         PathChecks();
         FileAsyncChecks();
+        FileStreamChecks();
+        SpanSearchChecks();
+        FileTextChecks();
         ExplicitGenericChecks();
         StringSearchChecks();
         Library.LibraryChecks.Run();

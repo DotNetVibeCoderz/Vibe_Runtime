@@ -683,15 +683,24 @@ fn register_string_builder(interp: &mut Interpreter) {
         Ok(Some(Value::Obj(this)))
     });
     interp.register_native("System.Text.StringBuilder::AppendLine(string)", |i, a| {
-        let addition = arg_string_or_empty(i, a, 1)?;
-        append_builder(i, a, &format!("{addition}\n"))
+        let this = builder_handle(i, a)?;
+        let mut units = match arg(i, a, 1)? {
+            Value::Obj(h) if !h.is_null() => i.heap.with::<ClrString, _>(h, |s| s.units.clone()).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        units.push(b'\n' as u16);
+        builder_append_units(i, this, &units);
+        Ok(Some(Value::Obj(this)))
     });
     interp.register_native("System.Text.StringBuilder::AppendLine()", |i, a| {
         append_builder(i, a, "\n")
     });
     interp.register_native("System.Text.StringBuilder::ToString()", |i, a| {
-        let current = get_builder(i, a)?;
-        Ok(Some(string_value(i, &current)))
+        // As it is held: half a character stays half a character.
+        let this = builder_handle(i, a)?;
+        let text = i.heap.with::<ClrObject, _>(this, |o| o.fields.first().and_then(|f| f.as_handle())).flatten().filter(|h| !h.is_null());
+        let units = text.and_then(|h| i.heap.with::<ClrString, _>(h, |s| s.units.clone())).unwrap_or_default();
+        Ok(Some(Value::Obj(i.alloc_clr_string(ClrString { units }))))
     });
     interp.register_native("System.Text.StringBuilder::get_Length()", |i, a| {
         let this = builder_handle(i, a)?;
@@ -1227,8 +1236,8 @@ fn register_encoding(interp: &mut Interpreter) {
             // .NET's ASCII encoder substitutes `?` for anything above U+007F
             // rather than failing. Matching that matters: a program that
             // round-trips through ASCII gets the same result here as there.
-            text.chars()
-                .map(|c| if (c as u32) < 0x80 { c as u8 } else { b'?' })
+            text.encode_utf16()
+                .map(|c| if c < 0x80 { c as u8 } else { b'?' })
                 .collect()
         } else {
             text.into_bytes()

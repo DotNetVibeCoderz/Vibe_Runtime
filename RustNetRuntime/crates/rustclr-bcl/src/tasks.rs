@@ -1621,6 +1621,11 @@ pub(crate) fn start(interp: &mut Interpreter, body: Value, extras: Extras, unwra
         if extras.options & ATTACHED_TO_PARENT != 0 {
             attach(i, task);
         }
+        let state = extras.state.clone().unwrap_or(Value::Null);
+        if !unwrap && (!state.is_null() || extras.options != 0) {
+            let given = vec![Value::Obj(task), state, Value::I32(extras.options)];
+            crate::gaps::forward_static(i, "RustBCL.Members.System_Threading_Tasks_Task", "Started", given, false)?;
+        }
         if !extras.posting.is_null() {
             let place = extras.posting;
             let entry = i.alloc_value_array(7);

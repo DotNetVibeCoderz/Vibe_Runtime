@@ -155,6 +155,13 @@ sealed class Cold
     public object State;
     public TaskCreationOptions Options;
 
+    /// <summary>What a task that runs already was given beside its work.</summary>
+    sealed record Given(object State, TaskCreationOptions Options);
+    static readonly ConditionalWeakTable<Task, Given> s_given = new();
+    public static void Give(Task task, object state, TaskCreationOptions options) => s_given.AddOrUpdate(task, new Given(state, options));
+    public static object StateOf(Task task) => Of(task) is Cold cold ? cold.State : s_given.TryGetValue(task, out Given given) ? given.State : null;
+    public static TaskCreationOptions OptionsOf(Task task) => Of(task) is Cold cold ? cold.Options : s_given.TryGetValue(task, out Given given) ? given.Options : TaskCreationOptions.None;
+
     public static int Number(Task task) => s_numbers.GetValue(task, _ => new StrongBox<int>(Interlocked.Increment(ref s_ids))).Value;
     public static Cold Of(Task task) => s_tasks.TryGetValue(task, out Cold cold) ? cold : null;
 
@@ -223,8 +230,10 @@ static class System_Threading_Tasks_Task
 
     public static int get_Id(Task task) => Cold.Number(task);
     public static int? get_CurrentId() => Known.Running() is Task running ? Cold.Number(running) : null;
-    public static object get_AsyncState(Task task) => Cold.Of(task)?.State;
-    public static TaskCreationOptions get_CreationOptions(Task task) => Cold.Of(task)?.Options ?? TaskCreationOptions.None;
+    public static object get_AsyncState(Task task) => Cold.StateOf(task);
+    public static TaskCreationOptions get_CreationOptions(Task task) => Cold.OptionsOf(task);
+    /// <summary>Called by the runtime for a started task that has either.</summary>
+    static void Started(Task task, object state, int options) => Cold.Give(task, state, (TaskCreationOptions)options);
     public static bool get_CompletedSynchronously(Task task) => false;
     public static WaitHandle get_AsyncWaitHandle(Task task)
     {

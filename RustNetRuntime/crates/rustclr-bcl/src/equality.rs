@@ -147,6 +147,9 @@ pub(crate) fn held_hash(interp: &mut Interpreter, x: &Value) -> ExecResult<Optio
 
 /// `EqualityComparer<T>.Default.Equals(x, y)`.
 pub(crate) fn equal(interp: &mut Interpreter, x: &Value, y: &Value) -> ExecResult<bool> {
+    if crate::collections::boxed_apart(interp, x, y) {
+        return Ok(false);
+    }
     let (x, y) = (opened(interp, x), opened(interp, y));
     if matches!(x, Value::Null | Value::Obj(_)) && matches!(y, Value::Null | Value::Obj(_)) && x != y {
         if let Some(answer) = held_equal(interp, &x, &y)? {

@@ -127,6 +127,77 @@ pub trait Host: Send {
         self.file_read(path).map(|bytes| bytes.len() as u64)
     }
 
+    /// Reads the bytes from `at` on of a file into `room`, as many as there
+    /// are; `None` = no such file. The default without `std` reads it whole.
+    fn file_read_at(&mut self, path: &str, at: u64, room: &mut [u8]) -> Option<usize> {
+        #[cfg(feature = "std")]
+        return held::with(path, false, |file| {
+            use std::io::{ErrorKind, Read, Seek, SeekFrom};
+            file.seek(SeekFrom::Start(at))?;
+            let mut done = 0;
+            while done < room.len() {
+                match file.read(&mut room[done..]) {
+                    Ok(0) => break,
+                    Ok(n) => done += n,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(done)
+        });
+        #[cfg(not(feature = "std"))]
+        {
+            let all = self.file_read(path)?;
+            let part = all.get(at as usize..).unwrap_or(&[]);
+            let n = part.len().min(room.len());
+            room[..n].copy_from_slice(&part[..n]);
+            Some(n)
+        }
+    }
+
+    /// Writes `data` over the bytes from `at` on of a file that is there; it
+    /// grows as needed, with zeros in a gap. Returns whether it worked.
+    fn file_write_at(&mut self, path: &str, at: u64, data: &[u8]) -> bool {
+        #[cfg(feature = "std")]
+        return held::with(path, true, |file| {
+            use std::io::{Seek, SeekFrom, Write as _};
+            file.seek(SeekFrom::Start(at))?;
+            file.write_all(data)
+        })
+        .is_some();
+        #[cfg(not(feature = "std"))]
+        {
+            let Some(mut all) = self.file_read(path) else { return false };
+            let end = at as usize + data.len();
+            if all.len() < end {
+                all.resize(end, 0);
+            }
+            all[at as usize..end].copy_from_slice(data);
+            self.file_write(path, &all, false)
+        }
+    }
+
+    /// Cuts a file, or fills it up with zeros. Returns whether it worked.
+    fn file_set_length(&mut self, path: &str, length: u64) -> bool {
+        #[cfg(feature = "std")]
+        return held::with(path, true, |file| file.set_len(length)).is_some();
+        #[cfg(not(feature = "std"))]
+        {
+            let Some(mut all) = self.file_read(path) else { return false };
+            all.resize(length as usize, 0);
+            self.file_write(path, &all, false)
+        }
+    }
+
+    /// The program is done with a file it read or wrote in parts. A host that
+    /// kept it open lets go; what comes for that path next starts afresh.
+    fn file_close(&mut self, path: &str) {
+        #[cfg(feature = "std")]
+        held::forget(path);
+        #[cfg(not(feature = "std"))]
+        let _ = path;
+    }
+
     /// When a file or directory was last written, in milliseconds since 1970
     /// (UTC), where the host keeps that.
     fn path_written(&mut self, path: &str) -> Option<i64> {
@@ -164,7 +235,11 @@ pub trait Host: Send {
     /// Gives a file or a directory another path. Returns whether it worked.
     fn path_rename(&mut self, from: &str, to: &str) -> bool {
         #[cfg(feature = "std")]
-        return std::fs::rename(from, to).is_ok();
+        {
+            held::forget(from);
+            held::forget(to);
+            return std::fs::rename(from, to).is_ok();
+        }
         #[cfg(not(feature = "std"))]
         {
             let _ = (from, to);
@@ -174,6 +249,7 @@ pub trait Host: Send {
 
     /// Deletes a file or an empty directory. Returns whether it worked.
     fn path_delete(&mut self, path: &str) -> bool {
+        self.file_close(path);
         #[cfg(feature = "std")]
         return match std::fs::metadata(path) {
             Ok(m) if m.is_dir() => std::fs::remove_dir(path).is_ok(),
@@ -296,6 +372,46 @@ pub trait Host: Send {
     /// Everything written to stderr so far, for hosts that buffer it.
     fn captured_error(&self) -> Option<&str> {
         None
+    }
+}
+
+/// Files read and written in parts, kept open between the parts: to open one
+/// again for each took milliseconds where a scanner looks at every file that
+/// was written. The last few by path; whoever has a file in hand takes it out
+/// of the list, so two threads never share a position.
+#[cfg(feature = "std")]
+mod held {
+    use std::fs::{File, OpenOptions};
+    use std::string::String;
+    use std::sync::Mutex;
+    use std::vec::Vec;
+
+    const MOST: usize = 16;
+    /// Path, whether it may be written, and the file; the last used is last.
+    static HELD: Mutex<Vec<(String, bool, File)>> = Mutex::new(Vec::new());
+
+    pub fn with<T>(path: &str, write: bool, work: impl FnOnce(&mut File) -> std::io::Result<T>) -> Option<T> {
+        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        let known = held.iter().position(|(p, w, _)| p == path && (*w || !write)).map(|n| held.remove(n));
+        drop(held);
+        let (writes, mut file) = match known {
+            Some((_, writes, file)) => (writes, file),
+            // For both when it is to be written: what is written gets read.
+            None if write => (true, OpenOptions::new().read(true).write(true).open(path).or_else(|_| OpenOptions::new().write(true).open(path)).ok()?),
+            None => (false, File::open(path).ok()?),
+        };
+        let answer = work(&mut file).ok()?;
+        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        held.retain(|(p, w, _)| p != path || (*w && !writes));
+        if held.len() >= MOST {
+            held.remove(0);
+        }
+        held.push((path.into(), writes, file));
+        Some(answer)
+    }
+
+    pub fn forget(path: &str) {
+        HELD.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, ..)| p != path);
     }
 }
 

@@ -21,116 +21,318 @@ namespace System.IO
     }
 
     /// <summary>
-    /// A file as a stream. Files here are read and written whole (the
-    /// device's file system has no seek-and-patch), so the stream holds the
-    /// file's bytes in memory: opening reads them, and Flush / Dispose write
-    /// them back with File.WriteAllBytes when anything was written.
+    /// A file as a stream, through one buffer that holds either bytes read ahead
+    /// or bytes still to be written. The host knows files by their path and
+    /// nothing that is open: every trip to the file names it, so two streams on
+    /// one file see what the other has flushed. FileShare is not enforced.
     /// </summary>
-    public class FileStream : MemoryStream
+    public class FileStream : Stream
     {
         readonly string _path;
         readonly FileAccess _access;
+        readonly bool _async;
         readonly bool _deleteOnClose;
-        bool _dirty;
+        const int MostAhead = 128 * 1024, MostBehind = 64 * 1024;
+        byte[] _buffer;          // null = straight through; see Grow
+        long _at;                // where the program is
+        long _from;              // where in the file _buffer begins
+        int _held;               // how much of _buffer counts
+        bool _dirty;             // those bytes are to be written
+        readonly long _appendFrom = -1;
+        readonly bool _still;    // nobody writes: the length is asked for once
+        long _length = -1;
+        long _straight = -1;     // where the last write past the buffer ended
         bool _closed;
 
         public FileStream(string path, FileMode mode) : this(path, mode, mode == FileMode.Append ? FileAccess.Write : FileAccess.ReadWrite, FileShare.Read, 4096, FileOptions.None) { }
         public FileStream(string path, FileMode mode, FileAccess access) : this(path, mode, access, FileShare.Read, 4096, FileOptions.None) { }
         public FileStream(string path, FileMode mode, FileAccess access, FileShare share) : this(path, mode, access, share, 4096, FileOptions.None) { }
         public FileStream(string path, FileMode mode, FileAccess access, FileShare share, int bufferSize) : this(path, mode, access, share, bufferSize, FileOptions.None) { }
-        public FileStream(string path, FileMode mode, FileAccess access, FileShare share, int bufferSize, bool useAsync) : this(path, mode, access, share, bufferSize, FileOptions.None) { }
+        public FileStream(string path, FileMode mode, FileAccess access, FileShare share, int bufferSize, bool useAsync) : this(path, mode, access, share, bufferSize, useAsync ? FileOptions.Asynchronous : FileOptions.None) { }
         public FileStream(string path, FileStreamOptions options) : this(path, options.Mode, options.Access, options.Share, options.BufferSize, options.Options) { }
-        public FileStream(string path, FileMode mode, FileAccess access, FileShare share, int bufferSize, FileOptions options) : base()
+        public FileStream(string path, FileMode mode, FileAccess access, FileShare share, int bufferSize, FileOptions options)
         {
             if (path == null) throw new ArgumentNullException(nameof(path));
-            if (path.Length == 0) throw new ArgumentException("Empty path name is not legal.", nameof(path));
-            _path = path;
+            if (path.Length == 0) throw new ArgumentException("The value cannot be an empty string.", nameof(path));
+            if (mode < FileMode.CreateNew || mode > FileMode.Append) throw new ArgumentOutOfRangeException(nameof(mode), "Enum value was out of legal range.");
+            if (access < FileAccess.Read || access > FileAccess.ReadWrite) throw new ArgumentOutOfRangeException(nameof(access), "Enum value was out of legal range.");
+            if (bufferSize < 0) throw new ArgumentOutOfRangeException(nameof(bufferSize), "Non-negative number required.");
+            bool writes = (access & FileAccess.Write) != 0;
+            if (!writes && mode != FileMode.Open && mode != FileMode.OpenOrCreate) throw new ArgumentException("Combining FileMode: " + mode + " with FileAccess: " + access + " is invalid.", nameof(access));
+            if (mode == FileMode.Append && access != FileAccess.Write) throw new ArgumentException("Append access can be requested only in write-only mode.", nameof(access));
+            _path = Path.GetFullPath(path);
             _access = access;
+            _async = (options & FileOptions.Asynchronous) != 0;
             _deleteOnClose = (options & FileOptions.DeleteOnClose) != 0;
-            bool exists = File.Exists(path);
-            switch (mode)
+            _still = !writes && (share & FileShare.Write) == 0;
+            if (bufferSize > 1) _buffer = new byte[bufferSize];
+
+            bool exists = File.Exists(_path);
+            if (!exists)
             {
-                case FileMode.CreateNew:
-                    if (exists) throw new IOException("The file '" + path + "' already exists.");
-                    _dirty = true;
-                    break;
-                case FileMode.Create:
-                case FileMode.Truncate:
-                    if (mode == FileMode.Truncate && !exists) throw new FileNotFoundException("Could not find file '" + path + "'.", path);
-                    _dirty = true;
-                    break;
-                case FileMode.Open:
-                    if (!exists) throw new FileNotFoundException("Could not find file '" + path + "'.", path);
-                    Load();
-                    break;
-                case FileMode.OpenOrCreate:
-                    if (exists) Load(); else _dirty = true;
-                    break;
-                case FileMode.Append:
-                    if (exists) Load();
-                    Seek(0, SeekOrigin.End);
-                    _dirty = !exists;
-                    break;
+                if (Directory.Exists(_path)) throw new UnauthorizedAccessException("Access to the path '" + _path + "' is denied.");
+                string folder = Path.GetDirectoryName(_path);
+                if (!string.IsNullOrEmpty(folder) && !Directory.Exists(folder)) throw new DirectoryNotFoundException("Could not find a part of the path '" + _path + "'.");
+                if (mode == FileMode.Open || mode == FileMode.Truncate) throw new FileNotFoundException("Could not find file '" + _path + "'.", _path);
             }
-            if (_dirty && (access & FileAccess.Write) != 0) WriteBack();
+            else if (mode == FileMode.CreateNew) throw new IOException("The file '" + _path + "' already exists.");
+            if (!exists || mode == FileMode.Create || mode == FileMode.Truncate) File.WriteAllBytes(_path, Array.Empty<byte>());
+            FilePal.Close(_path); // one nobody disposed of may be another file by now
+            if (mode == FileMode.Append) _at = _appendFrom = FilePal.Length(_path);
         }
 
-        void Load()
-        {
-            byte[] data = File.ReadAllBytes(_path);
-            base.Write(data, 0, data.Length);
-            base.Position = 0;
-        }
-
-        void WriteBack()
-        {
-            File.WriteAllBytes(_path, base.ToArray());
-            _dirty = false;
-        }
-
-        public string Name => _path;
-        public virtual bool IsAsync => false;
+        public virtual string Name => _path;
+        public virtual bool IsAsync => _async;
         public override bool CanRead => !_closed && (_access & FileAccess.Read) != 0;
         public override bool CanWrite => !_closed && (_access & FileAccess.Write) != 0;
         public override bool CanSeek => !_closed;
 
-        public override int Read(byte[] buffer, int offset, int count)
+        void Open()
         {
-            if ((_access & FileAccess.Read) == 0) throw new NotSupportedException("Stream does not support reading.");
-            return base.Read(buffer, offset, count);
+            if (_closed) throw new ObjectDisposedException(null, "Cannot access a closed file.");
         }
-        public override int ReadByte()
+
+        void Reads()
         {
-            if ((_access & FileAccess.Read) == 0) throw new NotSupportedException("Stream does not support reading.");
-            return base.ReadByte();
+            Open();
+            if ((_access & FileAccess.Read) == 0) throw IoErrors.NotReadable();
+            if (_dirty) WriteOut();
         }
-        public override void Write(byte[] buffer, int offset, int count)
+
+        void Writes()
         {
-            if ((_access & FileAccess.Write) == 0) throw new NotSupportedException("Stream does not support writing.");
-            base.Write(buffer, offset, count);
-            _dirty = true;
+            Open();
+            if ((_access & FileAccess.Write) == 0) throw IoErrors.NotWritable();
+            if (_dirty) return;
+            _held = 0; // what was read ahead
+            _from = _at;
         }
-        public override void WriteByte(byte value)
+
+        void ToFile(byte[] bytes, int offset, int count, long at)
         {
-            if ((_access & FileAccess.Write) == 0) throw new NotSupportedException("Stream does not support writing.");
-            base.WriteByte(value);
-            _dirty = true;
+            // A file somebody deleted has nowhere to go, and nobody is told.
+            if (count > 0 && !FilePal.WriteAt(_path, at, bytes, offset, count) && File.Exists(_path)) throw new IOException("Could not write the file '" + _path + "'.");
         }
+
+        void WriteOut()
+        {
+            int count = _held;
+            _held = 0;
+            _dirty = false;
+            ToFile(_buffer, 0, count, _from);
+        }
+
+        public override long Length
+        {
+            get
+            {
+                Open();
+                if (_length >= 0) return _length;
+                long length = Math.Max(Math.Max(FilePal.Length(_path), 0), _dirty ? _from + _held : 0);
+                if (_still) _length = length;
+                return length;
+            }
+        }
+
+        public override long Position
+        {
+            get
+            {
+                Open();
+                return _at;
+            }
+            set
+            {
+                if (value < 0) throw new ArgumentOutOfRangeException(nameof(value), "Non-negative number required.");
+                Seek(value, SeekOrigin.Begin);
+            }
+        }
+
+        public override long Seek(long offset, SeekOrigin origin)
+        {
+            if (origin < SeekOrigin.Begin || origin > SeekOrigin.End) throw new ArgumentException("Invalid seek origin.", nameof(origin));
+            Open();
+            long to = origin == SeekOrigin.Begin ? offset : origin == SeekOrigin.Current ? _at + offset : Length + offset;
+            if (to < 0) throw new IOException("An attempt was made to move the position before the beginning of the stream.");
+            if (to < _appendFrom) throw new IOException("Unable seek backward to overwrite data that previously existed in a file opened in Append mode.");
+            if (_dirty && to != _at) WriteOut();
+            return _at = to;
+        }
+
         public override void SetLength(long value)
         {
-            base.SetLength(value);
-            _dirty = true;
+            if (value < 0) throw new ArgumentOutOfRangeException(nameof(value), "Non-negative number required.");
+            Writes();
+            if (value < _appendFrom) throw new IOException("Unable to truncate data that previously existed in a file opened in Append mode.");
+            if (_dirty) WriteOut();
+            if (!FilePal.SetLength(_path, value) && File.Exists(_path)) throw new IOException("Could not write the file '" + _path + "'.");
+            if (_at > value) _at = value;
         }
-        public override void Flush() { if (_dirty) WriteBack(); }
-        public virtual void Flush(bool flushToDisk) => Flush();
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            IoErrors.CheckRange(buffer, offset, count);
+            Reads();
+            int done = 0;
+            while (done < count)
+            {
+                long skip = _at - _from;
+                if (skip >= 0 && skip < _held)
+                {
+                    int n = Math.Min(_held - (int)skip, count - done);
+                    Buffer.BlockCopy(_buffer, (int)skip, buffer, offset + done, n);
+                    done += n;
+                    _at += n;
+                }
+                else if (_buffer == null || count - done >= _buffer.Length)
+                {
+                    int n = FilePal.ReadAt(_path, _at, buffer, offset + done, count - done);
+                    _at += n;
+                    return done + n;
+                }
+                else if (!Fill()) break;
+            }
+            return done;
+        }
+
+        /// <summary>
+        /// Every trip looks the file up again, and on a journaled disk a write is
+        /// a transaction: whoever goes through the file from one end to the other
+        /// gets more at a time.
+        /// </summary>
+        void Grow(int most)
+        {
+            if (_buffer.Length < most) _buffer = new byte[Math.Min(_buffer.Length * 2, most)];
+        }
+
+        /// <summary>Reads ahead from where the program is; false at the end.</summary>
+        bool Fill()
+        {
+            if (_held == _buffer.Length && _at == _from + _held) Grow(MostAhead);
+            _held = 0;
+            _from = _at;
+            _held = FilePal.ReadAt(_path, _at, _buffer, 0, _buffer.Length);
+            return _held > 0;
+        }
+
+        public override int Read(Span<byte> buffer)
+        {
+            Reads();
+            long skip = _at - _from;
+            if (skip < 0 || skip + buffer.Length > _held) return base.Read(buffer);
+            new ReadOnlySpan<byte>(_buffer, (int)skip, buffer.Length).CopyTo(buffer);
+            _at += buffer.Length;
+            return buffer.Length;
+        }
+
+        public override int ReadByte()
+        {
+            Reads();
+            if (_buffer == null) return base.ReadByte();
+            long skip = _at - _from;
+            if (skip < 0 || skip >= _held)
+            {
+                if (!Fill()) return -1;
+                skip = 0;
+            }
+            _at++;
+            return _buffer[(int)skip];
+        }
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            IoErrors.CheckRange(buffer, offset, count);
+            Writes();
+            if (_buffer == null || count >= _buffer.Length)
+            {
+                if (_dirty) WriteOut();
+                // One such piece goes past the buffer; a row of them is worth one.
+                while (_at == _straight && count < MostBehind && _buffer != null && count >= _buffer.Length) Grow(MostBehind);
+                _from = _at;
+                if (_buffer == null || count >= _buffer.Length)
+                {
+                    ToFile(buffer, offset, count, _at);
+                    _straight = _at += count;
+                    return;
+                }
+            }
+            while (count > 0)
+            {
+                int n = Math.Min(_buffer.Length - _held, count);
+                Buffer.BlockCopy(buffer, offset, _buffer, _held, n);
+                Took(n);
+                offset += n;
+                count -= n;
+            }
+        }
+
+        /// <summary>The buffer has <paramref name="n"/> more bytes to write.</summary>
+        void Took(int n)
+        {
+            _dirty = true;
+            _held += n;
+            _at += n;
+            if (_held < _buffer.Length) return;
+            WriteOut();
+            Grow(MostBehind);
+            _from = _at;
+        }
+
+        public override void Write(ReadOnlySpan<byte> buffer)
+        {
+            Writes();
+            if (_buffer == null || buffer.Length > _buffer.Length - _held)
+            {
+                base.Write(buffer);
+                return;
+            }
+            buffer.CopyTo(new Span<byte>(_buffer, _held, buffer.Length));
+            Took(buffer.Length);
+        }
+
+        public override void WriteByte(byte value)
+        {
+            Writes();
+            if (_buffer == null)
+            {
+                base.WriteByte(value);
+                return;
+            }
+            _buffer[_held] = value;
+            Took(1);
+        }
+
+        public override void Flush() => Flush(false);
+        public virtual void Flush(bool flushToDisk)
+        {
+            Open();
+            if (_dirty) WriteOut();
+            _held = 0; // what comes next is read from the file again
+        }
+
+        /// <summary>Nobody is kept out, so a lock is only checked.</summary>
+        public virtual void Lock(long position, long length)
+        {
+            if (position < 0) throw new ArgumentOutOfRangeException(nameof(position), "Non-negative number required.");
+            if (length < 0) throw new ArgumentOutOfRangeException(nameof(length), "Non-negative number required.");
+            Open();
+        }
+        public virtual void Unlock(long position, long length) => Lock(position, length);
 
         protected override void Dispose(bool disposing)
         {
             if (!_closed)
             {
-                _closed = true;
-                if (_dirty && (_access & FileAccess.Write) != 0) WriteBack();
-                if (_deleteOnClose && File.Exists(_path)) File.Delete(_path);
+                try
+                {
+                    if (_dirty) WriteOut();
+                }
+                finally
+                {
+                    _closed = true;
+                    FilePal.Close(_path);
+                    if (_deleteOnClose && File.Exists(_path)) File.Delete(_path);
+                }
             }
             base.Dispose(disposing);
         }
@@ -194,147 +396,6 @@ namespace System.IO
                 if (pattern[p] != '?' && char.ToUpperInvariant(pattern[p]) != char.ToUpperInvariant(name[n])) return false;
             }
             return n == name.Length;
-        }
-    }
-
-    /// <summary>The stream-returning half of System.IO.File (the rest is native).</summary>
-    public static class FileStreams
-    {
-        public static FileStream Create(string path) => new FileStream(path, FileMode.Create, FileAccess.ReadWrite);
-        public static FileStream Create(string path, int bufferSize) => Create(path);
-        public static FileStream Create(string path, int bufferSize, FileOptions options) => new FileStream(path, FileMode.Create, FileAccess.ReadWrite, FileShare.None, bufferSize, options);
-        public static FileStream OpenRead(string path) => new FileStream(path, FileMode.Open, FileAccess.Read);
-        public static FileStream OpenWrite(string path) => new FileStream(path, FileMode.OpenOrCreate, FileAccess.Write);
-        public static FileStream Open(string path, FileMode mode) => new FileStream(path, mode);
-        public static FileStream Open(string path, FileMode mode, FileAccess access) => new FileStream(path, mode, access);
-        public static FileStream Open(string path, FileMode mode, FileAccess access, FileShare share) => new FileStream(path, mode, access, share);
-        public static FileStream Open(string path, FileStreamOptions options) => new FileStream(path, options);
-        public static StreamReader OpenText(string path) => new StreamReader(OpenRead(path));
-        public static StreamWriter CreateText(string path) => new StreamWriter(Create(path));
-        public static StreamWriter AppendText(string path) => new StreamWriter(new FileStream(path, FileMode.Append, FileAccess.Write));
-
-        // Lines and bytes added, lines read one at a time.
-        public static IEnumerable<string> ReadLines(string path)
-        {
-            Require(path);
-            return File.ReadAllLines(path);
-        }
-        public static IEnumerable<string> ReadLines(string path, Encoding encoding) => ReadLines(path);
-        public static void AppendAllLines(string path, IEnumerable<string> contents)
-        {
-            Require(path);
-            if (contents == null) throw new ArgumentNullException(nameof(contents));
-            File.AppendAllText(path, Joined(contents));
-        }
-        public static void AppendAllLines(string path, IEnumerable<string> contents, Encoding encoding) => AppendAllLines(path, contents);
-        public static void WriteAllLines(string path, IEnumerable<string> contents)
-        {
-            Require(path);
-            File.WriteAllText(path, Joined(contents));
-        }
-        public static void WriteAllLines(string path, IEnumerable<string> contents, Encoding encoding) => WriteAllLines(path, contents);
-        public static void AppendAllBytes(string path, byte[] bytes)
-        {
-            Require(path);
-            if (bytes == null) throw new ArgumentNullException(nameof(bytes));
-            if (!File.Exists(path)) { File.WriteAllBytes(path, bytes); return; }
-            byte[] old = File.ReadAllBytes(path);
-            byte[] all = new byte[old.Length + bytes.Length];
-            Array.Copy(old, 0, all, 0, old.Length);
-            Array.Copy(bytes, 0, all, old.Length, bytes.Length);
-            File.WriteAllBytes(path, all);
-        }
-
-        // The Async members: the same work on a pool thread, so the caller
-        // goes on while the disk is read. A file that is not there faults the
-        // task; a null path or content throws at the call, as in .NET.
-        public static Task<byte[]> ReadAllBytesAsync(string path) => ReadAllBytesAsync(path, CancellationToken.None);
-        public static Task<byte[]> ReadAllBytesAsync(string path, CancellationToken cancellationToken)
-        {
-            Require(path);
-            return cancellationToken.IsCancellationRequested ? Task.FromCanceled<byte[]>(cancellationToken) : Task.Run(() => File.ReadAllBytes(path));
-        }
-        public static Task<string> ReadAllTextAsync(string path) => ReadAllTextAsync(path, CancellationToken.None);
-        public static Task<string> ReadAllTextAsync(string path, CancellationToken cancellationToken)
-        {
-            Require(path);
-            return cancellationToken.IsCancellationRequested ? Task.FromCanceled<string>(cancellationToken) : Task.Run(() => File.ReadAllText(path));
-        }
-        public static Task<string> ReadAllTextAsync(string path, Encoding encoding) => ReadAllTextAsync(path, CancellationToken.None);
-        public static Task<string> ReadAllTextAsync(string path, Encoding encoding, CancellationToken cancellationToken) => ReadAllTextAsync(path, cancellationToken);
-        public static Task<string[]> ReadAllLinesAsync(string path) => ReadAllLinesAsync(path, CancellationToken.None);
-        public static Task<string[]> ReadAllLinesAsync(string path, CancellationToken cancellationToken)
-        {
-            Require(path);
-            return cancellationToken.IsCancellationRequested ? Task.FromCanceled<string[]>(cancellationToken) : Task.Run(() => File.ReadAllLines(path));
-        }
-        public static Task<string[]> ReadAllLinesAsync(string path, Encoding encoding) => ReadAllLinesAsync(path, CancellationToken.None);
-        public static Task<string[]> ReadAllLinesAsync(string path, Encoding encoding, CancellationToken cancellationToken) => ReadAllLinesAsync(path, cancellationToken);
-        public static IAsyncEnumerable<string> ReadLinesAsync(string path) => ReadLinesAsync(path, CancellationToken.None);
-        public static IAsyncEnumerable<string> ReadLinesAsync(string path, CancellationToken cancellationToken)
-        {
-            Require(path);
-            return LinesOf(path, cancellationToken);
-        }
-        public static IAsyncEnumerable<string> ReadLinesAsync(string path, Encoding encoding) => ReadLinesAsync(path, CancellationToken.None);
-        public static IAsyncEnumerable<string> ReadLinesAsync(string path, Encoding encoding, CancellationToken cancellationToken) => ReadLinesAsync(path, cancellationToken);
-        static async IAsyncEnumerable<string> LinesOf(string path, CancellationToken cancellationToken)
-        {
-            foreach (string line in await ReadAllLinesAsync(path, cancellationToken)) yield return line;
-        }
-
-        public static Task WriteAllBytesAsync(string path, byte[] bytes) => WriteAllBytesAsync(path, bytes, CancellationToken.None);
-        public static Task WriteAllBytesAsync(string path, byte[] bytes, CancellationToken cancellationToken)
-        {
-            Require(path);
-            if (bytes == null) throw new ArgumentNullException(nameof(bytes));
-            return cancellationToken.IsCancellationRequested ? Task.FromCanceled(cancellationToken) : Task.Run(() => File.WriteAllBytes(path, bytes));
-        }
-        public static Task WriteAllTextAsync(string path, string contents) => Write(path, contents, false, CancellationToken.None);
-        public static Task WriteAllTextAsync(string path, string contents, CancellationToken cancellationToken) => Write(path, contents, false, cancellationToken);
-        public static Task WriteAllTextAsync(string path, string contents, Encoding encoding) => Write(path, contents, false, CancellationToken.None);
-        public static Task WriteAllTextAsync(string path, string contents, Encoding encoding, CancellationToken cancellationToken) => Write(path, contents, false, cancellationToken);
-        public static Task WriteAllLinesAsync(string path, IEnumerable<string> contents) => Write(path, Joined(contents), false, CancellationToken.None);
-        public static Task WriteAllLinesAsync(string path, IEnumerable<string> contents, CancellationToken cancellationToken) => Write(path, Joined(contents), false, cancellationToken);
-        public static Task WriteAllLinesAsync(string path, IEnumerable<string> contents, Encoding encoding) => Write(path, Joined(contents), false, CancellationToken.None);
-        public static Task WriteAllLinesAsync(string path, IEnumerable<string> contents, Encoding encoding, CancellationToken cancellationToken) => Write(path, Joined(contents), false, cancellationToken);
-        public static Task AppendAllTextAsync(string path, string contents) => Write(path, contents, true, CancellationToken.None);
-        public static Task AppendAllTextAsync(string path, string contents, CancellationToken cancellationToken) => Write(path, contents, true, cancellationToken);
-        public static Task AppendAllTextAsync(string path, string contents, Encoding encoding) => Write(path, contents, true, CancellationToken.None);
-        public static Task AppendAllTextAsync(string path, string contents, Encoding encoding, CancellationToken cancellationToken) => Write(path, contents, true, cancellationToken);
-        public static Task AppendAllLinesAsync(string path, IEnumerable<string> contents) => Write(path, Joined(contents), true, CancellationToken.None);
-        public static Task AppendAllLinesAsync(string path, IEnumerable<string> contents, CancellationToken cancellationToken) => Write(path, Joined(contents), true, cancellationToken);
-        public static Task AppendAllLinesAsync(string path, IEnumerable<string> contents, Encoding encoding) => Write(path, Joined(contents), true, CancellationToken.None);
-        public static Task AppendAllLinesAsync(string path, IEnumerable<string> contents, Encoding encoding, CancellationToken cancellationToken) => Write(path, Joined(contents), true, cancellationToken);
-        public static Task AppendAllBytesAsync(string path, byte[] bytes) => AppendAllBytesAsync(path, bytes, CancellationToken.None);
-        public static Task AppendAllBytesAsync(string path, byte[] bytes, CancellationToken cancellationToken)
-        {
-            Require(path);
-            if (bytes == null) throw new ArgumentNullException(nameof(bytes));
-            return cancellationToken.IsCancellationRequested ? Task.FromCanceled(cancellationToken) : Task.Run(() => AppendAllBytes(path, bytes));
-        }
-
-        static Task Write(string path, string contents, bool append, CancellationToken cancellationToken)
-        {
-            Require(path);
-            if (cancellationToken.IsCancellationRequested) return Task.FromCanceled(cancellationToken);
-            string text = contents ?? "";
-            if (append) return Task.Run(() => File.AppendAllText(path, text));
-            return Task.Run(() => File.WriteAllText(path, text));
-        }
-
-        static string Joined(IEnumerable<string> lines)
-        {
-            if (lines == null) throw new ArgumentNullException("contents");
-            var text = new StringBuilder();
-            foreach (string line in lines) text.Append(line).Append(Environment.NewLine);
-            return text.ToString();
-        }
-
-        static void Require(string path)
-        {
-            if (path == null) throw new ArgumentNullException(nameof(path));
-            if (path.Length == 0) throw new ArgumentException("The value cannot be an empty string.", nameof(path));
         }
     }
 }

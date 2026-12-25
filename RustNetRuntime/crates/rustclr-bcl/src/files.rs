@@ -65,10 +65,23 @@ fn read(i: &mut Interpreter, path: &str) -> ExecResult<Vec<u8>> {
     i.host.file_read(path).ok_or_else(|| not_found(path))
 }
 
+/// The text of a file: UTF-8, or what the mark at its start says.
 fn text_of(bytes: Vec<u8>) -> String {
-    let body = match bytes.strip_prefix(&[0xEF, 0xBB, 0xBF][..]) {
-        Some(rest) => rest.to_vec(),
-        None => bytes,
+    fn wide(units: impl Iterator<Item = u16>) -> String {
+        char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)).collect()
+    }
+    fn full(chars: impl Iterator<Item = u32>) -> String {
+        chars.map(|c| char::from_u32(c).unwrap_or(char::REPLACEMENT_CHARACTER)).collect()
+    }
+    let two = |b: &[u8], of: fn([u8; 2]) -> u16| wide(b.chunks_exact(2).map(|p| of([p[0], p[1]])));
+    let four = |b: &[u8], of: fn([u8; 4]) -> u32| full(b.chunks_exact(4).map(|p| of([p[0], p[1], p[2], p[3]])));
+    let body = match &bytes[..] {
+        [0xEF, 0xBB, 0xBF, rest @ ..] => rest.to_vec(),
+        [0xFF, 0xFE, 0, 0, rest @ ..] => return four(rest, u32::from_le_bytes),
+        [0, 0, 0xFE, 0xFF, rest @ ..] => return four(rest, u32::from_be_bytes),
+        [0xFF, 0xFE, rest @ ..] => return two(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => return two(rest, u16::from_be_bytes),
+        _ => bytes,
     };
     match String::from_utf8(body) {
         Ok(s) => s,
@@ -106,26 +119,18 @@ fn join(dir: &str, name: &str) -> String {
     }
 }
 
-/// The lines of `text`: split at "\n" or "\r\n", no empty last line.
+/// The lines of `text`: each ends at "\n", "\r" or "\r\n", the last one at the end, too.
 fn lines_of(text: &str) -> Vec<String> {
-    let mut lines: Vec<String> = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l).to_string()).collect();
-    if lines.last().is_some_and(|l| l.is_empty()) {
-        lines.pop();
+    let mut lines = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(['\n', '\r']) {
+        lines.push(rest[..at].to_string());
+        rest = &rest[at + if rest[at..].starts_with("\r\n") { 2 } else { 1 }..];
+    }
+    if !rest.is_empty() {
+        lines.push(rest.to_string());
     }
     lines
-}
-
-/// The strings of a `string[]` argument.
-fn string_items(i: &mut Interpreter, a: &[Value], at: usize) -> ExecResult<Vec<String>> {
-    let h = arg_handle(i, a, at)?;
-    let mut out = Vec::new();
-    for v in array_values(i, h) {
-        out.push(match v.as_handle() {
-            Some(h) if !h.is_null() => read_string(i, h),
-            _ => String::new(),
-        });
-    }
-    Ok(out)
 }
 
 /// A directory and everything under it, deepest first.
@@ -164,9 +169,20 @@ fn exists(i: &mut Interpreter, a: &[Value], kind: PathKind) -> ExecResult<Option
     Ok(Some(Value::I32(ok as i32)))
 }
 
+/// Whether two paths that are both there are one file on a disk that does not
+/// tell capitals apart.
+fn same_file(a: &str, b: &str) -> bool {
+    let ignores_case = cfg!(any(windows, target_os = "macos", not(feature = "std")));
+    a == b || ignores_case && a.to_lowercase() == b.to_lowercase()
+}
+
 fn write_text(i: &mut Interpreter, a: &[Value], append: bool) -> ExecResult<Option<Value>> {
     let p = path_arg(i, a, 0)?;
     let text = arg_string_or_empty(i, a, 1)?;
+    // Half a surrogate pair is an error where a file is written.
+    if text.contains('\u{FFFD}') && crate::extras::with_units(i, a, 1, |units| char::decode_utf16(units.iter().copied()).any(|c| c.is_err()))? {
+        return crate::gaps::forward_static(i, "RustBCL.Further.System_IO_File", "Strictly", vec![a[0].clone(), a[1].clone(), Value::I32(append as i32)], false);
+    }
     write(i, &p, text.as_bytes(), append)?;
     Ok(None)
 }
@@ -189,14 +205,15 @@ pub fn register(interp: &mut Interpreter) {
         let bytes = read(i, &p)?;
         Ok(Some(Value::Obj(byte_array(i, &bytes))))
     });
-    for m in ["System.IO.File::ReadAllText(string)", "System.IO.File::ReadAllText(string,System.Text.Encoding)"] {
+    // With an encoding: RustBCL.Types, Files.cs.
+    for m in ["System.IO.File::ReadAllText(string)"] {
         interp.register_native(m, |i, a| {
             let p = path_arg(i, a, 0)?;
             let text = text_of(read(i, &p)?);
             Ok(Some(string_value(i, &text)))
         });
     }
-    for m in ["System.IO.File::ReadAllLines(string)", "System.IO.File::ReadAllLines(string,System.Text.Encoding)"] {
+    for m in ["System.IO.File::ReadAllLines(string)"] {
         interp.register_native(m, |i, a| {
             let p = path_arg(i, a, 0)?;
             let lines = lines_of(&text_of(read(i, &p)?));
@@ -209,24 +226,8 @@ pub fn register(interp: &mut Interpreter) {
         write(i, &p, &data, false)?;
         Ok(None)
     });
-    for m in ["System.IO.File::WriteAllText(string,string)", "System.IO.File::WriteAllText(string,string,System.Text.Encoding)"] {
-        interp.register_native(m, |i, a| write_text(i, a, false));
-    }
-    for m in ["System.IO.File::AppendAllText(string,string)", "System.IO.File::AppendAllText(string,string,System.Text.Encoding)"] {
-        interp.register_native(m, |i, a| write_text(i, a, true));
-    }
-    for m in ["System.IO.File::WriteAllLines(string,string[])", "System.IO.File::WriteAllLines(string,string[],System.Text.Encoding)"] {
-        interp.register_native(m, |i, a| {
-            let p = path_arg(i, a, 0)?;
-            let mut text = String::new();
-            for line in string_items(i, a, 1)? {
-                text.push_str(&line);
-                text.push('\n');
-            }
-            write(i, &p, text.as_bytes(), false)?;
-            Ok(None)
-        });
-    }
+    interp.register_native("System.IO.File::WriteAllText(string,string)", |i, a| write_text(i, a, false));
+    interp.register_native("System.IO.File::AppendAllText(string,string)", |i, a| write_text(i, a, true));
     interp.register_native("System.IO.File::Delete(string)", |i, a| {
         // .NET: deleting a missing file is not an error.
         let p = path_arg(i, a, 0)?;
@@ -243,9 +244,24 @@ pub fn register(interp: &mut Interpreter) {
     interp.register_native("System.IO.File::Move(string,string)", |i, a| {
         let from = path_arg(i, a, 0)?;
         let to = path_arg(i, a, 1)?;
-        if i.host.path_kind(&to) != PathKind::Missing {
-            return Err(io(format!("Cannot create '{to}' because a file or directory with the same name already exists.")));
+        if i.host.path_kind(&from) != PathKind::File {
+            return Err(not_found(&from));
         }
+        // Another spelling of its own name is no other file.
+        if i.host.path_kind(&to) != PathKind::Missing && !same_file(&from, &to) {
+            return Err(io("Cannot create a file when that file already exists.".into()));
+        }
+        if from == to || i.host.path_rename(&from, &to) {
+            return Ok(None);
+        }
+        let parent = parent_of(&to);
+        if !parent.is_empty() && i.host.path_kind(&parent) == PathKind::Missing {
+            return Err(ExecutionError::exception(
+                ClrExceptionKind::Managed("System.IO.DirectoryNotFoundException".into()),
+                "Could not find a part of the path.",
+            ));
+        }
+        // Another disk: its contents move.
         let data = read(i, &from)?;
         write(i, &to, &data, false)?;
         if !i.host.path_delete(&from) {
@@ -258,6 +274,33 @@ pub fn register(interp: &mut Interpreter) {
         let path = path_arg(i, a, 0)?;
         let length = i.host.path_length(&path);
         Ok(Some(Value::I64(length.map_or(-1, |n| n as i64))))
+    });
+
+    interp.register_native("System.IO.FilePal::ReadAt(string,long,byte[],int,int)", |i, a| {
+        let path = path_arg(i, a, 0)?;
+        let (at, to, count) = (arg_i64(i, a, 1)?, arg_i32(i, a, 3)? as usize, arg_i32(i, a, 4)? as usize);
+        let room = arg_handle(i, a, 2)?;
+        let mut bytes = vec![0; count];
+        let n = i.host.file_read_at(&path, at as u64, &mut bytes).ok_or_else(|| not_found(&path))?;
+        i.heap.with_mut::<rustclr_core::ClrArray, _>(room, |r| r.storage.write_raw(to, &bytes[..n]));
+        Ok(Some(Value::I32(n as i32)))
+    });
+    interp.register_native("System.IO.FilePal::WriteAt(string,long,byte[],int,int)", |i, a| {
+        let path = path_arg(i, a, 0)?;
+        let (at, from, count) = (arg_i64(i, a, 1)?, arg_i32(i, a, 3)? as usize, arg_i32(i, a, 4)? as usize);
+        let bytes = arg_byte_range(i, a, 2, from, count)?;
+        Ok(Some(Value::I32(i.host.file_write_at(&path, at as u64, &bytes) as i32)))
+    });
+    interp.register_native("System.IO.FilePal::SetLength(string,long)", |i, a| {
+        let path = path_arg(i, a, 0)?;
+        let length = arg_i64(i, a, 1)?;
+        Ok(Some(Value::I32(i.host.file_set_length(&path, length as u64) as i32)))
+    });
+
+    interp.register_native("System.IO.FilePal::Close(string)", |i, a| {
+        let path = path_arg(i, a, 0)?;
+        i.host.file_close(&path);
+        Ok(None)
     });
 
     // One time is kept, of the last write; where the host keeps none it is

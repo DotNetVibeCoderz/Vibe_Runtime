@@ -90,7 +90,9 @@ use rustclr_metadata::{Image, TableId};
 /// Raised to 1,300,000 (measured 1,268,986) for `dynamic`, lazy LINQ and the
 /// types and members .NET's own XML, JSON and data libraries lean on. Still
 /// nothing in between.
-pub const FULL_BCL_BYTES: usize = 1_300_000;
+/// Raised to 1,350,000 (measured 1,305,038) for the file, span and text natives
+/// databases and native packages ask for. Still nothing in between.
+pub const FULL_BCL_BYTES: usize = 1_350_000;
 
 /// Peak allocation with only the bindings a console program needs.
 ///

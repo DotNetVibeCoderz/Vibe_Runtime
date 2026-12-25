@@ -1299,43 +1299,6 @@ pub(crate) fn forward_static(i: &mut Interpreter, type_name: &str, name: &str, a
     i.invoke(m, call)
 }
 
-macro_rules! file_stream_forward {
-    ($fn_name:ident, $method:literal) => {
-        fn $fn_name(i: &mut Interpreter, a: &[Value]) -> ExecResult<Option<Value>> {
-            // overloads of one arity differ in the third argument (the second
-            // when there are two): an Encoding or options, or a value
-            let last = if a.len() > 2 { 2 } else { 1 };
-            let prefer_object = match a.get(last) {
-                // a CancellationToken is held as its source
-                Some(Value::Obj(h)) => i.type_of(*h).is_none_or(|t| i.loader.registry.ty(t).full_name() != "System.Threading.CancellationTokenSource"),
-                _ => false,
-            };
-            forward_static(i, "System.IO.FileStreams", $method, a.to_vec(), prefer_object)
-        }
-    };
-}
-file_stream_forward!(fs_create, "Create");
-file_stream_forward!(fs_open, "Open");
-file_stream_forward!(fs_open_read, "OpenRead");
-file_stream_forward!(fs_open_write, "OpenWrite");
-file_stream_forward!(fs_open_text, "OpenText");
-file_stream_forward!(fs_create_text, "CreateText");
-file_stream_forward!(fs_append_text, "AppendText");
-file_stream_forward!(fs_read_lines, "ReadLines");
-file_stream_forward!(fs_append_all_lines, "AppendAllLines");
-file_stream_forward!(fs_write_all_lines, "WriteAllLines");
-file_stream_forward!(fs_append_all_bytes, "AppendAllBytes");
-file_stream_forward!(fs_read_all_bytes_async, "ReadAllBytesAsync");
-file_stream_forward!(fs_read_all_text_async, "ReadAllTextAsync");
-file_stream_forward!(fs_read_all_lines_async, "ReadAllLinesAsync");
-file_stream_forward!(fs_read_lines_async, "ReadLinesAsync");
-file_stream_forward!(fs_write_all_bytes_async, "WriteAllBytesAsync");
-file_stream_forward!(fs_write_all_text_async, "WriteAllTextAsync");
-file_stream_forward!(fs_write_all_lines_async, "WriteAllLinesAsync");
-file_stream_forward!(fs_append_all_text_async, "AppendAllTextAsync");
-file_stream_forward!(fs_append_all_lines_async, "AppendAllLinesAsync");
-file_stream_forward!(fs_append_all_bytes_async, "AppendAllBytesAsync");
-
 /// Calls the instance method `name` of a managed object with `args`.
 fn call_instance(i: &mut Interpreter, object: Value, name: &str, args: Vec<Value>) -> ExecResult<Option<Value>> {
     let h = object.as_handle().filter(|h| !h.is_null()).ok_or_else(ExecutionError::null_reference)?;
@@ -1374,37 +1337,6 @@ fn register_data_slots(interp: &mut Interpreter) {
 }
 
 fn register_file_streams(interp: &mut Interpreter) {
-    // System.IO.File's stream-returning members, served by the C#
-    // System.IO.FileStreams (RustBCL.IO) over FileStream.
-    let table: &[(&str, &[usize], rustclr_core::interp::NativeFn)] = &[
-        ("Create", &[1, 2, 3], fs_create),
-        ("Open", &[2, 3, 4], fs_open),
-        ("OpenRead", &[1], fs_open_read),
-        ("OpenWrite", &[1], fs_open_write),
-        ("OpenText", &[1], fs_open_text),
-        ("CreateText", &[1], fs_create_text),
-        ("AppendText", &[1], fs_append_text),
-        ("ReadLines", &[1, 2], fs_read_lines),
-        ("AppendAllLines", &[2, 3], fs_append_all_lines),
-        ("WriteAllLines", &[2, 3], fs_write_all_lines),
-        ("AppendAllBytes", &[2], fs_append_all_bytes),
-        ("ReadAllBytesAsync", &[1, 2], fs_read_all_bytes_async),
-        ("ReadAllTextAsync", &[1, 2, 3], fs_read_all_text_async),
-        ("ReadAllLinesAsync", &[1, 2, 3], fs_read_all_lines_async),
-        ("ReadLinesAsync", &[1, 2, 3], fs_read_lines_async),
-        ("WriteAllBytesAsync", &[2, 3], fs_write_all_bytes_async),
-        ("WriteAllTextAsync", &[2, 3, 4], fs_write_all_text_async),
-        ("WriteAllLinesAsync", &[2, 3, 4], fs_write_all_lines_async),
-        ("AppendAllTextAsync", &[2, 3, 4], fs_append_all_text_async),
-        ("AppendAllLinesAsync", &[2, 3, 4], fs_append_all_lines_async),
-        ("AppendAllBytesAsync", &[2, 3], fs_append_all_bytes_async),
-    ];
-    for (name, arities, f) in table {
-        for n in arities.iter() {
-            let key: &'static str = alloc::boxed::Box::leak(alloc::format!("System.IO.File::{name}/{n}").into_boxed_str());
-            interp.register_native(key, *f);
-        }
-    }
     interp.register_native("System.Text.Encoding::GetEncoder()", |i, a| forward_static(i, "System.Text.Coders", "Encoder", a.to_vec(), false));
     interp.register_native("System.Text.Encoding::GetDecoder()", |i, a| forward_static(i, "System.Text.Coders", "Decoder", a.to_vec(), false));
     interp.register_native("System.Text.Encoding::CreateTranscodingStream/4", |i, a| forward_static(i, "System.IO.TranscodingStream", "Over", a.to_vec(), false));

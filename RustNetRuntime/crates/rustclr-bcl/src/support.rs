@@ -453,6 +453,25 @@ pub fn array_values(interp: &Interpreter, h: Handle) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+/// `count` characters from `at` on of a `char[]`, taken out as they are: a
+/// reader makes every line from a piece of a buffer of thousands. `None` when
+/// they are not all there.
+pub fn char_range(interp: &Interpreter, h: Handle, at: i32, count: i32) -> Option<Vec<u16>> {
+    let (at, count) = (usize::try_from(at).ok()?, usize::try_from(count).ok()?);
+    let range = at..at.checked_add(count)?;
+    interp.heap.with::<ClrArray, _>(h, |a| match &a.storage {
+        rustclr_core::ArrayStorage::Char(v) | rustclr_core::ArrayStorage::U16(v) => v.get(range).map(<[u16]>::to_vec),
+        other if range.end <= other.len() => Some(range.map(|n| other.get(n).and_then(|v| v.as_i32()).unwrap_or(0) as u16).collect()),
+        _ => None,
+    })?
+}
+
+/// All characters of a `char[]`; none of what is no array.
+pub fn chars_of(interp: &Interpreter, h: Handle) -> Vec<u16> {
+    let count = interp.heap.with::<ClrArray, _>(h, |a| a.len()).unwrap_or(0);
+    char_range(interp, h, 0, count as i32).unwrap_or_default()
+}
+
 /// Throws `ArgumentOutOfRangeException`.
 pub fn out_of_range(param: &str) -> ExecutionError {
     ExecutionError::exception(
