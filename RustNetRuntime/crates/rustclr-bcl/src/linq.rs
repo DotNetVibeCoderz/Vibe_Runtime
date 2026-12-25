@@ -957,8 +957,7 @@ fn register_conversions(interp: &mut Interpreter) {
 
     interp.register_native(key("ToArray/1"), |i, a| {
         let source = given(i, a, 0, "source")?;
-        let items = all(i, &source)?;
         let of = type_of_argument(i, 0);
-        Ok(Some(crate::sequence::array_of(i, of, &items)))
+        Ok(Some(crate::sequence::to_array(i, &source, of)?))
     });
 }

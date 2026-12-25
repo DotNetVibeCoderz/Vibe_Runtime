@@ -50,6 +50,42 @@ static partial class Program
         return System.GC.GetTotalMemory(true) - before;
     }
 
+    /// Read by `crates/rustclr-bcl/tests/copies.rs`, which measures what each
+    /// way of copying `n` bytes takes at once.
+    static int CopyRangeOfBytes(int n)
+    {
+        var copy = System.Collections.Immutable.ImmutableArray.CreateRange((System.Collections.Generic.IEnumerable<byte>)Counted(n));
+        return copy.Length + copy[n - 1];
+    }
+
+    static int CopyToArrayOfBytes(int n)
+    {
+        var copy = System.Linq.Enumerable.ToArray(Counted(n));
+        return copy.Length + copy[n - 1];
+    }
+
+    static int CopyInsertedBytes(int n)
+    {
+        var copy = System.Collections.Immutable.ImmutableArray.Create((byte)1).AddRange((System.Collections.Generic.IEnumerable<byte>)Counted(n));
+        return copy.Length + copy[n];
+    }
+
+    static int CopyListOfShorts(int n)
+    {
+        var list = new System.Collections.Generic.List<short>();
+        for (int i = 0; i < n; i++) list.Add((short)-i);
+        short[] copy = list.ToArray();
+        for (int i = 0; i < n; i++) if (copy[i] != (short)-i) return -i;
+        return copy.Length;
+    }
+
+    static byte[] Counted(int n)
+    {
+        var bytes = new byte[n];
+        bytes[n - 1] = 7;
+        return bytes;
+    }
+
     static int GcConstText(int n)
     {
         var list = new List<Tag>();

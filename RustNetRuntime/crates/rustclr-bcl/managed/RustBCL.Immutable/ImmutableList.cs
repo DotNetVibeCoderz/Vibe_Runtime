@@ -527,7 +527,7 @@ namespace System.Collections.Immutable
         {
             if (items == null) throw new ArgumentNullException(nameof(items));
             if (items is ImmutableList<T> list) return list;
-            var all = new List<T>(items).ToArray();
+            var all = System.Linq.Enumerable.ToArray(items);
             return ImmutableList<T>.FromArray(all, all.Length);
         }
 

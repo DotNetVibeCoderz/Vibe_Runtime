@@ -769,6 +769,15 @@ impl Stage {
         }
     }
 
+    /// The array the elements are in one after the other, where the next one
+    /// is and how many there are, when that is how this sequence keeps them.
+    fn laid_out(&self, i: &Interpreter) -> Option<(Handle, usize, usize)> {
+        match self {
+            Stage::Items { array, next, .. } => Some((*array, *next, element_count(i, *array).saturating_sub(*next))),
+            _ => None,
+        }
+    }
+
     /// Goes past `n` elements before the next one is asked for.
     pub(crate) fn skip(&mut self, n: i64) {
         let up = Box::new(core::mem::replace(self, Stage::Empty));
@@ -1339,14 +1348,58 @@ pub(crate) fn all(i: &mut Interpreter, source: &Value) -> ExecResult<Vec<Value>>
 /// The first `limit` of them; no more than that is asked for.
 pub(crate) fn first(i: &mut Interpreter, source: &Value, limit: usize) -> ExecResult<Vec<Value>> {
     read(i, source, |i, items| {
+        // Doubling a vector on the way to four million values needs the old one
+        // and the new one at once.
+        let mut out = Vec::with_capacity(items.stage.laid_out(i).map_or(0, |(_, _, count)| count.min(limit)));
         items.stage.settle();
-        let mut out = Vec::new();
         while out.len() < limit {
             let Some(v) = items.next(i)? else { break };
             out.push(v);
         }
         Ok(out)
     })
+}
+
+/// Values on their way from one array to another at once.
+const PIECE: usize = 1024;
+
+/// All elements of a sequence as an `of[]`.
+///
+/// A [`Value`] is 24 bytes, so an array of four million bytes that went through
+/// a vector of them cost 96 MiB for a copy of four.
+pub(crate) fn to_array(i: &mut Interpreter, source: &Value, of: Option<TypeId>) -> ExecResult<Value> {
+    read(i, source, |i, items| match items.stage.laid_out(i) {
+        Some((array, at, count)) => Ok(array_from(i, of, array, at, count)),
+        None => {
+            items.stage.settle();
+            let mut all = Vec::new();
+            while let Some(v) = items.next(i)? {
+                all.push(v);
+            }
+            Ok(array_of(i, of, &all))
+        }
+    })
+}
+
+/// `count` elements of the array `from`, which something else holds, as an
+/// `of[]`.
+pub(crate) fn array_from(i: &mut Interpreter, of: Option<TypeId>, from: Handle, at: usize, count: usize) -> Value {
+    let element = of.unwrap_or(i.loader.core().object);
+    let array = i.alloc_array(element, count);
+    i.keep(Value::Obj(array));
+    if !crate::extras::copy_same_storage(i, from, at, array, 0, count) {
+        let mut piece = Vec::with_capacity(PIECE.min(count));
+        for start in (0..count).step_by(PIECE) {
+            let end = count.min(start + PIECE);
+            i.heap.with::<ClrArray, _>(from, |a| piece.extend((start..end).map_while(|n| a.storage.get(at + n))));
+            i.heap.with_mut::<ClrArray, _>(array, |a| {
+                for (n, v) in piece.drain(..).enumerate() {
+                    a.storage.set(start + n, &v);
+                }
+            });
+        }
+    }
+    Value::Obj(array)
 }
 
 /// What a `Walk` keeps between two calls of `MoveNext`. Nothing while one runs.

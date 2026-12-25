@@ -134,7 +134,7 @@ namespace System.Collections.Immutable
         {
             if (index < 0 || index > Length) throw Errors.OutOfRange(nameof(index));
             if (items == null) throw new ArgumentNullException(nameof(items));
-            return InsertRange(index, new List<T>(items).ToArray());
+            return InsertRange(index, System.Linq.Enumerable.ToArray(items));
         }
 
         public ImmutableArray<T> InsertRange(int index, ImmutableArray<T> items)
@@ -519,7 +519,7 @@ namespace System.Collections.Immutable
             {
                 if (index < 0 || index > _count) throw Errors.OutOfRange(nameof(index));
                 if (items == null) throw new ArgumentNullException(nameof(items));
-                var added = new List<T>(items).ToArray();
+                var added = System.Linq.Enumerable.ToArray(items);
                 EnsureCapacity(_count + added.Length);
                 Array.Copy(_elements, index, _elements, index + added.Length, _count - index);
                 Array.Copy(added, 0, _elements, index, added.Length);
@@ -761,7 +761,7 @@ namespace System.Collections.Immutable
         {
             if (items == null) throw new ArgumentNullException(nameof(items));
             if (items is ImmutableArray<T> already) return already;
-            var all = new List<T>(items).ToArray();
+            var all = System.Linq.Enumerable.ToArray(items);
             return all.Length == 0 ? ImmutableArray<T>.Empty : new ImmutableArray<T>(all);
         }
 
