@@ -1076,9 +1076,9 @@ that and not "Access denied". **Not tried:** `Microsoft.Data.SqlClient`, Oracle'
 clients. SQLite's client brings a native library; see
 [Interop constraints](#interop-constraints).
 
-**What it costs.** The first query compiles a large library as it goes: a program
-with Entity Framework answers after some ten seconds on a PC, where .NET takes
-two.
+**What it costs.** The first query compiles a large library as it goes: a test
+program with Entity Framework and PostgreSQL (a schema, a dozen queries and
+updates) takes 3.1 seconds on a PC, where .NET takes 2.0.
 
 ---
 
