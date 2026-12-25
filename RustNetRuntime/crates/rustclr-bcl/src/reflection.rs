@@ -2944,7 +2944,7 @@ fn attribute_instances(
                 // What its properties answer with: see `register_plain_attributes`.
                 interp.heap.with_mut::<rustclr_core::ClrObject, _>(instance, |o| {
                     if o.fields.is_empty() {
-                        o.fields = call_args.split_off(1);
+                        o.fields = call_args.split_off(1).into();
                     }
                 });
             }
@@ -3113,7 +3113,7 @@ fn assembly_attributes(interp: &mut Interpreter, args: &[Value]) -> ExecResult<V
             let version = interp.loader.assembly(id).version.clone();
             let text = string_value(interp, &version);
             let instance = interp.with_roots(&[text.clone()], |i| i.alloc_object(t));
-            interp.heap.with_mut::<rustclr_core::ClrObject, _>(instance, |o| o.fields = vec![text]);
+            interp.heap.with_mut::<rustclr_core::ClrObject, _>(instance, |o| o.fields = vec![text].into());
             out.push(Value::Obj(instance));
         }
         return Ok(out);

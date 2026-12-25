@@ -50,6 +50,21 @@
 //!   policy's view of pressure is updated every 32 KB a shard allocates rather
 //!   than every allocation, so `collect now?` costs a load, not a lock.
 //!
+//! # No lock before the second thread
+//!
+//! Most programs have one thread, or are most of the way through their start
+//! before they have two, and then a lock is two locked instructions around
+//! every field access for nobody's benefit: a third of the time of a program
+//! that builds trees. A heap therefore starts **alone**. A shard is entered by
+//! setting a flag, which also catches re-entrancy, and the first
+//! [`Clone::clone`] of the [`SharedHeap`] ends that for good: from then on
+//! every entry takes the lock.
+//!
+//! The types carry the proof. A `SharedHeap` is `Send` but not `Sync`, so a
+//! second thread can only have come by the heap through a clone; and the clone
+//! refuses to be made while an object is borrowed, so nobody is inside a shard
+//! without its lock when the first lock is taken.
+//!
 //! A heap built with a slot ceiling, or handed over already holding objects,
 //! stays one shard: a ceiling is a single budget, and existing handles were
 //! numbered without a shard in them.
@@ -65,7 +80,7 @@
 use crate::{CollectionReport, GcObject, GcStats, Handle, Heap, RootSet};
 
 #[cfg(feature = "threads")]
-pub use sharded::{Locked, SharedHeap};
+pub use sharded::{HeapLoad, Locked, SharedHeap};
 #[cfg(not(feature = "threads"))]
 pub use single::{Locked, SharedHeap};
 
@@ -89,6 +104,7 @@ mod sharded {
     use crate::{Collector, HeapPressure, ObjectSpace};
     use alloc::boxed::Box;
     use alloc::vec::Vec;
+    use core::cell::UnsafeCell;
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use rustclr_thread::sync::{Arc, Mutex, MutexGuard};
 
@@ -112,7 +128,67 @@ mod sharded {
     /// One shard. Aligned to a cache line so that two threads locking
     /// neighbouring shards do not fight over the line the locks share.
     #[repr(align(64))]
-    struct Shard(Mutex<ShardState>, AtomicUsize);
+    struct Shard {
+        /// Taken for every entry once the heap is shared.
+        lock: Mutex<()>,
+        /// Somebody is inside without the lock. Only the one thread of a heap
+        /// that is still alone reads or writes it.
+        entered: AtomicBool,
+        entries: AtomicUsize,
+        /// Reached through an [`Entry`] only.
+        state: UnsafeCell<ShardState>,
+    }
+
+    impl Shard {
+        fn new(space: ObjectSpace) -> Self {
+            Self {
+                lock: Mutex::new(()),
+                entered: AtomicBool::new(false),
+                entries: AtomicUsize::new(0),
+                state: UnsafeCell::new(ShardState::new(space)),
+            }
+        }
+    }
+
+    /// The right to a shard's state, until it is dropped.
+    struct Entry<'a> {
+        shard: &'a Shard,
+        /// `None` in a heap that is alone.
+        _lock: Option<MutexGuard<'a, ()>>,
+        alone: bool,
+    }
+
+    impl core::ops::Deref for Entry<'_> {
+        type Target = ShardState;
+        #[inline]
+        fn deref(&self) -> &ShardState {
+            // SAFETY: see [`SharedHeap::enter`]: there is one entry at a time.
+            unsafe { &*self.shard.state.get() }
+        }
+    }
+
+    impl core::ops::DerefMut for Entry<'_> {
+        #[inline]
+        fn deref_mut(&mut self) -> &mut ShardState {
+            // SAFETY: as above.
+            unsafe { &mut *self.shard.state.get() }
+        }
+    }
+
+    impl Drop for Entry<'_> {
+        #[inline]
+        fn drop(&mut self) {
+            if self.alone {
+                // A panic half way through an update leaves the shard closed,
+                // as it leaves the lock poisoned. Without `std` it aborts.
+                #[cfg(feature = "std")]
+                if std::thread::panicking() {
+                    return;
+                }
+                self.shard.entered.store(false, Ordering::Relaxed);
+            }
+        }
+    }
 
     struct Policy {
         collector: Box<dyn Collector>,
@@ -128,6 +204,9 @@ mod sharded {
     }
 
     struct Inner {
+        /// There may be a second thread: entering a shard takes its lock. Set
+        /// by the first clone and never cleared.
+        shared: AtomicBool,
         shards: Box<[Shard]>,
         policy: Mutex<Policy>,
         slot_limit: Option<usize>,
@@ -143,15 +222,69 @@ mod sharded {
 
     /// A heap that can be shared between threads.
     ///
-    /// Cloning gives another handle to the same heap, not another heap.
-    #[derive(Clone)]
+    /// Cloning gives another handle to the same heap, not another heap. It is
+    /// what makes the heap one of several threads: see the module's note.
     pub struct SharedHeap {
         inner: Arc<Inner>,
+    }
+
+    // SAFETY: what is not `Sync` in `Inner` is each shard's state, and that is
+    // reached through an `Entry` alone. While there is one `SharedHeap`, which
+    // is not `Sync`, one thread at a time can make entries; once there are
+    // two, an entry holds the shard's lock.
+    unsafe impl Send for SharedHeap {}
+
+    impl Clone for SharedHeap {
+        fn clone(&self) -> Self {
+            if !self.inner.shared.load(Ordering::Relaxed) {
+                assert!(
+                    self.inner.shards.iter().all(|s| !s.entered.load(Ordering::Relaxed)),
+                    "the managed heap is shared while an object in it is borrowed"
+                );
+                // The other thread gets its handle after this, and whatever
+                // hands it over makes this store visible there.
+                self.inner.shared.store(true, Ordering::Release);
+            }
+            Self { inner: Arc::clone(&self.inner) }
+        }
+    }
+
+    /// How busy a heap's locks are, for the task pool to watch. Unlike a clone
+    /// of the heap it cannot reach an object, so any thread may hold it.
+    pub struct HeapLoad {
+        inner: Arc<Inner>,
+    }
+
+    // SAFETY: only the counters are read, and they are atomics. Dropping the
+    // last handle drops the objects, which are `Send`.
+    unsafe impl Send for HeapLoad {}
+    unsafe impl Sync for HeapLoad {}
+
+    impl HeapLoad {
+        /// See [`SharedHeap::contended_acquisitions`].
+        pub fn contended_acquisitions(&self) -> usize {
+            self.inner.contended.load(Ordering::Relaxed)
+        }
+
+        /// See [`SharedHeap::acquisitions`].
+        pub fn acquisitions(&self) -> usize {
+            self.inner.shards.iter().map(|s| s.entries.load(Ordering::Relaxed)).sum()
+        }
     }
 
     impl SharedHeap {
         pub fn new(heap: Heap) -> Self {
             Self::build(heap, false)
+        }
+
+        /// Whether there has been a second handle, so that entries lock.
+        pub fn is_shared(&self) -> bool {
+            self.inner.shared.load(Ordering::Relaxed)
+        }
+
+        /// The heap's counters, without the heap.
+        pub fn load(&self) -> HeapLoad {
+            HeapLoad { inner: Arc::clone(&self.inner) }
         }
 
         /// The same number for every handle to one heap, and another for
@@ -179,15 +312,14 @@ mod sharded {
             // ceiling is one budget: both keep the heap whole.
             let whole = one_shard || slot_limit.is_some() || space.slot_capacity() > 0;
             let shards: Box<[Shard]> = if whole {
-                alloc::vec![Shard(Mutex::new(ShardState::new(space)), AtomicUsize::new(0))].into_boxed_slice()
+                alloc::vec![Shard::new(space)].into_boxed_slice()
             } else {
                 (0..1u32 << SHARD_SHIFT)
-                    .map(|n| {
-                        Shard(Mutex::new(ShardState::new(ObjectSpace::shard(n, SHARD_SHIFT))), AtomicUsize::new(0))
-                    })
+                    .map(|n| Shard::new(ObjectSpace::shard(n, SHARD_SHIFT)))
                     .collect()
             };
             let inner = Inner {
+                shared: AtomicBool::new(false),
                 exact: whole || stress,
                 shards,
                 policy: Mutex::new(Policy {
@@ -218,30 +350,45 @@ mod sharded {
             Some(if n == 1 { 0 } else { handle.index() & (n - 1) })
         }
 
-        /// Locks a shard, counting the acquisition if it had to wait.
+        /// Enters a shard: past its lock when the heap has several threads,
+        /// counting the entry if it had to wait.
         ///
-        /// A poisoned shard means another thread panicked mid-mutation. There
-        /// is no recovery from a half-updated object graph, so this propagates
+        /// A poisoned shard means a thread panicked mid-mutation. There is no
+        /// recovery from a half-updated object graph, so this propagates
         /// rather than pretending the heap is usable.
         #[inline]
-        fn lock(&self, shard: usize) -> MutexGuard<'_, ShardState> {
-            let cell = &self.inner.shards[shard].0;
-            let guard = match cell.try_lock() {
+        fn lock(&self, shard: usize) -> Entry<'_> {
+            let cell = &self.inner.shards[shard];
+            let alone = !self.inner.shared.load(Ordering::Relaxed);
+            let lock = if alone {
+                // This is the only thread that can be here, and what the flag
+                // guards against is itself.
+                assert!(!cell.entered.load(Ordering::Relaxed), "the managed heap is poisoned, or was entered twice");
+                cell.entered.store(true, Ordering::Relaxed);
+                None
+            } else {
+                Some(self.take(&cell.lock))
+            };
+            let guard = Entry { shard: cell, _lock: lock, alone };
+            // Counted with the lock held, so only this thread writes the
+            // counter: a plain load and store, not a locked read-modify-write
+            // on every heap access. On the line the lock is on, which this
+            // thread has just taken, so it shares nothing with other shards.
+            cell.entries.store(cell.entries.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+            guard
+        }
+
+        #[inline]
+        fn take<'a>(&self, lock: &'a Mutex<()>) -> MutexGuard<'a, ()> {
+            match lock.try_lock() {
                 Ok(guard) => guard,
                 // Counted only on this path, so the uncontended lock — nearly
                 // every one — costs what it always did.
                 Err(_) => {
                     self.inner.contended.fetch_add(1, Ordering::Relaxed);
-                    cell.lock().expect("the managed heap is poisoned")
+                    lock.lock().expect("the managed heap is poisoned")
                 }
-            };
-            // Counted with the lock held, so only this thread writes the
-            // counter: a plain load and store, not a locked read-modify-write
-            // on every heap access. On the line the lock is on, which this
-            // thread has just taken, so it shares nothing with other shards.
-            let count = &self.inner.shards[shard].1;
-            count.store(count.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
-            guard
+            }
         }
 
         fn policy(&self) -> MutexGuard<'_, Policy> {
@@ -250,7 +397,7 @@ mod sharded {
 
         /// Every shard, in order. Only with the policy lock held — that is the
         /// lock order everywhere: policy, then shards ascending.
-        fn lock_all(&self) -> Vec<MutexGuard<'_, ShardState>> {
+        fn lock_all(&self) -> Vec<Entry<'_>> {
             (0..self.inner.shards.len()).map(|n| self.lock(n)).collect()
         }
 
@@ -443,7 +590,7 @@ mod sharded {
         /// Shard acquisitions of any kind, contended or not. Read against
         /// [`Self::contended_acquisitions`], the share that had to wait.
         pub fn acquisitions(&self) -> usize {
-            self.inner.shards.iter().map(|s| s.1.load(Ordering::Relaxed)).sum()
+            self.inner.shards.iter().map(|s| s.entries.load(Ordering::Relaxed)).sum()
         }
 
         // -- policy ----------------------------------------------------------
@@ -535,7 +682,7 @@ mod sharded {
 
     /// The objects an [`SharedHeap::atomically`] call locked.
     pub struct Locked<'a> {
-        guards: Vec<(usize, MutexGuard<'a, ShardState>)>,
+        guards: Vec<(usize, Entry<'a>)>,
         count: usize,
     }
 
@@ -823,6 +970,48 @@ mod tests {
         });
         assert_eq!(sum, 13);
         assert_eq!(heap.stats().total_allocations, 2);
+    }
+
+    /// Before there is a clone nothing is locked, and entering twice is the
+    /// deadlock it would be with one: found, not undefined.
+    #[cfg(feature = "threads")]
+    #[test]
+    #[should_panic(expected = "entered twice")]
+    fn a_heap_that_is_alone_still_refuses_to_be_entered_twice() {
+        let heap = SharedHeap::default();
+        let handle = heap.alloc(Leaf(1));
+        heap.with::<Leaf, _>(handle, |_| heap.with_mut::<Leaf, _>(handle, |l| l.0 = 2));
+    }
+
+    #[cfg(feature = "threads")]
+    #[test]
+    #[should_panic(expected = "while an object in it is borrowed")]
+    fn a_borrowed_heap_is_not_shared() {
+        let heap = SharedHeap::default();
+        let handle = heap.alloc(Leaf(1));
+        heap.with::<Leaf, _>(handle, |_| heap.clone());
+    }
+
+    /// What was allocated alone is there for the threads that come later, and
+    /// a panic while alone closes the shard as it poisons the lock.
+    #[cfg(feature = "threads")]
+    #[test]
+    fn the_first_clone_starts_the_locking() {
+        let heap = SharedHeap::default();
+        let handle = heap.alloc(Leaf(5));
+        assert!(!heap.is_shared());
+        let other = heap.clone();
+        assert!(heap.is_shared() && other.is_shared());
+        std::thread::spawn(move || other.with_mut::<Leaf, _>(handle, |l| l.0 += 1)).join().unwrap();
+        assert_eq!(heap.with::<Leaf, _>(handle, |l| l.0), Some(6));
+
+        let heap = SharedHeap::default();
+        let handle = heap.alloc(Leaf(5));
+        let broken = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            heap.with::<Leaf, _>(handle, |_| panic!("half way"));
+        }));
+        assert!(broken.is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| heap.is_valid(handle))).is_err());
     }
 
     #[cfg(feature = "threads")]

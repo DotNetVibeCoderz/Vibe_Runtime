@@ -51,6 +51,8 @@ pub mod space;
 
 pub use collector::{CollectionReport, Collector, HeapPressure, MarkSweep, NeverCollect, RootSet};
 pub use shared::SharedHeap;
+#[cfg(feature = "threads")]
+pub use shared::HeapLoad;
 pub use handle::Handle;
 pub use object::{GcObject, Tracer};
 pub use space::ObjectSpace;

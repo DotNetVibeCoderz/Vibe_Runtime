@@ -814,6 +814,7 @@ dependencies = [
  "rustclr-net",
  "rustclr-sched",
  "rustclr-thread",
+ "smallvec",
 ]
 
 [[package]]

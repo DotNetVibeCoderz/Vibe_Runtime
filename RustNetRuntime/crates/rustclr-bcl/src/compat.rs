@@ -1010,7 +1010,7 @@ fn tuple_items(i: &mut Interpreter, a: &[Value]) -> ExecResult<Vec<Value>> {
                 match unboxed(i, h) {
                     // The box knows what the tuple is of; its value may not.
                     Some(Value::Struct(s)) => (i.exact_type_of(h), s.fields.clone()),
-                    _ => (i.exact_type_of(h), i.heap.with::<ClrObject, _>(h, |o| o.fields.clone()).unwrap_or_default()),
+                    _ => (i.exact_type_of(h), i.heap.with::<ClrObject, _>(h, |o| o.fields.to_vec()).unwrap_or_default()),
                 }
             }
         };

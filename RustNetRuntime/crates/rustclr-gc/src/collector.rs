@@ -131,7 +131,12 @@ impl MarkSweep {
     /// that runs for a day stops collecting at all. Bounded by a multiple of
     /// what survived, it still grows for a program that keeps a lot alive and
     /// comes back down for one that does not.
-    pub const MAX_TRIGGER_PER_LIVE_BYTE: usize = 64;
+    ///
+    /// Two: a collection's work is what is alive, so it is then paid for by
+    /// twice as much allocation, and the heap stays within three times what
+    /// the program holds. At 64 a program with 16 MB alive might allocate a
+    /// gigabyte first, and ran a small machine out of memory.
+    pub const MAX_TRIGGER_PER_LIVE_BYTE: usize = 2;
 
     /// The trigger after a collection that left `live_bytes` alive: grown by
     /// `growth_factor`, at most [`Self::MAX_TRIGGER_PER_LIVE_BYTE`] times the
@@ -182,27 +187,19 @@ impl Collector for MarkSweep {
     }
 
     fn collect(&mut self, spaces: &mut [&mut ObjectSpace], roots: &dyn RootSet) -> CollectionReport {
-        for space in spaces.iter_mut() {
-            space.clear_marks();
-        }
-
         // --- mark ------------------------------------------------------------
-        let mut worklist = Vec::new();
-        roots.collect_roots(&mut worklist);
-        let roots_scanned = worklist.len();
+        // The tracer's list is the list of work: each object adds to it.
+        let mut work = Tracer::default();
+        roots.collect_roots(work.list());
+        let roots_scanned = work.len();
         // Pinned objects are roots too: native code may hold them.
         for space in spaces.iter() {
-            worklist.extend(space.pinned_handles());
+            work.edges(space.pinned_handles());
         }
-
-        let mut tracer = Tracer::default();
-        while let Some(handle) = worklist.pop() {
-            let Some(space) = route(spaces, handle) else { continue };
-            if !space.mark(handle) {
-                continue; // null, stale, or already marked
+        while let Some(handle) = work.list().pop() {
+            if let Some(space) = route(spaces, handle) {
+                space.mark(handle, &mut work);
             }
-            space.trace_into(handle, &mut tracer);
-            worklist.append(&mut tracer.take());
         }
 
         // --- sweep -----------------------------------------------------------

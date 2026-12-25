@@ -509,7 +509,7 @@ impl Interpreter {
     fn encode_fields(&mut self, shape: &Shape, v: &Value, out: &mut [u8], lent: &mut Lent) -> ExecResult<()> {
         let fields = match v {
             Value::Struct(s) => s.fields.clone(),
-            Value::Obj(h) => match self.heap.with::<ClrObject, _>(*h, |o| o.fields.clone()) {
+            Value::Obj(h) => match self.heap.with::<ClrObject, _>(*h, |o| o.fields.to_vec()) {
                 Some(fields) => fields,
                 None => match self.heap.with::<ClrBox, _>(*h, |b| b.value.clone()) {
                     Some(Value::Struct(s)) => s.fields.clone(),

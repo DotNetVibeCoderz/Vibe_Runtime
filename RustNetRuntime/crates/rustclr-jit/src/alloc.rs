@@ -443,7 +443,7 @@ impl AllocSink {
 
     fn make_object(&mut self, class: usize) -> Option<i64> {
         let class = self.classes().get(class)?;
-        let object = ClrObject { type_id: class.type_id, fields: class.defaults.clone(), shown: rustclr_core::types::TypeId::INVALID, monitor: None };
+        let object = ClrObject { type_id: class.type_id, fields: rustclr_core::fields_of(&class.defaults), shown: rustclr_core::types::TypeId::INVALID, monitor: None };
         let handle = self.heap().try_alloc(object)?;
         self.note_pressure();
         Some(handle.to_bits() as i64)
@@ -665,11 +665,21 @@ pub extern "C" fn array_of(sink: *mut AllocSink, handle: i64, kind: i64) -> i64 
 /// `ldfld` on a heap object. The emitted code has checked for null.
 pub extern "C" fn field_load(sink: *mut AllocSink, receiver: i64, slot: i64, kind: i64, out: i64) -> i64 {
     let sink = unsafe { &mut *sink };
-    let value = sink
-        .heap()
-        .with::<ClrObject, _>(Handle::from_bits(receiver as u64), |o| o.fields.get(slot as usize).cloned())
-        .flatten();
-    sink.enter_value(value, kind, out)
+    // A number or a reference is a word already: nothing to copy out first.
+    let found = sink.heap().with::<ClrObject, _>(Handle::from_bits(receiver as u64), |o| {
+        match (o.fields.get(slot as usize), kind) {
+            (Some(Value::Obj(h)), KIND_REF) => Ok(h.to_bits() as i64),
+            (Some(Value::Null), KIND_REF) => Ok(0),
+            (Some(Value::I32(v)), KIND_I4) => Ok(*v as i64),
+            (Some(Value::F(v)), KIND_R8) => Ok(v.to_bits() as i64),
+            (value, _) => Err(value.cloned()),
+        }
+    });
+    match found {
+        Some(Ok(word)) => word,
+        Some(Err(value)) => sink.enter_value(value, kind, out),
+        None => sink.enter_value(None, kind, out),
+    }
 }
 
 /// `stfld` on a heap object, likewise.

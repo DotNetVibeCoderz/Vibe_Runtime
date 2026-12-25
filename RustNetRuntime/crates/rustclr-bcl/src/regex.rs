@@ -105,7 +105,7 @@ fn new_regex_object(i: &mut Interpreter, pattern: &str, options: i32) -> ExecRes
     let mut fields = vec![Value::Null; rustclr_core::loader::REGEX_FIELDS.len()];
     fields[0] = Value::Obj(p);
     fields[1] = Value::I32(options);
-    let obj = ClrObject { type_id: ty(i, "Regex"), fields, shown: rustclr_core::types::TypeId::INVALID, monitor: None };
+    let obj = ClrObject { type_id: ty(i, "Regex"), fields: fields.into(), shown: rustclr_core::types::TypeId::INVALID, monitor: None };
     Ok(i.alloc_clr_object(obj))
 }
 
@@ -132,7 +132,8 @@ fn new_match(i: &mut Interpreter, re: &engine::Regex, regex_obj: Handle, input: 
             Value::Null,
             Value::Obj(regex_obj),
             Value::I32(next),
-        ],
+        ]
+        .into(),
         shown: rustclr_core::types::TypeId::INVALID, monitor: None,
     });
     let group_type = ty(i, "Group");
@@ -146,14 +147,14 @@ fn new_match(i: &mut Interpreter, re: &engine::Regex, regex_obj: Handle, input: 
         let gname = i.alloc_string(&re.names[n]);
         let g = i.alloc_clr_object(ClrObject {
             type_id: group_type,
-            fields: vec![Value::Obj(input), Value::I32(gi), Value::I32(gl), Value::I32(ok as i32), Value::Obj(gname)],
+            fields: vec![Value::Obj(input), Value::I32(gi), Value::I32(gl), Value::I32(ok as i32), Value::Obj(gname)].into(),
             shown: rustclr_core::types::TypeId::INVALID, monitor: None,
         });
         groups.push(Value::Obj(g));
     }
     let array = i.alloc_value_array(0);
     with_values(i, array, |v| *v = groups);
-    let collection = i.alloc_clr_object(ClrObject { type_id: ty(i, "GroupCollection"), fields: vec![Value::Obj(array)], shown: rustclr_core::types::TypeId::INVALID, monitor: None });
+    let collection = i.alloc_clr_object(ClrObject { type_id: ty(i, "GroupCollection"), fields: vec![Value::Obj(array)].into(), shown: rustclr_core::types::TypeId::INVALID, monitor: None });
     set_field(i, m, GROUPS, Value::Obj(collection));
     m
 }
@@ -161,7 +162,7 @@ fn new_match(i: &mut Interpreter, re: &engine::Regex, regex_obj: Handle, input: 
 fn collection(i: &mut Interpreter, type_name: &str, items: Vec<Value>) -> Value {
     let array = i.alloc_value_array(0);
     with_values(i, array, |v| *v = items);
-    let obj = i.alloc_clr_object(ClrObject { type_id: ty(i, type_name), fields: vec![Value::Obj(array)], shown: rustclr_core::types::TypeId::INVALID, monitor: None });
+    let obj = i.alloc_clr_object(ClrObject { type_id: ty(i, type_name), fields: vec![Value::Obj(array)].into(), shown: rustclr_core::types::TypeId::INVALID, monitor: None });
     Value::Obj(obj)
 }
 
@@ -475,7 +476,7 @@ pub fn register(interp: &mut Interpreter) {
                     let name = i.alloc_string("");
                     let g = i.alloc_clr_object(ClrObject {
                         type_id: ty(i, "Group"),
-                        fields: vec![Value::Obj(input), Value::I32(0), Value::I32(0), Value::I32(0), Value::Obj(name)],
+                        fields: vec![Value::Obj(input), Value::I32(0), Value::I32(0), Value::I32(0), Value::Obj(name)].into(),
                         shown: rustclr_core::types::TypeId::INVALID, monitor: None,
                     });
                     Ok(Some(Value::Obj(g)))

@@ -123,7 +123,7 @@ pub use loader::{
     CoreTypes, CustomAttribute, DynamicFieldSpec, DynamicMemberSpec, DynamicMethodSpec, DynamicToken, DynamicTypeSpec, FrameworkMember, FrameworkParameter, LoadedAssembly, Loader, ParameterOwner, DEFAULT_COMPARER_FIELD, URI_CONSTANTS,
 };
 pub use objects::{
-    ArrayStorage, ClrArray, ClrBox, ClrDelegate, ClrException, ClrObject, ClrString, DelegateTarget,
+    fields_of, ArrayStorage, ClrArray, ClrBox, ClrDelegate, ClrException, ClrObject, ClrString, DelegateTarget, Fields,
 };
 pub use opcode::{decode, decode_all, Instruction, Op, Operand};
 pub use types::{

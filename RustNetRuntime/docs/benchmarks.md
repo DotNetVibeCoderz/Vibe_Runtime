@@ -127,10 +127,30 @@ would not move this row; making the interpreter faster would.
 
 The GC policy changed with these rows. The trigger still grows by 1.5× after
 each collection — taking that away made `fanout` 40% slower, because it then
-collected after every 4 MB — but it may grow to at most **64× what survived**
-the last collection, and falls back to its base when the live set does.
-`channel` and `pingpong` now run in 4 MB instead of 39; `fanout`, which keeps
-a lot alive, is where it was (about 2.0–2.4 s).
+collected after every 4 MB — but it may grow to at most a multiple of **what
+survived** the last collection, and falls back to its base when the live set
+does. `channel` and `pingpong` now run in 4 MB instead of 39.
+
+That multiple was 64 and is **2** since the heap was rebuilt around memory: a
+slot of the object table is 24 bytes instead of 40, an object with up to two
+fields holds them itself instead of in a second allocation, marking uses one
+list instead of one per object, and a program with a single thread takes no
+heap lock. Best of three runs each, before → after, peak committed memory:
+
+| Row | time (ms) | memory (MiB) |
+| --- | ---: | ---: |
+| `alloc` | 131 → 91 | 22 → 10 |
+| `virtual` | 76 → 58 | 3 → 3 |
+| `fields`, `sort` | 33 → 36, 58 → 61 | unchanged |
+| `spawn` | 481 → 474 | 44 → 46 |
+| `waiting` | 12,853 → 12,285 | 778 → 824 |
+| `channel` | 5,123 → 5,156 | 25 → 19 |
+| `fanout` | 2,100 → **2,684** | 482 → **227** |
+| binary trees, depth 16 | 7,240 → 4,470 | 974 → 120 |
+
+`fanout` is the price: it keeps much alive while it allocates, so the smaller
+multiple collects it more often — a quarter slower in less than half the
+memory.
 
 Every row's checksum is compared between the two runtimes before it is timed;
 a mismatch prints `MISMATCH` instead of a number, because a faster wrong answer

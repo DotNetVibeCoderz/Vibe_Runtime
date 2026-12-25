@@ -247,6 +247,10 @@ a string being built — and those never touch another thread's lock. Objects
 that are shared, a task another thread completes or a channel's queue, still
 contend, but only on the shard they live in.
 
+A program that never starts a second thread takes no lock at all: the heap
+starts *alone*, and becomes shared the moment something clones the handle to it
+— a thread, a timer, a pool worker — which only the thread that owns it can do.
+
 It used to be one lock for the whole heap, taken on every field access, and
 more workers mostly meant more threads queueing for it:
 

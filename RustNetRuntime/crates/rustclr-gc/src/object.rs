@@ -41,8 +41,10 @@ impl Tracer {
         &self.pending
     }
 
-    pub(crate) fn take(&mut self) -> Vec<Handle> {
-        core::mem::take(&mut self.pending)
+    /// The list itself, for an object that adds to one: a null or stale handle
+    /// in it is passed over.
+    pub fn list(&mut self) -> &mut Vec<Handle> {
+        &mut self.pending
     }
 }
 

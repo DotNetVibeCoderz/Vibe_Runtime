@@ -491,7 +491,7 @@ pub fn bad_format(what: &str) -> ExecutionError {
 /// Reads the field values of a plain managed object, for diagnostics.
 pub fn object_fields(interp: &Interpreter, h: Handle) -> Vec<Value> {
     interp
-        .heap.with::<ClrObject, _>(h, |o| o.fields.clone())
+        .heap.with::<ClrObject, _>(h, |o| o.fields.to_vec())
         .unwrap_or_default()
 }
 

@@ -139,7 +139,7 @@ struct Inner {
     /// raises the limit to on contention grounds alone.
     size: usize,
     /// The heap, for its count of contended acquisitions.
-    heap: rustclr_gc::SharedHeap,
+    heap: rustclr_gc::HeapLoad,
     /// The first runtime failure inside a job that could not become a managed
     /// exception — an unresolvable token, a missing native. A job returns
     /// nothing, so without this such a failure vanished: the task it was
@@ -187,7 +187,7 @@ impl TaskPool {
             busy: AtomicUsize::new(0),
             completed: AtomicUsize::new(0),
             size,
-            heap: parent.heap.clone(),
+            heap: parent.heap.load(),
             fatal: Mutex::new(None),
         });
 

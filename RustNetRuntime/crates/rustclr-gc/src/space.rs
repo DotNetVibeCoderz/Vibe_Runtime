@@ -3,18 +3,27 @@
 use crate::handle::Handle;
 use crate::object::{GcObject, Tracer};
 use alloc::boxed::Box;
+use core::any::{Any, TypeId};
 use alloc::vec::Vec;
 use core::num::NonZeroU32;
 
+/// One object's place in the table. There is one for every object there ever
+/// was at once, so it holds nothing the object can be asked for.
 pub(crate) struct Slot {
     /// Bumped on every reuse so stale handles fail validation.
     generation: NonZeroU32,
+    /// [`MARKED`] during a collection, and above it how many times native code
+    /// holds the object, which suppresses its collection.
+    state: u32,
     object: Option<Box<dyn GcObject>>,
-    pub(crate) marked: bool,
-    /// Non-zero while native code holds the object; suppresses collection.
-    pub(crate) pins: u32,
-    bytes: usize,
 }
+
+/// The mark phase has been here. Never set between collections.
+const MARKED: u32 = 1;
+/// One pin in [`Slot::state`].
+const PIN: u32 = 2;
+/// A table this long grows by half of itself rather than doubling.
+const LONG_TABLE: usize = 1 << 15;
 
 /// Storage for every live object, addressed by [`Handle`].
 pub struct ObjectSpace {
@@ -23,6 +32,8 @@ pub struct ObjectSpace {
     free_list: Vec<u32>,
     live_bytes: usize,
     live_count: usize,
+    /// What the mark phase under way has found: `live_bytes` once it is over.
+    marked_bytes: usize,
     /// Hard ceiling on slots, for a fixed heap. `None` means grow on demand.
     limit: Option<usize>,
     /// Which shard of a sharded heap this is, and log2 of how many there are.
@@ -50,6 +61,7 @@ impl ObjectSpace {
             free_list: Vec::new(),
             live_bytes: 0,
             live_count: 0,
+            marked_bytes: 0,
             limit: None,
             #[cfg(feature = "threads")]
             shard: 0,
@@ -173,22 +185,19 @@ impl ObjectSpace {
             // Reusing a slot invalidates every handle that pointed at it.
             slot.generation = slot.generation.checked_add(1).unwrap_or(NonZeroU32::MIN);
             slot.object = Some(object);
-            slot.marked = false;
-            slot.pins = 0;
-            slot.bytes = bytes;
+            slot.state = 0;
             let generation = slot.generation;
             return Handle::new(self.encode(index), generation);
         }
 
         let index = self.slots.len() as u32;
         let generation = NonZeroU32::MIN;
-        self.slots.push(Slot {
-            generation,
-            object: Some(object),
-            marked: false,
-            pins: 0,
-            bytes,
-        });
+        let length = self.slots.len();
+        if length >= LONG_TABLE && length == self.slots.capacity() {
+            // The old table and the new one exist together while it moves.
+            self.slots.reserve_exact(length / 2);
+        }
+        self.slots.push(Slot { generation, state: 0, object: Some(object) });
         Handle::new(self.encode(index), generation)
     }
 
@@ -229,23 +238,33 @@ impl ObjectSpace {
     }
 
     /// Borrows an object.
+    #[inline]
     pub fn get(&self, handle: Handle) -> Option<&dyn GcObject> {
         self.slot(handle)?.object.as_deref()
     }
 
     /// Mutably borrows an object.
+    #[inline]
     pub fn get_mut(&mut self, handle: Handle) -> Option<&mut (dyn GcObject + 'static)> {
         self.slot_mut(handle)?.object.as_deref_mut()
     }
 
     /// Borrows an object as a concrete type.
+    #[inline]
     pub fn get_as<T: GcObject>(&self, handle: Handle) -> Option<&T> {
-        self.get(handle)?.as_any().downcast_ref::<T>()
+        let object = self.get(handle)?;
+        // Every field and element a program touches comes through here, so the
+        // object is asked once what it is, not first for itself as an `Any`.
+        // SAFETY: it says it is a `T`.
+        (Any::type_id(object) == TypeId::of::<T>()).then(|| unsafe { &*(object as *const dyn GcObject as *const T) })
     }
 
     /// Mutably borrows an object as a concrete type.
+    #[inline]
     pub fn get_as_mut<T: GcObject>(&mut self, handle: Handle) -> Option<&mut T> {
-        self.get_mut(handle)?.as_any_mut().downcast_mut::<T>()
+        let object = self.get_mut(handle)?;
+        // SAFETY: as above.
+        (Any::type_id(&*object) == TypeId::of::<T>()).then(|| unsafe { &mut *(object as *mut dyn GcObject as *mut T) })
     }
 
     /// Pins an object so the collector will not reclaim it. Used while native
@@ -253,7 +272,7 @@ impl ObjectSpace {
     pub fn pin(&mut self, handle: Handle) -> bool {
         match self.slot_mut(handle) {
             Some(s) => {
-                s.pins = s.pins.saturating_add(1);
+                s.state = s.state.saturating_add(PIN);
                 true
             }
             None => false,
@@ -264,7 +283,7 @@ impl ObjectSpace {
     pub fn unpin(&mut self, handle: Handle) -> bool {
         match self.slot_mut(handle) {
             Some(s) => {
-                s.pins = s.pins.saturating_sub(1);
+                s.state = s.state.saturating_sub(PIN);
                 true
             }
             None => false,
@@ -272,33 +291,25 @@ impl ObjectSpace {
     }
 
     pub fn is_pinned(&self, handle: Handle) -> bool {
-        self.slot(handle).is_some_and(|s| s.pins > 0)
+        self.slot(handle).is_some_and(|s| s.state >= PIN)
     }
 
     // -- collector-facing operations ----------------------------------------
 
-    pub(crate) fn clear_marks(&mut self) {
-        for slot in &mut self.slots {
-            slot.marked = false;
+    /// Marks what `handle` names, and the first time hands on what it refers
+    /// to. Null and stale handles name nothing.
+    pub(crate) fn mark(&mut self, handle: Handle, tracer: &mut Tracer) {
+        let Some(slot) = self.slot_mut(handle) else { return };
+        if slot.state & MARKED != 0 {
+            return;
         }
-    }
-
-    /// Marks a handle, returning true if this was the first time (so its
-    /// children still need visiting).
-    pub(crate) fn mark(&mut self, handle: Handle) -> bool {
-        match self.slot_mut(handle) {
-            Some(s) if !s.marked => {
-                s.marked = true;
-                true
-            }
-            _ => false,
-        }
-    }
-
-    pub(crate) fn trace_into(&self, handle: Handle, tracer: &mut Tracer) {
-        if let Some(obj) = self.get(handle) {
-            obj.trace(tracer);
-        }
+        slot.state |= MARKED;
+        let Some(object) = &slot.object else { return };
+        object.trace(tracer);
+        // Asked now rather than remembered from its allocation: a list is
+        // empty then, and may be most of the heap today.
+        let bytes = object.size_hint();
+        self.marked_bytes += bytes;
     }
 
     /// Handles of every pinned object, which are implicit roots.
@@ -306,25 +317,26 @@ impl ObjectSpace {
         self.slots
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.pins > 0 && s.object.is_some())
+            .filter(|(_, s)| s.state >= PIN && s.object.is_some())
             .map(|(i, s)| Handle::new(self.encode(i as u32), s.generation))
             .collect()
     }
 
-    /// Frees every unmarked slot. Returns (objects freed, bytes freed).
+    /// Frees every unmarked slot, and clears the marks for the next time.
+    /// Returns (objects freed, bytes freed).
     pub(crate) fn sweep(&mut self) -> (usize, usize) {
         let mut freed = 0usize;
         let mut bytes = 0usize;
         for (index, slot) in self.slots.iter_mut().enumerate() {
-            if slot.object.is_some() && !slot.marked {
-                slot.object = None;
-                bytes += slot.bytes;
-                slot.bytes = 0;
+            if slot.state & MARKED != 0 {
+                slot.state &= !MARKED;
+            } else if let Some(object) = slot.object.take() {
+                bytes += object.size_hint();
                 freed += 1;
                 self.free_list.push(index as u32);
             }
         }
-        self.live_bytes = self.live_bytes.saturating_sub(bytes);
+        self.live_bytes = core::mem::take(&mut self.marked_bytes);
         self.live_count = self.live_count.saturating_sub(freed);
         (freed, bytes)
     }

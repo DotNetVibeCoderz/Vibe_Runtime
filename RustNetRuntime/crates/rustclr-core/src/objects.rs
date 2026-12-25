@@ -8,6 +8,27 @@ use core::any::Any;
 #[allow(unused_imports)]
 use crate::prelude::*;
 
+/// An object's fields. Two fit inside the object, which is as many as a list's
+/// link, a tree's node or a boxed pair has: one allocation instead of two for
+/// the objects a program makes the most of.
+pub type Fields = smallvec::SmallVec<[Value; 2]>;
+
+/// A copy of `values` as an object's fields. This is most of `newobj`, so the
+/// lengths that need no allocation are taken one by one.
+#[inline]
+pub fn fields_of(values: &[Value]) -> Fields {
+    match values {
+        [] => Fields::new(),
+        [a, b] => Fields::from_buf([a.clone(), b.clone()]),
+        [a] => {
+            let mut one = Fields::new();
+            one.push(a.clone());
+            one
+        }
+        many => Fields::from_vec(many.to_vec()),
+    }
+}
+
 /// An instance of a reference type: a type id plus its instance-field slots.
 #[derive(Debug)]
 pub struct ClrObject {
@@ -19,7 +40,7 @@ pub struct ClrObject {
     /// arguments; `Interpreter::exact_type_of` answers for both. Invalid for
     /// all other classes, and when nobody knows.
     pub shown: TypeId,
-    pub fields: Vec<Value>,
+    pub fields: Fields,
     /// Monitor state, for `lock` / `Monitor.Enter`.
     pub monitor: Option<Box<MonitorState>>,
 }
@@ -35,7 +56,7 @@ impl ClrObject {
         Self {
             type_id,
             shown: TypeId::INVALID,
-            fields: vec![Value::Null; field_count],
+            fields: smallvec::smallvec![Value::Null; field_count],
             monitor: None,
         }
     }
@@ -43,15 +64,14 @@ impl ClrObject {
 
 impl GcObject for ClrObject {
     fn trace(&self, tracer: &mut Tracer) {
-        let mut handles = Vec::new();
         for f in &self.fields {
-            f.trace_handles(&mut handles);
+            f.trace_handles(tracer.list());
         }
-        tracer.edges(handles);
     }
 
     fn size_hint(&self) -> usize {
-        32 + self.fields.len() * core::mem::size_of::<Value>()
+        let outside = if self.fields.spilled() { self.fields.capacity() } else { 0 };
+        core::mem::size_of::<Self>() + outside * core::mem::size_of::<Value>()
     }
 
     fn type_name(&self) -> &str {
@@ -497,11 +517,9 @@ impl GcObject for ClrArray {
         match &self.storage {
             ArrayStorage::Refs(handles) => tracer.edges(handles.iter().copied()),
             ArrayStorage::Values(values) => {
-                let mut handles = Vec::new();
                 for v in values {
-                    v.trace_handles(&mut handles);
+                    v.trace_handles(tracer.list());
                 }
-                tracer.edges(handles);
             }
             ArrayStorage::Text(t) => tracer.edges([t.owner]),
             _ => {} // primitive storage holds no references
@@ -599,9 +617,7 @@ pub struct ClrBox {
 
 impl GcObject for ClrBox {
     fn trace(&self, tracer: &mut Tracer) {
-        let mut handles = Vec::new();
-        self.value.trace_handles(&mut handles);
-        tracer.edges(handles);
+        self.value.trace_handles(tracer.list());
     }
 
     fn size_hint(&self) -> usize {

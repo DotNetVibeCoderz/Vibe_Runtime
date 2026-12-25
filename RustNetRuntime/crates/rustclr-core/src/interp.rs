@@ -1136,7 +1136,7 @@ impl Interpreter {
     pub fn alloc_object(&mut self, type_id: TypeId) -> Handle {
         // Every instance of a type starts the same way, so the starting values
         // are worked out once and copied thereafter.
-        let fields = self.field_defaults(type_id).to_vec();
+        let fields = crate::objects::fields_of(self.field_defaults(type_id));
         let obj = ClrObject { type_id, fields, shown: TypeId::INVALID, monitor: None };
         self.stats.allocations += 1;
         self.attribute(type_id, obj.size_hint());
@@ -1687,7 +1687,8 @@ impl Interpreter {
     pub fn force_collect(&mut self) {
         let started = self.profiler.as_ref().map(|_| self.host.monotonic_nanos());
         let roots = self.roots();
-        let heap = self.heap.clone();
+        // Not a clone: that would say there is a second thread.
+        let heap = &self.heap;
         // Every other registered thread parks before `collect` runs, and each
         // hands in its own roots on the way. With one thread this reduces to
         // collecting against `roots` and costs a flag check.
