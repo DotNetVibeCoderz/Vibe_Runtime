@@ -1,20 +1,7 @@
 // Nothing of the processor's own is offered: a library that asks takes the way
 // it has for every other machine. What it would have done with the vectors is
 // never reached, so only the questions are here (and the sizes, for its locals).
-
-namespace System.Numerics
-{
-#pragma warning disable CS0169
-    public static class Vector { public static bool IsHardwareAccelerated => false; }
-    public readonly struct Vector<T>
-    {
-        readonly ulong _0, _1;
-        public static bool IsSupported => typeof(T).IsPrimitive && typeof(T) != typeof(bool) && typeof(T) != typeof(char);
-        public static int Count => 16 / System.Runtime.CompilerServices.Unsafe.SizeOf<T>();
-        public static Vector<T> Zero => default;
-    }
-#pragma warning restore CS0169
-}
+// System.Numerics.Vector is in Vectors.cs, and works.
 
 namespace System.Runtime.Intrinsics
 {

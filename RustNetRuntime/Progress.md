@@ -19,6 +19,17 @@ PrimeSieve     IDENTICAL   (written by Jack from a prompt)
 SensorGateway  IDENTICAL   (edited by Jack from a prompt)
 ```
 
+## 2027-01-01 — `Vector<T>`, folders with options
+
+- **`System.Numerics.Vector<T>` works.** Libraries use it without asking whether the processor
+  has vectors; it threw. All of its members and `Vector`'s (`managed/RustBCL.Types/Vectors.cs`),
+  the common ones eight bytes at a time in Rust (`src/vectors.rs`): 1,536 numbers multiplied and
+  added take 10 ms, one lane at a time in C# took 115, the plain loop takes 1.8.
+- `Directory` with `EnumerationOptions` looks into subfolders, to the depth, with the case and
+  without the hidden files that they ask for; the options were taken for "this folder only".
+- A constructor of a struct can see `this` as bytes (`Unsafe.As`, pointers).
+- Conformance: 2,671 checks.
+
 ## 2027-01-01 — Blazor's circuits
 
 - **Blazor Server is interactive.** Marbots, a server with 4,100 lines of Razor and EF Core on

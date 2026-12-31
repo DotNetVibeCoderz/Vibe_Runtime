@@ -1377,7 +1377,11 @@ fn register_file_streams(interp: &mut Interpreter) {
     // System.IO.Directory with a pattern: the C# System.IO.Folders.
     macro_rules! folders {
         ($($name:literal $($n:literal)+),+) => {$($(
-            interp.register_native(concat!("System.IO.Directory::", $name, "/", $n), |i, a| forward_static(i, "System.IO.Folders", $name, a.to_vec(), false));
+            interp.register_native(concat!("System.IO.Directory::", $name, "/", $n), |i, a| {
+                // SearchOption is a number, EnumerationOptions an object.
+                let options = $n == 3 && matches!(a.get(2), Some(Value::Obj(_) | Value::Null));
+                forward_static(i, "System.IO.Folders", $name, a.to_vec(), options)
+            });
         )+)+};
     }
     folders!("GetFiles" 2 3, "GetDirectories" 2 3, "GetFileSystemEntries" 1 2 3, "EnumerateFiles" 1 2 3, "EnumerateDirectories" 1 2 3, "EnumerateFileSystemEntries" 1 2 3);

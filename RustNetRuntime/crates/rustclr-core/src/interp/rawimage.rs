@@ -165,6 +165,14 @@ impl Interpreter {
             }
             ByRef::Field { object, slot } => {
                 let t = self.type_of(*object)?;
+                if t == self.loader.core().object {
+                    // The cell a struct is in while its constructor or one of
+                    // its methods runs: what it holds says what it is.
+                    return match self.load_indirect(r.clone()) {
+                        Ok(Value::Struct(s)) => Some(s.type_id),
+                        _ => None,
+                    };
+                }
                 self.field_type_at(t, *slot)
             }
             ByRef::Static { slot, .. } => {

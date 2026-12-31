@@ -193,6 +193,7 @@ pub mod intrinsics;
 pub mod linq;
 pub mod marshal;
 pub mod numerics;
+mod vectors;
 pub mod ranges;
 pub mod reflection;
 pub mod decimal;
@@ -246,6 +247,7 @@ pub fn install(interp: &mut Interpreter) {
     spans::register_searches(interp);
     marshal::register(interp);
     numerics::register(interp);
+    vectors::register(interp);
     threading::register(interp);
     collections::register(interp);
     linq::register(interp);

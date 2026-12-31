@@ -92,7 +92,9 @@ use rustclr_metadata::{Image, TableId};
 /// nothing in between.
 /// Raised to 1,350,000 (measured 1,305,038) for the file, span and text natives
 /// databases and native packages ask for. Still nothing in between.
-pub const FULL_BCL_BYTES: usize = 1_350_000;
+/// Raised to 1,375,000 (measured 1,358,052) for other programs, WebSocket
+/// compression and `Vector<T>`. Still nothing in between.
+pub const FULL_BCL_BYTES: usize = 1_375_000;
 
 /// Peak allocation with only the bindings a console program needs.
 ///

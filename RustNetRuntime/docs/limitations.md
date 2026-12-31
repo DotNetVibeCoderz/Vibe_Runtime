@@ -1162,7 +1162,9 @@ making certificates (`CertificateRequest`), private keys from PEM, PFX and PKCS 
 
 **No processor intrinsics.** Every `IsSupported` of `System.Runtime.Intrinsics` and
 `Vector.IsHardwareAccelerated` is false; code asks before it uses them. `Vector128<T>` and
-its family are types whose operations throw.
+its family are types whose operations throw. `Vector<T>`, which many libraries use without
+asking, works, with 16 bytes (`managed/RustBCL.Types/Vectors.cs`), but it is slower than
+the plain loop.
 
 ---
 

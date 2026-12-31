@@ -359,6 +359,54 @@ namespace System.IO
         public static IEnumerable<string> EnumerateFileSystemEntries(string path, string searchPattern) => GetFileSystemEntries(path, searchPattern);
         public static IEnumerable<string> EnumerateFileSystemEntries(string path, string searchPattern, SearchOption searchOption) => GetFileSystemEntries(path, searchPattern, searchOption);
 
+        public static string[] GetFiles(string path, string searchPattern, EnumerationOptions enumerationOptions) => Find(path, searchPattern, enumerationOptions, true, false);
+        public static string[] GetDirectories(string path, string searchPattern, EnumerationOptions enumerationOptions) => Find(path, searchPattern, enumerationOptions, false, true);
+        public static string[] GetFileSystemEntries(string path, string searchPattern, EnumerationOptions enumerationOptions) => Find(path, searchPattern, enumerationOptions, true, true);
+        public static IEnumerable<string> EnumerateFiles(string path, string searchPattern, EnumerationOptions enumerationOptions) => GetFiles(path, searchPattern, enumerationOptions);
+        public static IEnumerable<string> EnumerateDirectories(string path, string searchPattern, EnumerationOptions enumerationOptions) => GetDirectories(path, searchPattern, enumerationOptions);
+        public static IEnumerable<string> EnumerateFileSystemEntries(string path, string searchPattern, EnumerationOptions enumerationOptions) => GetFileSystemEntries(path, searchPattern, enumerationOptions);
+
+        /// <summary>What the options ask for: how deep, how the case counts, what is left out.</summary>
+        static string[] Find(string path, string pattern, EnumerationOptions options, bool files, bool folders)
+        {
+            if (path == null) throw new ArgumentNullException(nameof(path));
+            if (pattern == null) throw new ArgumentNullException(nameof(pattern));
+            if (options == null) throw new ArgumentNullException("enumerationOptions");
+            if (options.MatchType == MatchType.Win32 && pattern == "*.*") pattern = "*";
+            bool exact = options.MatchCasing == MatchCasing.CaseSensitive;
+            bool Wanted(string p) => (options.AttributesToSkip & Attributes(p)) == 0;
+            var found = new List<string>();
+            var open = new List<(string Path, int Depth)> { (path, 0) };
+            for (int i = 0; i < open.Count; i++)
+            {
+                string[] inside, below;
+                try
+                {
+                    inside = files ? Directory.GetFiles(open[i].Path) : Array.Empty<string>();
+                    below = folders || options.RecurseSubdirectories ? Directory.GetDirectories(open[i].Path) : Array.Empty<string>();
+                }
+                catch (UnauthorizedAccessException) when (options.IgnoreInaccessible) { continue; }
+                foreach (string f in inside) if (Matches(Path.GetFileName(f), 0, pattern, 0, exact) && Wanted(f)) found.Add(f);
+                foreach (string d in below)
+                {
+                    bool deeper = options.RecurseSubdirectories && open[i].Depth < options.MaxRecursionDepth, named = folders && Matches(Path.GetFileName(d), 0, pattern, 0, exact);
+                    if (!deeper && !named || !Wanted(d)) continue;
+                    if (named) found.Add(d);
+                    if (deeper) open.Add((d, open[i].Depth + 1));
+                }
+            }
+            return found.ToArray();
+        }
+
+        /// <summary>A name with a dot in front is hidden where the paths have slashes.</summary>
+        static FileAttributes Attributes(string path)
+        {
+            FileAttributes a = 0;
+            try { a = File.GetAttributes(path); }
+            catch (IOException) { } // gone meanwhile, or a link to nothing
+            return Path.DirectorySeparatorChar == '/' && Path.GetFileName(path).StartsWith('.') ? a | FileAttributes.Hidden : a;
+        }
+
         static string[] Find(string path, string pattern, bool deep, bool files, bool folders)
         {
             if (path == null) throw new ArgumentNullException(nameof(path));
@@ -381,7 +429,7 @@ namespace System.IO
 
         /// <summary>* is any characters, ? is one; case does not matter (the files a
         /// program finds must not depend on how a disk spells its names).</summary>
-        static bool Matches(string name, int n, string pattern, int p)
+        static bool Matches(string name, int n, string pattern, int p, bool exact = false)
         {
             for (; p < pattern.Length; p++, n++)
             {
@@ -389,11 +437,11 @@ namespace System.IO
                 {
                     while (p + 1 < pattern.Length && pattern[p + 1] == '*') p++;
                     if (p + 1 == pattern.Length) return true;
-                    for (int k = n; k <= name.Length; k++) if (Matches(name, k, pattern, p + 1)) return true;
+                    for (int k = n; k <= name.Length; k++) if (Matches(name, k, pattern, p + 1, exact)) return true;
                     return false;
                 }
                 if (n >= name.Length) return false;
-                if (pattern[p] != '?' && char.ToUpperInvariant(pattern[p]) != char.ToUpperInvariant(name[n])) return false;
+                if (pattern[p] != '?' && pattern[p] != name[n] && (exact || char.ToUpperInvariant(pattern[p]) != char.ToUpperInvariant(name[n]))) return false;
             }
             return n == name.Length;
         }
