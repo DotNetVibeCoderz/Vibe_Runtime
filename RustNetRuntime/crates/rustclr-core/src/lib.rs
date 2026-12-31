@@ -95,6 +95,7 @@ pub mod gpu;
 pub mod host;
 pub mod interp;
 pub mod loader;
+pub mod memory;
 pub mod monitor;
 #[cfg(feature = "threads")]
 pub mod pool;

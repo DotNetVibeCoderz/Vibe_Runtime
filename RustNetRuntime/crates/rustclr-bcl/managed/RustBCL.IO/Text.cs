@@ -95,7 +95,7 @@ namespace System.IO
             char[] some = new char[4096];
             StringBuilder sb = new StringBuilder();
             int n;
-            while ((n = await ReadAsync(new Memory<char>(some), cancellationToken)) != 0) sb.Append(some, 0, n);
+            while ((n = await ReadAsync(new Memory<char>(some), cancellationToken).ConfigureAwait(false)) != 0) sb.Append(some, 0, n);
             return sb.ToString();
         }
 
@@ -109,7 +109,7 @@ namespace System.IO
         {
             cancellationToken.ThrowIfCancellationRequested();
             char[] some = new char[buffer.Length];
-            int n = await ReadAsync(some, 0, some.Length);
+            int n = await ReadAsync(some, 0, some.Length).ConfigureAwait(false);
             new ReadOnlySpan<char>(some, 0, n).CopyTo(buffer.Span);
             return n;
         }
@@ -117,7 +117,7 @@ namespace System.IO
         public virtual async Task<int> ReadBlockAsync(char[] buffer, int index, int count)
         {
             IoErrors.CheckRange(buffer, index, count);
-            return await ReadBlockAsync(new Memory<char>(buffer, index, count));
+            return await ReadBlockAsync(new Memory<char>(buffer, index, count)).ConfigureAwait(false);
         }
 
         public virtual async ValueTask<int> ReadBlockAsync(Memory<char> buffer, CancellationToken cancellationToken = default)
@@ -125,7 +125,7 @@ namespace System.IO
             int n, total = 0;
             do
             {
-                n = await ReadAsync(buffer.Slice(total), cancellationToken);
+                n = await ReadAsync(buffer.Slice(total), cancellationToken).ConfigureAwait(false);
                 total += n;
             }
             while (n > 0 && total < buffer.Length);
@@ -389,16 +389,16 @@ namespace System.IO
             }
             public override void Close() { foreach (TextWriter w in _all) w.Close(); }
             protected override void Dispose(bool disposing) { if (disposing) foreach (TextWriter w in _all) w.Dispose(); }
-            public override async ValueTask DisposeAsync() { foreach (TextWriter w in _all) await w.DisposeAsync(); }
+            public override async ValueTask DisposeAsync() { foreach (TextWriter w in _all) await w.DisposeAsync().ConfigureAwait(false); }
             public override void Flush() { foreach (TextWriter w in _all) w.Flush(); }
-            public override async Task FlushAsync() { foreach (TextWriter w in _all) await w.FlushAsync(); }
+            public override async Task FlushAsync() { foreach (TextWriter w in _all) await w.FlushAsync().ConfigureAwait(false); }
             public override void Write(char value) { foreach (TextWriter w in _all) w.Write(value); }
             public override void Write(char[] buffer, int index, int count) { foreach (TextWriter w in _all) w.Write(buffer, index, count); }
             public override void Write(string value) { foreach (TextWriter w in _all) w.Write(value); }
             public override void WriteLine() { foreach (TextWriter w in _all) w.WriteLine(); }
             public override void WriteLine(string value) { foreach (TextWriter w in _all) w.WriteLine(value); }
-            public override async Task WriteAsync(string value) { foreach (TextWriter w in _all) await w.WriteAsync(value); }
-            public override async Task WriteLineAsync(string value) { foreach (TextWriter w in _all) await w.WriteLineAsync(value); }
+            public override async Task WriteAsync(string value) { foreach (TextWriter w in _all) await w.WriteAsync(value).ConfigureAwait(false); }
+            public override async Task WriteLineAsync(string value) { foreach (TextWriter w in _all) await w.WriteLineAsync(value).ConfigureAwait(false); }
         }
     }
 
@@ -649,7 +649,7 @@ namespace System.IO
 
         private async Task<bool> FillAsync(CancellationToken cancellationToken)
         {
-            while (!Take(await _stream.ReadAsync(new Memory<byte>(_bytes, _held, _bytes.Length - _held), cancellationToken))) { }
+            while (!Take(await _stream.ReadAsync(new Memory<byte>(_bytes, _held, _bytes.Length - _held), cancellationToken).ConfigureAwait(false))) { }
             return _len > 0;
         }
 
@@ -778,15 +778,15 @@ namespace System.IO
         {
             cancellationToken.ThrowIfCancellationRequested();
             EnsureOpen();
-            if (_pos >= _len && !await FillAsync(cancellationToken)) return null;
+            if (_pos >= _len && !await FillAsync(cancellationToken).ConfigureAwait(false)) return null;
             StringBuilder before = null;
             do
             {
                 string line = Line(ref before, out bool half);
-                if (half && await FillAsync(cancellationToken) && _chars[_pos] == '\n') _pos++;
+                if (half && await FillAsync(cancellationToken).ConfigureAwait(false) && _chars[_pos] == '\n') _pos++;
                 if (line != null) return line;
             }
-            while (await FillAsync(cancellationToken));
+            while (await FillAsync(cancellationToken).ConfigureAwait(false));
             return before.ToString();
         }
 
@@ -815,14 +815,14 @@ namespace System.IO
                 all.Append(_chars, _pos, _len - _pos);
                 _pos = _len;
             }
-            while (await FillAsync(cancellationToken));
+            while (await FillAsync(cancellationToken).ConfigureAwait(false));
             return all.ToString();
         }
 
         public override async Task<int> ReadAsync(char[] buffer, int index, int count)
         {
             IoErrors.CheckRange(buffer, index, count);
-            return await ReadAsync(new Memory<char>(buffer, index, count));
+            return await ReadAsync(new Memory<char>(buffer, index, count)).ConfigureAwait(false);
         }
 
         public override async ValueTask<int> ReadAsync(Memory<char> buffer, CancellationToken cancellationToken = default)
@@ -832,7 +832,7 @@ namespace System.IO
             int total = 0;
             while (total < buffer.Length)
             {
-                if (_pos >= _len && !await FillAsync(cancellationToken)) break;
+                if (_pos >= _len && !await FillAsync(cancellationToken).ConfigureAwait(false)) break;
                 int n = Math.Min(_len - _pos, buffer.Length - total);
                 new ReadOnlySpan<char>(_chars, _pos, n).CopyTo(buffer.Span.Slice(total));
                 _pos += n;
@@ -947,9 +947,9 @@ namespace System.IO
             if (_pos > 0 || stream || last)
             {
                 byte[] bytes = Encoded(last);
-                if (bytes.Length > 0) await _stream.WriteAsync(new ReadOnlyMemory<byte>(bytes), cancellationToken);
+                if (bytes.Length > 0) await _stream.WriteAsync(new ReadOnlyMemory<byte>(bytes), cancellationToken).ConfigureAwait(false);
             }
-            if (stream) await _stream.FlushAsync(cancellationToken);
+            if (stream) await _stream.FlushAsync(cancellationToken).ConfigureAwait(false);
         }
 
         public override void Write(char value)
@@ -1047,7 +1047,7 @@ namespace System.IO
         {
             cancellationToken.ThrowIfCancellationRequested();
             EnsureOpen();
-            await OutAsync(true, true, cancellationToken);
+            await OutAsync(true, true, cancellationToken).ConfigureAwait(false);
         }
 
         private async Task PutAsync(ReadOnlyMemory<char> text, bool line, CancellationToken cancellationToken)
@@ -1059,14 +1059,14 @@ namespace System.IO
                 if (part == 1) text = new ReadOnlyMemory<char>(CoreNewLine);
                 while (text.Length > 0)
                 {
-                    if (_pos == _chars.Length) await OutAsync(false, false, cancellationToken);
+                    if (_pos == _chars.Length) await OutAsync(false, false, cancellationToken).ConfigureAwait(false);
                     int n = Math.Min(_chars.Length - _pos, text.Length);
                     text.Span.Slice(0, n).CopyTo(new Span<char>(_chars, _pos, n));
                     _pos += n;
                     text = text.Slice(n);
                 }
             }
-            if (_autoFlush) await OutAsync(true, false, cancellationToken);
+            if (_autoFlush) await OutAsync(true, false, cancellationToken).ConfigureAwait(false);
         }
 
         public override Task WriteAsync(char value) => PutAsync(new ReadOnlyMemory<char>(new[] { value }), false, CancellationToken.None);
@@ -1098,16 +1098,16 @@ namespace System.IO
 
         public override async ValueTask DisposeAsync()
         {
-            if (GetType() != typeof(StreamWriter)) { await base.DisposeAsync(); return; }
+            if (GetType() != typeof(StreamWriter)) { await base.DisposeAsync().ConfigureAwait(false); return; }
             if (_closed) return;
             try
             {
-                await OutAsync(true, true, CancellationToken.None);
+                await OutAsync(true, true, CancellationToken.None).ConfigureAwait(false);
             }
             finally
             {
                 _closed = true;
-                if (!_leaveOpen) await _stream.DisposeAsync();
+                if (!_leaveOpen) await _stream.DisposeAsync().ConfigureAwait(false);
             }
         }
     }

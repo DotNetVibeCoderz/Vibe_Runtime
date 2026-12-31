@@ -3519,36 +3519,6 @@ fn register_delegates(interp: &mut Interpreter) {
         }
         Ok(Some(Value::Obj(array)))
     });
-    // Interlocked.CompareExchange<T>(ref T, T, T): what an event accessor
-    // loops on. One interpreter thread here, so compare-and-set is exact.
-    interp.register_native("System.Threading.Interlocked::CompareExchange/3", |i, a| {
-        let Some(Value::Ref(slot)) = a.first() else { return Err(ExecutionError::null_reference()) };
-        let slot: ByRef = slot.clone();
-        let (value, comparand) = (arg(i, a, 1)?, arg(i, a, 2)?);
-        i.interlocked(|i| {
-            let current = i.load_indirect_public(slot.clone())?;
-            let same = match (&current, &comparand) {
-                (Value::Obj(x), Value::Obj(y)) => x == y,
-                (Value::Null, Value::Null) => true,
-                (Value::Null, Value::Obj(h)) | (Value::Obj(h), Value::Null) => h.is_null(),
-                (x, y) => x == y,
-            };
-            if same {
-                i.store_indirect_public(slot, value)?;
-            }
-            Ok(Some(current))
-        })
-    });
-    interp.register_native("System.Threading.Interlocked::Exchange/2", |i, a| {
-        let Some(Value::Ref(slot)) = a.first() else { return Err(ExecutionError::null_reference()) };
-        let slot: ByRef = slot.clone();
-        let value = arg(i, a, 1)?;
-        i.interlocked(|i| {
-            let current = i.load_indirect_public(slot.clone())?;
-            i.store_indirect_public(slot, value)?;
-            Ok(Some(current))
-        })
-    });
     // EventArgs is behaviour-free; its constructor initialises nothing.
     interp.register_native("System.EventArgs::.ctor()", |_, _| Ok(None));
     interp.register_native("System.EventArgs::get_Empty()", |i, _| singleton(i, "System.EventArgs"));

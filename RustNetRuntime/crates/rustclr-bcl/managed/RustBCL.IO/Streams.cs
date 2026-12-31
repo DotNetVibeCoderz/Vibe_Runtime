@@ -149,7 +149,7 @@ namespace System.IO
             return ReadExactlyAsync(new Memory<byte>(buffer, offset, count), cancellationToken);
         }
 
-        public async ValueTask ReadExactlyAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) => await ReadAtLeastAsync(buffer, buffer.Length, true, cancellationToken);
+        public async ValueTask ReadExactlyAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) => await ReadAtLeastAsync(buffer, buffer.Length, true, cancellationToken).ConfigureAwait(false);
 
         public async ValueTask<int> ReadAtLeastAsync(Memory<byte> buffer, int minimumBytes, bool throwOnEndOfStream = true, CancellationToken cancellationToken = default)
         {
@@ -157,7 +157,7 @@ namespace System.IO
             int total = 0;
             while (total < minimumBytes)
             {
-                int n = await ReadAsync(buffer.Slice(total), cancellationToken);
+                int n = await ReadAsync(buffer.Slice(total), cancellationToken).ConfigureAwait(false);
                 if (n == 0)
                 {
                     if (throwOnEndOfStream) throw IoErrors.EndOfStream();
@@ -221,8 +221,8 @@ namespace System.IO
             if (bufferSize <= 0) throw new ArgumentOutOfRangeException("bufferSize", "Positive number required.");
             byte[] buffer = new byte[bufferSize];
             int n;
-            while ((n = await ReadAsync(buffer, 0, buffer.Length, cancellationToken)) > 0)
-                await destination.WriteAsync(buffer, 0, n, cancellationToken);
+            while ((n = await ReadAsync(buffer, 0, buffer.Length, cancellationToken).ConfigureAwait(false)) > 0)
+                await destination.WriteAsync(buffer, 0, n, cancellationToken).ConfigureAwait(false);
         }
 
         public Task<int> ReadAsync(byte[] buffer, int offset, int count) => ReadAsync(buffer, offset, count, CancellationToken.None);
@@ -236,7 +236,7 @@ namespace System.IO
         public virtual async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
         {
             byte[] bytes = new byte[buffer.Length];
-            int n = await ReadAsync(bytes, 0, bytes.Length, cancellationToken);
+            int n = await ReadAsync(bytes, 0, bytes.Length, cancellationToken).ConfigureAwait(false);
             new ReadOnlySpan<byte>(bytes, 0, n).CopyTo(buffer.Span);
             return n;
         }
@@ -253,7 +253,7 @@ namespace System.IO
         public virtual async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
         {
             byte[] bytes = buffer.ToArray();
-            await WriteAsync(bytes, 0, bytes.Length, cancellationToken);
+            await WriteAsync(bytes, 0, bytes.Length, cancellationToken).ConfigureAwait(false);
         }
 
         public Task FlushAsync() => FlushAsync(CancellationToken.None);

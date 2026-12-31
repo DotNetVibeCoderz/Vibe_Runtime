@@ -1536,6 +1536,7 @@ static partial class Program
         PathChecks();
         FileAsyncChecks();
         ProcessChecks();
+        WebServerChecks();
         FileStreamChecks();
         SpanSearchChecks();
         FileTextChecks();

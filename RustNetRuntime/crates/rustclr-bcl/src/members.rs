@@ -77,6 +77,20 @@ pub(crate) fn the_one(i: &mut Interpreter, method: MethodId, of: TypeId) -> Meth
     if arguments.is_empty() { listed } else { i.loader.instantiate_method(listed, &arguments) }
 }
 
+/// `ICollection<Foo>.Add(Foo)` as `ICollection<T>.Add(T)`. A construction's
+/// members are described in its own types, and a body is found by what the
+/// definition calls them.
+pub(crate) fn as_defined(i: &mut Interpreter, method: MethodId) -> MethodId {
+    let open = i.loader.definition_of(method);
+    let of = i.loader.registry.method(open).declaring_type;
+    let Some(definition) = i.loader.registry.ty(of).generic_definition.filter(|_| i.loader.is_described(open)) else { return method };
+    let Some(at) = i.loader.framework_members(of).and_then(|all| all.iter().position(|m| *m == open)) else { return method };
+    describe(i, definition);
+    let Some(defined) = i.loader.framework_members(definition).and_then(|all| all.get(at)).copied() else { return method };
+    let arguments = i.loader.instantiation_arguments(method);
+    if arguments.is_empty() { defined } else { i.loader.instantiate_method(defined, &arguments) }
+}
+
 fn listed_as(i: &mut Interpreter, method: MethodId, of: TypeId) -> Option<MethodId> {
     let owner = i.loader.registry.method(method).declaring_type;
     if !i.loader.is_framework_type(owner) || !i.loader.registry.ty(owner).methods.is_empty() {

@@ -1027,6 +1027,29 @@ fn register_dictionary(interp: &mut Interpreter) {
         Ok(None)
     });
 
+    // An `ICollection<KeyValuePair<TKey, TValue>>` takes a pair and gives one
+    // up, which has to have the value too.
+    interp.register_native(key("Dictionary`2", "System.Collections.Generic.ICollection`1.Add(!0)"), |i, a| {
+        let this = receiver(i, a)?;
+        let pair = arg_handle(i, a, 1)?;
+        let (k, v) = (field(i, pair, 0), field(i, pair, 1));
+        dictionary_add(i, this, k, v)?;
+        Ok(None)
+    });
+    interp.register_native(key("Dictionary`2", "System.Collections.Generic.ICollection`1.Remove(!0)"), |i, a| {
+        let this = receiver(i, a)?;
+        let pair = arg_handle(i, a, 1)?;
+        let (k, v) = (field(i, pair, 0), field(i, pair, 1));
+        let place = table::locate(i, this, &k)?;
+        let Some(index) = place.index else { return Ok(Some(Value::I32(0))) };
+        let held = table::cell(i, this, table::VALUES, index);
+        let same = crate::equality::position(i, &[held], &v)?.is_some();
+        if same {
+            table::remove(i, this, &place, true);
+        }
+        Ok(Some(Value::I32(same as i32)))
+    });
+
     interp.register_native(key("Dictionary`2", "set_Item(!0,!1)"), |i, a| {
         let this = receiver(i, a)?;
         let k = arg(i, a, 1)?;

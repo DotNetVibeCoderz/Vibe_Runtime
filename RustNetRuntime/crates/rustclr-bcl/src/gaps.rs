@@ -373,6 +373,7 @@ fn make_delegate(
         _ => (ty, rustclr_core::types::TypeId::INVALID),
     };
     let receiver = target.as_handle().unwrap_or(Handle::NULL);
+    let method = crate::members::as_defined(i, method);
     let method = match receiver.is_null() || i.loader.registry.method(method).is_static() {
         true => method,
         false => i.resolve_virtual_target(receiver, method)?,
@@ -1155,6 +1156,39 @@ fn register_reflection(interp: &mut Interpreter) {
         let y = arg(i, a, 1)?;
         Ok(Some(Value::I32((x == y) as i32)))
     });
+    // Its number names the type for as long as the program runs: a renderer
+    // keeps what it knows of a type by it. 0 is no type.
+    fn number_of_handle(i: &mut Interpreter, v: Value) -> ExecResult<i64> {
+        let v = match v { Value::Ref(r) => i.load_indirect_public(r)?, v => v };
+        let boxed = v.as_handle().and_then(|h| i.heap.with::<rustclr_core::ClrBox, _>(h, |b| b.value.clone()));
+        let id = boxed.unwrap_or(v).as_handle().filter(|h| !h.is_null()).and_then(|h| i.type_from_object(h));
+        Ok(id.map_or(0, |id| 0x10000 + 8 * id.0 as i64))
+    }
+    for name in ["get_Value()", "ToIntPtr/1"] {
+        interp.register_native(format!("System.RuntimeTypeHandle::{name}"), |i, a| {
+            let v = a.first().cloned().unwrap_or(Value::Null);
+            number_of_handle(i, v).map(|n| Some(Value::NativeInt(n)))
+        });
+    }
+    interp.register_native("System.RuntimeTypeHandle::GetHashCode()", |i, a| {
+        let v = a.first().cloned().unwrap_or(Value::Null);
+        number_of_handle(i, v).map(|n| Some(Value::I32(n as i32)))
+    });
+    interp.register_native("System.RuntimeTypeHandle::FromIntPtr/1", |i, a| {
+        let n = arg(i, a, 0)?.as_i64().unwrap_or(0);
+        let place = (n - 0x10000) / 8;
+        if n < 0x10000 || n % 8 != 0 || place as usize >= i.loader.registry.type_count() {
+            return Ok(Some(Value::Null));
+        }
+        Ok(Some(Value::Obj(i.type_object(rustclr_core::TypeId(place as u32)))))
+    });
+    // `==` is with an `object`, on either side.
+    fn same_handle(i: &mut Interpreter, a: &[Value]) -> ExecResult<bool> {
+        let (x, y) = (arg(i, a, 0)?, arg(i, a, 1)?);
+        Ok(number_of_handle(i, x)? == number_of_handle(i, y)?)
+    }
+    interp.register_native("System.RuntimeTypeHandle::op_Equality/2", |i, a| Ok(Some(Value::I32(same_handle(i, a)? as i32))));
+    interp.register_native("System.RuntimeTypeHandle::op_Inequality/2", |i, a| Ok(Some(Value::I32(!same_handle(i, a)? as i32))));
     // MemberInfo.MemberType: Constructor 1, Event 2, Field 4, Method 8,
     // Property 16, TypeInfo 32, NestedType 128.
     for ty in ["System.Reflection.MemberInfo", "System.Reflection.MethodInfo", "System.Reflection.MethodBase",

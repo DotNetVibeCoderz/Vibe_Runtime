@@ -182,7 +182,7 @@ namespace RustBCL.Further
             {
                 string line;
                 if (!cancel.CanBeCanceled) cancel = asked;
-                while ((line = await reader.ReadLineAsync(cancel)) != null) yield return line;
+                while ((line = await reader.ReadLineAsync(cancel).ConfigureAwait(false)) != null) yield return line;
             }
         }
 

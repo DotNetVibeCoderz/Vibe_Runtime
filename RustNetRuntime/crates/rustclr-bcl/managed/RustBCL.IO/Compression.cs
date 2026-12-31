@@ -173,7 +173,7 @@ namespace System.IO.Compression
             if (_out == null)
             {
                 var all = new MemoryStream();
-                await _base.CopyToAsync(all, cancellationToken);
+                await _base.CopyToAsync(all, cancellationToken).ConfigureAwait(false);
                 _out = Decode(all.ToArray());
             }
             return Take(buffer.Span);
@@ -192,10 +192,10 @@ namespace System.IO.Compression
                 if (_mode == CompressionMode.Compress)
                 {
                     byte[] body = Encode();
-                    await _base.WriteAsync(body, 0, body.Length, CancellationToken.None);
-                    await _base.FlushAsync(CancellationToken.None);
+                    await _base.WriteAsync(body, 0, body.Length, CancellationToken.None).ConfigureAwait(false);
+                    await _base.FlushAsync(CancellationToken.None).ConfigureAwait(false);
                 }
-                if (!_leaveOpen) await _base.DisposeAsync();
+                if (!_leaveOpen) await _base.DisposeAsync().ConfigureAwait(false);
             }
             GC.SuppressFinalize(this);
         }

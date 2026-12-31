@@ -226,6 +226,8 @@ mod emit_image;
 mod brotli;
 #[cfg(feature = "managed")]
 mod compression;
+#[cfg(all(feature = "managed", feature = "threads"))]
+mod zlib;
 
 use rustclr_core::Interpreter;
 
@@ -288,6 +290,8 @@ pub fn install(interp: &mut Interpreter) {
     emit_image::register(interp);
     #[cfg(feature = "managed")]
     compression::register(interp);
+    #[cfg(all(feature = "managed", feature = "threads"))]
+    zlib::register(interp);
     #[cfg(feature = "managed")]
     brotli::register(interp);
     // System.Net.Sockets: natives over Host::socket, so they are bound on

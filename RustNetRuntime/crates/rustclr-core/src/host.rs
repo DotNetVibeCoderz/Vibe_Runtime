@@ -360,6 +360,15 @@ pub trait Host: Send {
         }
     }
 
+    /// How much memory the machine has, for `GC.GetGCMemoryInfo`. `None`,
+    /// the answer without `std`, is "not known".
+    fn memory(&mut self) -> Option<crate::memory::MachineMemory> {
+        #[cfg(feature = "std")]
+        return crate::memory::std_memory();
+        #[cfg(not(feature = "std"))]
+        None
+    }
+
     /// One question for the terminal behind the console
     /// ([`crate::terminal`]): its size, the keys typed, Ctrl+C.
     /// [`crate::terminal::NONE`], the default, is "there is no terminal".

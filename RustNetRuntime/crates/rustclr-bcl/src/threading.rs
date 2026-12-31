@@ -26,6 +26,9 @@
 use crate::support::*;
 #[allow(unused_imports)]
 use crate::prelude::*;
+use rustclr_core::metadata::TypeSig;
+use rustclr_core::types::Primitive;
+use rustclr_core::value::RawPtr;
 use rustclr_core::{
     ByRef, ClrDelegate, ClrObject, ExecResult, ExecutionError, Interpreter, Value, ClrExceptionKind};
 
@@ -456,11 +459,7 @@ fn register_volatile(interp: &mut Interpreter) {
     // ordering the runtime was missing.
     for member in ["Read/1", "Read(int&)"] {
         interp.register_native(key_volatile(member), |i, a| {
-            let Some(Value::Ref(slot)) = a.first() else {
-                return Err(ExecutionError::null_reference());
-            };
-            let slot: ByRef = slot.clone();
-            let read = i.load_indirect_public(slot)?;
+            let read = Place::of(i, a)?.load(i)?;
             // An object another thread put there may be of a type made there.
             i.loader.catch_up();
             Ok(Some(read))
@@ -468,12 +467,8 @@ fn register_volatile(interp: &mut Interpreter) {
     }
     for member in ["Write/2", "Write(int&,int)"] {
         interp.register_native(key_volatile(member), |i, a| {
-            let Some(Value::Ref(slot)) = a.first() else {
-                return Err(ExecutionError::null_reference());
-            };
-            let slot: ByRef = slot.clone();
             let value = arg(i, a, 1)?;
-            i.store_indirect_public(slot, value)?;
+            Place::of(i, a)?.store(i, value)?;
             Ok(None)
         });
     }
@@ -496,14 +491,11 @@ fn register_interlocked(interp: &mut Interpreter) {
         atomic_update_by(i, a, -1)
     });
     interp.register_native("System.Threading.Interlocked::Exchange(int&,int)", |i, a| {
-        let Some(Value::Ref(slot)) = a.first() else {
-            return Err(ExecutionError::null_reference());
-        };
-        let slot: ByRef = slot.clone();
+        let place = Place::of(i, a)?;
         let replacement = arg_i32(i, a, 1)?;
         i.interlocked(|i| {
-            let previous = i.load_indirect_public(slot.clone())?.as_i32().unwrap_or(0);
-            i.store_indirect_public(slot, Value::I32(replacement))?;
+            let previous = place.load(i)?.as_i32().unwrap_or(0);
+            place.store(i, Value::I32(replacement))?;
             Ok(Some(Value::I32(previous)))
         })
     });
@@ -525,29 +517,29 @@ fn register_interlocked_rest(interp: &mut Interpreter) {
         add_to(i, a, operand)
     });
     interp.register_native(k("Exchange/2"), |i, a| {
-        let slot = slot_of(a)?;
+        let place = Place::of(i, a)?;
         let replacement = arg(i, a, 1)?;
         i.interlocked(|i| {
-            let previous = i.load_indirect_public(slot.clone())?;
-            i.store_indirect_public(slot, replacement)?;
+            let previous = place.load(i)?;
+            place.store(i, replacement)?;
             Ok(Some(previous))
         })
     });
     interp.register_native(k("CompareExchange/3"), |i, a| {
-        let slot = slot_of(a)?;
+        let place = Place::of(i, a)?;
         let replacement = arg(i, a, 1)?;
         let comparand = arg(i, a, 2)?;
         i.interlocked(|i| {
-            let current = i.load_indirect_public(slot.clone())?;
+            let current = place.load(i)?;
             if same(&current, &comparand) {
-                i.store_indirect_public(slot, replacement)?;
+                place.store(i, replacement)?;
             }
             Ok(Some(current))
         })
     });
     interp.register_native(k("Read/1"), |i, a| {
-        let slot = slot_of(a)?;
-        i.interlocked(|i| Ok(Some(i.load_indirect_public(slot)?)))
+        let place = Place::of(i, a)?;
+        i.interlocked(|i| Ok(Some(place.load(i)?)))
     });
     interp.register_native(k("And/2"), |i, a| bitwise(i, a, false));
     interp.register_native(k("Or/2"), |i, a| bitwise(i, a, true));
@@ -556,10 +548,10 @@ fn register_interlocked_rest(interp: &mut Interpreter) {
 
 /// `Interlocked.And` / `Or`, which return the slot's *original* value.
 fn bitwise(interp: &mut Interpreter, args: &[Value], or: bool) -> ExecResult<Option<Value>> {
-    let slot = slot_of(args)?;
+    let place = Place::of(interp, args)?;
     let operand = arg(interp, args, 1)?;
     interp.interlocked(|i| {
-        let current = i.load_indirect_public(slot.clone())?;
+        let current = place.load(i)?;
         let updated = match &current {
             Value::I64(x) => {
                 let y = operand.as_i64().unwrap_or(0);
@@ -570,24 +562,82 @@ fn bitwise(interp: &mut Interpreter, args: &[Value], or: bool) -> ExecResult<Opt
                 Value::I32(if or { x | y } else { x & y })
             }
         };
-        i.store_indirect_public(slot, updated)?;
+        place.store(i, updated)?;
         Ok(Some(current))
     })
 }
 
-fn slot_of(args: &[Value]) -> ExecResult<ByRef> {
-    match args.first() {
-        Some(Value::Ref(slot)) => Ok(slot.clone()),
-        _ => Err(ExecutionError::null_reference()),
+/// What the `ref` of an atomic operation names: a slot of this runtime's, or
+/// for `ref *p` the number a pointer leads to.
+enum Place {
+    Slot(ByRef),
+    At(RawPtr, Primitive),
+}
+
+impl Place {
+    fn of(i: &Interpreter, args: &[Value]) -> ExecResult<Self> {
+        match args.first() {
+            Some(Value::Ref(slot)) => Ok(Self::Slot(slot.clone())),
+            Some(v) => {
+                let Some(p) = i.as_raw_pointer(v).filter(|p| !p.is_null()) else { return Err(ExecutionError::null_reference()) };
+                let Some(kind) = pointed_to(i) else {
+                    return Err(ExecutionError::Unsupported("an atomic operation on what a pointer leads to, of a type that is no number".into()));
+                };
+                Ok(Self::At(p, kind))
+            }
+            None => Err(ExecutionError::null_reference()),
+        }
     }
+
+    fn load(&self, i: &mut Interpreter) -> ExecResult<Value> {
+        match self {
+            Self::Slot(slot) => i.load_indirect_public(slot.clone()),
+            Self::At(p, kind) => i.read_pointer_as(*p, *kind),
+        }
+    }
+
+    fn store(&self, i: &mut Interpreter, value: Value) -> ExecResult<()> {
+        match self {
+            Self::Slot(slot) => i.store_indirect_public(slot.clone(), value),
+            Self::At(p, kind) => i.write_pointer_as(*p, value, *kind),
+        }
+    }
+}
+
+/// The type of the first parameter's target in the overload being called: a
+/// pointer itself does not say what it points to.
+fn pointed_to(i: &Interpreter) -> Option<Primitive> {
+    let method = i.loader.registry.method(i.current_native_method()?);
+    let TypeSig::ByRef(inner) = method.signature.params.first()?.unwrap_modifiers() else { return None };
+    Some(match inner.unwrap_modifiers() {
+        TypeSig::Boolean => Primitive::Boolean,
+        TypeSig::Char => Primitive::Char,
+        TypeSig::I1 => Primitive::SByte,
+        TypeSig::U1 => Primitive::Byte,
+        TypeSig::I2 => Primitive::Int16,
+        TypeSig::U2 => Primitive::UInt16,
+        TypeSig::I4 => Primitive::Int32,
+        TypeSig::U4 => Primitive::UInt32,
+        TypeSig::I8 => Primitive::Int64,
+        TypeSig::U8 => Primitive::UInt64,
+        TypeSig::R4 => Primitive::Single,
+        TypeSig::R8 => Primitive::Double,
+        TypeSig::IntPtr => Primitive::IntPtr,
+        TypeSig::UIntPtr => Primitive::UIntPtr,
+        TypeSig::MVar(n) => {
+            let ty = *i.method_arguments().get(*n as usize)?;
+            i.loader.registry.ty(ty).primitive.or_else(|| i.loader.enum_storage(ty))?
+        }
+        _ => return None,
+    })
 }
 
 /// `Interlocked.Add`/`Increment`/`Decrement` on an `int` or a `long` slot,
 /// returning the new value with the slot's own width.
 fn add_to(interp: &mut Interpreter, args: &[Value], operand: Value) -> ExecResult<Option<Value>> {
-    let slot = slot_of(args)?;
+    let place = Place::of(interp, args)?;
     interp.interlocked(|i| {
-        let current = i.load_indirect_public(slot.clone())?;
+        let current = place.load(i)?;
         let updated = match current {
             Value::I64(x) => Value::I64(x.wrapping_add(operand.as_i64().unwrap_or(0))),
             other => match operand {
@@ -596,7 +646,7 @@ fn add_to(interp: &mut Interpreter, args: &[Value], operand: Value) -> ExecResul
                 y => Value::I32(other.as_i32().unwrap_or(0).wrapping_add(y.as_i32().unwrap_or(0))),
             },
         };
-        i.store_indirect_public(slot, updated.clone())?;
+        place.store(i, updated.clone())?;
         Ok(Some(updated))
     })
 }
@@ -607,7 +657,7 @@ fn add_to(interp: &mut Interpreter, args: &[Value], operand: Value) -> ExecResul
 fn same(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::I32(x), Value::I32(y)) => x == y,
-        (Value::I64(x), Value::I64(y)) => x == y,
+        (Value::I64(x) | Value::NativeInt(x), Value::I64(y) | Value::NativeInt(y)) => x == y,
         (Value::F(x), Value::F(y)) => x.to_bits() == y.to_bits(),
         (Value::Null, Value::Null) => true,
         (Value::Null, Value::Obj(h)) | (Value::Obj(h), Value::Null) => h.is_null(),
@@ -616,7 +666,7 @@ fn same(a: &Value, b: &Value) -> bool {
         (Value::Null, other) | (other, Value::Null) => {
             other.as_i64() == Some(0) || matches!(other, Value::F(f) if *f == 0.0)
         }
-        _ => false,
+        (x, y) => x == y,
     }
 }
 
@@ -625,19 +675,16 @@ fn atomic_update(
     args: &[Value],
     combine: fn(i32, i32) -> i32,
 ) -> ExecResult<Option<Value>> {
-    let Some(Value::Ref(slot)) = args.first() else {
-        return Err(ExecutionError::null_reference());
-    };
-    let slot: ByRef = slot.clone();
+    let place = Place::of(interp, args)?;
     let operand = arg_i32(interp, args, 1)?;
     // Read, combine and write with no other thread inside an interlocked
     // operation. Each of those three steps takes a lock of its own, so without
     // this two threads interleave between them and an update is lost — which
     // is precisely what `Interlocked` exists to prevent.
     interp.interlocked(|i| {
-        let current = i.load_indirect_public(slot.clone())?.as_i32().unwrap_or(0);
+        let current = place.load(i)?.as_i32().unwrap_or(0);
         let updated = combine(current, operand);
-        i.store_indirect_public(slot, Value::I32(updated))?;
+        place.store(i, Value::I32(updated))?;
         Ok(Some(Value::I32(updated)))
     })
 }
@@ -647,21 +694,14 @@ fn atomic_update_by(
     args: &[Value],
     delta: i32,
 ) -> ExecResult<Option<Value>> {
-    let Some(Value::Ref(slot)) = args.first() else {
-        return Err(ExecutionError::null_reference());
-    };
-    let slot: ByRef = slot.clone();
+    let place = Place::of(interp, args)?;
     // Gated for the same reason `atomic_update` is: the read and the write are
     // separate locks, and two threads that interleave between them lose an
     // increment. This one was missed the first time, and four threads bumping
     // a counter 5,000 times each reached 18,828 of 20,000.
     interp.interlocked(|i| {
-        let updated = i
-            .load_indirect_public(slot.clone())?
-            .as_i32()
-            .unwrap_or(0)
-            .wrapping_add(delta);
-        i.store_indirect_public(slot, Value::I32(updated))?;
+        let updated = place.load(i)?.as_i32().unwrap_or(0).wrapping_add(delta);
+        place.store(i, Value::I32(updated))?;
         Ok(Some(Value::I32(updated)))
     })
 }

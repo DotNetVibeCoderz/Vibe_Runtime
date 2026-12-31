@@ -5746,6 +5746,7 @@ impl Loader {
             "System.Collections.Generic.IComparer`1", "System.Collections.Generic.IEqualityComparer`1",
             "System.Collections.IComparer", "System.Collections.IEqualityComparer",
             "System.Collections.IStructuralComparable", "System.Collections.IStructuralEquatable", "System.IAsyncResult",
+            "System.Runtime.CompilerServices.INotifyCompletion", "System.Runtime.CompilerServices.ICriticalNotifyCompletion",
         ];
         for name in NAMES {
             let Some(interface) = self.registry.find_type_by_name(name) else { continue };

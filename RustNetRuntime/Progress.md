@@ -19,6 +19,20 @@ PrimeSieve     IDENTICAL   (written by Jack from a prompt)
 SensorGateway  IDENTICAL   (edited by Jack from a prompt)
 ```
 
+## 2027-01-01 — Blazor's circuits
+
+- **Blazor Server is interactive.** Marbots, a server with 4,100 lines of Razor and EF Core on
+  SQLite, runs unmodified in a browser: pages, typing, a chat with a model that streams.
+- What it took: zlib by the names `System.Net.WebSockets` calls it (`src/zlib.rs`), so sockets
+  can be compressed; `Volatile` and `Interlocked` on what a raw pointer leads to;
+  `GC.GetGCMemoryInfo` with a host's answer about memory; `ConfigureAwait(false)` on every await
+  of the streams, which hung a renderer that waited for them; awaiters, interfaces of a generic
+  type and type handles through reflection; the type arguments of a type named in an attribute;
+  `ICollection<KeyValuePair<K, V>>` of a dictionary.
+- `Type.GetType("Kind")` no longer finds a nested type by its bare name, and one of the assembly
+  that the name says comes first.
+- Conformance: 2,656 checks in all modes, Framework 1,738.
+
 ## 2027-01-01 — Other programs
 
 - **`System.Diagnostics.Process` starts programs**: arguments as a list or as one line, folder,

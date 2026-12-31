@@ -950,6 +950,12 @@ impl TypeRegistry {
             let a = self.ty(actual);
             return a.namespace == "System" && (a.name.starts_with("ValueTuple`") || a.name.starts_with("Tuple`"));
         }
+        // `TaskAwaiter<int>`, `YieldAwaitable+YieldAwaiter`: SignalR asks
+        // whether what a method returns can be awaited.
+        if ns == "System.Runtime.CompilerServices" && matches!(iface, "INotifyCompletion" | "ICriticalNotifyCompletion") {
+            let a = self.ty(actual);
+            return a.namespace == ns && a.kind.is_value_like() && a.name.trim_end_matches("`1").ends_with("Awaiter");
+        }
         if matches!(iface, "IStructuralEquatable" | "IStructuralComparable") {
             let a = self.ty(actual);
             return matches!(a.kind, TypeKind::SzArray | TypeKind::Array)

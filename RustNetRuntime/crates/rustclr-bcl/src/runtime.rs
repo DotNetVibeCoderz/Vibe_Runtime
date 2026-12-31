@@ -866,6 +866,17 @@ fn register_gc(interp: &mut Interpreter) {
         }
         Ok(Some(Value::I64(i.heap.live_bytes() as i64)))
     });
+    // The machine's memory and the free part of it in bytes, 0 and -1 when
+    // the host does not know; then what this heap holds, and its collections.
+    interp.register_native("RustBCL.Further.Known::Memory()", |i, _a| {
+        let machine = i.host.memory();
+        let (live, collections) = (i.heap.live_bytes() as i64, i.heap.stats().collections as i64);
+        let numbers = [machine.map_or(0, |m| m.total as i64), machine.and_then(|m| m.free).map_or(-1, |f| f as i64), live, collections];
+        let long = i.loader.primitive_type(rustclr_core::types::Primitive::Int64);
+        let array = i.alloc_array(long, numbers.len());
+        i.heap.with_mut::<ClrArray, _>(array, |a| numbers.iter().enumerate().for_each(|(n, v)| _ = a.storage.set(n, &Value::I64(*v))));
+        Ok(Some(Value::Obj(array)))
+    });
     interp.register_native("System.GC::get_MaxGeneration()", |_i, _a| {
         // The default collector is non-generational.
         Ok(Some(Value::I32(0)))

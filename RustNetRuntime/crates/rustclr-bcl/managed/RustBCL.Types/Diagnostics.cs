@@ -123,6 +123,57 @@ namespace System.Diagnostics
     }
 }
 
+namespace System
+{
+    public readonly struct GCGenerationInfo
+    {
+        internal GCGenerationInfo(long size) => SizeBeforeBytes = SizeAfterBytes = size;
+        public long SizeBeforeBytes { get; }
+        public long FragmentationBeforeBytes => 0;
+        public long SizeAfterBytes { get; }
+        public long FragmentationAfterBytes => 0;
+    }
+
+    /// <summary>One heap of one generation, which is the whole of it: `GenerationInfo[0]`.</summary>
+    public readonly struct GCMemoryInfo
+    {
+        readonly long[] _said;
+        internal GCMemoryInfo(long[] said) => _said = said;
+
+        long At(int place) => _said == null ? 0 : _said[place];
+        public long TotalAvailableMemoryBytes => At(0);
+        public long HighMemoryLoadThresholdBytes => At(0) / 10 * 9;
+        public long MemoryLoadBytes => At(1) < 0 ? At(2) : At(0) - At(1);
+        public long HeapSizeBytes => At(2);
+        public long TotalCommittedBytes => At(2);
+        public long Index => At(3);
+        public long FragmentedBytes => 0;
+        public int Generation => 0;
+        public bool Compacted => false;
+        public bool Concurrent => false;
+        public long FinalizationPendingCount => 0;
+        public long PinnedObjectsCount => 0;
+        public long PromotedBytes => At(2);
+        public double PauseTimePercentage => 0;
+        public ReadOnlySpan<TimeSpan> PauseDurations => new TimeSpan[2];
+        public ReadOnlySpan<GCGenerationInfo> GenerationInfo => new GCGenerationInfo[] { new GCGenerationInfo(At(2)), default, default, default, default };
+    }
+}
+
+namespace RustBCL.Further
+{
+    static class System_GC
+    {
+        public static GCMemoryInfo GetGCMemoryInfo() => new GCMemoryInfo(Known.Memory());
+
+        public static GCMemoryInfo GetGCMemoryInfo(GCKind kind)
+        {
+            if ((uint)kind > (uint)GCKind.Background) throw new ArgumentOutOfRangeException(nameof(kind), "Value must be between 0 and 3.");
+            return GetGCMemoryInfo();
+        }
+    }
+}
+
 namespace System.Runtime
 {
     public static class GCSettings

@@ -3363,6 +3363,58 @@ impl Interpreter {
         self.load_through_pointer(p, op)
     }
 
+    /// The `count` bytes the pointer `v` leads to, for a native member that is
+    /// given one: into an array, or to a variable.
+    pub fn bytes_through(&mut self, v: &Value, count: usize) -> ExecResult<Vec<u8>> {
+        match (self.as_raw_pointer(v), v) {
+            _ if count == 0 => Ok(Vec::new()),
+            (Some(p), _) => self.read_bytes(p, count),
+            (_, Value::Ref(r)) => self.place_bytes(r, count),
+            _ => Err(ExecutionError::null_reference()),
+        }
+    }
+
+    /// Puts `bytes` where the pointer `v` leads to.
+    pub fn set_bytes_through(&mut self, v: &Value, bytes: &[u8]) -> ExecResult<()> {
+        match (self.as_raw_pointer(v), v) {
+            _ if bytes.is_empty() => Ok(()),
+            (Some(p), _) => self.store_bytes(p, bytes),
+            (_, Value::Ref(r)) => self.set_place_bytes(r, bytes),
+            _ => Err(ExecutionError::null_reference()),
+        }
+    }
+
+    /// The number of the type `kind` that a pointer leads to.
+    pub fn read_pointer_as(&mut self, p: RawPtr, kind: Primitive) -> ExecResult<Value> {
+        let op = match kind {
+            Primitive::Boolean | Primitive::Byte => Op::LdindU1,
+            Primitive::SByte => Op::LdindI1,
+            Primitive::Char | Primitive::UInt16 => Op::LdindU2,
+            Primitive::Int16 => Op::LdindI2,
+            Primitive::Int64 | Primitive::UInt64 | Primitive::IntPtr | Primitive::UIntPtr => Op::LdindI8,
+            Primitive::Single => Op::LdindR4,
+            Primitive::Double => Op::LdindR8,
+            _ => Op::LdindI4,
+        };
+        Ok(match (kind, self.load_through_pointer(p, op)?) {
+            (Primitive::IntPtr | Primitive::UIntPtr, Value::I64(n)) => Value::NativeInt(n),
+            (_, v) => v,
+        })
+    }
+
+    /// Puts a number of the type `kind` where a pointer leads to.
+    pub fn write_pointer_as(&mut self, p: RawPtr, value: Value, kind: Primitive) -> ExecResult<()> {
+        let op = match kind {
+            Primitive::Boolean | Primitive::Byte | Primitive::SByte => Op::StindI1,
+            Primitive::Char | Primitive::UInt16 | Primitive::Int16 => Op::StindI2,
+            Primitive::Int64 | Primitive::UInt64 | Primitive::IntPtr | Primitive::UIntPtr => Op::StindI8,
+            Primitive::Single => Op::StindR4,
+            Primitive::Double => Op::StindR8,
+            _ => Op::StindI4,
+        };
+        self.store_through_pointer(p, value, op)
+    }
+
     pub(super) fn load_through_pointer(&mut self, p: RawPtr, op: Op) -> ExecResult<Value> {
         let (buffer, element) = self.pointer_buffer(p)?;
         let (width, signed) = Self::access_width(op).unwrap_or((element, true));

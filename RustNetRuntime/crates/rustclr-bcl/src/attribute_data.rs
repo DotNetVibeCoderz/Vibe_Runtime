@@ -139,6 +139,7 @@ fn one(interp: &mut Interpreter, value: &[u8], owner: rustclr_core::AssemblyId, 
     const FIELD: u8 = 0x53;
     let _ = declaring;
     let mut blob = Blob::new(value);
+    blob.home = Some(owner);
     if blob.u16() != Some(0x0001) {
         return None;
     }

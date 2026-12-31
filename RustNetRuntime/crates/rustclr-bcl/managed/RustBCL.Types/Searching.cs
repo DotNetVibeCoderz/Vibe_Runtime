@@ -92,6 +92,10 @@ namespace RustBCL.Further
     /// <summary>Natives of rustclr-bcl/src/types.rs.</summary>
     static class Known
     {
+        /// <summary>The machine's memory, what is free of it, what the heap holds, its collections. 0 and -1: not known.</summary>
+        [System.Runtime.CompilerServices.MethodImpl((short)4096)]
+        internal static extern long[] Memory();
+
         [System.Runtime.CompilerServices.MethodImpl((short)4096)]
         internal static extern int Find<T>(ReadOnlySpan<T> span, byte[] bits, bool outside, bool last);
 

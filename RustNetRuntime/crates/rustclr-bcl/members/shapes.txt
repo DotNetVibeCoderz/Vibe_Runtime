@@ -211,6 +211,8 @@ System.Runtime.CompilerServices.ConfiguredValueTaskAwaitable+ConfiguredValueTask
 System.Runtime.CompilerServices.ConfiguredValueTaskAwaitable`1 sv
 System.Runtime.CompilerServices.ConfiguredValueTaskAwaitable`1+ConfiguredValueTaskAwaiter sv
 System.Runtime.CompilerServices.DefaultInterpolatedStringHandler sv
+System.Runtime.CompilerServices.ICriticalNotifyCompletion a
+System.Runtime.CompilerServices.INotifyCompletion a
 System.Runtime.CompilerServices.ITuple a
 System.Runtime.CompilerServices.RuntimeHelpers as
 System.Runtime.CompilerServices.TaskAwaiter sv

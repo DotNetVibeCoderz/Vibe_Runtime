@@ -399,7 +399,7 @@ fn register_type(interp: &mut Interpreter) {
 
     interp.register_native(key(TYPE, "GetType(string)"), |i, a| {
         let name = arg_string_or_empty(i, a, 0)?;
-        match type_spelled(i, &name) {
+        match type_spelled(i, &name, None) {
             Some(id) => {
                 let handle = i.type_object(id);
                 Ok(Some(Value::Obj(handle)))
@@ -669,11 +669,10 @@ const FRAMEWORK_ASSEMBLIES: &str = "System.Private.CoreLib\nSystem.Runtime\nmsco
 
 /// The type a name means, as `Type.FullName` and `AssemblyQualifiedName` spell
 /// them, or with the bare names of the type arguments.
-fn type_spelled(interp: &mut Interpreter, name: &str) -> Option<TypeId> {
-    if let Some(found) = interp.loader.type_or_offer(name.trim()).ok().flatten() {
-        return Some(found);
-    }
-    if let Some((found, _)) = parse_type(interp, name.trim()) {
+///
+/// One without an assembly is of the assembly `home`, if there is a choice.
+fn type_spelled(interp: &mut Interpreter, name: &str, home: Option<&str>) -> Option<TypeId> {
+    if let Some((found, _)) = parse_type(interp, name.trim(), true, home) {
         return Some(found);
     }
     // `Type, Assembly`: one that is not loaded yet, now that it is asked for.
@@ -690,13 +689,47 @@ fn type_spelled(interp: &mut Interpreter, name: &str) -> Option<TypeId> {
     if interp.loader.assemblies().count() == before {
         return None;
     }
-    parse_type(interp, name.trim()).map(|(found, _)| found)
+    parse_type(interp, name.trim(), true, home).map(|(found, _)| found)
 }
 
-/// One type at the start of `text`, and what follows it.
-fn parse_type<'t>(interp: &mut Interpreter, text: &'t str) -> Option<(TypeId, &'t str)> {
+/// The assembly that follows a type, `[...]` and all: `, Name, Version=...`.
+fn assembly_after(text: &str) -> Option<&str> {
+    let mut depth = 0;
+    let end = text.find(|c| {
+        depth += (c == '[') as i32 - (c == ']') as i32;
+        depth < 0 || depth == 0 && c == ','
+    })?;
+    let rest = text[end..].strip_prefix(',')?;
+    Some(rest[..rest.find([',', ']']).unwrap_or(rest.len())].trim())
+}
+
+/// The type called `name`, of the assembly that was asked for when several
+/// have one. A nested type is not found by its bare name, which the registry
+/// knows it by too: `Kind` is a program's own, not `ArrayList+Kind`.
+fn type_called(interp: &mut Interpreter, name: &str, assembly: Option<&str>) -> Option<TypeId> {
+    let found = interp.loader.type_or_offer(name).ok().flatten();
+    let registry = &interp.loader.registry;
+    let asked = |t: TypeId| assembly.is_some_and(|a| interp.loader.assembly(registry.ty(t).assembly).name.eq_ignore_ascii_case(a));
+    if name.contains(['.', '+']) {
+        return registry.namesakes(name).iter().copied().find(|t| asked(*t)).or(found);
+    }
+    let outer = |t: &TypeId| registry.nested_name(*t).is_none();
+    let found = found.filter(outer);
+    if found.is_some_and(asked) {
+        return found;
+    }
+    let mut others: Vec<TypeId> = registry.iter_types().filter(|t| t.name == name && t.namespace.is_empty() && t.generic_definition.is_none()).map(|t| t.id).filter(outer).collect();
+    others.sort_by_key(|t| !asked(*t));
+    // `Kind, Missing` is no type of the assemblies that there are.
+    let known = assembly.is_none_or(|a| interp.loader.assemblies().any(|l| l.name.eq_ignore_ascii_case(a)));
+    others.first().copied().or(found).filter(|_| known)
+}
+
+/// One type at the start of `text`, and what follows it: the assembly it is
+/// `qualified` with, which says whose it is, or the next type argument.
+fn parse_type<'t>(interp: &mut Interpreter, text: &'t str, qualified: bool, home: Option<&str>) -> Option<(TypeId, &'t str)> {
     let end = text.find(['[', ',', ']', '&']).unwrap_or(text.len());
-    let mut found = interp.loader.type_or_offer(text[..end].trim()).ok().flatten()?;
+    let mut found = type_called(interp, text[..end].trim(), assembly_after(&text[end..]).filter(|_| qualified).or(home))?;
     let mut rest = &text[end..];
     // `[[A, asm],[B, asm]]` or `[A,B]`; `[]` and `[,]` come after.
     if rest.starts_with('[') && !matches!(rest.as_bytes().get(1), Some(b']' | b',')) {
@@ -704,7 +737,7 @@ fn parse_type<'t>(interp: &mut Interpreter, text: &'t str) -> Option<(TypeId, &'
         let mut args = Vec::new();
         loop {
             let qualified = rest.starts_with('[');
-            let (argument, after) = parse_type(interp, if qualified { &rest[1..] } else { rest })?;
+            let (argument, after) = parse_type(interp, if qualified { &rest[1..] } else { rest }, qualified, home)?;
             args.push(argument);
             rest = if qualified { &after[after.find(']')? + 1..] } else { after };
             match rest.as_bytes().first()? {
@@ -2322,6 +2355,7 @@ pub(crate) fn run_method_on(
     let mut closed = on.map(|t| interp.loader.registry.ty(t).generic_args.clone()).unwrap_or_default();
     let (rest, cells) = call_arguments(interp, id, &target, supplied, &closed)?;
     let mut call_args = Vec::with_capacity(rest.len() + 1);
+    id = crate::members::as_defined(interp, id);
     if !is_static {
         let Some(h) = target.as_handle().filter(|h| !h.is_null()) else {
             return Err(ExecutionError::exception(ClrExceptionKind::Managed("System.Reflection.TargetException".into()), "Non-static method requires a target."));
@@ -2673,11 +2707,13 @@ pub(crate) fn uninitialized(interp: &mut Interpreter, asked: TypeId) -> ExecResu
 pub(crate) struct Blob<'a> {
     bytes: &'a [u8],
     at: usize,
+    /// The assembly it is written in, whose types it names without one.
+    pub(crate) home: Option<AssemblyId>,
 }
 
 impl<'a> Blob<'a> {
     pub(crate) fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, at: 0 }
+        Self { bytes, at: 0, home: None }
     }
 
     pub(crate) fn take(&mut self, n: usize) -> Option<&'a [u8]> {
@@ -2808,8 +2844,7 @@ fn primitive_of(sig: &rustclr_core::metadata::TypeSig) -> Option<Primitive> {
     })
 }
 
-/// A type by the name a blob gives it: `Ns.Outer+Inner, Assembly, Version=...`.
-/// Type arguments are dropped, so `List<int>` answers the open `List<T>`.
+/// An enum by the name a blob gives it: `Ns.Outer+Inner, Assembly, Version=...`.
 fn type_named(interp: &Interpreter, name: &str) -> Option<TypeId> {
     let name = name.split(['[', ',']).next()?.trim();
     interp.loader.registry.find_type_by_name(name)
@@ -2840,10 +2875,8 @@ pub(crate) fn read_argument(interp: &mut Interpreter, blob: &mut Blob<'_>, kind:
         },
         ArgumentKind::Type => match blob.string()? {
             Some(name) => {
-                let ty = match type_named(interp, &name) {
-                    Some(ty) => ty,
-                    None => interp.loader.type_or_offer(name.split(['[', ',']).next()?.trim()).ok()??,
-                };
+                let home = blob.home.map(|h| interp.loader.assembly(h).name.clone());
+                let ty = type_spelled(interp, &name, home.as_deref())?;
                 Value::Obj(interp.type_object(ty))
             }
             None => Value::Null,
@@ -2898,6 +2931,7 @@ fn attribute_instances(
         let is_managed = matches!(info.kind, rustclr_core::MethodKind::Il(_));
 
         let mut blob = Blob::new(&attribute.value);
+        blob.home = Some(assembly);
         // The prolog is always 0x0001; anything else is not an attribute blob.
         if blob.u16() != Some(0x0001) {
             continue;

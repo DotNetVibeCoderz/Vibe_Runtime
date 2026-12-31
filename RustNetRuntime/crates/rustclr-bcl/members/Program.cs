@@ -24,13 +24,14 @@ foreach (string file in Directory.GetFiles(runtime, "System*.dll").Append(Path.C
     foreach (Type t in a.GetExportedTypes()) known.TryAdd(t.FullName!, t);
 }
 // What a program has no use for, or RustBCL keeps for itself.
-bool Skipped(string name) => name.StartsWith("System.Text.StringBuilder+") || name.StartsWith("System.Runtime.") && name is not ("System.Runtime.CompilerServices.RuntimeHelpers" or "System.Runtime.CompilerServices.ITuple")
+bool Skipped(string name) => name.StartsWith("System.Text.StringBuilder+") || name.StartsWith("System.Runtime.") && name is not ("System.Runtime.CompilerServices.RuntimeHelpers" or "System.Runtime.CompilerServices.ITuple") && !(name.Contains("Awaitable") || name.Contains("Awaiter"))
     || name.StartsWith("System.Reflection.Assembly") && name.EndsWith("Attribute") || name is "System.RuntimeTypeHandle" or "System.Threading.Volatile";
 string[] more =
 [
     "System.Collections.IEnumerator", "System.Collections.Generic.IEnumerator`1", "System.Collections.Generic.ISet`1", "System.Collections.Generic.IReadOnlySet`1", "System.Collections.Generic.LinkedList`1",
     "System.Collections.Generic.IComparer`1", "System.Collections.Generic.IEqualityComparer`1", "System.IDisposable", "System.IAsyncDisposable", "System.IFormattable", "System.ICloneable", "System.IEquatable`1",
     "System.Linq.IGrouping`2", "System.Linq.ILookup`2", "System.Linq.IOrderedEnumerable`1",
+    "System.Runtime.CompilerServices.INotifyCompletion", "System.Runtime.CompilerServices.ICriticalNotifyCompletion",
     "System.Predicate`1", "System.Comparison`1", "System.Converter`2", "System.EventHandler", "System.EventHandler`1", "System.AsyncCallback", "System.Threading.ThreadStart", "System.Threading.ParameterizedThreadStart",
     "System.Action", .. Enumerable.Range(1, 16).Select(n => "System.Action`" + n), .. Enumerable.Range(1, 17).Select(n => "System.Func`" + n),
 ];

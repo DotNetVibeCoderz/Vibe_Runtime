@@ -1086,13 +1086,21 @@ updates) takes 3.1 seconds on a PC, where .NET takes 2.0.
 
 The assemblies of `Microsoft.AspNetCore.App` (10.0), unmodified and beside the program as a
 self-contained publish puts them: Kestrel over HTTP/1.1, routing, minimal APIs, MVC with
-views, Razor Pages, Blazor's server rendering, static files, antiforgery and data protection.
+views, Razor Pages, Blazor, static files, antiforgery and data protection.
 Every page of the four web templates of `dotnet new` comes out as on .NET.
+
+Blazor Server is interactive: SignalR's hub over a WebSocket, compressed as a browser asks
+for it (`permessage-deflate`), and rendering, events and JavaScript calls over that.
+[Marbots](https://github.com/DotNetVibeCoderz/Vibe_Dev) runs unmodified so, chat with a
+model and SQLite included. `System.Net.WebSockets` is .NET's own IL; the zlib it calls is
+`crates/rustclr-bcl/src/zlib.rs`, over miniz_oxide. For a window smaller than 32 KiB it
+starts anew each time the window is full, so such a message comes out somewhat larger
+than zlib would make it.
 
 HTTPS works, with TLS 1.2 and 1.3, and HTTP/2 over it, for Kestrel as for `HttpClient`.
 
 Not there: HTTP/3 (`QuicConnection.IsSupported` is false) and Windows authentication
-(`NegotiateAuthentication`). Not tried: Blazor's interactive circuits over a WebSocket.
+(`NegotiateAuthentication`).
 Kestrel listens after about four seconds on a PC and the first request takes a few more,
 since everything it touches is compiled as it goes.
 
@@ -1882,6 +1890,9 @@ Two consequences worth naming: `GC.GetAllocatedBytesForCurrentThread()` returns
 the **process** total, because there is one heap and no per-thread allocation
 context; and `GC.CollectionCount` ignores its generation argument, because the
 default collector is not generational and `GC.MaxGeneration` returns 0.
+`GC.GetGCMemoryInfo()` gives the heap's size and the machine's memory, which
+`Host::memory` says (`crates/rustclr-core/src/memory.rs`; a host may say the
+total only, and one that says nothing leaves it 0).
 
 ---
 
