@@ -80,6 +80,16 @@ namespace System.Security.Cryptography
             while ((n = s.Read(buf, 0, buf.Length)) > 0) ms.Write(buf, 0, n);
             return ms.ToArray();
         }
+        internal static async System.Threading.Tasks.Task<byte[]> ReadAllAsync(Stream s, System.Threading.CancellationToken cancellationToken)
+        {
+            if (s == null) throw new ArgumentNullException("source");
+            cancellationToken.ThrowIfCancellationRequested();
+            var ms = new MemoryStream();
+            var buf = new byte[81920];
+            int n;
+            while ((n = await s.ReadAsync(buf, 0, buf.Length, cancellationToken).ConfigureAwait(false)) > 0) ms.Write(buf, 0, n);
+            return ms.ToArray();
+        }
     }
 
     public class CryptographicException : SystemException
@@ -272,6 +282,7 @@ namespace System.Security.Cryptography
         public static byte[] HashData(byte[] source) => CryptoPal.Hash(CryptoPal.Md5, CryptoPal.Check(source, "source"), 0, source.Length);
         public static byte[] HashData(ReadOnlySpan<byte> source) => HashData(CryptoPal.Copy(source));
         public static byte[] HashData(Stream source) => HashData(CryptoPal.ReadAll(source));
+        public static async System.Threading.Tasks.ValueTask<byte[]> HashDataAsync(Stream source, System.Threading.CancellationToken cancellationToken = default) => HashData(await CryptoPal.ReadAllAsync(source, cancellationToken).ConfigureAwait(false));
         public static int HashData(ReadOnlySpan<byte> source, Span<byte> destination) { var h = HashData(source); CryptoPal.Put(h, destination); return h.Length; }
         public static int HashData(Stream source, Span<byte> destination) { var h = HashData(source); CryptoPal.Put(h, destination); return h.Length; }
         public static bool TryHashData(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesWritten) => CryptoPal.TryPut(HashSizeInBytes, destination, out bytesWritten) && HashData(source, destination) > 0;
@@ -286,6 +297,7 @@ namespace System.Security.Cryptography
         public static byte[] HashData(byte[] source) => CryptoPal.Hash(CryptoPal.Sha1, CryptoPal.Check(source, "source"), 0, source.Length);
         public static byte[] HashData(ReadOnlySpan<byte> source) => HashData(CryptoPal.Copy(source));
         public static byte[] HashData(Stream source) => HashData(CryptoPal.ReadAll(source));
+        public static async System.Threading.Tasks.ValueTask<byte[]> HashDataAsync(Stream source, System.Threading.CancellationToken cancellationToken = default) => HashData(await CryptoPal.ReadAllAsync(source, cancellationToken).ConfigureAwait(false));
         public static int HashData(ReadOnlySpan<byte> source, Span<byte> destination) { var h = HashData(source); CryptoPal.Put(h, destination); return h.Length; }
         public static int HashData(Stream source, Span<byte> destination) { var h = HashData(source); CryptoPal.Put(h, destination); return h.Length; }
         public static bool TryHashData(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesWritten) => CryptoPal.TryPut(HashSizeInBytes, destination, out bytesWritten) && HashData(source, destination) > 0;
@@ -300,6 +312,7 @@ namespace System.Security.Cryptography
         public static byte[] HashData(byte[] source) => CryptoPal.Hash(CryptoPal.Sha256, CryptoPal.Check(source, "source"), 0, source.Length);
         public static byte[] HashData(ReadOnlySpan<byte> source) => HashData(CryptoPal.Copy(source));
         public static byte[] HashData(Stream source) => HashData(CryptoPal.ReadAll(source));
+        public static async System.Threading.Tasks.ValueTask<byte[]> HashDataAsync(Stream source, System.Threading.CancellationToken cancellationToken = default) => HashData(await CryptoPal.ReadAllAsync(source, cancellationToken).ConfigureAwait(false));
         public static int HashData(ReadOnlySpan<byte> source, Span<byte> destination) { var h = HashData(source); CryptoPal.Put(h, destination); return h.Length; }
         public static int HashData(Stream source, Span<byte> destination) { var h = HashData(source); CryptoPal.Put(h, destination); return h.Length; }
         public static bool TryHashData(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesWritten) => CryptoPal.TryPut(HashSizeInBytes, destination, out bytesWritten) && HashData(source, destination) > 0;
@@ -314,6 +327,7 @@ namespace System.Security.Cryptography
         public static byte[] HashData(byte[] source) => CryptoPal.Hash(CryptoPal.Sha384, CryptoPal.Check(source, "source"), 0, source.Length);
         public static byte[] HashData(ReadOnlySpan<byte> source) => HashData(CryptoPal.Copy(source));
         public static byte[] HashData(Stream source) => HashData(CryptoPal.ReadAll(source));
+        public static async System.Threading.Tasks.ValueTask<byte[]> HashDataAsync(Stream source, System.Threading.CancellationToken cancellationToken = default) => HashData(await CryptoPal.ReadAllAsync(source, cancellationToken).ConfigureAwait(false));
         public static int HashData(ReadOnlySpan<byte> source, Span<byte> destination) { var h = HashData(source); CryptoPal.Put(h, destination); return h.Length; }
         public static int HashData(Stream source, Span<byte> destination) { var h = HashData(source); CryptoPal.Put(h, destination); return h.Length; }
         public static bool TryHashData(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesWritten) => CryptoPal.TryPut(HashSizeInBytes, destination, out bytesWritten) && HashData(source, destination) > 0;
@@ -328,6 +342,7 @@ namespace System.Security.Cryptography
         public static byte[] HashData(byte[] source) => CryptoPal.Hash(CryptoPal.Sha512, CryptoPal.Check(source, "source"), 0, source.Length);
         public static byte[] HashData(ReadOnlySpan<byte> source) => HashData(CryptoPal.Copy(source));
         public static byte[] HashData(Stream source) => HashData(CryptoPal.ReadAll(source));
+        public static async System.Threading.Tasks.ValueTask<byte[]> HashDataAsync(Stream source, System.Threading.CancellationToken cancellationToken = default) => HashData(await CryptoPal.ReadAllAsync(source, cancellationToken).ConfigureAwait(false));
         public static int HashData(ReadOnlySpan<byte> source, Span<byte> destination) { var h = HashData(source); CryptoPal.Put(h, destination); return h.Length; }
         public static int HashData(Stream source, Span<byte> destination) { var h = HashData(source); CryptoPal.Put(h, destination); return h.Length; }
         public static bool TryHashData(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesWritten) => CryptoPal.TryPut(HashSizeInBytes, destination, out bytesWritten) && HashData(source, destination) > 0;

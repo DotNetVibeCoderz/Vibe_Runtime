@@ -101,6 +101,7 @@ pub mod pool;
 pub mod process;
 pub mod profile;
 pub mod rowmap;
+pub mod programs;
 pub mod sockets;
 pub mod terminal;
 pub mod statics;

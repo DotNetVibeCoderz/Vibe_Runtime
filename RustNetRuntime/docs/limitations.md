@@ -1137,8 +1137,9 @@ A build without the `tls` feature has the types and no handshake.
 
 ## The machine a program runs on
 
-`Process` describes the running program (starting another is up to the host, and a desktop
-build starts none);
+`Process` describes the running program and starts others (`Host::program`; a board starts
+none), with their input, output, exit code, `Exited` and the events line by line. Those that
+somebody else started are not seen, and the memory and processor time of another program are 0;
 `FileSystemWatcher` looks at the folder every second or two, so a file made and deleted
 between two looks is not seen; `NetworkInterface`, `PosixSignalRegistration`,
 `EventSource`, `ActivitySource` and `X509Store` (in memory, empty at first) are there.

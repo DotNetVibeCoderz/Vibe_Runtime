@@ -19,6 +19,18 @@ PrimeSieve     IDENTICAL   (written by Jack from a prompt)
 SensorGateway  IDENTICAL   (edited by Jack from a prompt)
 ```
 
+## 2027-01-01 — Other programs
+
+- **`System.Diagnostics.Process` starts programs**: arguments as a list or as one line, folder,
+  environment, the three streams redirected or not, `ExitCode`, `WaitForExit(Async)`, `Exited`,
+  `OutputDataReceived`, `Kill`. What it needs of the system is one question to the host,
+  `Host::program` (`crates/rustclr-core/src/programs.rs`); with `std` the answer is
+  `std::process`, and a host that starts none says so (`PlatformNotSupportedException`).
+- `HashDataAsync` of the hash classes.
+- DotCode, a coding agent for the terminal (31,000 lines), runs unmodified: it writes files and
+  runs commands on RustCLR as on .NET.
+- Conformance: 2,637 checks in all modes, Framework 1,738.
+
 ## 2026-12-25 — TLS, databases, Entity Framework Core
 
 - **`SslStream` works**: TLS 1.2 and 1.3, client and server, over rustls and RustCrypto without

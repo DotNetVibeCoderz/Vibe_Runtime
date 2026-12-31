@@ -170,6 +170,7 @@ pub mod media;
 pub mod net;
 pub mod hal;
 pub mod security;
+pub mod programs;
 #[cfg(feature = "sockets")]
 pub mod sockets;
 pub mod terminal;
@@ -292,6 +293,7 @@ pub fn install(interp: &mut Interpreter) {
     // System.Net.Sockets: natives over Host::socket, so they are bound on
     // every tier that has the feature; a host without a network answers
     // OperationNotSupported.
+    programs::register(interp);
     #[cfg(feature = "sockets")]
     sockets::register(interp);
     // System.Security.Cryptography over rustclr-crypto (pure Rust, no_std).

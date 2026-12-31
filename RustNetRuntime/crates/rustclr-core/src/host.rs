@@ -347,6 +347,19 @@ pub trait Host: Send {
         crate::sockets::unsupported(op)
     }
 
+    /// One question about another program ([`crate::programs`]), for
+    /// `System.Diagnostics.Process`. With `std` the default is
+    /// [`crate::programs::std_program`], without it "this host starts none".
+    fn program(&mut self, op: crate::programs::ProgramOp<'_>) -> i64 {
+        #[cfg(feature = "std")]
+        return crate::programs::std_program(op);
+        #[cfg(not(feature = "std"))]
+        {
+            let _ = op;
+            crate::programs::UNSUPPORTED
+        }
+    }
+
     /// One question for the terminal behind the console
     /// ([`crate::terminal`]): its size, the keys typed, Ctrl+C.
     /// [`crate::terminal::NONE`], the default, is "there is no terminal".
