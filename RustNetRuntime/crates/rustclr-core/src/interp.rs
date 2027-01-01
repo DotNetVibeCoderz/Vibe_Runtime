@@ -1107,6 +1107,10 @@ impl Interpreter {
         self.alloc_clr_string(ClrString::from_str(s))
     }
 
+    pub fn alloc_string_units(&mut self, units: Vec<u16>) -> Handle {
+        self.alloc_clr_string(ClrString { units })
+    }
+
     pub fn alloc_clr_string(&mut self, s: ClrString) -> Handle {
         self.stats.allocations += 1;
         self.attribute(self.loader.core().string, s.size_hint());

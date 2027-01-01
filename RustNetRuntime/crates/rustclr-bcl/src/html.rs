@@ -103,7 +103,7 @@ fn over(i: &mut Interpreter, a: &[Value], f: fn(&[u16]) -> Vec<u16>) -> ExecResu
     let text = arg(i, a, 0)?.as_handle().filter(|h| !h.is_null());
     let units = text.and_then(|h| i.heap.with::<rustclr_core::ClrString, _>(h, |s| s.units.clone()));
     Ok(Some(match units {
-        Some(units) => Value::Obj(i.alloc_clr_string(rustclr_core::ClrString { units: f(&units) })),
+        Some(units) => Value::Obj(i.alloc_string_units(f(&units))),
         None => Value::Null,
     }))
 }
