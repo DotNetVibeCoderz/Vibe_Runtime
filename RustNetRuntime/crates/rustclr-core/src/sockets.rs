@@ -82,6 +82,11 @@ pub enum SocketOp<'a> {
     RemoteEndPoint { h: u64 },
     /// TCP_NODELAY.
     NoDelay { h: u64, on: bool },
+    /// Waits until something happened on any socket since the host said `seen`,
+    /// and answers the number of now ([`SocketReply::Handle`]). `u64::MAX`:
+    /// something did, whoever waits looks again. A host without such a wait
+    /// answers an error, and its sockets are looked at now and then instead.
+    Activity { seen: u64, timeout_ms: u32 },
 }
 
 /// The answer to a [`SocketOp`].
@@ -483,6 +488,7 @@ mod std_impl {
                 }
                 Done
             }
+            SocketOp::Activity { .. } => Error(error::OPERATION_NOT_SUPPORTED),
         }
     }
 }

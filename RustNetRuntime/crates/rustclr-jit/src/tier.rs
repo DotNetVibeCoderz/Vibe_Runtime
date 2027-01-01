@@ -254,6 +254,9 @@ impl<A: Arch> Inner<A> {
         let table = vec![0; 2 * code.call_table.len()].into_boxed_slice();
         self.by_unit.insert(unit, self.natives.len() as u32);
         let start = page.as_ptr() as usize;
+        if let Some(listener) = crate::code_listener() {
+            listener(start, code.bytes.len(), &loader.method_display(unit.method));
+        }
         let returns = core::mem::take(&mut body.returns);
         let range = CodeRange { host: Arc::clone(&body.host), returns };
         // SAFETY: as above.

@@ -20,13 +20,19 @@ namespace System.Net.Sockets
     {
         static readonly List<Pending> s_all = new();
         static bool s_running;
+        static volatile bool s_asleep;
 
         internal static void Add(Pending p)
         {
             lock (s_all)
             {
                 s_all.Add(p);
-                if (s_running) { Monitor.Pulse(s_all); return; }
+                if (s_running)
+                {
+                    Monitor.Pulse(s_all);
+                    if (s_asleep) SocketPal.Activity(-1, 0);
+                    return;
+                }
                 s_running = true;
             }
             new Thread(Run) { IsBackground = true, Name = ".NET Sockets" }.Start();
@@ -36,6 +42,7 @@ namespace System.Net.Sockets
         {
             var now = new List<Pending>();
             int idle = 0;
+            long seen = SocketPal.Activity(0, 0); // below 0: this host cannot tell
             while (true)
             {
                 lock (s_all)
@@ -45,6 +52,7 @@ namespace System.Net.Sockets
                     if (now.Count != s_all.Count) idle = 0;
                     now.Clear();
                     now.AddRange(s_all);
+                    s_asleep = true; // from here on who adds one says so
                 }
                 bool any = false;
                 foreach (var p in now)
@@ -56,8 +64,13 @@ namespace System.Net.Sockets
                     any = true;
                     lock (s_all) s_all.Remove(p);
                 }
+                if (seen >= 0)
+                {
+                    seen = SocketPal.Activity(seen, any ? 0 : 250);
+                    s_asleep = false;
+                }
                 // a server nobody talks to looks less often
-                if (any) idle = 0;
+                else if (any) idle = 0;
                 else if (++idle < 16) Thread.Yield();
                 else Thread.Sleep(idle < 2000 ? 1 : idle < 6000 ? 4 : 10);
             }

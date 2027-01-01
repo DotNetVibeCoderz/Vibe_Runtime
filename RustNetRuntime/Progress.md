@@ -19,6 +19,29 @@ PrimeSieve     IDENTICAL   (written by Jack from a prompt)
 SensorGateway  IDENTICAL   (edited by Jack from a prompt)
 ```
 
+## 2027-01-01 — Servers that wait
+
+- **A long wait for a task sleeps.** `GetResult` of a task that is not done yielded until it was,
+  and for the `Main` of a server that is its whole life: most of a core, on Buitenzorg from the
+  requests. After 64 yields the thread now sleeps until the task ends (`Interpreter::wait_a_turn`,
+  `TaskPool::await_task`).
+- **A worker that waits for a task counts as away**, so the pool starts another when work is
+  queued. With two workers, one in a read and one in `Wait`, everything else went through the
+  thread of `Main`, which helped while it yielded.
+- **`lock` wakes who waits for that object.** All monitors shared one condition variable: each
+  `lock` that ended woke every thread in `Monitor.Wait`. Without `std` it also asked the kernel
+  each time, whether anybody waited or not.
+- `FileSystemWatcher` looks less often when looking is much work: a fiftieth of the time at most.
+- **Sockets wait for something to happen.** The thread behind the asynchronous socket calls looked
+  at every waiting socket once a millisecond, and each look gathered the roots of the collector. A
+  host may now say when to look again (`SocketOp::Activity`, a count of things that happened); one
+  that cannot is looked at as before. `Interpreter::ask_host` gathers the roots only when there is
+  a collection.
+- Without `std`, `File.Exists` and `Directory.Exists` take a relative path from the current
+  directory, as everything else in `System.IO` did.
+- **`rustclr_jit::set_code_listener`** hears of every compiled method: address, length, name. For
+  an embedder's profiler; Buitenzorg's `prof` uses it.
+
 ## 2027-01-01 — `Vector<T>`, folders with options
 
 - **`System.Numerics.Vector<T>` works.** Libraries use it without asking whether the processor

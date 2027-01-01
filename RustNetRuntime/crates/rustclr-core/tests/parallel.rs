@@ -224,3 +224,18 @@ fn a_spawned_thread_writes_to_the_console_the_embedder_chose() {
         "the spawned thread wrote somewhere else entirely: {lines:?}"
     );
 }
+
+#[test]
+fn a_long_wait_sleeps() {
+    // A server's main thread waits for its host's task from start to end, and
+    // yielding all that time cost it a core.
+    let mut main = Interpreter::new();
+    let started = std::time::Instant::now();
+    let mut wait = Default::default();
+    let mut turns = 0;
+    while started.elapsed() < std::time::Duration::from_millis(300) {
+        main.wait_a_turn(&mut wait);
+        turns += 1;
+    }
+    assert!((65..2_000).contains(&turns), "{turns} turns in 300 ms");
+}

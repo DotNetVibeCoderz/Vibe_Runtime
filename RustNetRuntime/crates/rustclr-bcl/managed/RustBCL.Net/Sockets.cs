@@ -186,6 +186,8 @@ namespace System.Net.Sockets
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern long RecvFrom(long h, byte[] buffer, int offset, int count, int timeoutMs, byte[] from);
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern long Available(long h);
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern long Poll(long h, bool write, int timeoutMs);
+        /// <summary>Waits until something happened on a socket since `seen`; the number of now. -1: it did.</summary>
+        [MethodImpl(MethodImplOptions.InternalCall)] internal static extern long Activity(long seen, int timeoutMs);
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern long Shutdown(long h, int how);
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern long Close(long h);
         [MethodImpl(MethodImplOptions.InternalCall)] internal static extern long NoDelay(long h, bool on);

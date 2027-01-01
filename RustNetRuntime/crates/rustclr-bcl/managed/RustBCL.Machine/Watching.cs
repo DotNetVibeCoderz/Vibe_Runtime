@@ -1,6 +1,6 @@
 // FileSystemWatcher. No host here reports a change in a folder, so a watcher
-// looks: every second or two it lists what it watches and tells what is
-// different. A file made and deleted between two looks is not seen.
+// looks: every second it lists what it watches and tells what is different,
+// less often if that is much work (a web site watches its whole folder). A file made and deleted between two looks is not seen.
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
@@ -55,7 +55,7 @@ namespace System.IO
 
     public class FileSystemWatcher : Component, ISupportInitialize
     {
-        const int Every = 1000, EveryMany = 4000;
+        const int Every = 1000, EveryMany = 4000, AtMost = 10_000;
 
         readonly struct Seen
         {
@@ -71,6 +71,7 @@ namespace System.IO
         bool _on, _starting, _disposed;
         Timer _timer;
         Dictionary<string, Seen> _last;
+        long _took; // ms, the last look
 
         public FileSystemWatcher() { }
         public FileSystemWatcher(string path) { Check(path); _path = path; }
@@ -140,18 +141,21 @@ namespace System.IO
             {
                 _last = Look();
                 _timer ??= new Timer(static w => ((FileSystemWatcher)w).Again(), this, Timeout.Infinite, Timeout.Infinite);
-                _timer.Change(Wait(_last), Timeout.Infinite);
+                _timer.Change(Pause(), Timeout.Infinite);
             }
         }
 
-        static int Wait(Dictionary<string, Seen> seen) => seen.Count > 1000 ? EveryMany : Every;
+        // Looking takes a fiftieth of the time at most.
+        int Pause() => (int)Math.Clamp(_took * 50, _last.Count > 1000 ? EveryMany : Every, AtMost);
 
         void Stop() { lock (_lock) { _timer?.Dispose(); _timer = null; _last = null; } }
 
         Dictionary<string, Seen> Look()
         {
             var all = new Dictionary<string, Seen>();
+            long start = Environment.TickCount64;
             Into(all, _path, "");
+            _took = Environment.TickCount64 - start;
             return all;
         }
 
@@ -183,7 +187,7 @@ namespace System.IO
             }
             try { foreach (var e in news) Tell(e); }
             catch (Exception x) { OnError(new ErrorEventArgs(x)); }
-            lock (_lock) _timer?.Change(Wait(_last), Timeout.Infinite);
+            lock (_lock) _timer?.Change(Pause(), Timeout.Infinite);
         }
 
         List<FileSystemEventArgs> Compare(Dictionary<string, Seen> was, Dictionary<string, Seen> now)

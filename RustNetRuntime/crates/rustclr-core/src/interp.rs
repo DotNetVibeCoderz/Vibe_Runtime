@@ -468,6 +468,27 @@ impl Flow {
 /// character.
 pub const OFFSET_TO_STRING_DATA: i64 = 12;
 
+/// How long a loop has waited for another thread; see
+/// [`Interpreter::wait_a_turn`].
+#[cfg(feature = "threads")]
+#[derive(Default)]
+pub struct Waiting {
+    turns: u32,
+    since: Option<rustclr_thread::time::Instant>,
+    /// What it waits for, when that is a task.
+    task: Option<Handle>,
+    awaited: Option<crate::pool::AwaitedTask>,
+    /// When the waiter gives up: no turn lasts beyond it.
+    pub until: Option<rustclr_thread::time::Instant>,
+}
+
+#[cfg(feature = "threads")]
+impl Waiting {
+    pub fn for_task(task: Handle) -> Self {
+        Waiting { task: Some(task), ..Waiting::default() }
+    }
+}
+
 /// The execution engine.
 pub struct Interpreter {
     pub loader: Loader,
@@ -2207,6 +2228,21 @@ impl Interpreter {
         out
     }
 
+    /// Has the host do something that may take long. A collection goes on
+    /// meanwhile, as with [`Self::blocking`], but the roots are only gathered
+    /// if there is one: a program may ask thousands of times a second.
+    pub fn ask_host<R>(&mut self, f: impl FnOnce(&mut dyn Host) -> R) -> R {
+        #[cfg(feature = "threads")]
+        let pool = self.pool.clone().filter(|_| self.is_pool_worker);
+        #[cfg(feature = "threads")]
+        let _slot = pool.as_ref().map(|p| p.worker_blocking(self));
+        let host: *mut dyn Host = &mut *self.host;
+        // SAFETY: nothing but the host is used before the guard drops, and the
+        // collector, which then looks at this interpreter, leaves that alone.
+        let _away = unsafe { self.leave() };
+        f(unsafe { &mut *host })
+    }
+
     /// This thread goes into native code, and may be there for long: until the
     /// guard drops a collection goes on without it. Its roots are looked for
     /// here only if there is one, so that a short call costs next to nothing.
@@ -2239,6 +2275,52 @@ impl Interpreter {
         self.mutators.poll(|| self.roots());
         #[cfg(feature = "threads")]
         rustclr_thread::thread::yield_now();
+    }
+
+    /// One turn of a loop that waits for another thread's work.
+    ///
+    /// The first turns are yields: what such a loop waits for is mostly about
+    /// to finish. Later ones sleep, until the task it waits for ends, and for a
+    /// sixteenth of the time waited so far at most, so that a wait for
+    /// something else ends late by little and a long one leaves the processor
+    /// alone. `Main` of a server is such a wait, from start to end: yielding
+    /// all the way, it took most of a core from the requests.
+    ///
+    /// A pool worker that sleeps here does not run what is queued, and the pool
+    /// is told so.
+    #[cfg(feature = "threads")]
+    pub fn wait_a_turn(&mut self, wait: &mut Waiting) {
+        use core::time::Duration;
+        const YIELDS: u32 = 64;
+        wait.turns = wait.turns.saturating_add(1);
+        if wait.turns <= YIELDS {
+            return self.yield_briefly();
+        }
+        if let (None, Some(task), Some(pool)) = (&wait.awaited, wait.task, &self.pool) {
+            wait.awaited = Some(pool.await_task(task));
+            return; // it may have ended just before
+        }
+        let now = rustclr_thread::time::Instant::now();
+        let since = *wait.since.get_or_insert(now);
+        let most = Duration::from_millis(if wait.awaited.is_some() { 50 } else { 10 });
+        let nap = (now.saturating_duration_since(since) / 16).clamp(Duration::from_micros(100), most);
+        let nap = wait.until.map_or(nap, |at| nap.min(at.saturating_duration_since(now)));
+        let pool = self.pool.clone().filter(|_| self.is_pool_worker);
+        let _slot = pool.as_ref().map(|p| p.worker_blocking(self));
+        // SAFETY: nothing below uses the interpreter before the guard drops.
+        let _away = unsafe { self.leave() };
+        match &mut wait.awaited {
+            Some(task) => task.sleep(nap),
+            None => rustclr_thread::thread::sleep(nap),
+        }
+    }
+
+    /// `task` has its final state: whoever sleeps for it wakes.
+    #[cfg(feature = "threads")]
+    pub fn task_ended(&self, task: Handle) {
+        if let Some(pool) = &self.pool {
+            pool.task_ended(task);
+        }
     }
 
     /// Marks this interpreter as one of the pool's own workers.

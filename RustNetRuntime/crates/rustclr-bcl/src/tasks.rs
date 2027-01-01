@@ -227,11 +227,12 @@ fn run_in_parallel(
     // Every chunk finishes before this returns, failure or not: a body still
     // running after `Parallel.For` came back would be writing into a scope its
     // caller has left.
+    let mut wait = Default::default();
     while remaining.load(Ordering::Acquire) > 0 {
         if interp.help_with_queued_work() {
             continue;
         }
-        interp.yield_briefly();
+        interp.wait_a_turn(&mut wait);
     }
 
     let error = outcome.lock().expect("parallel outcome poisoned").take();
@@ -267,11 +268,12 @@ fn run_each_in_parallel(interp: &mut Interpreter, actions: Vec<Value>) -> ExecRe
             remaining.fetch_sub(1, Ordering::AcqRel);
         }));
     }
+    let mut wait = Default::default();
     while remaining.load(Ordering::Acquire) > 0 {
         if interp.help_with_queued_work() {
             continue;
         }
-        interp.yield_briefly();
+        interp.wait_a_turn(&mut wait);
     }
     let error = outcome.lock().expect("parallel outcome poisoned").take();
     match error {
@@ -549,6 +551,8 @@ fn transition(interp: &mut Interpreter, task: Handle, status: i32, payload: Valu
             break done;
         }
     });
+    #[cfg(feature = "threads")]
+    interp.task_ended(task);
     match taken {
         // Resuming runs managed code, which may await again — so it happens
         // after the lock is released, never under it.
@@ -1900,6 +1904,7 @@ fn settle(interp: &mut Interpreter, task: Handle) -> ExecResult<()> {
     // never completed" — rare, and only under load.
     const IDLE_SAMPLES_BEFORE_GIVING_UP: u32 = 50;
     let mut idle = 0;
+    let mut wait = rustclr_core::interp::Waiting::for_task(task);
     let mut settled = false;
     while !settled {
         if status_of(interp, task) != PENDING {
@@ -1921,10 +1926,7 @@ fn settle(interp: &mut Interpreter, task: Handle) -> ExecResult<()> {
                 break;
             }
         }
-        // A yield rather than a sleep: the common case is a task about to
-        // finish on another thread, and the samples above only need to be
-        // separated, not spaced out.
-        interp.yield_briefly();
+        interp.wait_a_turn(&mut wait);
         settled = status_of(interp, task) != PENDING;
     }
 
@@ -1956,6 +1958,8 @@ fn settle_within(interp: &mut Interpreter, task: Handle, millis: Option<u64>) ->
         return Ok(true);
     };
     let deadline = rustclr_thread::time::Instant::now() + core::time::Duration::from_millis(millis);
+    let mut wait = rustclr_core::interp::Waiting::for_task(task);
+    wait.until = Some(deadline);
     loop {
         if status_of(interp, task) != PENDING {
             return Ok(true);
@@ -1966,7 +1970,7 @@ fn settle_within(interp: &mut Interpreter, task: Handle, millis: Option<u64>) ->
         if interp.help_with_queued_work() {
             continue;
         }
-        interp.blocking(|_| rustclr_thread::thread::sleep(core::time::Duration::from_millis(1)));
+        interp.wait_a_turn(&mut wait);
     }
 }
 

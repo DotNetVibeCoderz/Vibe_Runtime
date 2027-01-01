@@ -34,13 +34,22 @@ use rustclr_gc::Handle;
 struct State {
     /// Owner and recursion depth, by locked object.
     held: HashMap<u64, (ThreadId, usize)>,
-    /// How many times each object has been pulsed.
+    /// The objects some thread is in `Monitor.Wait` on.
+    waited: HashMap<u64, Waited>,
+}
+
+/// An object in `Monitor.Wait`.
+#[cfg(feature = "threads")]
+#[derive(Default)]
+struct Waited {
+    threads: usize,
+    /// How many times it was pulsed since the first of them came.
     ///
     /// A counter rather than a flag: a waiter records the value it saw before
     /// releasing the lock and waits for it to move. A flag would be missed by
     /// a waiter that had not yet reached the wait when the pulse arrived, and
     /// consumed twice by two that had.
-    pulses: HashMap<u64, u64>,
+    pulses: u64,
 }
 
 /// How a [`Monitors::wait`] ended.
@@ -73,7 +82,18 @@ pub struct Monitors {
 #[derive(Default)]
 struct Inner {
     state: Mutex<State>,
-    released: Condvar,
+    /// Where threads wait for a monitor to become free or to be pulsed, by
+    /// object. With one place for all of them, every `lock` that ended woke
+    /// every thread in `Monitor.Wait`, whatever it waited for.
+    released: [Condvar; 32],
+}
+
+#[cfg(feature = "threads")]
+impl Inner {
+    fn released(&self, key: u64) -> &Condvar {
+        let spread = key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 59;
+        &self.released[spread as usize]
+    }
 }
 
 #[cfg(feature = "threads")]
@@ -119,7 +139,7 @@ impl Monitors {
                     Some(_) => {
                         state = self
                             .inner
-                            .released
+                            .released(key)
                             .wait(state)
                             .expect("the monitor registry is poisoned");
                     }
@@ -147,7 +167,7 @@ impl Monitors {
         if *depth == 0 {
             state.held.remove(&key);
             drop(state);
-            self.inner.released.notify_all();
+            self.inner.released(key).notify_all();
         }
         true
     }
@@ -192,25 +212,33 @@ impl Monitors {
                 Some((owner, depth)) if *owner == me => {
                     let depth = *depth;
                     state.held.remove(&key);
-                    (depth, state.pulses.get(&key).copied().unwrap_or(0))
+                    let waited = state.waited.entry(key).or_default();
+                    waited.threads += 1;
+                    (depth, waited.pulses)
                 }
                 _ => return Wait::NotHeld,
             }
         };
-        self.inner.released.notify_all();
+        self.inner.released(key).notify_all();
 
         let deadline = timeout.map(|t| rustclr_thread::time::Instant::now() + t);
         let mut pulsed = false;
         blocked(&mut || {
             let mut state = self.lock();
             loop {
-                let woken = state.pulses.get(&key).copied().unwrap_or(0) > seen;
+                let woken = state.waited.get(&key).is_some_and(|w| w.pulses > seen);
                 // The monitor has to be free before returning, pulsed or not:
                 // `Wait` is defined to come back holding it, and a timeout does
                 // not change that. A caller whose `finally` releases a lock it
                 // never retook would corrupt the count for everyone.
                 if (woken || timed_out(deadline)) && !state.held.contains_key(&key) {
                     state.held.insert(key, (me, depth));
+                    if let Some(waited) = state.waited.get_mut(&key) {
+                        waited.threads -= 1;
+                        if waited.threads == 0 {
+                            state.waited.remove(&key);
+                        }
+                    }
                     pulsed = woken;
                     return;
                 }
@@ -221,14 +249,14 @@ impl Monitors {
                         // notice the monitor becoming free.
                         let left = left.max(core::time::Duration::from_millis(1));
                         self.inner
-                            .released
+                            .released(key)
                             .wait_timeout(state, left)
                             .expect("the monitor registry is poisoned")
                             .0
                     }
                     None => self
                         .inner
-                        .released
+                        .released(key)
                         .wait(state)
                         .expect("the monitor registry is poisoned"),
                 };
@@ -249,10 +277,12 @@ impl Monitors {
     /// to re-check its condition in a loop — a spurious wake-up is always
     /// possible. Waking one and picking the wrong one would not be.
     pub fn pulse(&self, object: Handle) {
+        let key = object.to_bits();
         let mut state = self.lock();
-        *state.pulses.entry(object.to_bits()).or_insert(0) += 1;
+        let Some(waited) = state.waited.get_mut(&key) else { return };
+        waited.pulses += 1;
         drop(state);
-        self.inner.released.notify_all();
+        self.inner.released(key).notify_all();
     }
 
     fn lock(&self) -> rustclr_thread::sync::MutexGuard<'_, State> {

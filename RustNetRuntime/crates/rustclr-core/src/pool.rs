@@ -88,7 +88,8 @@ use crate::host::SystemHost;
 use alloc::{boxed::Box, format, vec::Vec};
 use crate::interp::Interpreter;
 
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicUsize, Ordering};
+use rustclr_gc::Handle;
 use rustclr_thread::sync::{Arc, Condvar, Mutex};
 
 use rustclr_sched::{RunQueue, SchedulerKind};
@@ -140,6 +141,11 @@ struct Inner {
     size: usize,
     /// The heap, for its count of contended acquisitions.
     heap: rustclr_gc::HeapLoad,
+    /// The tasks threads sleep for until they end ([`AwaitedTask`]), and how
+    /// often one of those did.
+    awaited: Mutex<(Vec<Handle>, u64)>,
+    awaiting: AtomicUsize,
+    ended: Condvar,
     /// The first runtime failure inside a job that could not become a managed
     /// exception — an unresolvable token, a missing native. A job returns
     /// nothing, so without this such a failure vanished: the task it was
@@ -188,6 +194,9 @@ impl TaskPool {
             completed: AtomicUsize::new(0),
             size,
             heap: parent.heap.load(),
+            awaited: Mutex::new((Vec::new(), 0)),
+            awaiting: AtomicUsize::new(0),
+            ended: Condvar::new(),
             fatal: Mutex::new(None),
         });
 
@@ -240,6 +249,31 @@ impl TaskPool {
 
     pub fn worker_count(&self) -> usize {
         self.inner.workers.load(Ordering::Acquire)
+    }
+
+    /// From here on the end of `task` is noticed by [`AwaitedTask::sleep`].
+    /// Whoever asks looks at the task once more afterwards.
+    pub fn await_task(&self, task: Handle) -> AwaitedTask {
+        self.inner.awaiting.fetch_add(1, Ordering::SeqCst);
+        let mut awaited = self.inner.awaited.lock().expect("the task pool is poisoned");
+        awaited.0.push(task);
+        AwaitedTask { pool: self.clone(), task, seen: awaited.1 }
+    }
+
+    /// `task` has its final state.
+    pub fn task_ended(&self, task: Handle) {
+        // The state was written before this look, as `awaiting` is raised
+        // before the waiter's.
+        fence(Ordering::SeqCst);
+        if self.inner.awaiting.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        let mut awaited = self.inner.awaited.lock().expect("the task pool is poisoned");
+        if awaited.0.contains(&task) {
+            awaited.1 += 1;
+            drop(awaited);
+            self.inner.ended.notify_all();
+        }
     }
 
     /// Records a failure the program cannot continue past. The first wins:
@@ -685,6 +719,36 @@ fn run_timers(inner: Arc<Inner>) {
             // while no delay is outstanding.
             .wait_timeout(guard, wait.min(GOVERNOR_TICK))
             .expect("the timer list is poisoned");
+    }
+}
+
+/// A task a thread sleeps for.
+pub struct AwaitedTask {
+    pool: TaskPool,
+    task: Handle,
+    seen: u64,
+}
+
+impl AwaitedTask {
+    /// Until an awaited task ends, or for `most`.
+    pub fn sleep(&mut self, most: rustclr_thread::time::Duration) {
+        let inner = &self.pool.inner;
+        let awaited = inner.awaited.lock().expect("the task pool is poisoned");
+        let seen = self.seen;
+        let (awaited, _) = inner.ended.wait_timeout_while(awaited, most, |a| a.1 == seen).expect("the task pool is poisoned");
+        self.seen = awaited.1;
+    }
+}
+
+impl Drop for AwaitedTask {
+    fn drop(&mut self) {
+        let inner = &self.pool.inner;
+        let mut awaited = inner.awaited.lock().expect("the task pool is poisoned");
+        if let Some(at) = awaited.0.iter().position(|t| *t == self.task) {
+            awaited.0.swap_remove(at);
+        }
+        drop(awaited);
+        inner.awaiting.fetch_sub(1, Ordering::SeqCst);
     }
 }
 

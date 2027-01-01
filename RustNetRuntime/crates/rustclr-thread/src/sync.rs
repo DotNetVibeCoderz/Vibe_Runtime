@@ -198,18 +198,22 @@ impl WaitTimeoutResult {
 /// that came after. Spurious wake-ups are allowed (std allows them too).
 pub struct Condvar {
     seq: AtomicU32,
+    /// Threads in a wait: with none, a notify need not ask the embedder.
+    waiting: AtomicU32,
 }
 
 impl Condvar {
     pub const fn new() -> Self {
-        Condvar { seq: AtomicU32::new(0) }
+        Condvar { seq: AtomicU32::new(0), waiting: AtomicU32::new(0) }
     }
 
     pub fn wait<'a, T: ?Sized>(&self, guard: MutexGuard<'a, T>) -> LockResult<MutexGuard<'a, T>> {
         let mutex = guard.mutex;
         let seen = self.seq.load(Ordering::Acquire);
+        self.waiting.fetch_add(1, Ordering::SeqCst);
         drop(guard);
         hooks::wait(&self.seq, seen, None);
+        self.waiting.fetch_sub(1, Ordering::SeqCst);
         mutex.lock()
     }
 
@@ -235,11 +239,13 @@ impl Condvar {
         let mutex = guard.mutex;
         let deadline = Instant::now() + dur;
         let seen = self.seq.load(Ordering::Acquire);
+        self.waiting.fetch_add(1, Ordering::SeqCst);
         drop(guard);
         let left = deadline.nanos().saturating_sub(Instant::now().nanos());
         if left > 0 {
             hooks::wait(&self.seq, seen, Some(left));
         }
+        self.waiting.fetch_sub(1, Ordering::SeqCst);
         let timed_out = self.seq.load(Ordering::Acquire) == seen && Instant::now() >= deadline;
         let guard = match mutex.lock() {
             Ok(g) => g,
@@ -271,13 +277,19 @@ impl Condvar {
     }
 
     pub fn notify_one(&self) {
-        self.seq.fetch_add(1, Ordering::Release);
-        hooks::wake(&self.seq, 1);
+        self.notify(1);
     }
 
     pub fn notify_all(&self) {
-        self.seq.fetch_add(1, Ordering::Release);
-        hooks::wake(&self.seq, u32::MAX);
+        self.notify(u32::MAX);
+    }
+
+    fn notify(&self, threads: u32) {
+        // Before the look at `waiting`: who comes later reads the new number.
+        self.seq.fetch_add(1, Ordering::SeqCst);
+        if self.waiting.load(Ordering::SeqCst) > 0 {
+            hooks::wake(&self.seq, threads);
+        }
     }
 }
 

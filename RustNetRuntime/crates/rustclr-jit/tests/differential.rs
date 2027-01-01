@@ -147,6 +147,28 @@ fn the_backend_actually_compiles_something() {
     });
 }
 
+/// A native profiler is told where the code of which method is.
+#[test]
+fn a_listener_hears_of_compiled_code() {
+    use std::sync::Mutex;
+    static HEARD: Mutex<Vec<(usize, usize, String)>> = Mutex::new(Vec::new());
+    if !std::path::Path::new(FIXTURE).exists() {
+        eprintln!("skipping: conformance fixture not built");
+        return;
+    }
+    rustclr_jit::set_code_listener(|start, bytes, name| HEARD.lock().unwrap().push((start, bytes, name.into())));
+    roomy(|| {
+        let mut interp = Interpreter::with_host(Box::new(CaptureHost::new()));
+        rustclr_bcl::install(&mut interp);
+        interp.native_tier = Some(Box::new(JitTier::with_threshold(1)));
+        let assembly = interp.loader.load_from_file(FIXTURE).expect("fixture loads");
+        interp.run_entry_point(assembly).expect("fixture runs");
+    });
+    let heard = HEARD.lock().unwrap();
+    assert!(heard.len() > 100, "only {} methods", heard.len());
+    assert!(heard.iter().all(|(start, bytes, name)| *start != 0 && *bytes != 0 && name.contains('.') && name.ends_with(')')));
+}
+
 #[test]
 fn declining_a_method_is_not_an_error() {
     if !std::path::Path::new(FIXTURE).exists() {

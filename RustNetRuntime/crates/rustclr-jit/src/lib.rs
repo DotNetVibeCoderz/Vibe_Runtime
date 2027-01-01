@@ -89,6 +89,26 @@ pub fn set_stack_budget(bytes: usize) {
     STACK_BUDGET.store(bytes, core::sync::atomic::Ordering::Relaxed);
 }
 
+/// Hears of compiled code: where it starts, how many bytes it has, and the
+/// method it is of.
+pub type CodeListener = fn(usize, usize, &str);
+
+static CODE_LISTENER: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Tells `listener` of every method from now on whose code is ready. A native
+/// profiler sees addresses only; this is how it learns their names.
+pub fn set_code_listener(listener: CodeListener) {
+    CODE_LISTENER.store(listener as usize, core::sync::atomic::Ordering::Release);
+}
+
+pub(crate) fn code_listener() -> Option<CodeListener> {
+    match CODE_LISTENER.load(core::sync::atomic::Ordering::Acquire) {
+        0 => None,
+        // SAFETY: `set_code_listener` put it there.
+        f => Some(unsafe { core::mem::transmute::<usize, CodeListener>(f) }),
+    }
+}
+
 pub(crate) fn stack_budget() -> usize {
     STACK_BUDGET.load(core::sync::atomic::Ordering::Relaxed)
 }

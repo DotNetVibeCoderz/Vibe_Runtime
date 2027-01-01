@@ -162,7 +162,7 @@ fn exists(i: &mut Interpreter, a: &[Value], kind: PathKind) -> ExecResult<Option
     let ok = match a.first() {
         Some(v) if !v.is_null() => {
             let p = arg_string(i, a, 0)?;
-            !p.is_empty() && i.host.path_kind(&p) == kind
+            !p.is_empty() && i.host.path_kind(&crate::paths::for_host(p)) == kind
         }
         _ => false,
     };

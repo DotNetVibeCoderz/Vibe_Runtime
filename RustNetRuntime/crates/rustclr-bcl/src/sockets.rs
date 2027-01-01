@@ -9,7 +9,7 @@
 //!
 //! Every native answers a `long`: a result `>= 0`, `-1` timed out, otherwise
 //! `-(SocketError)` (`-2` for `SocketError.SocketError`, whose value is -1).
-//! Calls that can wait run inside [`Interpreter::blocking`], so a collection
+//! Calls that can wait run inside [`Interpreter::ask_host`], so a collection
 //! or the task pool is not held up by a thread waiting on the network.
 
 use crate::support::*;
@@ -101,7 +101,7 @@ pub fn register(interp: &mut Interpreter) {
 
     interp.register_native(key("Resolve(string)"), |i, a| {
         let name = arg_string(i, a, 0)?;
-        let reply = i.blocking(|i| i.host.socket(SocketOp::Resolve(&name)));
+        let reply = i.ask_host(|host| host.socket(SocketOp::Resolve(&name)));
         let mut packed = Vec::new();
         if let SocketReply::Addresses(list) = reply {
             for addr in list {
@@ -122,7 +122,7 @@ pub fn register(interp: &mut Interpreter) {
         let addr = arg_bytes(i, a, 0)?;
         let port = arg_i32(i, a, 1)? as u16;
         let t = timeout(arg_i32(i, a, 2)?);
-        ret(number(i.blocking(|i| i.host.socket(SocketOp::Connect { addr: &addr, port, timeout_ms: t }))))
+        ret(number(i.ask_host(|host| host.socket(SocketOp::Connect { addr: &addr, port, timeout_ms: t }))))
     });
     interp.register_native(key("Listen(byte[],int,int)"), |i, a| {
         let addr = arg_bytes(i, a, 0)?;
@@ -133,7 +133,7 @@ pub fn register(interp: &mut Interpreter) {
     interp.register_native(key("Accept(long,int)"), |i, a| {
         let h = arg_i64(i, a, 0)? as u64;
         let t = timeout(arg_i32(i, a, 1)?);
-        ret(number(i.blocking(|i| i.host.socket(SocketOp::Accept { h, timeout_ms: t }))))
+        ret(number(i.ask_host(|host| host.socket(SocketOp::Accept { h, timeout_ms: t }))))
     });
     interp.register_native(key("UdpBind(byte[],int)"), |i, a| {
         let addr = arg_bytes(i, a, 0)?;
@@ -145,7 +145,7 @@ pub fn register(interp: &mut Interpreter) {
         let buf = arg_handle(i, a, 1)?;
         let (o, c) = (arg_i32(i, a, 2)?, arg_i32(i, a, 3)?);
         let data = slice(i, buf, o, c);
-        ret(number(i.blocking(|i| i.host.socket(SocketOp::Send { h, data: &data }))))
+        ret(number(i.ask_host(|host| host.socket(SocketOp::Send { h, data: &data }))))
     });
     interp.register_native(key("Recv(long,byte[],int,int,int)"), |i, a| {
         let h = arg_i64(i, a, 0)? as u64;
@@ -153,7 +153,7 @@ pub fn register(interp: &mut Interpreter) {
         let offset = arg_i32(i, a, 2)?.max(0) as usize;
         let max = arg_i32(i, a, 3)?.max(0) as usize;
         let t = timeout(arg_i32(i, a, 4)?);
-        match i.blocking(|i| i.host.socket(SocketOp::Recv { h, max, timeout_ms: t })) {
+        match i.ask_host(|host| host.socket(SocketOp::Recv { h, max, timeout_ms: t })) {
             SocketReply::Data(d) => {
                 let n = put(i, buf, offset, &d);
                 ret(n as i64)
@@ -177,7 +177,7 @@ pub fn register(interp: &mut Interpreter) {
         let max = arg_i32(i, a, 3)?.max(0) as usize;
         let t = timeout(arg_i32(i, a, 4)?);
         let from = arg_handle(i, a, 5)?;
-        match i.blocking(|i| i.host.socket(SocketOp::RecvFrom { h, max, timeout_ms: t })) {
+        match i.ask_host(|host| host.socket(SocketOp::RecvFrom { h, max, timeout_ms: t })) {
             SocketReply::From(d, addr, port) => {
                 let n = put(i, buf, offset, &d);
                 put_endpoint(i, from, &addr, port);
@@ -194,7 +194,12 @@ pub fn register(interp: &mut Interpreter) {
         let h = arg_i64(i, a, 0)? as u64;
         let write = arg_bool(i, a, 1)?;
         let t = timeout(arg_i32(i, a, 2)?);
-        ret(number(i.blocking(|i| i.host.socket(SocketOp::Poll { h, write, timeout_ms: t }))))
+        ret(number(i.ask_host(|host| host.socket(SocketOp::Poll { h, write, timeout_ms: t }))))
+    });
+    interp.register_native(key("Activity(long,int)"), |i, a| {
+        let seen = arg_i64(i, a, 0)? as u64;
+        let t = timeout(arg_i32(i, a, 1)?);
+        ret(number(i.ask_host(|host| host.socket(SocketOp::Activity { seen, timeout_ms: t }))))
     });
     interp.register_native(key("Shutdown(long,int)"), |i, a| {
         let h = arg_i64(i, a, 0)? as u64;
