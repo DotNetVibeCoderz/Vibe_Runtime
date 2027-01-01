@@ -234,6 +234,32 @@ pub fn values_equal(interp: &Interpreter, a: &Value, b: &Value) -> bool {
     }
 }
 
+/// The storage a later change of `source` is written to: a `List<T>`'s, a
+/// `T[]` itself, or that of the list a `Collection<T>` holds.
+fn live_storage(i: &mut Interpreter, source: Handle) -> Option<Handle> {
+    let mut h = source;
+    for _ in 0..8 {
+        if i.heap.with::<ClrArray, _>(h, |a| a.dimensions.len() == 1).unwrap_or(false) {
+            return Some(h);
+        }
+        let t = i.type_of(h)?;
+        let registry = &i.loader.registry;
+        let is_a = |namespace: &str, name: &str| registry.base_chain(t).any(|b| registry.ty(b).is_named(namespace, name));
+        if is_a("System.Collections.Generic", "List`1") {
+            return Some(ensure_list(i, h));
+        }
+        let wraps = is_a("System.Collections.ObjectModel", "Collection`1") || is_a("System.Collections.ObjectModel", "ReadOnlyCollection`1");
+        h = Some(field_handle(i, h, 0)).filter(|inner| wraps && !inner.is_null())?; // its first field is the list
+    }
+    None
+}
+
+/// Whether `array` was made as the storage of a list rather than as a `T[]`.
+fn is_list_storage(i: &Interpreter, array: Handle) -> bool {
+    let object = i.loader.core().object;
+    i.heap.with::<ClrArray, _>(array, |a| a.element_type == object && matches!(a.storage, rustclr_core::ArrayStorage::Values(_))).unwrap_or(false)
+}
+
 /// Makes `this`, a new `ReadOnlyCollection<T>`, a view of `source`.
 pub(crate) fn read_only_view(i: &mut Interpreter, this: Handle, source: &Value) -> ExecResult<()> {
     let Some(h) = source.as_handle().filter(|h| !h.is_null()) else {
@@ -242,11 +268,8 @@ pub(crate) fn read_only_view(i: &mut Interpreter, this: Handle, source: &Value) 
             "Value cannot be null. (Parameter 'list')",
         ));
     };
-    let is_list = i.type_of(h).is_some_and(|t| {
-        i.loader.registry.find_type_by_name("System.Collections.Generic.List`1").is_some_and(|l| i.loader.registry.is_assignable_to(t, l))
-    });
-    let array = if is_list {
-        ensure_list(i, h)
+    let array = if let Some(live) = live_storage(i, h) {
+        live
     } else {
         let seed = sequence_values(i, source)?;
         let array = i.alloc_value_array(0);
@@ -544,8 +567,9 @@ fn register_list(interp: &mut Interpreter) {
         Ok(Some(told_by(new_enumerator(i, "List`1+Enumerator", array), i, this)))
     });
 
-    // `new ReadOnlyCollection<T>(list)` is a view: sharing a list's storage is
-    // what makes a later `list.Add` visible through it. Anything else is copied.
+    // `new ReadOnlyCollection<T>(list)` is a view: sharing the storage is what
+    // makes a later `list.Add` or `array[i] = x` visible through it. A list of
+    // a program's own making is copied.
     interp.register_native("System.Collections.ObjectModel.ReadOnlyCollection`1::.ctor/1", |i, a| {
         let (this, source) = (receiver(i, a)?, arg(i, a, 1)?);
         read_only_view(i, this, &source)?;
@@ -585,6 +609,9 @@ fn register_list(interp: &mut Interpreter) {
     interp.register_native("System.Collections.ObjectModel.ReadOnlyCollection`1::get_Items()", |i, a| {
         let this = receiver(i, a)?;
         let items = ensure_list(i, this);
+        if !is_list_storage(i, items) {
+            return Ok(Some(Value::Obj(items))); // the `T[]` it was made of
+        }
         let open = i.loader.registry.find_type_by_name("System.Collections.Generic.List`1").unwrap_or(i.loader.core().object);
         let list = i.alloc_object(open);
         set_field(i, list, LIST_ITEMS, Value::Obj(items));

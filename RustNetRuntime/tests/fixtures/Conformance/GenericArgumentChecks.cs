@@ -151,5 +151,29 @@ static class GenericArgumentChecks
         IList<int> view = nums.AsReadOnly();
         nums.Add(9);
         Program.CheckStr("a read-only view", $"{view.Count} {view[3]} {view.IsReadOnly} {view.Contains(9)}", "4 9 True True");
+        // Avalonia's MultiBinding hands its converter such a view of an array.
+        var slots = new object[2];
+        var live = new System.Collections.ObjectModel.ReadOnlyCollection<object>(slots);
+        slots[0] = true;
+        slots[1] = "b";
+        Program.CheckStr("a read-only view of an array", $"{live.Count} {live[0]} {live[1]} {live.IndexOf("b")} {string.Join("+", live)}", "2 True b 1 True+b");
+        var bytes = new byte[3];
+        var small = new System.Collections.ObjectModel.ReadOnlyCollection<byte>(bytes);
+        bytes[2] = 200;
+        int sum = 0;
+        foreach (byte b in small) sum += b;
+        var copy = new byte[4];
+        small.CopyTo(copy, 1);
+        Program.CheckStr("and of bytes", $"{small[2]} {small.Contains(200)} {sum} {copy[3]} {small.Last()}", "200 True 200 200 200");
+        var dates = new DateTime[2];
+        IReadOnlyList<DateTime> days = new System.Collections.ObjectModel.ReadOnlyCollection<DateTime>(dates);
+        dates[1] = new DateTime(2027, 1, 1);
+        Program.CheckStr("and of structs", $"{days[1].Year} {days.Count(d => d.Year == 2027)}", "2027 1");
+        var shelf = new System.Collections.ObjectModel.ObservableCollection<string> { "a" };
+        var shown = new System.Collections.ObjectModel.ReadOnlyCollection<string>(shelf);
+        var twice = new System.Collections.ObjectModel.ReadOnlyCollection<string>(shown);
+        shelf.Add("b");
+        shelf[0] = "c";
+        Program.CheckStr("and of a collection", string.Join("", shown) + " " + string.Join("", twice), "cb cb");
     }
 }
